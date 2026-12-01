@@ -84,6 +84,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     _delivery_task_name = "动态投递"
 
     def __init__(self, config: Config):
+        super().__init__()
         self.config = config
         self.last_dynamic_ids: Dict[str, int] = {}  # UID -> 最后动态ID
         self.initialized_uids: Dict[str, bool] = {}  # UID -> 是否已完成首次基准记录
@@ -372,6 +373,9 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         logger.info("UP主动态监控已完全停止")
 
     async def _check_user_dynamic(self, uid: str) -> bool:
+        return await self._coalesce_delivery_check(uid, self._check_user_dynamic_once)
+
+    async def _check_user_dynamic_once(self, uid: str) -> bool:
         """检查单个UP主的动态，成功返回 True，拉取失败返回 False。"""
         if not self._is_active_uid(uid):
             return True
@@ -473,7 +477,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                             new_pinned_id,
                             current_pinned_id,
                             check_generation,
-                        )
+                        ),
+                        target=(uid, check_generation),
                     )
                     should_update_pinned_id = False
 
@@ -495,7 +500,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self._spawn_delivery_task(
                 self._deliver_new_dynamics(
                     uid, to_deliver, check_generation, persist_pinned=pinned_updated
-                )
+                ),
+                target=(uid, check_generation),
             )
         elif pinned_updated or stale_pinned:
             if not self._check_still_valid(uid, check_generation):
