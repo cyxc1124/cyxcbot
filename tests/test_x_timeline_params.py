@@ -113,3 +113,26 @@ async def test_fetch_user_tweets_paginates_without_since_id_when_requested():
     first_params = client._get_user_timeline_page.await_args_list[0].args[1]
     assert first_params["max_results"] == "100"
     assert "since_id" not in first_params
+
+
+async def test_monitor_timeline_resumes_earlier_than_last_batch():
+    from utils.x_api.client import TimelineCatchup
+
+    client = XApiClient(session=MagicMock(), bearer="token")
+    client._get_user_timeline_page = AsyncMock(
+        side_effect=[
+            {"data": [{"id": "30"}, {"id": "27"}], "meta": {"next_token": "one"}},
+            None,
+            {"data": [{"id": "20"}, {"id": "15"}], "meta": {}},
+        ]
+    )
+    catchup = TimelineCatchup("42", "10")
+    kwargs = {"since_id": "10", "max_pages": 1, "catchup": catchup}
+    assert await client.fetch_user_tweets("42", **kwargs) == []
+    assert catchup.until_id == "27"
+    assert await client.fetch_user_tweets("42", **kwargs) is None
+    result = await client.fetch_user_tweets("42", **kwargs)
+    assert [tweet.id for tweet in result] == ["30", "27", "20", "15"]
+    assert catchup.until_id is None
+    requests = [call.args[1] for call in client._get_user_timeline_page.await_args_list]
+    assert [req.get("until_id") for req in requests] == [None, "27", "27"]
