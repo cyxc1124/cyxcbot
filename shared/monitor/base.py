@@ -154,6 +154,7 @@ class DeliveryGuardMixin:
 
     _delivery_task_name = "投递"
 
+    is_running: bool
     _check_generation: Dict[str, int]
     _delivery_tasks: set[asyncio.Task]
 
@@ -194,7 +195,7 @@ class DeliveryGuardMixin:
         if current.fetching or current.deliveries:
             return
         del self._target_delivery_checks[key]
-        if current.again and self._check_still_valid(*key):
+        if current.again and self.is_running and self._check_still_valid(*key):
             self._spawn_delivery_task(
                 self._coalesce_delivery_check(key[0], current.check)
             )
