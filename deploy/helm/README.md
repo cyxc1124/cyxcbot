@@ -99,6 +99,8 @@ helm uninstall cyxcbot
 
 ### 数据持久化
 
+默认使用 `strategy.type: Recreate`。升级会先停止旧 Pod 并释放 SQLite 卷，再启动新 Pod，期间服务短暂中断。
+
 默认启用 PVC，挂载到容器 `/app/data`，供 SQLite 数据库（`sqlite+aiosqlite:///data/cyxcbot.db`）使用。
 
 | 字段 | 说明 |

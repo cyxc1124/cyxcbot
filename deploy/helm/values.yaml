@@ -3,6 +3,9 @@
 
 replicaCount: 1  # Pod 副本数（机器人通常保持 1）
 
+strategy:
+  type: Recreate  # 避免 SQLite 的 ReadWriteOnce 卷在升级期间跨节点双挂
+
 # 容器镜像（见 templates/deployment.yaml）
 image:
   repository: ghcr.io/cyxc1124/cyxcbot
