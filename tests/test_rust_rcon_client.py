@@ -261,8 +261,11 @@ async def test_execute_rcon_command_times_out_on_non_matching_spam(
     from utils.rust_rcon.client import RCON_TIMEOUT, RconError
 
     host, port = webrcon_spam_server
-    with pytest.raises(RconError, match=RCON_TIMEOUT):
+    from utils.rust_rcon.client import RconNotSentError
+
+    with pytest.raises(RconError, match=RCON_TIMEOUT) as exc_info:
         await execute_rcon_command(host, port, "pass", "status", timeout=0.5)
+    assert not isinstance(exc_info.value, RconNotSentError)
 
 
 @pytest.mark.asyncio
@@ -346,9 +349,9 @@ def test_summarize_rcon_command_for_log_redacts_all_whitespace_arguments(
 
 @pytest.mark.asyncio
 async def test_execute_rcon_command_connection_error_hides_password() -> None:
-    from utils.rust_rcon.client import RCON_CONNECTION_FAILED, RconError
+    from utils.rust_rcon.client import RCON_CONNECTION_FAILED, RconNotSentError
 
-    with pytest.raises(RconError, match=RCON_CONNECTION_FAILED) as exc_info:
+    with pytest.raises(RconNotSentError, match=RCON_CONNECTION_FAILED) as exc_info:
         await execute_rcon_command(
             "127.0.0.1",
             1,
