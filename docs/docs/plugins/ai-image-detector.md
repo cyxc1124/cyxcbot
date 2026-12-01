@@ -174,3 +174,5 @@ QQ 压缩、截图、转存、裁剪和格式转换可能删除 C2PA 或削弱�
 Sightengine 的计算依据为其[模型计费说明](https://sightengine.com/faq/what-is-an-operation)。GIF、视频或组合多个模型可能消耗更多 operations。它也提供免费测试方案；具体配额与适用范围以账号方案为准。
 
 Google 的 [SynthID Detector 网站](https://deepmind.google/models/synthid/)支持多个合作方，但网页能力不能视为本插件已有可用、公开计费的 API。Sightengine、Hive 和 Google 本次仅调研，暂不接入。
+
+AI 图片缓存的保留顺序索引随启动数据库迁移自动建立，已有结果和预览会保留。

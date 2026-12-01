@@ -40,3 +40,5 @@ OneBot V11 群聊或私聊中，引用一条只包含一张图片的消息，发
 入口在 `__init__.py`；下载、C2PA、OpenAI 接口、回复和检测缓存分别位于同目录模块。视觉模型的 HTTP 封装（判断、模型列表、余额、图片预处理）在 `utils/vision_api/`，供插件和 Web Admin 共用；供应商配置解析在 `shared/config/ai_image.py`。配置复用 SystemSetting；检测缓存使用独立的 `shared_db_aiimagecache` 表，启动时由迁移自动创建。
 
 完整使用说明、限制与其他服务价格调研见 [文档站页面](../../docs/docs/plugins/ai-image-detector.md)。
+
+AI 图片缓存的保留顺序索引随启动数据库迁移自动建立，已有结果和预览会保留。
