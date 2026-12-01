@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
 import aiohttp
@@ -40,16 +43,57 @@ def bilibili_status_message(status: Dict[str, Any]) -> str:
     return messages.get(str(status.get("status")), "未知状态")
 
 
-async def get_bilibili_connection_status() -> Dict[str, Any]:
+def _bilibili_cookies() -> tuple[str, ...]:
     snap = get_config_service().get_snapshot()
-    result = await check_bilibili_cookie(snap.bilibili_cookie)
+    return (
+        snap.bilibili_cookie,
+        *(account.cookie for account in snap.bilibili_accounts[1:]),
+    )
+
+
+async def get_bilibili_connection_status() -> Dict[str, Any]:
+    return await _probe_bilibili_accounts(_bilibili_cookies())
+
+
+async def _probe_bilibili_accounts(cookies: tuple[str, ...]) -> Dict[str, Any]:
+    result = await check_bilibili_cookie(cookies[0])
     if result["logged_in"]:
         return result
-    for account in snap.bilibili_accounts[1:]:
-        checked = await check_bilibili_cookie(account.cookie)
+    for cookie in cookies[1:]:
+        checked = await check_bilibili_cookie(cookie)
         if checked["logged_in"]:
             return checked
     return result
+
+
+@dataclass
+class _BilibiliStatusProbe:
+    cookies: tuple[str, ...]
+    task: asyncio.Task[dict[str, Any]] = field(init=False)
+    checked_at: float = float("-inf")
+
+    async def run(self) -> dict[str, Any]:
+        status = await _probe_bilibili_accounts(self.cookies)
+        self.checked_at = time.monotonic()
+        return status
+
+
+_bilibili_status_probe: _BilibiliStatusProbe | None = None
+
+
+async def _dashboard_bilibili_status() -> dict[str, Any]:
+    global _bilibili_status_probe
+    cookies = _bilibili_cookies()
+    probe = _bilibili_status_probe
+    if (
+        probe is None
+        or probe.cookies != cookies
+        or (probe.task.done() and time.monotonic() - probe.checked_at >= 30)
+    ):
+        probe = _BilibiliStatusProbe(cookies)
+        probe.task = asyncio.create_task(probe.run())
+        _bilibili_status_probe = probe
+    return await asyncio.shield(probe.task)
 
 
 async def check_bilibili_cookie(cookie: str) -> Dict[str, Any]:
@@ -190,7 +234,9 @@ async def get_official_qq_connection_status() -> Dict[str, Any]:
 
 
 async def get_connections_status() -> Dict[str, Any]:
-    bilibili = await get_bilibili_connection_status()
-    qq = await get_qq_connection_status()
-    official_qq = await get_official_qq_connection_status()
+    bilibili, qq, official_qq = await asyncio.gather(
+        _dashboard_bilibili_status(),
+        get_qq_connection_status(),
+        get_official_qq_connection_status(),
+    )
     return {"bilibili": bilibili, "qq": qq, "official_qq": official_qq}
