@@ -49,6 +49,8 @@ values.yaml
 
 ### 服务端口
 
+容器监听端口由 `nonebot.port` 和 `webAdmin.port` 控制，命名端口和健康检查会自动跟随。升级时可移除旧 values 中的 `service.*.targetPort`，Service 对外端口仍由下表配置。
+
 | 字段 | 说明 |
 |------|------|
 | `service.onebot.port` | OneBot / 官方 QQ Webhook 端口，默认 `8080` |
@@ -57,11 +59,13 @@ values.yaml
 
 ### 数据持久化
 
+默认升级策略 `Recreate` 先停止旧 Pod 再启动新 Pod，避免跨节点重复挂载 SQLite 的 ReadWriteOnce 卷。升级期间服务短暂中断。
+
 默认启用 PVC，挂载到 `/app/data`，供 SQLite 使用。建议为 Playwright 动态截图预留至少 `512Mi` 内存 request、`2Gi` limit。
 
 ### PostgreSQL（可选）
 
-默认依赖仅包含 SQLite 驱动；改用 PostgreSQL 前需在自定义镜像中安装与 URL 匹配的驱动（下例为 `psycopg`），仅修改 URL 不会安装驱动。镜像自带 PostgreSQL 客户端运行库 `libpq5`，但不含编译工具，需要编译的驱动须在自定义镜像中自行安装构建依赖。
+仓内与仓外 Helm Chart 的默认镜像都仅包含 SQLite 驱动；改用 PostgreSQL 前需在自定义镜像中安装与 URL 匹配的驱动（下例为 `psycopg`），仅修改 URL 不会安装驱动。镜像自带 PostgreSQL 客户端运行库 `libpq5`，但不含编译工具，需要编译的驱动须在自定义镜像中自行安装构建依赖。
 
 ```yaml
 database:
@@ -71,6 +75,8 @@ database:
 切换 URL 不会迁移已有 SQLite 数据；保留原库备份，并单独安排数据迁移与校验。
 
 ## 升级与卸载
+
+通过 `helm upgrade` 修改 Chart 管理的启动配置时，Pod 会重建并读取新的环境变量。
 
 升级前备份数据库并保留原 `WEB_SECRET_KEY`，启动时会自动应用迁移。卸载前确认 PVC 中的数据已有备份；由 Chart 创建的 PVC 会随 release 卸载删除，需要独立保留数据时使用 `persistence.existingClaim` 引用预先管理的 PVC。
 

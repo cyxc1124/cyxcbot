@@ -483,3 +483,37 @@ def test_live_pending_migration_and_revision_repair():
             text("SELECT room_id, previous_status FROM shared_db_livemonitorstate")
         ).one() == ("111", "LIVE")
     engine.dispose()
+
+
+def test_ai_image_cache_prune_migration_and_revision_repair():
+    import runpy
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    revisions = Path(__file__).resolve().parents[1] / "shared/db/migrations"
+    cache_table = runpy.run_path(str(revisions / "d0e1f2g3h4i5_add_ai_image_cache.py"))
+    new_index = runpy.run_path(
+        str(revisions / "e1f2g3h4i5j6_index_ai_image_cache_prune.py")
+    )
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        cache_table["upgrade"]()
+        previous = "d0e1f2g3h4i5"
+        assert infer_alembic_revision(_InspectorProbe(inspect(conn))) == previous
+        new_index["upgrade"]()
+        assert (
+            infer_alembic_revision(_InspectorProbe(inspect(conn)))
+            == new_index["revision"]
+        )
+        steps = conn.execute(
+            text(
+                "EXPLAIN QUERY PLAN SELECT id FROM shared_db_aiimagecache "
+                "WHERE edited_at IS NULL ORDER BY used_at DESC, id DESC LIMIT -1 OFFSET 500"
+            )
+        ).all()
+        assert any("ix_aiimagecache_edited_used_id" in step[3] for step in steps)
+        assert all("TEMP B-TREE" not in step[3] for step in steps)
+        new_index["downgrade"]()
+        assert infer_alembic_revision(_InspectorProbe(inspect(conn))) == previous
+    engine.dispose()

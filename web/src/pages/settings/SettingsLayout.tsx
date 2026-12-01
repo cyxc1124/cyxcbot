@@ -1,6 +1,7 @@
-import { Outlet, useLocation } from 'react-router-dom'
+import { useLocation } from 'react-router-dom'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
+import { LazyRouteOutlet } from '../../components/LazyRouteOutlet'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { findNavigation } from '../../constants/navigation'
 import { SettingsProvider, useSettingsForm } from './SettingsContext'
@@ -20,7 +21,7 @@ function SettingsLayoutContent() {
         <p className="mt-1 text-sm text-muted-foreground">{current?.item.description}</p>
       </div>
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
-      <Outlet />
+      <LazyRouteOutlet />
       <ConfirmDialog
         open={showLogoutConfirm}
         title="移除全部 B 站账号"

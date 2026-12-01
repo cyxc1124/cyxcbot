@@ -227,3 +227,42 @@ async def test_aggregate_status_finds_healthy_secondary_account(service, monkeyp
     assert [call.args[0] for call in check.call_args_list] == [
         row.cookie for row in ACCOUNTS
     ]
+
+
+async def test_connection_status_requests_share_probe_and_refresh_after_cookie_change(
+    service, monkeypatch
+):
+    from admin.services import connection_status
+
+    await service.upsert_bilibili_account(ACCOUNTS[0])
+    monkeypatch.setattr(connection_status, "get_config_service", lambda: service)
+    monkeypatch.setattr(connection_status, "_bilibili_status_probe", None)
+    started = asyncio.Event()
+    complete = asyncio.Event()
+
+    async def verify(cookie):
+        started.set()
+        await complete.wait()
+        return {"logged_in": True, "uid": cookie}
+
+    check = AsyncMock(side_effect=verify)
+    monkeypatch.setattr(connection_status, "check_bilibili_cookie", check)
+    cancelled = asyncio.create_task(connection_status._dashboard_bilibili_status())
+    await started.wait()
+    second = asyncio.create_task(connection_status._dashboard_bilibili_status())
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    complete.set()
+    assert (await second)["uid"] == ACCOUNTS[0].cookie
+    assert (await connection_status._dashboard_bilibili_status())["uid"] == ACCOUNTS[
+        0
+    ].cookie
+    check.assert_awaited_once()
+
+    await service.remove_bilibili_account(ACCOUNTS[0].uid)
+    await service.upsert_bilibili_account(ACCOUNTS[1])
+    assert (await connection_status._dashboard_bilibili_status())["uid"] == ACCOUNTS[
+        1
+    ].cookie
+    assert check.await_count == 2

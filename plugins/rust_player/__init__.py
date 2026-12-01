@@ -22,7 +22,12 @@ from shared.config.rust_rcon_policy import is_rust_rcon_enabled
 from shared.config.service import get_config_service
 from shared.notify.message_template import safe_text_message
 from shared.rust_player import rcon_online_cache, shop_store, store
-from utils.rust_rcon.client import RconAuthError, RconError, execute_rcon_command
+from utils.rust_rcon.client import (
+    RconAuthError,
+    RconError,
+    RconNotSentError,
+    execute_rcon_command,
+)
 from utils.rust_rcon.give import normalize_give_quantity, parse_give_rejection
 from utils.rust_rcon.status import is_steam_id_online
 
@@ -392,6 +397,15 @@ async def _handle_shop_redeem(
         )
         await shop_store.add_group_points(group_id, user_id, result.total_cost)
         await rust_player_cmd.finish("游戏服务器认证失败，积分已退回，请稍后重试。")
+    except RconNotSentError:
+        logger.warning(
+            "Rust 兑换未发送发放命令: binding={} user={} item={}",
+            rcon_binding.id,
+            user_id,
+            result.item.item_id,
+        )
+        await shop_store.add_group_points(group_id, user_id, result.total_cost)
+        await rust_player_cmd.finish("未能连接游戏服务器，积分已退回，请稍后重试。")
     except RconError:
         logger.warning(
             "Rust 兑换 RCON 结果未知: binding={} user={} item={} qty={}",

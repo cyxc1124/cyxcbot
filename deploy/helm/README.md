@@ -66,6 +66,8 @@ helm uninstall cyxcbot
 
 ### 服务端口
 
+容器监听端口由 `nonebot.port` 和 `webAdmin.port` 控制，命名端口和健康检查会自动跟随。升级时可移除旧 values 中的 `service.*.targetPort`，Service 对外端口仍由下表配置。
+
 | 字段 | 说明 |
 |------|------|
 | `service.onebot.port` | OneBot / 官方 QQ Webhook 端口，默认 `8080` |
@@ -73,6 +75,8 @@ helm uninstall cyxcbot
 | `service.type` | 默认 `LoadBalancer`，可按集群改为 `ClusterIP` / `NodePort` |
 
 ### 启动级环境变量
+
+通过 `helm upgrade` 修改下列启动配置时，Chart 会更新 Pod template 的配置校验和并重建 Pod，使新的环境变量生效。
 
 | values 字段 | 环境变量 | 说明 |
 |-------------|----------|------|
@@ -98,6 +102,8 @@ helm uninstall cyxcbot
 方式 B 下 Chart 会自动创建名为 `<release>-secret` 的 Secret。
 
 ### 数据持久化
+
+默认使用 `strategy.type: Recreate`。升级会先停止旧 Pod 并释放 SQLite 卷，再启动新 Pod，期间服务短暂中断。
 
 默认启用 PVC，挂载到容器 `/app/data`，供 SQLite 数据库（`sqlite+aiosqlite:///data/cyxcbot.db`）使用。
 
@@ -170,7 +176,7 @@ helm install cyxcbot ./deploy/helm -f my-values.yaml
 
 ## PostgreSQL（可选）
 
-默认依赖和镜像只安装 SQLite 数据库驱动；镜像自带 PostgreSQL 客户端运行库 `libpq5`，但不含 Python PostgreSQL 驱动和编译工具。使用外部 PostgreSQL 时，需先在自建镜像中通过 `scripts/secure_pip.py` 安装与连接串匹配的驱动（下例为 `psycopg`；需要编译的驱动还须自行安装 `build-essential`、`libpq-dev` 等构建依赖），并验证迁移和启动，再设置 `database.url`：
+仓内与仓外 Chart 的默认镜像都只安装 SQLite 数据库驱动；镜像自带 PostgreSQL 客户端运行库 `libpq5`，但不含 Python PostgreSQL 驱动和编译工具。使用外部 PostgreSQL 时，需先在自建镜像中通过 `scripts/secure_pip.py` 安装与连接串匹配的驱动（下例为 `psycopg`；需要编译的驱动还须自行安装 `build-essential`、`libpq-dev` 等构建依赖），并验证迁移和启动，再设置 `database.url`：
 
 ```yaml
 database:
@@ -181,6 +187,7 @@ database:
 
 ## 版本历史
 
+- **0.2.13 / v3.3.2**：默认以 Recreate 升级单实例，修改启动配置会重建 Pod，Service 和探针跟随应用监听端口。启动时自动建立 AI 图片检测缓存索引。
 - **0.2.12 / v3.3.1**：AI 图片检测支持多视觉模型、来源开关、自定义触发词与可管理缓存，新增共享网络代理；修复带 Cookie 的弹幕连接设备标识缺失与 `-352` 错误。升级时自动迁移原 X 代理并新增检测缓存表，缓存默认开启。
 - **0.2.11 / v3.3.0**：支持 B 站多账号登录与 HTTP 查询轮换，运行环境升级到 Python 3.15；修复推送目标持续失败阻塞后续通知、浏览器崩溃后截图持续失败和弹幕 token 过期后无法重连。
 - **0.2.10 / v3.2.0**：新增引用图片的 AI 来源检测、本地 C2PA 校验与 OpenAI C2PA / SynthID 接口，检测回复引用原图消息，并兼容 QQNT 图片 CDN。

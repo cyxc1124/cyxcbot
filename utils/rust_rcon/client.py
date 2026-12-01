@@ -32,7 +32,11 @@ class RconError(Exception):
     """RCON connection or protocol error."""
 
 
-class RconAuthError(RconError):
+class RconNotSentError(RconError):
+    """The connection failed before the command could be sent."""
+
+
+class RconAuthError(RconNotSentError):
     """RCON password rejected."""
 
 
@@ -125,12 +129,20 @@ async def _exchange_rcon_command(
                 ),
                 timeout=_remaining(),
             )
+        except aiohttp.WSServerHandshakeError as exc:
+            raise RconAuthError("RCON 认证失败") from exc
         except asyncio.TimeoutError as exc:
-            raise RconError(RCON_TIMEOUT) from exc
+            raise RconNotSentError(RCON_TIMEOUT) from exc
+        except aiohttp.ClientError as exc:
+            raise RconNotSentError(RCON_CONNECTION_FAILED) from exc
+
+        send_timeout = deadline - loop.time()
+        if send_timeout <= 0:
+            raise RconNotSentError(RCON_TIMEOUT)
         try:
             await asyncio.wait_for(
                 ws.send_str(_build_command_packet(command, REQUEST_IDENTIFIER)),
-                timeout=_remaining(),
+                timeout=send_timeout,
             )
         except asyncio.TimeoutError as exc:
             raise RconError(RCON_TIMEOUT) from exc
@@ -179,7 +191,5 @@ async def execute_rcon_command(
             timeout=timeout,
             truncate=truncate_response,
         )
-    except aiohttp.WSServerHandshakeError as exc:
-        raise RconAuthError("RCON 认证失败") from exc
     except aiohttp.ClientError as exc:
         raise RconError(RCON_CONNECTION_FAILED) from exc

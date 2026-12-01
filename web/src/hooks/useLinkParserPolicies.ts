@@ -4,7 +4,6 @@ import { useMountAsync } from './useMountAsync'
 import { createRetryHandler } from '../utils/retryLoad'
 import {
   buildPolicyPayload,
-  buildToggleAllPayload,
   buildToggleAllSendVideoPayload,
   isAllPoliciesEnabled,
   isAllSendVideoEnabled,
@@ -131,111 +130,64 @@ export function useLinkParserPolicies<T extends LinkParserPolicyRow>({
     }
   }
 
-  const handleToggleAll = async (enabled: boolean) => {
-    const editableItems = items.filter((item) => item.editable ?? editable)
-    if (editableItems.length === 0) return
+  const saveBulk = async (
+    mutate: (item: T) => Promise<{ item: T }>,
+    successMessage: string,
+  ) => {
+    const rows = items.filter((item) => item.editable ?? editable)
+    if (rows.length === 0) return
 
-    const prevItems = items
     setTogglingAll(true)
-    // 全开：只开三项解析，保留各行已有的「发送视频」；全关走 reset
-    setItems((current) =>
-      current.map((item) => {
-        if (!(item.editable ?? editable)) return item
-        if (!enabled) {
-          return {
-            ...item,
-            ...buildToggleAllPayload(false),
-            customized: false,
-          }
-        }
-        const payload = {
-          video_enabled: true,
-          live_enabled: true,
-          dynamic_enabled: true,
-          send_video_enabled: item.send_video_enabled,
-        }
-        return {
-          ...item,
-          ...payload,
-          customized: true,
-        }
-      }),
-    )
-
     try {
-      await Promise.all(
-        editableItems.map((item) =>
-          enabled
-            ? updateItem(
-                getItemId(item),
-                {
-                  video_enabled: true,
-                  live_enabled: true,
-                  dynamic_enabled: true,
-                  send_video_enabled: item.send_video_enabled,
-                },
-                item,
-              )
-            : resetItem(getItemId(item)),
-        ),
-      )
+      const results = await Promise.allSettled(rows.map(mutate))
+      const saved = new Map<string, T>()
+      for (const result of results) {
+        if (result.status === 'fulfilled') {
+          saved.set(getItemId(result.value.item), result.value.item)
+        }
+      }
+      setItems((current) => current.map((row) => {
+        const updated = saved.get(getItemId(row))
+        return updated ? mergeItem(row, updated) : row
+      }))
       await load()
-      showToast('success', toggleAllSuccessMessage(enabled))
-    } catch (err) {
-      setItems(prevItems)
-      showToast('error', formatApiError(err, '批量保存失败'))
+      const failed = results.length - saved.size
+      if (failed) {
+        showToast('error', `批量保存：成功 ${saved.size} 项，失败 ${failed} 项`)
+      } else {
+        showToast('success', successMessage)
+      }
     } finally {
       setTogglingAll(false)
     }
   }
 
-  const handleToggleAllSendVideo = async (enabled: boolean) => {
-    const editableItems = items.filter((item) => item.editable ?? editable)
-    if (editableItems.length === 0) return
+  const handleToggleAll = (enabled: boolean) => saveBulk(
+    (item) => enabled
+      ? updateItem(
+          getItemId(item),
+          {
+            video_enabled: true,
+            live_enabled: true,
+            dynamic_enabled: true,
+            send_video_enabled: item.send_video_enabled,
+          },
+          item,
+        )
+      : resetItem(getItemId(item)),
+    toggleAllSuccessMessage(enabled),
+  )
 
-    const prevItems = items
-    setTogglingAll(true)
-    setItems((current) =>
-      current.map((item) => {
-        if (!(item.editable ?? editable)) return item
-        const payload = buildToggleAllSendVideoPayload(item, enabled)
-        return {
-          ...item,
-          ...payload,
-          customized:
-            payload.video_enabled ||
-            payload.live_enabled ||
-            payload.dynamic_enabled ||
-            payload.send_video_enabled,
-        }
-      }),
-    )
-
-    try {
-      await Promise.all(
-        editableItems.map((item) => {
-          const payload = buildToggleAllSendVideoPayload(item, enabled)
-          const nextCustomized =
-            payload.video_enabled ||
-            payload.live_enabled ||
-            payload.dynamic_enabled ||
-            payload.send_video_enabled
-          // 全关发送视频后若三项解析也全关，走 reset 清掉记录
-          if (!nextCustomized) {
-            return resetItem(getItemId(item))
-          }
-          return updateItem(getItemId(item), payload, item)
-        }),
-      )
-      await load()
-      showToast('success', toggleAllSendVideoSuccessMessage(enabled))
-    } catch (err) {
-      setItems(prevItems)
-      showToast('error', formatApiError(err, '批量保存失败'))
-    } finally {
-      setTogglingAll(false)
-    }
-  }
+  const handleToggleAllSendVideo = (enabled: boolean) => saveBulk(
+    (item) => {
+      const payload = buildToggleAllSendVideoPayload(item, enabled)
+      if (!payload.video_enabled && !payload.live_enabled && !payload.dynamic_enabled && !payload.send_video_enabled) {
+        return resetItem(getItemId(item))
+      }
+      return updateItem(getItemId(item), payload, item)
+    },
+    toggleAllSendVideoSuccessMessage(enabled),
+  )
 
   const editableItems = items.filter((item) => item.editable ?? editable)
   const allEnabled = isAllPoliciesEnabled(editableItems)

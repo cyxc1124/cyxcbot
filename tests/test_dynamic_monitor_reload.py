@@ -985,7 +985,7 @@ async def test_slow_delivery_still_schedules_retry_on_next_poll(
 
         second_check = asyncio.create_task(monitor._check_user_dynamic("111"))
         await second_check
-        assert len(monitor._delivery_tasks) >= 2
+        assert len(monitor._delivery_tasks) == 1
 
         release_delivery.set()
         await first_check

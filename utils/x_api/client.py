@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 import aiohttp
@@ -39,6 +40,15 @@ def create_session(proxy: ProxyConfig | None = None) -> aiohttp.ClientSession:
 
             return aiohttp.ClientSession(connector=ProxyConnector.from_url(url))
     return aiohttp.ClientSession()
+
+
+@dataclass
+class TimelineCatchup:
+    user_id: str
+    since_id: str | None
+    until_id: str | None = None
+    items: dict[str, TweetItem] = field(default_factory=dict)
+    fetching: bool = False
 
 
 class XApiClient:
@@ -119,13 +129,14 @@ class XApiClient:
         name: str = "",
         max_pages: int = 20,
         paginate: bool = False,
+        catchup: TimelineCatchup | None = None,
     ) -> Optional[List[TweetItem]]:
         """Fetch recent tweets for a user id. Returns None on request failure.
 
         When ``since_id`` is set or ``paginate`` is true, pages are followed via
         ``pagination_token`` until exhausted. If the page cap is hit while more
-        results remain, returns ``None`` so the cursor is not advanced past
-        unseen tweets.
+        results remain, returns ``None`` for one-off callers. Monitors pass
+        catch-up state to resume before the oldest fetched ID on the next poll.
         """
         uid = str(user_id or "").strip()
         if not uid:
@@ -148,6 +159,7 @@ class XApiClient:
             params = build_user_timeline_params(
                 max_results=page_size,
                 since_id=since_id,
+                until_id=catchup.until_id if catchup is not None else None,
                 pagination_token=pagination_token,
             )
             payload = await self._get_user_timeline_page(uid, params)
@@ -188,13 +200,36 @@ class XApiClient:
         else:
             # 触顶 page_limit 且仍有下一页：视为不完整，避免推进游标漏帖
             if use_pagination:
-                logger.warning(
-                    "X API 推文翻页未完成: user_id={} pages={}，下次重试",
+                oldest = min(
+                    (item.id for item in items), key=tweet_id_as_int, default=None
+                )
+                if (
+                    catchup is None
+                    or oldest is None
+                    or tweet_id_as_int(oldest) <= tweet_id_as_int(since_id)
+                    or (
+                        catchup.until_id is not None
+                        and tweet_id_as_int(oldest) >= tweet_id_as_int(catchup.until_id)
+                    )
+                ):
+                    logger.warning(
+                        "X API 推文翻页未完成: user_id={} pages={}", uid, page_limit
+                    )
+                    return None
+                catchup.items.update((item.id, item) for item in items)
+                catchup.until_id = oldest
+                logger.info(
+                    "X API 推文积压将在下一轮继续拉取: user_id={} pages={}",
                     uid,
                     page_limit,
                 )
-                return None
+                return []
 
+        if catchup is not None:
+            catchup.items.update((item.id, item) for item in items)
+            items = list(catchup.items.values())
+            catchup.items.clear()
+            catchup.until_id = None
         items.sort(key=lambda t: tweet_id_as_int(t.id), reverse=True)
         return items
 
@@ -287,6 +322,7 @@ def build_user_timeline_params(
     *,
     max_results: int = 5,
     since_id: str | None = None,
+    until_id: str | None = None,
     pagination_token: str | None = None,
 ) -> dict[str, str]:
     """Build GET /2/users/:id/tweets query params (testable without HTTP)."""
@@ -301,6 +337,8 @@ def build_user_timeline_params(
     sid = str(since_id or "").strip()
     if sid and sid != "0" and tweet_id_as_int(sid) > 0:
         params["since_id"] = sid
+    if until_id and tweet_id_as_int(until_id) > 0:
+        params["until_id"] = until_id
     token = str(pagination_token or "").strip()
     if token:
         params["pagination_token"] = token
