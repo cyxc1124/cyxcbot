@@ -15,3 +15,5 @@ repair 仅在**核心表已存在、但 `alembic_version` 空或缺失**时，�
 因此，新增会改表结构的 migration 时，仍需在 `infer_alembic_revision()` 中登记可唯一识别的表/列特征（参考 h8 分支的写法），否则 Alembic upgrade 可能因重复建表或加列而启动失败。
 
 `alembic_repair.py` 是一次性过渡代码，只有确认所有历史部署都已迁移完毕、`alembic_version` 均已正常后，才可整体删除。
+
+AI 图片缓存的保留顺序索引随启动数据库迁移自动建立，已有结果和预览会保留。

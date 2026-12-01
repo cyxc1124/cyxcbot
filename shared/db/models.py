@@ -613,7 +613,10 @@ class AiImageCache(Model):
 
     __tablename__ = "shared_db_aiimagecache"
     # SQLite 默认会复用删除后的最大 ID；旧页面按 ID 修改时不能改到另一张图。
-    __table_args__ = {"sqlite_autoincrement": True}
+    __table_args__ = (
+        Index("ix_aiimagecache_edited_used_id", "edited_at", "used_at", "id"),
+        {"sqlite_autoincrement": True},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
