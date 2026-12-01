@@ -5,6 +5,8 @@ sidebar_position: 4
 
 # B 站链接解析
 
+链接解析批量操作会在请求完成后重新加载列表。部分失败时提示成功和失败数量，已保存的策略继续生效。
+
 自动识别群聊/好友中的 **B 站** 链接并回复解析结果。对应插件：`bilibili_link_parser`。
 
 其它平台见 [抖音链接解析](./douyin-link-parser)、[X 链接解析](./x-link-parser)。
