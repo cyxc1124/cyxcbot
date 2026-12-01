@@ -54,7 +54,10 @@ def _prune_if_due(now: float) -> None:
         logger.opt(exception=True).warning("清理待投递媒体文件失败")
 
 
-def externalize_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def externalize_segments(
+    segments: list[dict[str, Any]],
+    references: dict[str, tuple[str, float]] | None = None,
+) -> list[dict[str, Any]]:
     """返回副本：大块 base64 文件换成 ``pending-media://<sha256>``。"""
     result: list[dict[str, Any]] = []
     now = time.time()
@@ -67,21 +70,35 @@ def externalize_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
             and len(file) >= _MIN_EXTERNAL_CHARS
         ):
             try:
-                raw = b64decode(file[len(_BASE64_PREFIX) :], validate=True)
-                digest = hashlib.sha256(raw).hexdigest()
-                path = _path_for(digest)
-                if path.exists():
-                    os.utime(path)
+                cached = references.get(file) if references is not None else None
+                if cached is not None and now - cached[1] < _PRUNE_INTERVAL_SECONDS:
+                    digest = cached[0]
                 else:
-                    PENDING_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-                    tmp = path.with_suffix(".tmp")
-                    tmp.write_bytes(raw)
-                    os.replace(tmp, path)
+                    raw = None
+                    if cached is None:
+                        raw = b64decode(file[len(_BASE64_PREFIX) :], validate=True)
+                        digest = hashlib.sha256(raw).hexdigest()
+                    else:
+                        digest = cached[0]
+                    path = _path_for(digest)
+                    try:
+                        os.utime(path)
+                    except FileNotFoundError:
+                        if raw is None:
+                            raw = b64decode(file[len(_BASE64_PREFIX) :], validate=True)
+                        PENDING_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+                        tmp = path.with_suffix(".tmp")
+                        tmp.write_bytes(raw)
+                        os.replace(tmp, path)
+                    if references is not None:
+                        references[file] = (digest, now)
                 segment = {
                     **segment,
                     "data": {**data, "file": f"{_REF_PREFIX}{digest}"},
                 }
             except OSError, ValueError:
+                if references is not None:
+                    references.pop(file, None)
                 # 落盘失败时退回内联，宁可大一点也不能丢消息。
                 logger.opt(exception=True).warning("待投递媒体落盘失败，保留内联")
         result.append(segment)
