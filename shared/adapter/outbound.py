@@ -30,6 +30,7 @@ from shared.adapter.inbound import (
 from shared.adapter.qq_errors import note_qq_api_error
 from shared.notify.at_all import DYNAMIC_AT_ALL_FALLBACK, resolve_at_all_prefix
 from shared.notify.delivery import DeliveryCancelledError
+from shared.notify.pending_media import MISSING_PENDING_MEDIA
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _OFFICIAL_MIN_INTERVAL = 3.0
@@ -127,6 +128,9 @@ def convert_onebot_message(message: Message) -> list[tuple[str, Any]]:
         if kind == "file":
             flush_text()
             parts.append(("file", data.get("file") or data.get("path")))
+        if kind == MISSING_PENDING_MEDIA:
+            flush_text()
+            parts.append((MISSING_PENDING_MEDIA, None))
     flush_text()
     return parts
 
@@ -229,6 +233,12 @@ async def _send_official_parts(
     async with _official_lock(target):
         for index in range(start, len(parts)):
             kind, value = parts[index]
+            if kind == MISSING_PENDING_MEDIA:
+                if can_send is not None and not can_send():
+                    raise DeliveryCancelledError("推送目标已取消")
+                if on_part_sent is not None:
+                    await on_part_sent(index + 1)
+                continue
             now = time.monotonic()
             last = _official_last_sent.get(target, 0.0)
             wait = _OFFICIAL_MIN_INTERVAL - (now - last)
@@ -349,6 +359,11 @@ async def send_group(
     if not gid:
         raise RuntimeError("群 ID 为空")
     if is_numeric_qq_id(gid):
+        message = Message(
+            segment for segment in message if segment.type != MISSING_PENDING_MEDIA
+        )
+        if not message:
+            return
         if start not in (0, 1):
             raise ValueError("OneBot 消息续传下标超出范围")
         if start == 1:
@@ -407,6 +422,11 @@ async def send_user(
     if not uid:
         raise RuntimeError("用户 ID 为空")
     if is_numeric_qq_id(uid):
+        message = Message(
+            segment for segment in message if segment.type != MISSING_PENDING_MEDIA
+        )
+        if not message:
+            return
         if start not in (0, 1):
             raise ValueError("OneBot 消息续传下标超出范围")
         if start == 1:
