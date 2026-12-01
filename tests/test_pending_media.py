@@ -42,6 +42,20 @@ def test_same_image_is_written_once(media_dir):
     assert len(list(media_dir.iterdir())) == 1
 
 
+def test_delivery_progress_reuses_media_reference(media_dir, monkeypatch):
+    pending = _pending(os.urandom(20_000))
+    first = pending.to_data()
+
+    def unexpected_decode(*args, **kwargs):
+        raise AssertionError("already persisted media should not be decoded again")
+
+    monkeypatch.setattr(pending_media, "b64decode", unexpected_decode)
+    pending.group_starts["1"] = 1
+    saved = pending.to_data()
+    assert saved["message"] == first["message"]
+    assert saved["group_starts"] == {"1": 1}
+
+
 def test_small_media_stays_inline(media_dir):
     data = _pending(b"tiny").to_data()
     assert "base64://" in json.dumps(data)
