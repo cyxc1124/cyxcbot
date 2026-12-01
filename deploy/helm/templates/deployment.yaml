@@ -24,11 +24,11 @@ spec:
         image: "{{ .Values.image.repository }}:{{ include "cyxcbot.imageTag" . }}"
         imagePullPolicy: {{ .Values.image.pullPolicy }}
         ports:
-        - name: onebot       # 对应 service.onebot.targetPort
-          containerPort: {{ .Values.service.onebot.targetPort }}
+        - name: onebot
+          containerPort: {{ .Values.nonebot.port }}
           protocol: TCP
-        - name: web-admin    # 对应 service.webAdmin.targetPort，健康检查也走此端口
-          containerPort: {{ .Values.service.webAdmin.targetPort }}
+        - name: web-admin    # 健康检查也走此端口
+          containerPort: {{ .Values.webAdmin.port }}
           protocol: TCP
         env:
         # 启动级环境变量，均来自 ConfigMap（templates/configmap.yaml）

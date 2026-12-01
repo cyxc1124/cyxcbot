@@ -22,10 +22,8 @@ service:
   type: LoadBalancer       # LoadBalancer / ClusterIP / NodePort
   onebot:
     port: 8080             # Service 对外端口（OneBot 协议端连接此端口）
-    targetPort: 8080       # 容器内 NoneBot 监听端口
   webAdmin:
     port: 8081             # Service 对外端口（浏览器访问 Web Admin）
-    targetPort: 8081       # 容器内 Web Admin 监听端口
   loadBalancerIP: ""       # 可选，申请固定 LoadBalancer IP
 
 # NoneBot / OneBot 监听（→ 环境变量 HOST / PORT / DRIVER / COMMAND_*，见 templates/configmap.yaml）
