@@ -66,14 +66,20 @@ def test_missing_file_drops_only_that_segment(media_dir):
     for path in media_dir.iterdir():
         path.unlink()
     restored = PendingDelivery.from_data(data)
-    assert [segment.type for segment in restored.message] == ["text"]
+    assert [segment.type for segment in restored.message] == [
+        "text",
+        pending_media.MISSING_PENDING_MEDIA,
+    ]
 
 
 def test_tampered_reference_is_not_read_as_path():
     data = _pending(os.urandom(20_000)).to_data()
     data["message"][1]["data"]["file"] = "pending-media://../../etc/passwd"
     restored = PendingDelivery.from_data(data)
-    assert [segment.type for segment in restored.message] == ["text"]
+    assert [segment.type for segment in restored.message] == [
+        "text",
+        pending_media.MISSING_PENDING_MEDIA,
+    ]
 
 
 def test_old_files_are_pruned_and_live_ones_kept(media_dir):
@@ -123,3 +129,41 @@ def test_stale_crash_leftover_tmp_is_pruned_but_fresh_one_is_kept(media_dir):
     assert stale_tmp.name not in names
     assert fresh_tmp.name in names
     assert unrelated.name in names  # 只清理自己生成的文件
+
+
+async def test_official_resume_uses_unmodified_indices_after_losing_media(
+    media_dir, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from shared.adapter import outbound
+
+    pending = PendingDelivery(
+        Message(
+            [
+                MessageSegment.text("start"),
+                MessageSegment.image(os.urandom(20_000)),
+                MessageSegment.text("link"),
+            ]
+        ),
+        ["official-group"],
+        [],
+        group_starts={"official-group": 1},
+    )
+    saved = pending.to_data()
+    next(media_dir.iterdir()).unlink()
+    restored = PendingDelivery.from_data(saved)
+    send = AsyncMock()
+    checkpoint = AsyncMock()
+    monkeypatch.setattr(outbound, "_send_official_once", send)
+    await outbound._send_official_parts(
+        object(),
+        outbound.convert_onebot_message(restored.message),
+        group_id="official-group",
+        start=restored.group_starts["official-group"],
+        on_part_sent=checkpoint,
+    )
+    assert [call.args[0] for call in checkpoint.await_args_list] == [2, 3]
+    assert send.await_count == 1
+    assert send.await_args.kwargs["value"] == "link"
+    assert send.await_args.kwargs["msg_seq"] == 3

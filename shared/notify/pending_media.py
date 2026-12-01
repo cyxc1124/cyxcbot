@@ -17,6 +17,7 @@ from typing import Any
 from nonebot.log import logger
 
 PENDING_MEDIA_DIR = Path("data") / "pending_media"
+MISSING_PENDING_MEDIA = "missing_pending_media"
 
 _BASE64_PREFIX = "base64://"
 _REF_PREFIX = "pending-media://"
@@ -90,7 +91,7 @@ def externalize_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def inline_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """还原 :func:`externalize_segments`；文件缺失的媒体段被丢弃。"""
+    """还原媒体，缺失时保留分段占位供官方 QQ 续传。"""
     result: list[dict[str, Any]] = []
     for segment in segments:
         data = segment.get("data") or {}
@@ -103,6 +104,7 @@ def inline_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 raw = _path_for(digest).read_bytes()
             except OSError, ValueError:
                 logger.warning("待投递媒体文件缺失，已省略该媒体段: {}", digest[:12])
+                result.append({"type": MISSING_PENDING_MEDIA, "data": {}})
                 continue
             segment = {
                 **segment,
