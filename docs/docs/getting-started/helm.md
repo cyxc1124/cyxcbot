@@ -49,6 +49,8 @@ values.yaml
 
 ### 服务端口
 
+容器监听端口由 `nonebot.port` 和 `webAdmin.port` 控制，命名端口和健康检查会自动跟随。升级时可移除旧 values 中的 `service.*.targetPort`，Service 对外端口仍由下表配置。
+
 | 字段 | 说明 |
 |------|------|
 | `service.onebot.port` | OneBot / 官方 QQ Webhook 端口，默认 `8080` |
