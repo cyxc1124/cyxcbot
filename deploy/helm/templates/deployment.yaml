@@ -11,6 +11,8 @@ spec:
       {{- include "cyxcbot.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum | quote }}
       labels:
         {{- include "cyxcbot.selectorLabels" . | nindent 8 }}
     spec:
