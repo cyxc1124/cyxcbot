@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { createRetryHandler } from '../utils/retryLoad'
 import { Link } from 'react-router-dom'
@@ -109,6 +109,8 @@ function officialQqSubtitle(q: OfficialQqConnectionStatus | undefined) {
 export function DashboardPage() {
   const [loading, setLoading] = useLoadingOnKeyChange('dashboard')
   const [error, setError] = useState('')
+  const [connectionError, setConnectionError] = useState('')
+  const loadingConnections = useRef(false)
   const [running, setRunning] = useState(false)
   const [uptime, setUptime] = useState(0)
   const [system, setSystem] = useState<SystemMonitorStatus | null>(null)
@@ -119,10 +121,9 @@ export function DashboardPage() {
 
   const load = useCallback(async () => {
     try {
-      const [status, sys, conn, dynamic, live, x] = await Promise.all([
+      const [status, sys, dynamic, live, x] = await Promise.all([
         getMonitorStatus(),
         getSystemMonitorStatus(),
-        getConnectionsStatus(),
         getDynamicMonitorStatus(),
         getLiveMonitorStatus(),
         getXMonitorStatus(),
@@ -130,7 +131,6 @@ export function DashboardPage() {
       setRunning(status.running)
       setUptime(status.uptime_seconds)
       setSystem(sys)
-      setConnections(conn)
       setDynamicMonitor(dynamic)
       setLiveMonitor(live)
       setXMonitor(x)
@@ -142,18 +142,35 @@ export function DashboardPage() {
     }
   }, [setLoading])
 
+  const loadConnections = useCallback(async () => {
+    if (loadingConnections.current) return
+    loadingConnections.current = true
+    try {
+      setConnections(await getConnectionsStatus())
+      setConnectionError('')
+    } catch (err) {
+      setConnectionError(formatApiError(err, '加载账号与连接状态失败'))
+    } finally {
+      loadingConnections.current = false
+    }
+  }, [])
+
   const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load, setLoading])
 
   useMountAsync(load)
+  useMountAsync(loadConnections)
 
   useEffect(() => {
-    const timer = setInterval(load, 30000)
+    const timer = setInterval(() => {
+      void load()
+      void loadConnections()
+    }, 30000)
     return () => clearInterval(timer)
-  }, [load])
+  }, [load, loadConnections])
 
   const liveUptime = useLiveUptime(uptime, running)
 
-  if (loading && !connections && !error) return <PageLoading />
+  if (loading && !system && !error) return <PageLoading />
 
   return (
     <div className="space-y-8">
@@ -163,6 +180,7 @@ export function DashboardPage() {
       </div>
 
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
+      {connectionError && <LoadErrorBanner message={connectionError} onRetry={() => void loadConnections()} />}
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard
