@@ -59,6 +59,8 @@ values.yaml
 
 ### 数据持久化
 
+默认升级策略 `Recreate` 先停止旧 Pod 再启动新 Pod，避免跨节点重复挂载 SQLite 的 ReadWriteOnce 卷。升级期间服务短暂中断。
+
 默认启用 PVC，挂载到 `/app/data`，供 SQLite 使用。建议为 Playwright 动态截图预留至少 `512Mi` 内存 request、`2Gi` limit。
 
 ### PostgreSQL（可选）
