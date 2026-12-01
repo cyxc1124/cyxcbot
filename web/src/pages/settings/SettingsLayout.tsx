@@ -1,3 +1,4 @@
+import { Suspense } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
@@ -20,7 +21,9 @@ function SettingsLayoutContent() {
         <p className="mt-1 text-sm text-muted-foreground">{current?.item.description}</p>
       </div>
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
-      <Outlet />
+      <Suspense fallback={<PageLoading />}>
+        <Outlet />
+      </Suspense>
       <ConfirmDialog
         open={showLogoutConfirm}
         title="移除全部 B 站账号"

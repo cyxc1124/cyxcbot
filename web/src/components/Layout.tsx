@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef } from 'react'
+import { PageLoading } from './LoadingSpinner'
+import { Suspense, useState, useEffect, useRef } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useSidebar } from '../contexts/SidebarContext'
 import { getAbout } from '../api/client'
@@ -339,7 +340,9 @@ export function Layout() {
             {current.group && <><span>{current.group}</span><span aria-hidden="true">/</span></>}
             <span aria-current="page">{current.item.label}</span>
           </nav>}
-          <Outlet />
+          <Suspense fallback={<PageLoading />}>
+            <Outlet />
+          </Suspense>
         </main>
         <AppFooter />
       </div>

@@ -1,40 +1,40 @@
+import { lazy } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { Layout } from './components/Layout'
 import { ToastContainer } from './components/ToastContainer'
 import { AuthProvider } from './contexts/AuthContext'
 import { SidebarProvider } from './contexts/SidebarContext'
 import { ToastProvider } from './contexts/ToastContext'
-import { AboutPage } from './pages/About'
-import { DashboardPage } from './pages/Dashboard'
-import { DynamicMonitorPage } from './pages/DynamicMonitor'
-import { LogsPage } from './pages/Logs'
-import { GroupsPage } from './pages/Groups'
-import { PrivatePage } from './pages/Private'
-import { LiveMonitorPage } from './pages/LiveMonitor'
 import { LoginPage } from './pages/Login'
-import { MessageTemplatesPage } from './pages/MessageTemplates'
-import { SettingsLayout } from './pages/settings/SettingsLayout'
-import { SettingsAccountPage } from './pages/settings/SettingsAccount'
-import { SettingsBotPage } from './pages/settings/SettingsBot'
-import { SettingsAdvancedPage } from './pages/settings/SettingsAdvanced'
-import { SettingsAiImageCachePage } from './pages/settings/SettingsAiImageCache'
-import { SettingsAiImageCommandPage } from './pages/settings/SettingsAiImageCommand'
-import { SettingsAiImageSourcesPage } from './pages/settings/SettingsAiImageSources'
-import { SettingsAiImageVisionPage } from './pages/settings/SettingsAiImageVision'
-import { SettingsCommandsPage } from './pages/settings/SettingsCommands'
-import { SettingsDouyinAccountPage } from './pages/settings/SettingsDouyinAccount'
-import {
-  SettingsBilibiliMonitorPage,
-  SettingsXMonitorPage,
-} from './pages/settings/SettingsMonitor'
-import { SettingsOfficialQQPage } from './pages/settings/SettingsOfficialQQ'
-import { SettingsProxiesPage } from './pages/settings/SettingsProxies'
-import { SettingsXAccountPage } from './pages/settings/SettingsXAccount'
-import { XMonitorPage } from './pages/XMonitor'
-import { RustRconPage } from './pages/RustRcon'
-import { LinkParserPage } from './pages/LinkParser'
 import { SetupPage } from './pages/Setup'
 import { AuthGuard, PublicGuard, SetupGuard } from './routes/Guards'
+
+const AboutPage = lazy(() => import('./pages/About').then((module) => ({ default: module.AboutPage })))
+const DashboardPage = lazy(() => import('./pages/Dashboard').then((module) => ({ default: module.DashboardPage })))
+const DynamicMonitorPage = lazy(() => import('./pages/DynamicMonitor').then((module) => ({ default: module.DynamicMonitorPage })))
+const LogsPage = lazy(() => import('./pages/Logs').then((module) => ({ default: module.LogsPage })))
+const GroupsPage = lazy(() => import('./pages/Groups').then((module) => ({ default: module.GroupsPage })))
+const PrivatePage = lazy(() => import('./pages/Private').then((module) => ({ default: module.PrivatePage })))
+const LiveMonitorPage = lazy(() => import('./pages/LiveMonitor').then((module) => ({ default: module.LiveMonitorPage })))
+const MessageTemplatesPage = lazy(() => import('./pages/MessageTemplates').then((module) => ({ default: module.MessageTemplatesPage })))
+const SettingsBilibiliMonitorPage = lazy(() => import('./pages/settings/SettingsMonitor').then((module) => ({ default: module.SettingsBilibiliMonitorPage })))
+const SettingsXMonitorPage = lazy(() => import('./pages/settings/SettingsMonitor').then((module) => ({ default: module.SettingsXMonitorPage })))
+const SettingsLayout = lazy(() => import('./pages/settings/SettingsLayout').then((module) => ({ default: module.SettingsLayout })))
+const SettingsAccountPage = lazy(() => import('./pages/settings/SettingsAccount').then((module) => ({ default: module.SettingsAccountPage })))
+const SettingsBotPage = lazy(() => import('./pages/settings/SettingsBot').then((module) => ({ default: module.SettingsBotPage })))
+const SettingsAdvancedPage = lazy(() => import('./pages/settings/SettingsAdvanced').then((module) => ({ default: module.SettingsAdvancedPage })))
+const SettingsAiImageCachePage = lazy(() => import('./pages/settings/SettingsAiImageCache').then((module) => ({ default: module.SettingsAiImageCachePage })))
+const SettingsAiImageCommandPage = lazy(() => import('./pages/settings/SettingsAiImageCommand').then((module) => ({ default: module.SettingsAiImageCommandPage })))
+const SettingsAiImageSourcesPage = lazy(() => import('./pages/settings/SettingsAiImageSources').then((module) => ({ default: module.SettingsAiImageSourcesPage })))
+const SettingsAiImageVisionPage = lazy(() => import('./pages/settings/SettingsAiImageVision').then((module) => ({ default: module.SettingsAiImageVisionPage })))
+const SettingsCommandsPage = lazy(() => import('./pages/settings/SettingsCommands').then((module) => ({ default: module.SettingsCommandsPage })))
+const SettingsDouyinAccountPage = lazy(() => import('./pages/settings/SettingsDouyinAccount').then((module) => ({ default: module.SettingsDouyinAccountPage })))
+const SettingsOfficialQQPage = lazy(() => import('./pages/settings/SettingsOfficialQQ').then((module) => ({ default: module.SettingsOfficialQQPage })))
+const SettingsProxiesPage = lazy(() => import('./pages/settings/SettingsProxies').then((module) => ({ default: module.SettingsProxiesPage })))
+const SettingsXAccountPage = lazy(() => import('./pages/settings/SettingsXAccount').then((module) => ({ default: module.SettingsXAccountPage })))
+const XMonitorPage = lazy(() => import('./pages/XMonitor').then((module) => ({ default: module.XMonitorPage })))
+const RustRconPage = lazy(() => import('./pages/RustRcon').then((module) => ({ default: module.RustRconPage })))
+const LinkParserPage = lazy(() => import('./pages/LinkParser').then((module) => ({ default: module.LinkParserPage })))
 
 export default function App() {
   return (
