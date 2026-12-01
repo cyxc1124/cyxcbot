@@ -390,7 +390,14 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         current_pinned_id = self.pinned_dynamic_ids.get(uid)
         # 获取Cookie（如果配置了）
         cookie = self.config.bilibili_cookie if self.config.bilibili_cookie else None
-        result = await self.fetcher.fetch_user_dynamics(uid, cookie=cookie)
+        after_id = (
+            self.last_dynamic_ids.get(uid, 0)
+            if self.initialized_uids.get(uid)
+            else None
+        )
+        result = await self.fetcher.fetch_user_dynamics(
+            uid, cookie=cookie, after_id=after_id
+        )
 
         if not result:
             logger.debug("获取UP主 {} 动态失败", uid)

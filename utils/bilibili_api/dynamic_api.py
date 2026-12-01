@@ -7,7 +7,6 @@ import asyncio
 import json
 import time
 from typing import List, Optional
-from urllib.parse import urlencode
 
 import aiohttp
 from nonebot.log import logger
@@ -58,123 +57,91 @@ class DynamicFetcher:
         self,
         uid: str,
         cookie: Optional[str] = None,
+        *,
+        after_id: int | None = None,
     ) -> Optional[tuple[List[DynamicItem], Optional[int]]]:
-        """直接调用B站API获取用户动态
-
-        Args:
-            uid: 用户ID
-            cookie: B站用户Cookie（可选，用于绕过限制）
-
-        Returns:
-            (动态列表, 当前置顶动态ID)
-        """
+        """Fetch the first page, or all pages back to the monitor's cursor."""
         if not self.session:
             return None
 
-        # B站动态API - Web端空间动态接口
-        api_url = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space"
-
+        dynamics: dict[int, DynamicItem] = {}
+        pinned_id = None
+        offset = ""
+        seen_offsets = {offset}
         try:
-            # 构建请求参数 - 参考RSSHub实现
-            # 基础参数 - 与RSSHub完全一致
-            base_params = f"offset=&host_mid={uid}&platform=web&features=itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote"
-
-            # 添加dm验证信息 (模拟RSSHub的addDmVerifyInfo)
-            dm_img_str = self._generate_dm_verify_string()
-            dm_cover_img_str = self._generate_dm_verify_string()
-            dm_img_list = self._generate_dm_img_list()  # 动态生成dm图像列表
-
-            params_str = f"{base_params}&dm_img_list={dm_img_list}&dm_img_str={dm_img_str}&dm_cover_img_str={dm_cover_img_str}"
-
-            # 解析为字典格式供aiohttp使用
-            params = {}
-            for param in params_str.split("&"):
-                if "=" in param:
-                    key, value = param.split("=", 1)
-                    params[key] = value
-
-            # 构建完整的请求URL用于日志
-            full_url = f"{api_url}?{urlencode(params)}"
-            logger.debug("请求B站动态API: {}", full_url)
-
-            # 动态设置请求头
-            request_headers = self._request_headers(
-                cookie=cookie,
-                referer=f"https://space.bilibili.com/{uid}/dynamic",
-            )
-            if request_headers.get("Cookie"):
-                logger.debug("使用 Cookie 进行 B 站动态列表请求: uid={}", uid)
-
-            async with self.session.get(
-                api_url, params=params, headers=request_headers, timeout=30
-            ) as response:
-                if response.status != 200:
-                    logger.debug("B站API请求失败 {}: HTTP {}", uid, response.status)
+            while True:
+                page = await self._fetch_user_dynamic_page(uid, cookie, offset)
+                if page is None:
                     return None
 
-                response_text = await response.text()
-                logger.debug("B站API响应长度: {}", len(response_text))
-
-                try:
-                    data = json.loads(response_text)
-                except json.JSONDecodeError as e:
-                    logger.debug("解析B站API响应失败 {}: {}", uid, e)
-                    logger.debug("原始响应: {}", response_text[:500])
-                    return None
-
-                # 检查API响应状态
-                if data.get("code") != 0:
-                    error_msg = data.get("message", "未知错误")
-                    logger.debug("B站API返回错误 {}: {}", uid, error_msg)
-                    return None
-
-                items = data.get("data", {}).get("items", [])
-                if not items:
-                    logger.debug("用户 {} 没有动态数据", uid)
-                    return [], None
-
-                dynamics = []
-                current_pinned_id = None
-
-                for item in items:
+                reached_cursor = False
+                for item in page.get("items") or []:
                     try:
-                        # 检测置顶动态
-                        modules = item.get("modules", {})
-                        module_tag = modules.get("module_tag")
-                        is_pinned = (
-                            module_tag
-                            and isinstance(module_tag, dict)
-                            and module_tag.get("text") == "置顶"
-                        )
+                        tag = item.get("modules", {}).get("module_tag")
+                        is_pinned = isinstance(tag, dict) and tag.get("text") == "置顶"
+                        raw_id = item.get("id_str")
+                        item_id = int(raw_id) if raw_id else None
+                        if not offset and is_pinned and item_id is not None:
+                            pinned_id = item_id
+                        if (
+                            after_id is not None
+                            and not is_pinned
+                            and item_id is not None
+                        ):
+                            reached_cursor |= item_id <= after_id
+                        dynamic = await self._parse_dynamic_item(item, uid, is_pinned)
+                        if dynamic:
+                            dynamics.setdefault(dynamic.id, dynamic)
+                    except Exception as exc:
+                        logger.warning("解析动态项失败 {}: {}", uid, exc)
 
-                        if is_pinned:
-                            pinned_id = item.get("id_str")
-                            if pinned_id:
-                                pinned_id_int = int(pinned_id)
-                                current_pinned_id = pinned_id_int
-                            logger.debug("解析到置顶动态: {}", pinned_id)
+                if after_id is None or reached_cursor or not page.get("has_more"):
+                    break
+                offset = str(page.get("offset") or "")
+                if offset in seen_offsets:
+                    logger.warning("B 站动态翻页游标缺失或重复，保留监控进度: {}", uid)
+                    return None
+                seen_offsets.add(offset)
 
-                        dynamic_item = await self._parse_dynamic_item(
-                            item, uid, is_pinned
-                        )
-                        if dynamic_item:
-                            dynamics.append(dynamic_item)
-
-                    except Exception as e:
-                        logger.warning("解析动态项失败 {}: {}", uid, e)
-                        continue
-
-                # 按时间倒序排列（最新的在前面）
-                dynamics.sort(key=lambda x: x.timestamp, reverse=True)
-                logger.debug("成功获取用户 {} 的 {} 条动态", uid, len(dynamics))
-                return dynamics, current_pinned_id
-
+            ordered = sorted(
+                dynamics.values(), key=lambda item: item.timestamp, reverse=True
+            )
+            return ordered, pinned_id
         except asyncio.TimeoutError:
             logger.debug("B站API请求超时 {}", uid)
             return None
         except Exception:
             logger.opt(exception=True).error("B站API请求异常 {}", uid)
             return None
+
+    async def _fetch_user_dynamic_page(
+        self, uid: str, cookie: str | None, offset: str
+    ) -> dict | None:
+        api_url = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space"
+        params = {
+            "offset": offset,
+            "host_mid": uid,
+            "platform": "web",
+            "features": "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote",
+            "dm_img_str": self._generate_dm_verify_string(),
+            "dm_cover_img_str": self._generate_dm_verify_string(),
+            "dm_img_list": self._generate_dm_img_list(),
+        }
+        request_headers = self._request_headers(
+            cookie=cookie, referer=f"https://space.bilibili.com/{uid}/dynamic"
+        )
+        async with self.session.get(
+            api_url, params=params, headers=request_headers, timeout=30
+        ) as response:
+            if response.status != 200:
+                logger.debug("B站API请求失败 {}: HTTP {}", uid, response.status)
+                return None
+            data = json.loads(await response.text())
+        if data.get("code") != 0:
+            logger.debug("B站API返回错误 {}: {}", uid, data.get("message", "未知错误"))
+            return None
+        page = data.get("data")
+        return page if isinstance(page, dict) else None
 
     async def fetch_dynamic_detail(
         self,
