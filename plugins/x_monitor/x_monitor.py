@@ -84,6 +84,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     _delivery_task_name = "X 投递"
 
     def __init__(self, config: Config):
+        super().__init__()
         self.config = config
         self.last_tweet_ids: Dict[str, str] = {}
         self.initialized_usernames: Dict[str, bool] = {}
@@ -437,6 +438,11 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return None
 
     async def _check_user_tweets(self, username: str) -> bool:
+        return await self._coalesce_delivery_check(
+            username, self._check_user_tweets_once
+        )
+
+    async def _check_user_tweets_once(self, username: str) -> bool:
         if not self._is_active_username(username):
             return True
 
@@ -501,7 +507,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 return True
             ordered = sorted(new_tweets, key=lambda t: tweet_id_as_int(t.id))
             self._spawn_delivery_task(
-                self._deliver_new_tweets(username, ordered, check_generation)
+                self._deliver_new_tweets(username, ordered, check_generation),
+                target=(username, check_generation),
             )
 
         return True

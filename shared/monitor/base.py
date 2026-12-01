@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
@@ -135,6 +137,14 @@ class StaggeredPollingMixin(PollingMonitorMixin):
             self._touch_last_check_at()
 
 
+@dataclass
+class _TargetDeliveryCheck:
+    check: Callable[[str], Awaitable[bool]]
+    fetching: bool = True
+    deliveries: int = 0
+    again: bool = False
+
+
 class DeliveryGuardMixin:
     """check generation 防过期 + 后台投递任务管理（动态 / X 监控共用）。
 
@@ -159,10 +169,53 @@ class DeliveryGuardMixin:
             self._check_generation.get(target_id, 0) == check_generation
         )
 
-    def _spawn_delivery_task(self, coro, *, name: str | None = None) -> None:
-        spawn_background_task(
+    def __init__(self) -> None:
+        self._target_delivery_checks: dict[tuple[str, int], _TargetDeliveryCheck] = {}
+
+    async def _coalesce_delivery_check(
+        self, target_id: str, check: Callable[[str], Awaitable[bool]]
+    ) -> bool:
+        key = (target_id, self._check_generation.get(target_id, 0))
+        current = self._target_delivery_checks.get(key)
+        if current is not None:
+            current.again = True
+            return True
+
+        current = self._target_delivery_checks[key] = _TargetDeliveryCheck(check)
+        try:
+            return await check(target_id)
+        finally:
+            current.fetching = False
+            self._finish_delivery_check(key, current)
+
+    def _finish_delivery_check(
+        self, key: tuple[str, int], current: _TargetDeliveryCheck
+    ) -> None:
+        if current.fetching or current.deliveries:
+            return
+        del self._target_delivery_checks[key]
+        if current.again and self._check_still_valid(*key):
+            self._spawn_delivery_task(
+                self._coalesce_delivery_check(key[0], current.check)
+            )
+
+    def _spawn_delivery_task(
+        self, coro, *, name: str | None = None, target: tuple[str, int] | None = None
+    ) -> None:
+        task = spawn_background_task(
             name or self._delivery_task_name, coro, tasks=self._delivery_tasks
         )
+        current = (
+            self._target_delivery_checks.get(target) if target is not None else None
+        )
+        if current is not None:
+            current.deliveries += 1
+
+            def release(_task: asyncio.Task) -> None:
+                current.deliveries -= 1
+                self._finish_delivery_check(target, current)
+
+            task.add_done_callback(release)
 
     async def _drain_pending_deliveries(self) -> None:
         """等待所有后台投递任务完成。"""
