@@ -72,6 +72,8 @@ database:
 
 ## 升级与卸载
 
+通过 `helm upgrade` 修改 Chart 管理的启动配置时，Pod 会重建并读取新的环境变量。
+
 升级前备份数据库并保留原 `WEB_SECRET_KEY`，启动时会自动应用迁移。卸载前确认 PVC 中的数据已有备份；由 Chart 创建的 PVC 会随 release 卸载删除，需要独立保留数据时使用 `persistence.existingClaim` 引用预先管理的 PVC。
 
 ```bash

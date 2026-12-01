@@ -74,6 +74,8 @@ helm uninstall cyxcbot
 
 ### 启动级环境变量
 
+通过 `helm upgrade` 修改下列启动配置时，Chart 会更新 Pod template 的配置校验和并重建 Pod，使新的环境变量生效。
+
 | values 字段 | 环境变量 | 说明 |
 |-------------|----------|------|
 | `nonebot.host` | `HOST` | 机器人监听地址 |
