@@ -1,11 +1,12 @@
 import { useState, useEffect, useRef } from 'react'
-import { NavLink, Outlet, useLocation } from 'react-router-dom'
+import { NavLink, useLocation } from 'react-router-dom'
 import { useSidebar } from '../contexts/SidebarContext'
 import { getAbout } from '../api/client'
 import type { AboutInfo } from '../api/types'
 import { ThemeModeSwitch } from './ThemeModeSwitch'
 import { BotConnectionStatus } from './BotConnectionStatus'
 import { UserMenu } from './UserMenu'
+import { LazyRouteOutlet } from './LazyRouteOutlet'
 import { Icon } from './Icon'
 import { AppBrand, AppFooter } from './AppBrand'
 import { findNavigation, navigationSections as navSections } from '../constants/navigation'
@@ -339,7 +340,7 @@ export function Layout() {
             {current.group && <><span>{current.group}</span><span aria-hidden="true">/</span></>}
             <span aria-current="page">{current.item.label}</span>
           </nav>}
-          <Outlet />
+          <LazyRouteOutlet />
         </main>
         <AppFooter />
       </div>

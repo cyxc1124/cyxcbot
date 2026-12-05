@@ -43,6 +43,8 @@ helm install cyxcbot ./deploy/helm --set secret.name=cyxcbot-secret
 
 **GitLab 暂时仅同步发行 tag**，不再同步 `develop`、`main` 或功能分支，也不在 GitLab 创建功能修复 MR。`origin` 的默认推送仅指向 GitHub，保留 `gitlab` 远端用于显式同步发行 tag；不要配置 `origin` 双 push URL，以免普通分支推送同时进入 GitLab。
 
+仓外 Chart 的 PostgreSQL 部署同样需要自建镜像安装 Python 驱动。维护仓外 README 时同步[仓内 PostgreSQL 前置步骤](helm/README.md#postgresql可选)，包括自建镜像中的驱动安装和启动验证。
+
 ### 版本与镜像
 
 发版时在 GitHub 从 `develop` 开 PR 到 `main`，**合并后再在 `main` 打 annotated tag**（如 `v2.11.8`）。不要在 `develop` 上直接打发行 tag。只改 CI 不用打 tag；运行时依赖或业务改动才打。
