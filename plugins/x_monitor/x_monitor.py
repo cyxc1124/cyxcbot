@@ -29,6 +29,7 @@ from shared.notify.delivery import (
     empty_delivery_result,
 )
 from utils.x_api import TweetItem, XApiClient, XUser, create_session
+from utils.x_api.client import TimelineCatchup
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
 from utils.x_api.models import TweetMediaItem, tweet_id_as_int
 
@@ -84,6 +85,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     _delivery_task_name = "X 投递"
 
     def __init__(self, config: Config):
+        super().__init__()
         self.config = config
         self.last_tweet_ids: Dict[str, str] = {}
         self.initialized_usernames: Dict[str, bool] = {}
@@ -108,6 +110,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         ] = {}
         # username -> (tweet_id, 首次投递失败时间)。仅内存：重启会重新计时。
         self._failing_since: Dict[str, tuple[str, float]] = {}
+        self._timeline_catchup: dict[str, TimelineCatchup] = {}
         self._state_store = XMonitorStateStore()
 
     def _username_list(self) -> List[str]:
@@ -133,6 +136,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self._delivery_locks.pop(username, None)
         self._pending_tweet_delivery.pop(username, None)
         self._failing_since.pop(username, None)
+        self._timeline_catchup.pop(username, None)
 
     def _failure_expired(self, username: str, tweet_id: str) -> bool:
         """同一条推文持续失败超过上限；首次调用开始计时。"""
@@ -302,6 +306,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             old_bearer != self.config.x_api_bearer or old_proxy != self.config.x_proxy
         )
         if session_changed:
+            self._timeline_catchup.clear()
             await self._rebuild_session()
             self._user_ids.clear()
 
@@ -437,6 +442,11 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return None
 
     async def _check_user_tweets(self, username: str) -> bool:
+        return await self._coalesce_delivery_check(
+            username, self._check_user_tweets_once
+        )
+
+    async def _check_user_tweets_once(self, username: str) -> bool:
         if not self._is_active_username(username):
             return True
 
@@ -462,13 +472,30 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         if initialized and tweet_id_as_int(last_tweet_id):
             since_id = last_tweet_id
 
-        tweets = await self.client.fetch_user_tweets(
-            user.id,
-            username=username,
-            name=user.name or username,
-            since_id=since_id,
-            paginate=initialized,
-        )
+        catchup = None
+        if initialized:
+            catchup = self._timeline_catchup.get(username)
+            if catchup is None or (catchup.user_id, catchup.since_id) != (
+                user.id,
+                since_id,
+            ):
+                catchup = TimelineCatchup(user.id, since_id)
+                self._timeline_catchup[username] = catchup
+            if catchup.fetching:
+                return True
+            catchup.fetching = True
+        try:
+            tweets = await self.client.fetch_user_tweets(
+                user.id,
+                username=username,
+                name=user.name or username,
+                since_id=since_id,
+                paginate=initialized,
+                catchup=catchup,
+            )
+        finally:
+            if catchup is not None:
+                catchup.fetching = False
         if tweets is None:
             logger.debug("获取 X 博主 {} 推文失败", username)
             return False
@@ -501,7 +528,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 return True
             ordered = sorted(new_tweets, key=lambda t: tweet_id_as_int(t.id))
             self._spawn_delivery_task(
-                self._deliver_new_tweets(username, ordered, check_generation)
+                self._deliver_new_tweets(username, ordered, check_generation),
+                target=(username, check_generation),
             )
 
         return True

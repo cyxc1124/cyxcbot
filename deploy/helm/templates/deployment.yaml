@@ -6,11 +6,15 @@ metadata:
     {{- include "cyxcbot.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: {{ .Values.strategy.type }}
   selector:
     matchLabels:
       {{- include "cyxcbot.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum | quote }}
       labels:
         {{- include "cyxcbot.selectorLabels" . | nindent 8 }}
     spec:
@@ -24,11 +28,11 @@ spec:
         image: "{{ .Values.image.repository }}:{{ include "cyxcbot.imageTag" . }}"
         imagePullPolicy: {{ .Values.image.pullPolicy }}
         ports:
-        - name: onebot       # 对应 service.onebot.targetPort
-          containerPort: {{ .Values.service.onebot.targetPort }}
+        - name: onebot
+          containerPort: {{ .Values.nonebot.port }}
           protocol: TCP
-        - name: web-admin    # 对应 service.webAdmin.targetPort，健康检查也走此端口
-          containerPort: {{ .Values.service.webAdmin.targetPort }}
+        - name: web-admin    # 健康检查也走此端口
+          containerPort: {{ .Values.webAdmin.port }}
           protocol: TCP
         env:
         # 启动级环境变量，均来自 ConfigMap（templates/configmap.yaml）

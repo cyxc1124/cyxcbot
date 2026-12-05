@@ -96,6 +96,9 @@ class PendingDelivery:
     group_starts: dict[str, int] = field(default_factory=dict)
     user_starts: dict[str, int] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
+    _media_references: dict[str, tuple[str, float]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def expired(self, now: float | None = None) -> bool:
         return (now or time.time()) - self.created_at > PENDING_DELIVERY_MAX_AGE_SECONDS
@@ -106,7 +109,8 @@ class PendingDelivery:
                 [
                     {"type": segment.type, "data": segment.data}
                     for segment in self.message
-                ]
+                ],
+                self._media_references,
             ),
             "groups": self.groups,
             "users": self.users,
