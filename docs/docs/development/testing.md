@@ -42,7 +42,7 @@ node ../scripts/secure_npm.cjs run build   # 构建静态文档
 node ../scripts/secure_npm.cjs start       # 本地预览（http://localhost:3000）
 ```
 
-文档 workflow 在相关路径变更时触发：`develop` 推送与 PR 仅构建校验，`main` 推送构建成功后部署 GitHub Pages。Python 和前端检查由独立构建 workflow 执行，见仓库 `.github/workflows/`。
+文档 workflow 在相关路径变更时触发：`develop` 推送与 PR 仅构建校验，`main` 推送构建成功后将静态制品部署到 GitHub Pages，制品包含 Docusaurus 生成的 `.nojekyll`。Python 和前端检查由独立构建 workflow 执行，见仓库 `.github/workflows/`。
 
 ## 编写测试
 

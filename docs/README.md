@@ -28,7 +28,7 @@ node ../scripts/secure_npm.cjs run serve   # 预览构建产物
 - **`main` 推送**：构建并部署到 https://cyxc1124.github.io/cyxcbot/
 - **`develop` 推送 / PR**：安装锁定依赖后构建校验，不发布
 
-触发路径：`docs/**`、`.github/workflows/deploy-docs.yml`、`scripts/secure_npm.cjs`、`shared/security/*.cjs`、`shared/security/*.json`。CI 通过包装器执行 `ci` 与 `run build`。Workflow：[`.github/workflows/deploy-docs.yml`](../.github/workflows/deploy-docs.yml)
+触发路径：`docs/**`、`.github/workflows/deploy-docs.yml`、`scripts/secure_npm.cjs`、`shared/security/*.cjs`、`shared/security/*.json`。CI 通过包装器执行 `ci` 与 `run build`。上传 Pages 制品时会保留构建目录里的隐藏文件，包括 `.nojekyll`。Workflow：[`.github/workflows/deploy-docs.yml`](../.github/workflows/deploy-docs.yml)
 
 ### 首次启用
 
