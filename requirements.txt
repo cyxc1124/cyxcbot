@@ -11,12 +11,12 @@ nonebot-plugin-orm[sqlite]==0.8.4
 python-dotenv==1.2.4
 
 # Admin 后台 API
-fastapi==0.165.0
-uvicorn==0.54.0
+fastapi==0.165.1
+uvicorn==0.55.0
 python-multipart==0.0.34
 
 # 认证与安全
-bcrypt==5.0.0
+bcrypt==5.1.0
 PyJWT==2.15.1
 # nonebot-adapter-qq 1.7.4 要求 cryptography>=43.0.3,<49
 cryptography==48.0.1
@@ -33,12 +33,12 @@ gmssl==3.2.2
 # B 站监控与内容抓取
 feedparser==6.0.14
 # Playwright 1.65 移除了浏览器 TLS 信任配置依赖的内部接口。
-playwright==1.64.1
+playwright==1.65.3
 playwright-stealth==2.0.3
 brotli==1.2.1
 Pillow==13.0.0
 # 0.39.0 同时提供 Linux、macOS 和 Windows 原生包。
-c2pa-python==0.39.0
+c2pa-python==0.39.1
 material-color-utilities==0.2.6
 qrcode==8.2
 
