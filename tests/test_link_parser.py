@@ -69,14 +69,22 @@ async def test_extract_pages_without_implicit_first_page():
 
 
 @pytest.mark.asyncio
-async def test_short_link_preserves_redirect_page(monkeypatch):
-    async def resolve(_session, url, *, cookie=None):
-        assert url == "https://b23.tv/abc?share=1"
-        return "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+@pytest.mark.parametrize(
+    ("host", "expected_cookie"), [("b23.tv", "SESSDATA=test"), ("bili2233.cn", None)]
+)
+async def test_short_link_preserves_redirect_page(host, expected_cookie):
+    short_url = f"https://{host}/abc?share=1"
+    session = MagicMock()
+    response = session.get.return_value.__aenter__.return_value
+    response.url = "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
 
-    monkeypatch.setattr("utils.bilibili_api.link_parser.resolve_short_url", resolve)
-    refs = await extract_bilibili_refs("https://b23.tv/abc?share=1", MagicMock())
+    refs = await extract_bilibili_refs(short_url, session, cookie="SESSDATA=test")
+
     assert refs == [BilibiliRef(kind="video", bvid="BV1xx411c7mD", page=2)]
+    session.get.assert_called_once()
+    assert session.get.call_args.args == (short_url,)
+    assert session.get.call_args.kwargs["allow_redirects"] is True
+    assert session.get.call_args.kwargs["headers"].get("Cookie") == expected_cookie
 
 
 def test_live_room_id_from_path() -> None:

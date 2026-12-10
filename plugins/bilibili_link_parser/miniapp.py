@@ -7,7 +7,9 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
-_BILIBILI_HOST_SUFFIXES = ("bilibili.com", "b23.tv")
+from utils.bilibili_api.link_parser import BILIBILI_SHORT_LINK_HOSTS
+
+_BILIBILI_HOST_SUFFIXES = ("bilibili.com", *BILIBILI_SHORT_LINK_HOSTS)
 
 _BILIBILI_MINIAPP_APP = "com.tencent.miniapp_01"
 _BILIBILI_EXTRA_APPIDS = {100951776}

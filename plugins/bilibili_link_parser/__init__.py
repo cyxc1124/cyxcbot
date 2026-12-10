@@ -1,7 +1,7 @@
 """
 B 站链接自动解析插件
 
-自动识别群聊/好友中的视频链接、直播间链接、b23.tv 短链与 QQ 小程序分享，
+自动识别群聊/好友中的 B 站视频链接、直播间链接、短链与 QQ 小程序分享，
 并回复封面、标题、UP 主/主播、时间信息与链接；可选下载并发送视频文件。
 """
 
@@ -74,7 +74,7 @@ from .video_send import all_sends_ok, send_batches, send_video_with_cover_fallba
 __plugin_meta__ = PluginMetadata(
     name="B 站链接解析",
     description="自动解析群聊/好友中的 B 站视频、直播链接与 QQ 小程序分享",
-    usage="发送含 BV 号、直播间链接、b23.tv 短链或 B 站 QQ 小程序分享即可触发",
+    usage="发送 BV 号、B 站链接、短链或 B 站 QQ 小程序分享即可触发",
     type="application",
     config=Config,
     supported_adapters={"~onebot.v11", "~qq"},
