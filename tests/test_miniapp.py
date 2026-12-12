@@ -48,7 +48,10 @@ def test_parse_json_segment_data_nested_string() -> None:
     assert payload == {"app": "com.tencent.miniapp_01"}
 
 
-def test_extract_bilibili_miniapp_urls_from_share_card() -> None:
+@pytest.mark.parametrize(
+    "url", ["https://www.bilibili.com/video/BV1GJ411x7h7", "https://bili2233.cn/abc123"]
+)
+def test_extract_bilibili_miniapp_urls_from_share_card(url: str) -> None:
     payload = {
         "app": "com.tencent.miniapp_01",
         "prompt": "[QQ小程序]哔哩哔哩",
@@ -56,12 +59,12 @@ def test_extract_bilibili_miniapp_urls_from_share_card() -> None:
             "detail_1": {
                 "appid": "1109937557",
                 "title": "哔哩哔哩",
-                "qqdocurl": "https://www.bilibili.com/video/BV1GJ411x7h7",
+                "qqdocurl": url,
             }
         },
     }
     urls = extract_bilibili_miniapp_urls(payload)
-    assert urls == ["https://www.bilibili.com/video/BV1GJ411x7h7"]
+    assert urls == [url]
 
 
 @pytest.mark.asyncio

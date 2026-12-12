@@ -15,8 +15,13 @@ from shared.monitor.concurrency import run_with_concurrency
 
 BV_PATTERN = re.compile(r"BV1[a-zA-Z0-9]{9}")
 AV_PATTERN = re.compile(r"(?:^|[^\w])av(\d+)", re.IGNORECASE)
-B23_URL_PATTERN = re.compile(
-    r"https?://(?:www\.)?b23\.tv/[A-Za-z0-9]+(?:\?[^\s<>\"']*)?",
+BILIBILI_SHORT_LINK_HOSTS = ("b23.tv", "bili2233.cn")
+_SHORT_LINK_HOST_PATTERN = "|".join(
+    re.escape(host) for host in BILIBILI_SHORT_LINK_HOSTS
+)
+BILIBILI_SHORT_URL_PATTERN = re.compile(
+    rf"https?://(?:www\.)?(?:{_SHORT_LINK_HOST_PATTERN})"
+    r"/[A-Za-z0-9]+(?:\?[^\s<>\"']*)?",
     re.IGNORECASE,
 )
 BILIBILI_VIDEO_URL_PATTERN = re.compile(
@@ -165,8 +170,10 @@ async def resolve_short_url(
     *,
     cookie: str | None = None,
 ) -> str | None:
-    """Follow b23.tv redirects and return the final URL."""
+    """Follow Bilibili short-link redirects and return the final URL."""
     try:
+        if urlparse(url).hostname not in ("b23.tv", "www.b23.tv"):
+            cookie = None
         async with session.get(
             url,
             allow_redirects=True,
@@ -228,21 +235,21 @@ async def extract_bilibili_refs(
         raw_id = next(group for group in match.groups() if group)
         refs.append(BilibiliRef(kind="dynamic", dynamic_id=int(raw_id)))
 
-    b23_urls = [match.group(0) for match in B23_URL_PATTERN.finditer(text)]
+    short_urls = [match.group(0) for match in BILIBILI_SHORT_URL_PATTERN.finditer(text)]
     cursor = 0
-    while cursor < len(b23_urls):
+    while cursor < len(short_urls):
         unique_refs = _dedupe_preserve_order(refs)
         if len(unique_refs) >= max_count:
             break
 
         remaining = max_count - len(unique_refs)
-        batch = b23_urls[cursor : cursor + remaining]
+        batch = short_urls[cursor : cursor + remaining]
         cursor += len(batch)
 
-        async def resolve_b23(url: str) -> str | None:
+        async def resolve_short_link(url: str) -> str | None:
             return await resolve_short_url(session, url, cookie=cookie)
 
-        for final_url in await run_with_concurrency(batch, resolve_b23):
+        for final_url in await run_with_concurrency(batch, resolve_short_link):
             if isinstance(final_url, BaseException) or not final_url:
                 continue
             parsed = _ref_from_url(final_url)
