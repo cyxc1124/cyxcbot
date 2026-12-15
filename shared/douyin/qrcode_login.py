@@ -324,7 +324,7 @@ async def start_qrcode_login() -> dict[str, str]:
     if async_playwright is None:
         raise DouyinQrcodeError(
             "未安装 Playwright，请在项目环境运行 python scripts/secure_pip.py install -r requirements.txt，"
-            "再运行 python scripts/playwright_install.py install chromium"
+            "再运行 python scripts/playwright_install.py install --no-shell chromium"
         )
 
     removed_proxy = _clear_proxy_env()
@@ -394,7 +394,7 @@ async def start_qrcode_login() -> dict[str, str]:
         if "Executable doesn't exist" in msg or "playwright install" in msg.lower():
             raise DouyinQrcodeError(
                 "未安装 Playwright 浏览器，请在项目环境执行: "
-                "./.venv/bin/python scripts/playwright_install.py install chromium"
+                "./.venv/bin/python scripts/playwright_install.py install --no-shell chromium"
             ) from exc
         raise DouyinQrcodeError(f"获取二维码失败: {exc}") from exc
     finally:

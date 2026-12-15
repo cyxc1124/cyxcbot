@@ -115,7 +115,6 @@ hiddenimports = [
     "watchfiles",
     "annotated_types",
     "typing_extensions",
-    "pyee",
     "msgpack",
     "nonestorage",
     # 顶层 shared 模块（防止 collect_submodules 漏扫新文件）
