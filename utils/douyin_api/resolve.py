@@ -21,6 +21,7 @@ from .video_urls import build_video_url_candidates, download_headers
 
 ContentTypeLabel = Literal["video", "album"]
 MediaKind = Literal["video", "image"]
+MAX_ALBUM_LIVE_VIDEOS = 3
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class DouyinVideoResult:
     detail: dict[str, Any]
     content_type: ContentTypeLabel = "video"
     items: list[DouyinMediaItem] = field(default_factory=list)
+    omitted_live_count: int = 0
 
     def __post_init__(self) -> None:
         if not self.items and self.file_path:
@@ -95,6 +97,7 @@ def _result(
     resolved_url: str,
     content_type: ContentTypeLabel,
     items: list[DouyinMediaItem],
+    omitted_live_count: int,
 ) -> DouyinVideoResult:
     return DouyinVideoResult(
         aweme_id=aweme_id,
@@ -105,6 +108,7 @@ def _result(
         detail=detail,
         content_type=content_type,
         items=items,
+        omitted_live_count=omitted_live_count,
     )
 
 
@@ -149,7 +153,7 @@ async def _download_album(
     *,
     file_stem: str,
     max_bytes: int,
-) -> list[DouyinMediaItem]:
+) -> tuple[list[DouyinMediaItem], int]:
     album_urls = extract_album_urls(detail)
     if not album_urls:
         raise DouyinResolveError("未找到可下载的图集地址")
@@ -157,7 +161,14 @@ async def _download_album(
     session = await client.get_session()
     headers = download_headers(client)
     items: list[DouyinMediaItem] = []
+    remaining_live = MAX_ALBUM_LIVE_VIDEOS
+    omitted_live_count = 0
     for index, media in enumerate(album_urls):
+        if media.kind == "video":
+            if remaining_live == 0:
+                omitted_live_count += 1
+                continue
+            remaining_live -= 1
         ext = guess_media_extension(media.url, kind=media.kind)
         save_path = work_dir / f"{file_stem}_{index:02d}{ext}"
         ok = await download_file(
@@ -183,13 +194,14 @@ async def _download_album(
     live_count = sum(1 for item in items if item.kind == "video")
     image_count = sum(1 for item in items if item.kind == "image")
     logger.info(
-        "抖音图集已下载 aweme_id={} images={} live={} total={}",
+        "抖音图集已下载 aweme_id={} images={} live={} total={} omitted_live={}",
         aweme_id,
         image_count,
         live_count,
         len(items),
+        omitted_live_count,
     )
-    return items
+    return items, omitted_live_count
 
 
 async def resolve_and_download(
@@ -204,7 +216,7 @@ async def resolve_and_download(
     Cookie 对齐 douyin-downloader：缺省或字段不全只 warning，仍尝试请求；
     真正失败由短链/详情/下载结果决定（如 LoginRequiredError）。
 
-    Supports video, static albums, and Live Photos (Live → mp4 video segments).
+    Supports video and albums, with at most three Live Photo clips per album.
     """
     cookies = cookies_from_header(cookie_header)
     if not validate_cookies(cookies):
@@ -248,9 +260,10 @@ async def resolve_and_download(
         work_dir.mkdir(parents=True, exist_ok=True)
         file_stem = f"douyin_{aweme_id}_{uuid.uuid4().hex[:8]}"
         succeeded = False
+        omitted_live_count = 0
         try:
             if content_type == "album":
-                items = await _download_album(
+                items, omitted_live_count = await _download_album(
                     client,
                     detail,
                     aweme_id,
@@ -274,6 +287,7 @@ async def resolve_and_download(
                 resolved_url=resolved_url,
                 content_type=content_type,
                 items=items,
+                omitted_live_count=omitted_live_count,
             )
         finally:
             if owned_temp and not succeeded:
