@@ -36,7 +36,7 @@ playwright==1.66.0
 playwright-stealth==2.0.3
 brotli==1.2.1
 Pillow==13.0.0
-# 0.39.0 同时提供 Linux、macOS 和 Windows 原生包。
+# 选择同时提供 Linux、macOS 和 Windows 原生包的版本。
 c2pa-python==0.39.1
 material-color-utilities==0.2.6
 qrcode==8.2

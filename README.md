@@ -97,6 +97,8 @@ Windows 包在 [Releases](https://github.com/cyxc1124/cyxcbot/releases) 下载 `
 
 完整列表见 [`env.example`](env.example) 和 [环境变量](docs/docs/configuration/env-vars.md)。升级前备份数据库和 `.env`，并保留原有 `WEB_SECRET_KEY`。从 1.x 升级见 [2.0 迁移说明](docs/docs/configuration/migration-2.0.md)。
 
+从 v3.3.4 升级到 v3.3.5 时无需新增数据库迁移。此版修复 B 站动态截图重复平铺问题，抖音图集最多尝试下载前 3 段实况视频并逐段发送。源码部署请按下方步骤更新依赖并安装 Chromium 160。bcrypt 5.1.0 已停止支持 Intel Mac。
+
 从 v3.3.3 升级到 v3.3.4 时无需新增数据库迁移。此版修复了 `bili2233.cn` 短链及包含该短链的 QQ 小程序卡片解析。
 
 从 v3.3.2 升级到 v3.3.3 时无需新增数据库迁移。此版包含 Web 管理后台、官方 QQ 适配器、HTTP 客户端及本地 C2PA 校验的依赖更新。
