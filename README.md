@@ -25,9 +25,9 @@
 
 ## 功能
 
-- **B 站动态与直播推送**：新动态、置顶变化、新投稿和开播 / 下播通知，可推送到群聊或私聊；支持多账号扫码登录，查询请求轮换使用。轮询会翻页补齐自上次游标以来的动态。直播弹幕连接自动补齐缺失的 buvid3，兼容扫码登录 Cookie 并保留账号身份。见 [动态监控](docs/docs/plugins/dynamic-monitor.md)、[直播监控](docs/docs/plugins/live-monitor.md)、[账号配置](docs/docs/configuration/web-admin-setup.md#4-配置-b-站账号)。
+- **B 站动态与直播推送**：新动态、置顶变化、新投稿和开播 / 下播通知，可推送到群聊或私聊；支持多账号扫码登录，查询请求轮换使用。轮询会翻页补齐自上次游标以来的动态。动态网页截图出现明显的重复平铺时，机器人会自动重截一次，仍异常则改发文案和可用原图。直播弹幕连接自动补齐缺失的 buvid3，兼容扫码登录 Cookie 并保留账号身份。见 [动态监控](docs/docs/plugins/dynamic-monitor.md)、[直播监控](docs/docs/plugins/live-monitor.md)、[账号配置](docs/docs/configuration/web-admin-setup.md#4-配置-b-站账号)。
 - **X 推文监控**：订阅博主，推送正文和媒体；需要 X API Bearer Token，可选用「系统 → 网络代理」中的代理。见 [X 推文监控](docs/docs/plugins/x-monitor.md)。
-- **链接解析**：[B 站](docs/docs/plugins/link-parser.md)（支持 QQ 小程序、`b23.tv` / `bili2233.cn` 短链，视频可直接发送，多 P 视频回复数字选择分 P）、[抖音](docs/docs/plugins/douyin-link-parser.md)（视频、图集、Live 图）、[X](docs/docs/plugins/x-link-parser.md) 推文，按会话设置策略。
+- **链接解析**：[B 站](docs/docs/plugins/link-parser.md)（支持 QQ 小程序、`b23.tv` / `bili2233.cn` 短链，视频可直接发送，多 P 视频回复数字选择分 P）、[抖音](docs/docs/plugins/douyin-link-parser.md)（视频、图集，每部作品最多回传 3 段 Live 图）、[X](docs/docs/plugins/x-link-parser.md) 推文，按会话设置策略。
 - **AI 图片检测**：引用一张图片发送触发词（默认 `ai吗？`，可自定义），本地校验 C2PA 凭证、按开关检查 OpenAI 支持的 C2PA 与 SynthID 信号，还可接入多个 OpenAI / Anthropic 兼容视觉模型共同判断；同一图片再次询问时复用保存的结果，可在 Web Admin 查看、修改或删除。见 [AI 图片检测](docs/docs/plugins/ai-image-detector.md)。
 - **命令与会话管理**：最新动态与[最新视频](docs/docs/plugins/video-monitor.md)查询、动态图片提取、[状态查询](docs/docs/plugins/status-check.md)、[群聊](docs/docs/plugins/group-guard.md) / [私聊](docs/docs/plugins/private-guard.md)白名单，以及自定义触发词和消息模板。
 - **Rust 服务器与群管理**：[RCON 远控](docs/docs/plugins/rust-rcon.md)、[签到积分与积分商城](docs/docs/plugins/rust-player.md)、[群专属头衔](docs/docs/plugins/group-special-title.md)。
@@ -97,6 +97,8 @@ Windows 包在 [Releases](https://github.com/cyxc1124/cyxcbot/releases) 下载 `
 
 完整列表见 [`env.example`](env.example) 和 [环境变量](docs/docs/configuration/env-vars.md)。升级前备份数据库和 `.env`，并保留原有 `WEB_SECRET_KEY`。从 1.x 升级见 [2.0 迁移说明](docs/docs/configuration/migration-2.0.md)。
 
+从 v3.3.4 升级到 v3.3.5 时无需新增数据库迁移。此版修复 B 站动态截图重复平铺问题，抖音图集最多尝试下载前 3 段实况视频并逐段发送。源码部署请按下方步骤更新依赖并安装 Chromium 160。bcrypt 5.1.0 已停止支持 Intel Mac。
+
 从 v3.3.3 升级到 v3.3.4 时无需新增数据库迁移。此版修复了 `bili2233.cn` 短链及包含该短链的 QQ 小程序卡片解析。
 
 从 v3.3.2 升级到 v3.3.3 时无需新增数据库迁移。此版包含 Web 管理后台、官方 QQ 适配器、HTTP 客户端及本地 C2PA 校验的依赖更新。
@@ -109,12 +111,12 @@ Windows 包在 [Releases](https://github.com/cyxc1124/cyxcbot/releases) 下载 `
 
 技术栈：NoneBot2（OneBot V11 / 官方 QQ 适配器）、FastAPI、SQLAlchemy + Alembic、React + TypeScript + Tailwind CSS + Vite、Playwright（Chromium）。
 
-需要 **Python 3.15** 和 **Node.js 26 LTS**（26.13.0+，使用 nvm 时在仓库根目录运行 `nvm use`）。依赖请通过仓库的包装脚本安装，它们使用过滤后的 CA 信任库。Playwright 请使用 `requirements.txt` 锁定的版本，以兼容浏览器的 TLS 信任配置。
+需要 **Python 3.15** 和 **Node.js 26 LTS**（26.13.0+，使用 nvm 时在仓库根目录运行 `nvm use`）。依赖请通过仓库的包装脚本安装，它们使用过滤后的 CA 信任库。源码升级到 Playwright 1.66.0 后，请重新运行下面的浏览器安装命令，为动态截图和抖音扫码安装配套的 Chromium 160。
 
 ```bash
 python3.15 -m venv .venv
 ./.venv/bin/python scripts/secure_pip.py install -r requirements.txt
-./.venv/bin/python scripts/playwright_install.py install chromium   # 截图与抖音扫码需要
+./.venv/bin/python scripts/playwright_install.py install --no-shell chromium
 
 cp env.example .env   # 填写 WEB_SECRET_KEY，可用下一行命令生成
 ./.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(48))"

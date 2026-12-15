@@ -1,8 +1,8 @@
 apiVersion: v2
 name: cyxcbot
 description: cyxcbot NoneBot 机器人 Helm Chart，含 Web Admin 与 B 站监控
-version: 0.2.15
-appVersion: "3.3.4"
+version: 0.2.16
+appVersion: "3.3.5"
 type: application
 
 maintainers:

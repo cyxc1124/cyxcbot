@@ -116,6 +116,43 @@ def test_reply_batches_splits_video_caption(tmp_path: Path):
     assert "作者：bob" in str(batches[1])
 
 
+def test_reply_batches_sends_live_clips_individually_and_links_to_rest(tmp_path: Path):
+    from shared.config.message_templates import DouyinLinkMessageTemplates
+    from utils.douyin_api.resolve import DouyinMediaItem, DouyinVideoResult
+
+    items: list[DouyinMediaItem] = []
+    for index, kind in enumerate(("video", "image", "video", "video")):
+        path = tmp_path / f"{index}.{('mp4' if kind == 'video' else 'jpg')}"
+        path.write_bytes(b"media")
+        items.append(DouyinMediaItem(kind=kind, file_path=path))
+    result = DouyinVideoResult(
+        aweme_id="7717703052615222634",
+        title="Live 图集",
+        author="tester",
+        share_url="https://www.douyin.com/note/7717703052615222634",
+        file_path=items[0].file_path,
+        detail={},
+        content_type="album",
+        items=items,
+        omitted_live_count=32,
+    )
+    message = _sender.build_douyin_link_message(
+        result, DouyinLinkMessageTemplates(video="{video}{title}{video}")
+    )
+    batches = _sender.reply_batches(message)
+
+    assert [[seg.type for seg in batch] for batch in batches] == [
+        ["video"],
+        ["image"],
+        ["video"],
+        ["video"],
+        ["text", "text"],
+    ]
+    caption = batches[-1].extract_plain_text()
+    assert "另有 32 段实况" in caption
+    assert result.share_url in caption
+
+
 def test_reply_batches_keeps_image_album_as_one(tmp_path: Path):
     from utils.douyin_api.resolve import DouyinMediaItem, DouyinVideoResult
 

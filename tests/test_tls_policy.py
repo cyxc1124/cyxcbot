@@ -24,9 +24,10 @@ from nonebot.drivers import Request
 from nonebot.drivers.httpx import Session
 from nonebot.drivers.websockets import Mixin
 from playwright._impl._driver import compute_driver_executable
+from playwright.async_api import async_playwright
 
 from shared.security.ca import DISTRUSTED_ROOTS, fingerprints
-from shared.security.playwright import node_environment
+from shared.security.playwright import configure_playwright_tls, node_environment
 from shared.security.tls import (
     configure_tls,
     create_client_ssl_context,
@@ -80,7 +81,15 @@ def test_explicit_trust_and_client_auth_are_preserved(policy, tls_contexts, tmp_
 
 @pytest.mark.parametrize(
     "client",
-    ["urllib", "urllib_explicit", "httpx", "nonebot_httpx", "websockets", "nonebot_ws"],
+    [
+        "urllib",
+        "urllib_explicit",
+        "httpx",
+        "nonebot_httpx",
+        "websockets",
+        "nonebot_ws",
+        "playwright",
+    ],
 )
 @pytest.mark.parametrize("trust", ["trusted", "untrusted", "wrong_hostname"])
 async def test_actual_default_client_connections(
@@ -138,6 +147,16 @@ async def test_actual_default_client_connections(
         if client == "httpx":
             async with httpx.AsyncClient(timeout=3) as session:
                 return (await session.get(url, headers=headers)).text
+        if client == "playwright":
+            # Exercise the actual driver environment, including stale host overrides.
+            monkeypatch.setenv("NODE_TLS_REJECT_UNAUTHORIZED", "0")
+            if trust == "untrusted":
+                monkeypatch.setenv("NODE_EXTRA_CA_CERTS", str(tmp_path / "cert.pem"))
+            configure_playwright_tls()
+            async with async_playwright() as pw:
+                session = await pw.request.new_context()
+                response = await session.get(url, headers=headers, timeout=3000)
+                return await response.text()
         if client == "nonebot_httpx":
             async with Session() as session:
                 return (

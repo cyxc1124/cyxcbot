@@ -63,11 +63,11 @@ def check_artifacts(dist=None) -> None:
     )
     if set(json.loads(result.stdout)) != fingerprints(context):
         raise RuntimeError("Playwright Node default trust differs from tested certifi")
-    from playwright._impl import _transport
+    from playwright._impl import transport
     from playwright.async_api import async_playwright
 
-    original_driver = _transport.compute_driver_executable
-    original_env = _transport.get_driver_env
+    original_driver = transport.compute_driver_executable
+    original_env = transport.get_driver_env
 
     def driver_env():
         env = node_environment(original_env(), bundle=bundle, policy_dir=policy_dir)
@@ -77,9 +77,9 @@ def check_artifacts(dist=None) -> None:
             )
         return env
 
-    _transport.get_driver_env = driver_env
+    transport.get_driver_env = driver_env
     if dist is not None:
-        _transport.compute_driver_executable = lambda: (
+        transport.compute_driver_executable = lambda: (
             node,
             str(internal / "playwright" / "driver" / "package" / "cli.js"),
         )
@@ -104,8 +104,8 @@ def check_artifacts(dist=None) -> None:
     try:
         asyncio.run(verify_browser())
     finally:
-        _transport.compute_driver_executable = original_driver
-        _transport.get_driver_env = original_env
+        transport.compute_driver_executable = original_driver
+        transport.get_driver_env = original_env
     print(
         "CA bundle, Playwright Node trust and Chromium distrust verified:",
         hashlib.sha256(bundle.read_bytes()).hexdigest(),

@@ -4,11 +4,13 @@ sidebar_position: 6
 
 # 本地开发
 
-本地开发请使用 **Python 3.15** 与仓库根目录下的 `.venv/`，不要使用系统全局 `python3`。
+本地开发请使用 **Python 3.15** 与仓库根目录下的 `.venv/`，不要使用系统全局 `python3`。从 v3.3.5 起，密码哈希依赖 [bcrypt 5.1.0](https://github.com/pyca/bcrypt/blob/5.1.0/CHANGELOG.rst) 在 macOS 上仅支持 Apple Silicon（macOS 11 及以上）。
 
 ## 环境准备
 
-前端开发与 Windows 本地打包统一使用 Node.js **26 LTS（26.13.0+，26.x）**；使用 nvm 时，在仓库根目录运行 `nvm install`、`nvm use`。安装与构建使用本仓库的 CA 包装器，Playwright 保留官方随包的 Node。Playwright 1.65 移除了截图和抖音扫码所用 TLS 信任配置依赖的接口，安装时使用 `requirements.txt` 锁定的版本。
+前端开发与 Windows 本地打包统一使用 Node.js **26 LTS（26.13.0+，26.x）**。使用 nvm 时，在仓库根目录运行 `nvm install`、`nvm use`。安装与构建使用本仓库的 CA 包装器，Playwright 使用官方随包的 Node。
+
+动态截图和抖音扫码使用 Playwright 1.66.0 与完整的 Chromium 160。已有源码环境升级时，重新执行第 2、3 步并重启机器人。可运行 `./.venv/bin/python scripts/check_tls_artifacts.py` 验证 Node 的 CA 信任库、Chromium 的证书校验与截图功能。
 
 ```bash
 # 1. 创建虚拟环境
@@ -17,8 +19,8 @@ python3.15 -m venv .venv
 # 2. 安装依赖
 ./.venv/bin/python scripts/secure_pip.py install -r requirements.txt
 
-# 3. Playwright 浏览器（动态截图 / 抖音扫码需要，安装一次即可）
-./.venv/bin/python scripts/playwright_install.py install chromium
+# 3. 安装当前 Playwright 版本配套的浏览器
+./.venv/bin/python scripts/playwright_install.py install --no-shell chromium
 
 # 4. 配置环境
 cp env.example .env
