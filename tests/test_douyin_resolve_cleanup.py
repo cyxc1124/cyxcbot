@@ -145,6 +145,49 @@ async def test_resolve_keeps_temp_on_success_for_caller_cleanup(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_resolve_caps_live_downloads_in_large_album(tmp_path: Path):
+    live_urls = [f"https://cdn.example/live-{i}.mp4" for i in range(35)]
+    image_url = "https://cdn.example/still.jpg"
+    detail = {
+        "aweme_id": "7717703052615222634",
+        "aweme_type": 68,
+        "images": [
+            *[{"video": {"play_addr": {"url_list": [url]}}} for url in live_urls],
+            {"url_list": [image_url]},
+        ],
+    }
+
+    async def fake_download(url, path, session, **kwargs):
+        path.write_bytes(b"media")
+        return True
+
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.get_video_detail = AsyncMock(return_value=detail)
+    client.get_session = AsyncMock(return_value=MagicMock())
+
+    with (
+        patch("utils.douyin_api.resolve.DouyinAPIClient", return_value=client),
+        patch(
+            "utils.douyin_api.resolve.download_file",
+            new=AsyncMock(side_effect=fake_download),
+        ) as download,
+    ):
+        result = await resolve_and_download(
+            "https://www.douyin.com/note/7717703052615222634",
+            cookie_header="",
+            tmp_dir=tmp_path,
+        )
+
+    assert [call.args[0] for call in download.await_args_list] == [
+        *live_urls[:3],
+        image_url,
+    ]
+    assert [item.kind for item in result.items] == ["video", "video", "video", "image"]
+    assert result.omitted_live_count == 32
+
+
+@pytest.mark.asyncio
 async def test_resolve_album_downloads_images_and_live(tmp_path: Path):
     detail = {
         "aweme_id": "9988776655",

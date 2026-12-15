@@ -48,18 +48,16 @@ def _image_parts(file_path: Path) -> Iterable[SegmentPart]:
 
 
 def _media_parts(result: DouyinVideoResult) -> Iterable[SegmentPart]:
-    """Expand ``{video}`` to all media: static images + Live/video segments."""
+    """Expand ``{video}`` to the downloaded media."""
     items = list(result.items) if result.items else []
     if not items and result.file_path:
         items = [DouyinMediaItem(kind="video", file_path=result.file_path)]
 
-    parts: list[SegmentPart] = []
     for item in items:
         if item.kind == "image":
-            parts.extend(_image_parts(item.file_path))
+            yield from _image_parts(item.file_path)
         else:
-            parts.extend(_video_parts(item.file_path))
-    return parts
+            yield from _video_parts(item.file_path)
 
 
 def build_douyin_link_message(
@@ -73,11 +71,21 @@ def build_douyin_link_message(
         "url": result.share_url or "",
         "aweme_id": result.aweme_id or "",
     }
-    return build_message_from_template(
+    media = _media_parts(result)
+    message = build_message_from_template(
         tpl.video,
         text_variables,
-        {"video": lambda: _media_parts(result)},
+        {"video": lambda: media},
     )
+    if result.omitted_live_count:
+        caption = message.extract_plain_text()
+        notice = f"另有 {result.omitted_live_count} 段实况，请在抖音原作品查看。"
+        if result.share_url and result.share_url not in caption:
+            notice += f"\n{result.share_url}"
+        message.append(
+            MessageSegment.text(f"\n{notice}" if caption.strip() else notice)
+        )
+    return message
 
 
 def split_media_and_caption(message: Message) -> tuple[Message, Message]:
@@ -97,21 +105,21 @@ def split_media_and_caption(message: Message) -> tuple[Message, Message]:
 def _chunk_media(media: Message, *, size: int = MAX_MEDIA_PER_MESSAGE) -> list[Message]:
     chunks: list[Message] = []
     current = Message()
-    count = 0
     for seg in media:
-        if count >= size:
+        if current and (len(current) >= size or seg.type == "video"):
             chunks.append(current)
             current = Message()
-            count = 0
-        current.append(seg)
-        count += 1
+        if seg.type == "video":
+            chunks.append(Message(seg))
+        else:
+            current.append(seg)
     if current:
         chunks.append(current)
     return chunks
 
 
 def reply_batches(message: Message) -> list[Message]:
-    """Split for QQ limits: video↔text 不可混；同条图片过多会 sendMsg result=34。"""
+    """Send each video by itself and batch images within QQ limits."""
     if not message:
         return []
     media, caption = split_media_and_caption(message)
