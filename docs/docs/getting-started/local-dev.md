@@ -4,7 +4,7 @@ sidebar_position: 6
 
 # 本地开发
 
-本地开发请使用 **Python 3.15** 与仓库根目录下的 `.venv/`，不要使用系统全局 `python3`。
+本地开发请使用 **Python 3.15** 与仓库根目录下的 `.venv/`，不要使用系统全局 `python3`。从 v3.3.5 起，密码哈希依赖 [bcrypt 5.1.0](https://github.com/pyca/bcrypt/blob/5.1.0/CHANGELOG.rst) 在 macOS 上仅支持 Apple Silicon（macOS 11 及以上）。
 
 ## 环境准备
 
