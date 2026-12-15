@@ -23,9 +23,10 @@ def node_environment(env=None, *, bundle=None, policy_dir=None) -> dict[str, str
 
 
 def configure_playwright_tls() -> None:
-    from playwright._impl import _transport
+    # PipeTransport imports get_driver_env by value, so patch its call site.
+    from playwright._impl import transport
 
-    original = _transport.get_driver_env
+    original = transport.get_driver_env
     if getattr(original, "_cyxcbot_ca_policy", False):
         return
 
@@ -34,4 +35,4 @@ def configure_playwright_tls() -> None:
         return node_environment(original())
 
     driver_env._cyxcbot_ca_policy = True
-    _transport.get_driver_env = driver_env
+    transport.get_driver_env = driver_env

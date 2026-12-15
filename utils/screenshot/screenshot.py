@@ -5,10 +5,12 @@
 
 import asyncio
 from contextlib import AsyncExitStack
+from io import BytesIO
 from typing import List, Optional, Tuple
 from urllib.parse import urlparse
 
 from nonebot.log import logger
+from PIL import Image
 
 from shared.security.browser import create_browser_context
 from shared.security.playwright import configure_playwright_tls
@@ -177,6 +179,52 @@ _MEASURE_ELEMENT_JS = """(el) => {
 
 MAX_DYNAMIC_SCREENSHOT_HEIGHT = 20000
 _NETWORK_IDLE_TIMEOUT_MS = 2500
+_MIN_TILE_OVERLAP = 96
+
+
+def _repeat_offset(rows: Image.Image) -> int | None:
+    """找出整条抽样带的最短重复周期，忽略纯色留白和过窄的重叠。"""
+    data = rows.tobytes()
+    stride = len(data) // rows.height
+    prefix = data[: _MIN_TILE_OVERLAP * stride]
+    if prefix == data[:stride] * _MIN_TILE_OVERLAP:
+        return None
+    # 标题可能在正文中再次出现，继续寻找完整周期。限制密集纹理的扫描次数。
+    start = len(prefix)
+    for _ in range(8):
+        offset = data.find(prefix, start)
+        if offset < 0:
+            return None
+        if offset % stride == 0 and data.startswith(data[offset:]):
+            return offset // stride
+        start = offset + 1
+    return None
+
+
+def _matches_shift(image: Image.Image, dx: int, dy: int) -> bool:
+    # 分段核对所有重叠像素，避免同时复制多份长专栏截图。
+    width = image.width - dx
+    height = image.height - dy
+    for top in range(0, height, 256):
+        bottom = min(top + 256, height)
+        if image.crop((0, top, width, bottom)) != image.crop(
+            (dx, top + dy, image.width, bottom + dy)
+        ):
+            return False
+    return True
+
+
+def _is_tiled_screenshot(png: bytes) -> bool:
+    """Chromium 有时会将偏小的位图从左上角平铺到请求尺寸，PNG 尺寸仍然正确。"""
+    with Image.open(BytesIO(png)) as image:
+        # 只在垂直于待测方向的轴上抽样，保留奇数周期和末尾不足一块的重复。
+        columns = image.resize((image.width, 32), Image.Resampling.NEAREST)
+        dx = _repeat_offset(columns.transpose(Image.Transpose.TRANSPOSE))
+        if dx and _matches_shift(image, dx, 0):
+            return True
+        rows = image.resize((32, image.height), Image.Resampling.NEAREST)
+        dy = _repeat_offset(rows)
+        return bool(dy and _matches_shift(image, 0, dy))
 
 
 def _parse_cookie_string(cookie_str: str) -> list:
@@ -513,10 +561,17 @@ class DynamicScreenshot:
                 MAX_DYNAMIC_SCREENSHOT_HEIGHT,
             )
 
-        screenshot = await card.screenshot(type="png")
-        if not screenshot:
-            raise Exception("截图结果为空")
-        return screenshot
+        for scale in ("device", "css"):
+            screenshot = await card.screenshot(type="png", scale=scale)
+            if not screenshot:
+                raise ScreenshotLoadError("截图结果为空")
+            if not await asyncio.to_thread(_is_tiled_screenshot, screenshot):
+                return screenshot
+            if scale == "device":
+                logger.warning(
+                    "动态 {} 截图出现重复平铺，改用 1 倍分辨率重截", dynamic_id
+                )
+        raise ScreenshotLoadError("重截后仍出现重复平铺")
 
     async def get_dynamic_screenshot_pc(
         self, dynamic_id: int, page: Page, *, is_article: bool = False
