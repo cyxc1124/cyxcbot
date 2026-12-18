@@ -5,13 +5,27 @@ on:
     branches:
       - main
       - develop
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/dependabot.yml'
+      - 'renovate.json'
   pull_request:
-    branches:
-      - main
-      - develop
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/dependabot.yml'
+      - 'renovate.json'
   schedule:
     # 每周一 14:00（北京时间）扫描默认分支
     - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:
@@ -38,23 +52,7 @@ jobs:
         uses: github/codeql-action/init@v4.39.5
         with:
           languages: ${{ matrix.language }}
-
-      - name: Set up Node.js
-        if: matrix.language == 'javascript'
-        uses: actions/setup-node@v7
-        with:
-          node-version: '^26.13.0'
-
-      - name: Build web frontend (JavaScript/TypeScript)
-        if: matrix.language == 'javascript'
-        working-directory: web
-        run: |
-          node ../scripts/secure_npm.cjs ci
-          node ../scripts/secure_npm.cjs run build
-
-      - name: Autobuild Python
-        if: matrix.language == 'python'
-        uses: github/codeql-action/autobuild@v4.39.5
+          build-mode: none
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4.39.5

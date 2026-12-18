@@ -33,7 +33,7 @@ $rng.Dispose()
 .\scripts\build-windows.ps1 -Version "dev"
 ```
 
-CI 对 `main` / `develop` 推送与 PR 构建校验，产物保存在 Actions（PR 构建保留 1 天，其余 3 天）；`v*` tag 构建后还会上传到 GitHub Release 长期保存。流程见仓库 [`.github/workflows/build-windows.yml`](https://github.com/cyxc1124/cyxcbot/blob/main/.github/workflows/build-windows.yml)。
+CI 在涉及代码、依赖或打包配置的 PR 上构建校验（纯文档及容器/部署配置改动跳过），并在 `v*` tag 推送或手动触发（`workflow_dispatch`）时构建正式包。构建产物会暂存在 Actions（PR 构建保留 1 天，其余 3 天）；`v*` tag 构建后还会由独立发布任务上传到 GitHub Release 长期保存。流程见仓库 [`.github/workflows/build-windows.yml`](https://github.com/cyxc1124/cyxcbot/blob/main/.github/workflows/build-windows.yml)。
 
 ## 注意事项
 

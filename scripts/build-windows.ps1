@@ -40,7 +40,7 @@ try {
 Write-Host "Installing Python dependencies..."
 python scripts/secure_pip.py install -r requirements.txt
 if ($LASTEXITCODE -ne 0) { throw "Python dependency installation failed" }
-python scripts/secure_pip.py install "pyinstaller>=6.0" tzdata
+python scripts/secure_pip.py install "pyinstaller==6.22.3" "tzdata==2026.6"
 if ($LASTEXITCODE -ne 0) { throw "Packaging tool installation failed" }
 
 Write-Host "Checking TLS trust policy..."

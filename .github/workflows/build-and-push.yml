@@ -7,86 +7,31 @@ on:
       - develop
     tags:
       - 'v*'
-  pull_request:
-    branches:
-      - main
-      - develop
-      - 'feat/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  web:
-    name: Web Lint & Build
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '^26.13.0'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install dependencies and verify frontend
-        working-directory: web
-        run: |
-          node ../scripts/secure_npm.cjs ci
-          node ../scripts/secure_npm.cjs run lint && node ../scripts/secure_npm.cjs run test && node ../scripts/secure_npm.cjs run build
-
-  python:
-    name: Python Lint, Format & Test
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Set up Node.js for npm TLS regression
-        uses: actions/setup-node@v7
-        with:
-          node-version: '^26.13.0'
-
-      - name: Install card rendering fonts
-        run: |
-          # Azure font downloads can stall before tests start.
-          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends fonts-noto-cjk
-
-      - name: Install dependencies
-        run: python scripts/secure_pip.py install -r requirements.txt
-
-      - name: Install browser for TLS regression
-        run: python scripts/playwright_install.py install --with-deps --no-shell chromium
-
-      - name: Lint
-        run: ruff check .
-
-      - name: Format check
-        run: ruff format --check .
-
-      - name: Run tests
-        env:
-          WEB_SECRET_KEY: ci-test-secret-key-not-for-production-use
-        run: pytest -v
+  verify:
+    name: Verify Before Push
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci.yml
 
   build-and-push:
     name: Build Docker Image
-    if: github.event_name != 'pull_request'
+    needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -94,8 +39,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 0  # 获取完整历史以便获取正确的版本信息
 
       - name: Extract version metadata
         id: version
