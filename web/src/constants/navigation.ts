@@ -18,6 +18,15 @@ export interface NavigationSection {
 export const navigationSections: NavigationSection[] = [
   { section: '概览', icon: 'home', groups: [{ items: [{ to: '/', label: '仪表盘', icon: 'home' }] }] },
   {
+    section: '推送管理',
+    icon: 'messages',
+    groups: [{ items: [
+      { to: '/push/queue', label: '待发送', icon: 'messages', description: '处理离线积压与待人工放行的推送消息' },
+      { to: '/push/records', label: '发送记录', icon: 'document', description: '查看自动推送、人工补发、忽略及失效记录' },
+      { to: '/push/settings', label: '推送设置', icon: 'settings', description: '跨插件同目标发送间隔、自动限速与在线推送时限' },
+    ] }],
+  },
+  {
     section: 'B 站',
     icon: 'document',
     groups: [{ items: [

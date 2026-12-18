@@ -53,6 +53,18 @@ import type {
   ProxyInput,
   ProxyTestRequest,
   ProxyTestResult,
+  PushBatch,
+  PushBatchAbortResponse,
+  PushBatchListResponse,
+  PushCategory,
+  PushIgnoreResponse,
+  PushQueueDetailResponse,
+  PushQueueListResponse,
+  PushRecordListResponse,
+  PushReleaseResponse,
+  PushSettings,
+  PushSettingsUpdate,
+  PushSummary,
   VisionBalanceResult,
   VisionModelsResult,
   VisionProbeRequest,
@@ -831,6 +843,79 @@ export const triggerLiveCheck = () =>
 
 export const triggerXCheck = () =>
   request<MonitorActionResult>('/monitors/x/check', { method: 'POST' })
+
+// Unified Push Management
+export const getPushSummary = (signal?: AbortSignal) =>
+  request<PushSummary>('/push/summary', { signal })
+
+export const getPushQueue = (params: {
+  status?: string
+  category?: PushCategory
+  platform?: string
+  event_type?: string
+  source_key?: string
+  q?: string
+  start_time?: string
+  end_time?: string
+  page?: number
+  page_size?: number
+} = {}) =>
+  request<PushQueueListResponse>(
+    `/push/queue${buildQuery(params as Record<string, string | number | undefined>)}`,
+  )
+
+export const getPushQueueItem = (itemId: number) =>
+  request<PushQueueDetailResponse>(`/push/queue/${itemId}`)
+
+export const releasePushItems = (itemIds: number[], atAll = false) =>
+  request<PushReleaseResponse>('/push/queue/release', {
+    method: 'POST',
+    body: JSON.stringify({ item_ids: itemIds, at_all: atAll }),
+  })
+
+export const ignorePushItems = (itemIds: number[], reason = '') =>
+  request<PushIgnoreResponse>('/push/queue/ignore', {
+    method: 'POST',
+    body: JSON.stringify({ item_ids: itemIds, reason }),
+  })
+
+export const getPushBatches = (params: { status?: string; limit?: number } = {}) =>
+  request<PushBatchListResponse>(
+    `/push/batches${buildQuery(params as Record<string, string | number | undefined>)}`,
+  )
+
+export const getPushBatch = (batchId: number) =>
+  request<PushBatch>(`/push/batches/${batchId}`)
+
+export const abortPushBatch = (batchId: number) =>
+  request<PushBatchAbortResponse>(`/push/batches/${batchId}/abort`, {
+    method: 'POST',
+  })
+
+export const getPushRecords = (params: {
+  trigger_mode?: string
+  outcome?: string
+  category?: PushCategory
+  platform?: string
+  event_type?: string
+  source_key?: string
+  q?: string
+  start_time?: string
+  end_time?: string
+  page?: number
+  page_size?: number
+} = {}) =>
+  request<PushRecordListResponse>(
+    `/push/records${buildQuery(params as Record<string, string | number | undefined>)}`,
+  )
+
+export const getPushSettings = () => request<PushSettings>('/push/settings')
+
+export const updatePushSettings = (data: PushSettingsUpdate) =>
+  request<PushSettings>('/push/settings', {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  })
 
 export const getRecentLogs = (
   params: { limit?: number; min_level?: string } = {},
