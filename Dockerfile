@@ -19,17 +19,16 @@ ARG http_proxy
 ARG https_proxy
 ARG no_proxy
 ARG all_proxy
-ARG GIT_TAG=""
-ARG GIT_COMMIT=""
-ARG GIT_BRANCH=""
-ARG BUILD_TIME=""
-
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 COPY scripts/secure_npm.cjs /app/scripts/secure_npm.cjs
 COPY shared/security/*.cjs shared/security/*.json /app/shared/security/
 RUN node ../scripts/secure_npm.cjs ci
 COPY web/ ./
+ARG GIT_TAG=""
+ARG GIT_COMMIT=""
+ARG GIT_BRANCH=""
+ARG BUILD_TIME=""
 ENV GIT_TAG=${GIT_TAG} \
     GIT_COMMIT=${GIT_COMMIT} \
     GIT_BRANCH=${GIT_BRANCH} \
@@ -73,38 +72,20 @@ ARG http_proxy
 ARG https_proxy
 ARG no_proxy
 ARG all_proxy
-# 构建参数（由 CI 传入）
-ARG GIT_TAG=""
-ARG GIT_COMMIT=""
-ARG GIT_BRANCH=""
-ARG BUILD_TIME=""
-ARG BUILD_NUMBER=""
-ARG REACT_VERSION=""
-ARG TAILWIND_VERSION=""
 
-# 添加 OCI 标签以连接到 GitHub 仓库
+# 添加静态 OCI 标签以连接到 GitHub 仓库
 LABEL org.opencontainers.image.source=https://github.com/cyxc1124/cyxcbot
 LABEL org.opencontainers.image.description="NoneBot2机器人 - B站直播通知插件"
 LABEL org.opencontainers.image.title="CyxcBot - Bilibili Live Notification Bot"
 LABEL org.opencontainers.image.vendor="cyxc1124"
 LABEL org.opencontainers.image.authors="cyxc1124"
-LABEL org.opencontainers.image.version=${GIT_TAG}
-LABEL org.opencontainers.image.revision=${GIT_COMMIT}
 
 # 设置工作目录
 WORKDIR /app
 
-# 设置环境变量
+# 仅声明不随构建变化的运行时环境变量；动态构建元数据置于末尾以免破坏层缓存
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    TZ=Asia/Shanghai \
-    GIT_TAG=${GIT_TAG} \
-    GIT_COMMIT=${GIT_COMMIT} \
-    GIT_BRANCH=${GIT_BRANCH} \
-    BUILD_TIME=${BUILD_TIME} \
-    BUILD_NUMBER=${BUILD_NUMBER} \
-    REACT_VERSION=${REACT_VERSION} \
-    TAILWIND_VERSION=${TAILWIND_VERSION} \
     TZ=Asia/Shanghai
 
 # 安装系统依赖
@@ -164,12 +145,41 @@ COPY shared/security/distrusted_roots.json shared/security/distrusted_roots.json
 COPY shared/security/distrusted_keys.json shared/security/distrusted_keys.json
 RUN python scripts/playwright_install.py install --no-shell chromium
 
+# 先复制 shared 与 TLS 校验脚本并完成校验，修改业务代码时可命中此层缓存
+COPY shared/ ./shared/
+COPY scripts/check_tls_artifacts.py ./scripts/check_tls_artifacts.py
+RUN python scripts/check_tls_artifacts.py
+
+# 复制其余运行时源码（按需复制，避免将前端源码、文档、部署清单等无关文件打入镜像）
+COPY bot.py ./
+COPY admin/ ./admin/
+COPY plugins/ ./plugins/
+COPY utils/ ./utils/
+
 # 复制 Web Admin 前端构建产物（web/dist 不入库，须在镜像构建时生成）
 COPY --from=web-builder /app/web/dist ./web/dist
+# 保留前端 lockfile 作为未传入 REACT_VERSION / TAILWIND_VERSION 构建参数时的回退来源
+COPY web/package-lock.json ./web/package-lock.json
 
-# 复制项目文件
-COPY . .
-RUN python scripts/check_tls_artifacts.py
+# 动态构建元数据放在末尾，避免 GIT_COMMIT / BUILD_TIME / BUILD_NUMBER 使前置缓存层失效
+ARG GIT_TAG=""
+ARG GIT_COMMIT=""
+ARG GIT_BRANCH=""
+ARG BUILD_TIME=""
+ARG BUILD_NUMBER=""
+ARG REACT_VERSION=""
+ARG TAILWIND_VERSION=""
+
+LABEL org.opencontainers.image.version=${GIT_TAG}
+LABEL org.opencontainers.image.revision=${GIT_COMMIT}
+
+ENV GIT_TAG=${GIT_TAG} \
+    GIT_COMMIT=${GIT_COMMIT} \
+    GIT_BRANCH=${GIT_BRANCH} \
+    BUILD_TIME=${BUILD_TIME} \
+    BUILD_NUMBER=${BUILD_NUMBER} \
+    REACT_VERSION=${REACT_VERSION} \
+    TAILWIND_VERSION=${TAILWIND_VERSION}
 
 # 暴露端口（OneBot + Web Admin）
 EXPOSE 8080 8081
