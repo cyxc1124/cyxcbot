@@ -39,7 +39,7 @@ try {
             $global:CyxcBuildTestCalls.Add($command)
             $global:LASTEXITCODE = 0
             if (($global:CyxcBuildTestFailure -eq "requirements" -and $command -eq "scripts/secure_pip.py install -r requirements.txt") -or
-                ($global:CyxcBuildTestFailure -eq "tools" -and $command -eq "scripts/secure_pip.py install pyinstaller>=6.0 tzdata") -or
+                ($global:CyxcBuildTestFailure -eq "tools" -and $command -eq "scripts/secure_pip.py install pyinstaller==6.22.3 tzdata==2026.6") -or
                 ($global:CyxcBuildTestFailure -eq "tls" -and $command -like "-m pytest -q tests/test_aiohttp_tls.py*") -or
                 ($global:CyxcBuildTestFailure -eq "playwright" -and $command -eq "scripts/playwright_install.py install --no-shell chromium") -or
                 ($global:CyxcBuildTestFailure -eq "browser" -and $command -like "-m pytest -q tests/test_browser_security.py*") -or
