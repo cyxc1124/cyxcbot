@@ -6,6 +6,7 @@ B站直播监控数据模型
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Optional
+from uuid import uuid4
 
 from shared.notify.delivery import PendingDelivery
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo
@@ -33,6 +34,62 @@ class LiveRoomState:
     # 最近一次开播快照，供离线后补发 pending start 使用
     last_live_room_info: Optional[RoomInfo] = None
     last_live_user_info: Optional[UserInfo] = None
+    # 是否已从 DB 恢复过历史状态（用于区分首次订阅与重启/断线恢复）
+    has_persisted_state: bool = False
+    # 当前/最近直播场次标识与已送达台账
+    session_id: str = ""
+    start_delivered_groups: List[str] = field(default_factory=list)
+    start_delivered_users: List[str] = field(default_factory=list)
+    end_delivered_groups: List[str] = field(default_factory=list)
+    end_delivered_users: List[str] = field(default_factory=list)
+    start_delivery_recorded: bool = False
+    recovery_status: Optional[str] = None
+    # 首次观察到当前场次下播的 Unix 时间戳，供下播重试判定离线积压边界
+    end_observed_at: int = 0
+
+    def make_session_id(self, start_time: int) -> str:
+        return f"{self.room_id}:{int(start_time or 0)}"
+
+    def begin_session(
+        self, start_time: int, *, session_id: Optional[str] = None
+    ) -> str:
+        """进入一场新的直播场次时重置本场送达台账；同场次重复调用保持原台账。"""
+        if session_id is not None:
+            sid = session_id
+        elif int(start_time or 0) > 0:
+            sid = self.make_session_id(start_time)
+        else:
+            sid = f"{self.room_id}:0:{uuid4().hex[:8]}"
+        if sid != self.session_id:
+            self.session_id = sid
+            self.start_delivered_groups = []
+            self.start_delivered_users = []
+            self.end_delivered_groups = []
+            self.end_delivered_users = []
+            self.start_delivery_recorded = True
+            self.end_observed_at = 0
+        else:
+            self.start_delivery_recorded = True
+        return sid
+
+    def record_start_delivered(self, target_type: str, target_id: str) -> None:
+        self.start_delivery_recorded = True
+        bucket = (
+            self.start_delivered_groups
+            if target_type == "group"
+            else self.start_delivered_users
+        )
+        if target_id not in bucket:
+            bucket.append(target_id)
+
+    def record_end_delivered(self, target_type: str, target_id: str) -> None:
+        bucket = (
+            self.end_delivered_groups
+            if target_type == "group"
+            else self.end_delivered_users
+        )
+        if target_id not in bucket:
+            bucket.append(target_id)
 
     def clear_pending_start(self) -> None:
         self.pending_start = False
@@ -45,6 +102,7 @@ class LiveRoomState:
         self.pending_end_groups = []
         self.pending_end_users = []
         self.pending_end_delivery = None
+        self.end_observed_at = 0
 
     def is_newer_live_stream(self, room_info: RoomInfo) -> bool:
         """判断 room_info 是否为比最近结束场次更新的一场开播。"""

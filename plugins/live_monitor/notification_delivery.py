@@ -1,21 +1,53 @@
 """直播监控通知投递编排与 pending 重试逻辑。"""
 
 import asyncio
+import inspect
 from collections.abc import Awaitable
-from typing import Callable, Optional
+from datetime import datetime
+from typing import Any, Callable, Optional
 
+from nonebot.adapters.onebot.v11.message import Message
 from nonebot.log import logger
 
 from shared.adapter.qq_errors import is_terminal_qq_error_text
+from shared.config.service import get_config_service
+from shared.db.defaults import utcnow
 from shared.notify.delivery import (
     DeliveryResult,
     PendingDelivery,
     empty_delivery_result,
 )
+from shared.push import (
+    ACTION_PUSH,
+    CHANNEL_OFFICIAL_QQ,
+    DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+    EVENT_TYPE_LIVE_END,
+    EVENT_TYPE_LIVE_START,
+    OUTCOME_FAILED,
+    OUTCOME_PARTIAL,
+    OUTCOME_SUCCESS,
+    PLATFORM_BILIBILI,
+    PLUGIN_LIVE_MONITOR,
+    REASON_CHANNEL_OFFLINE,
+    REASON_LIVE_RECOVERY,
+    REASON_OFFLINE_BACKLOG,
+    TARGET_STATUS_FAILED,
+    TARGET_STATUS_PENDING,
+    TARGET_STATUS_REJECTED,
+    TARGET_STATUS_SENT,
+    TRIGGER_MODE_AUTO,
+    DeliveryRecordInput,
+    PlannedTarget,
+    TargetRecordSnapshot,
+    channel_for_target_id,
+    ensure_utc,
+    from_unix_timestamp,
+)
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo
 
 from .card_generator import PrefetchImages
 from .models import LiveRoomState
+from .push_handler import build_live_enqueue_request, build_live_summary
 from .sender import LiveNotificationSender
 
 
@@ -49,6 +81,11 @@ class LiveNotificationDelivery:
         get_at_all: Callable[[], dict[str, bool]],
         persist_state: Callable[[str], Awaitable[None]] | None = None,
         is_current_state: Callable[[str, LiveRoomState], bool] | None = None,
+        get_channel_service: Callable[[], Any] | None = None,
+        get_queue_store: Callable[[], Any] | None = None,
+        get_rate_limiter: Callable[[], Any] | None = None,
+        is_queue_active: Callable[[], bool] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ):
         self._sender = sender
         self._get_group_mapping = get_group_mapping
@@ -56,8 +93,145 @@ class LiveNotificationDelivery:
         self._get_at_all = get_at_all
         self._persist_state = persist_state
         self._is_current_state = is_current_state
+        self._get_channel_service = get_channel_service
+        self._get_queue_store = get_queue_store
+        self._get_rate_limiter = get_rate_limiter
+        self._is_queue_active = is_queue_active
+        self._clock = clock or utcnow
         # ponytail: per-room lock；短播时 end 须等 in-flight start 写完 pending
         self._room_locks: dict[str, asyncio.Lock] = {}
+
+    def _queue_enabled(self) -> bool:
+        if self._is_queue_active is not None:
+            return bool(self._is_queue_active())
+        return False
+
+    def _now(self) -> datetime:
+        now = ensure_utc(self._clock())
+        assert now is not None
+        return now
+
+    def _get_rate_limit_settings(self) -> tuple[int, bool]:
+        try:
+            snap = get_config_service().get_snapshot()
+            interval = int(
+                getattr(
+                    snap,
+                    "push_target_interval_seconds",
+                    DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+                )
+            )
+            auto_enabled = bool(getattr(snap, "push_auto_rate_limit_enabled", False))
+            return max(1, interval), auto_enabled
+        except Exception:
+            return DEFAULT_PUSH_TARGET_INTERVAL_SECONDS, False
+
+    async def _expire_room_queue_items(
+        self,
+        room_id: str,
+        event_types: list[str],
+        *,
+        reason: str,
+        exclude_event_id: Optional[str] = None,
+    ) -> None:
+        if not self._queue_enabled() or self._get_queue_store is None:
+            return
+        try:
+            await self._get_queue_store().expire_by_source(
+                PLUGIN_LIVE_MONITOR,
+                str(room_id),
+                event_types,
+                reason=reason,
+                exclude_event_id=exclude_event_id,
+            )
+        except Exception:
+            logger.debug("清理房间 {} 过期直播提醒失败（忽略）", room_id)
+
+    async def _record_auto_delivery(
+        self,
+        *,
+        room_id: str,
+        status: str,
+        session_id: str,
+        streamer_name: str,
+        room_info: Optional[RoomInfo],
+        event_time: Optional[datetime],
+        delivery: DeliveryResult,
+        pending: Optional[PendingDelivery],
+    ) -> None:
+        if not self._queue_enabled() or self._get_queue_store is None:
+            return
+        if not delivery.targets:
+            return
+        snaps: list[TargetRecordSnapshot] = []
+        sent = 0
+        failed = 0
+        for target in delivery.targets:
+            ch = channel_for_target_id(target.target_id)
+            starts = (
+                (
+                    pending.group_starts
+                    if target.target_type == "group"
+                    else pending.user_starts
+                )
+                if pending
+                else {}
+            )
+            part_prog = starts.get(target.target_id, 1 if target.success else 0)
+            if target.success:
+                sent += 1
+                st = TARGET_STATUS_SENT
+            elif is_terminal_qq_error_text(target.error):
+                failed += 1
+                st = TARGET_STATUS_REJECTED
+            else:
+                failed += 1
+                st = TARGET_STATUS_FAILED
+            snaps.append(
+                TargetRecordSnapshot(
+                    channel=ch,
+                    target_type=target.target_type,
+                    target_id=target.target_id,
+                    status=st,
+                    part_progress=part_prog,
+                    error=target.error,
+                )
+            )
+        outcome = (
+            OUTCOME_SUCCESS
+            if sent > 0 and failed == 0
+            else (OUTCOME_PARTIAL if sent > 0 else OUTCOME_FAILED)
+        )
+        try:
+            await self._get_queue_store().record_delivery(
+                DeliveryRecordInput(
+                    trigger_mode=TRIGGER_MODE_AUTO,
+                    action=ACTION_PUSH,
+                    outcome=outcome,
+                    platform=PLATFORM_BILIBILI,
+                    source_plugin=PLUGIN_LIVE_MONITOR,
+                    event_type=(
+                        EVENT_TYPE_LIVE_START
+                        if status == "start"
+                        else EVENT_TYPE_LIVE_END
+                    ),
+                    source_key=str(room_id),
+                    source_name=streamer_name,
+                    event_id=session_id,
+                    event_time=event_time,
+                    summary=build_live_summary(
+                        status=status,
+                        streamer_name=streamer_name,
+                        room_id=room_id,
+                        room_info=room_info,
+                    ),
+                    source_url=f"https://live.bilibili.com/{room_id}",
+                    actor="system",
+                    targets=tuple(snaps),
+                )
+            )
+        except Exception:
+            logger.debug("记录房间 {} 自动推送审计记录失败（忽略）", room_id)
 
     async def _persist(self, room_id: str) -> None:
         if self._persist_state is not None:
@@ -68,6 +242,8 @@ class LiveNotificationDelivery:
             f"pending_{status}{suffix}"
             for suffix in ("", "_groups", "_users", "_delivery")
         ]
+        if status == "end":
+            attributes.append("end_observed_at")
         saved = {name: getattr(state, name) for name in attributes}
         getattr(state, f"clear_pending_{status}")()
         try:
@@ -76,6 +252,24 @@ class LiveNotificationDelivery:
             for name, value in saved.items():
                 setattr(state, name, value)
             raise
+
+    @staticmethod
+    def _restore_queued_to_pending_delivery(
+        pending_delivery: Optional[PendingDelivery],
+        queued_pairs: list[tuple[PlannedTarget, str]],
+    ) -> None:
+        if not queued_pairs or pending_delivery is None:
+            return
+        for pt, _ in queued_pairs:
+            if (
+                pt.target_type == "group"
+                and pt.target_id not in pending_delivery.groups
+            ):
+                pending_delivery.groups.append(pt.target_id)
+            elif (
+                pt.target_type == "user" and pt.target_id not in pending_delivery.users
+            ):
+                pending_delivery.users.append(pt.target_id)
 
     def _lock_for(self, room_id: str) -> asyncio.Lock:
         lock = self._room_locks.get(room_id)
@@ -136,6 +330,15 @@ class LiveNotificationDelivery:
         """关播前补发仍未投递成功的开播通知，避免短播时首播失败后标志被直接清除。"""
         if not state.pending_start:
             return
+        if self._queue_enabled():
+            # 统一推送队列启用时，已结束场次不再补发或重新入队开播通知；
+            # 下播通知仅由 deliver_end 面向此前已确认收到本场开播通知的目标处理。
+            logger.info(
+                "房间 {} 已关播，清理未完成的开播重试标志且不再补发或重新入队开播通知",
+                room_id,
+            )
+            await self._finish(room_id, state, "start")
+            return
 
         effective_room_info = (
             room_info
@@ -192,6 +395,14 @@ class LiveNotificationDelivery:
                 else f"房间{room_id}"
             )
             logger.info("{}: {} (房间 {})", log_label, streamer_name, room_id)
+            authoritative_start = int(getattr(room_info, "live_start_time", 0) or 0)
+            session_id = state.begin_session(authoritative_start)
+            await self._expire_room_queue_items(
+                room_id,
+                [EVENT_TYPE_LIVE_START, EVENT_TYPE_LIVE_END],
+                reason="直播间已进入新场次开播，旧场次提醒已失效",
+                exclude_event_id=session_id,
+            )
             self.supersede_pending_end(room_id, state)
             self._mark_pending_start_retry(state)
             await confirm_observed_status(
@@ -279,6 +490,11 @@ class LiveNotificationDelivery:
             pending_start_room_info = state.room_info or state.last_live_room_info
             pending_start_user_info = state.user_info or state.last_live_user_info
 
+            await self._expire_room_queue_items(
+                room_id,
+                [EVENT_TYPE_LIVE_START],
+                reason="直播已结束，该场次开播/正在直播提醒已失效",
+            )
             self._mark_pending_end_retry(state)
             await confirm_observed_status(
                 room_id,
@@ -363,24 +579,254 @@ class LiveNotificationDelivery:
         if state.pending_start and (
             state.pending_start_groups or state.pending_start_users
         ):
-            target_groups = state.pending_start_groups
-            target_users = state.pending_start_users
+            target_groups = list(state.pending_start_groups)
+            target_users = list(state.pending_start_users)
         else:
             target_groups = None
             target_users = None
 
-        delivery = await self._send_notification(
-            room_id,
-            "start",
-            state,
-            prefetched_images=prefetched_images,
-            room_info=room_info,
-            user_info=user_info,
-            target_groups=target_groups,
-            target_users=target_users,
+        queue_active = self._queue_enabled() and self._get_channel_service is not None
+        queued_pairs: list[tuple[PlannedTarget, str]] = []
+        effective_room = room_info if room_info is not None else state.room_info
+        effective_user = user_info if user_info is not None else state.user_info
+        room_live_start = int(
+            (getattr(effective_room, "live_start_time", 0) if effective_room else 0)
+            or 0
         )
-        failed_groups, failed_users = failed_target_ids(delivery)
-        if not delivery.attempted or not failed_groups and not failed_users:
+        is_synthetic_zero_session = state.session_id.startswith(f"{room_id}:0:")
+        start_ts = (
+            room_live_start
+            if room_live_start > 0
+            else (0 if is_synthetic_zero_session else int(state.start_time or 0))
+        )
+        session_id = state.session_id or state.make_session_id(start_ts)
+        event_time = from_unix_timestamp(start_ts)
+        event_time_reliable = event_time is not None
+        at_all_cfg = bool(self._get_at_all().get(room_id, True))
+
+        if queue_active:
+            group_mapping = self._get_group_mapping()
+            user_mapping = self._get_user_mapping()
+            planned_groups = (
+                [g for g in target_groups if g in group_mapping.get(room_id, [])]
+                if target_groups is not None
+                else list(group_mapping.get(room_id, []))
+            )
+            planned_users = (
+                [u for u in target_users if u in user_mapping.get(room_id, [])]
+                if target_users is not None
+                else list(user_mapping.get(room_id, []))
+            )
+            # 跳过本场次已确认收到开播通知的目标
+            planned_groups = [
+                g for g in planned_groups if g not in state.start_delivered_groups
+            ]
+            planned_users = [
+                u for u in planned_users if u not in state.start_delivered_users
+            ]
+            if not planned_groups and not planned_users:
+                await self._finish(room_id, state, "start")
+                return True
+
+            channel_svc = self._get_channel_service()
+            auto_groups, auto_users, raw_queued = channel_svc.partition_targets(
+                planned_groups,
+                planned_users,
+                event_time,
+                event_time_reliable=event_time_reliable,
+            )
+            pending_deliv = state.pending_start_delivery
+            for pt, reason in raw_queued:
+                starts = (
+                    (
+                        pending_deliv.group_starts
+                        if pt.target_type == "group"
+                        else pending_deliv.user_starts
+                    )
+                    if pending_deliv
+                    else {}
+                )
+                prog = starts.get(pt.target_id, 0)
+                queued_pairs.append(
+                    (
+                        PlannedTarget(
+                            target_type=pt.target_type,
+                            target_id=pt.target_id,
+                            channel=pt.channel,
+                            status=TARGET_STATUS_PENDING,
+                            part_progress=prog,
+                            had_at_all_prefix=bool(
+                                prog > 0
+                                and at_all_cfg
+                                and pt.target_type == "group"
+                                and pt.channel == CHANNEL_OFFICIAL_QQ
+                            ),
+                        ),
+                        reason,
+                    )
+                )
+
+            if not auto_groups and not auto_users:
+                await self._enqueue_live_targets(
+                    room_id=room_id,
+                    status="start",
+                    state=state,
+                    session_id=session_id,
+                    start_time=start_ts,
+                    room_info=effective_room,
+                    user_info=effective_user,
+                    event_time=event_time,
+                    event_time_reliable=event_time_reliable,
+                    queued_pairs=queued_pairs,
+                    confirmed_groups=list(state.start_delivered_groups),
+                    confirmed_users=list(state.start_delivered_users),
+                    rendered_message=pending_deliv.message if pending_deliv else None,
+                    recovery_live=True,
+                )
+                await self._finish(room_id, state, "start")
+                return True
+
+            target_groups = auto_groups
+            target_users = auto_users
+
+        queued_handled = False
+        try:
+            delivery = await self._send_notification(
+                room_id,
+                "start",
+                state,
+                prefetched_images=prefetched_images,
+                room_info=room_info,
+                user_info=user_info,
+                target_groups=target_groups,
+                target_users=target_users,
+            )
+            for target in delivery.targets:
+                if target.success:
+                    state.record_start_delivered(target.target_type, target.target_id)
+
+            streamer_name = effective_user.name if effective_user else f"房间{room_id}"
+            await self._record_auto_delivery(
+                room_id=room_id,
+                status="start",
+                session_id=session_id,
+                streamer_name=streamer_name,
+                room_info=effective_room,
+                event_time=event_time,
+                delivery=delivery,
+                pending=state.pending_start_delivery,
+            )
+
+            failed_groups, failed_users = failed_target_ids(delivery)
+            if queue_active and (failed_groups or failed_users):
+                channel_svc = self._get_channel_service()
+                pending_deliv = state.pending_start_delivery
+                online_failed_groups: list[str] = []
+                online_failed_users: list[str] = []
+                for gid in failed_groups:
+                    ch = channel_for_target_id(gid)
+                    dec = channel_svc.decide_for_channel(
+                        ch, event_time, event_time_reliable=event_time_reliable
+                    )
+                    if dec.action == "queue":
+                        prog = (
+                            pending_deliv.group_starts.get(gid, 0)
+                            if pending_deliv
+                            else 0
+                        )
+                        queued_pairs.append(
+                            (
+                                PlannedTarget(
+                                    target_type="group",
+                                    target_id=gid,
+                                    channel=ch,
+                                    status=TARGET_STATUS_FAILED,
+                                    part_progress=prog,
+                                    had_at_all_prefix=bool(
+                                        prog > 0
+                                        and at_all_cfg
+                                        and ch == CHANNEL_OFFICIAL_QQ
+                                    ),
+                                ),
+                                dec.reason,
+                            )
+                        )
+                    else:
+                        online_failed_groups.append(gid)
+                for uid in failed_users:
+                    ch = channel_for_target_id(uid)
+                    dec = channel_svc.decide_for_channel(
+                        ch, event_time, event_time_reliable=event_time_reliable
+                    )
+                    if dec.action == "queue":
+                        queued_pairs.append(
+                            (
+                                PlannedTarget(
+                                    target_type="user",
+                                    target_id=uid,
+                                    channel=ch,
+                                    status=TARGET_STATUS_FAILED,
+                                    part_progress=(
+                                        pending_deliv.user_starts.get(uid, 0)
+                                        if pending_deliv
+                                        else 0
+                                    ),
+                                    had_at_all_prefix=False,
+                                ),
+                                dec.reason,
+                            )
+                        )
+                    else:
+                        online_failed_users.append(uid)
+                failed_groups, failed_users = online_failed_groups, online_failed_users
+
+            if queue_active and queued_pairs:
+                pending_deliv = state.pending_start_delivery
+                try:
+                    await self._enqueue_live_targets(
+                        room_id=room_id,
+                        status="start",
+                        state=state,
+                        session_id=session_id,
+                        start_time=start_ts,
+                        room_info=effective_room,
+                        user_info=effective_user,
+                        event_time=event_time,
+                        event_time_reliable=event_time_reliable,
+                        queued_pairs=queued_pairs,
+                        confirmed_groups=list(state.start_delivered_groups),
+                        confirmed_users=list(state.start_delivered_users),
+                        rendered_message=(
+                            pending_deliv.message if pending_deliv else None
+                        ),
+                        recovery_live=True,
+                    )
+                except Exception:
+                    logger.opt(exception=True).warning(
+                        "房间 {} 开播通知离线目标入队失败，保留待重试", room_id
+                    )
+                    for pt, _ in queued_pairs:
+                        if (
+                            pt.target_type == "group"
+                            and pt.target_id not in failed_groups
+                        ):
+                            failed_groups.append(pt.target_id)
+                        elif (
+                            pt.target_type == "user"
+                            and pt.target_id not in failed_users
+                        ):
+                            failed_users.append(pt.target_id)
+            queued_handled = True
+        except BaseException:
+            if not queued_handled:
+                self._restore_queued_to_pending_delivery(
+                    state.pending_start_delivery, queued_pairs
+                )
+            raise
+
+        if (not delivery.attempted and not failed_groups and not failed_users) or (
+            not failed_groups and not failed_users
+        ):
             await self._finish(room_id, state, "start")
             return True
 
@@ -403,24 +849,274 @@ class LiveNotificationDelivery:
         prefetched_images: Optional[PrefetchImages] = None,
     ) -> bool:
         if state.pending_end and (state.pending_end_groups or state.pending_end_users):
-            target_groups = state.pending_end_groups
-            target_users = state.pending_end_users
+            target_groups = list(state.pending_end_groups)
+            target_users = list(state.pending_end_users)
         else:
             target_groups = None
             target_users = None
 
-        delivery = await self._send_notification(
-            room_id,
-            "end",
-            state,
-            prefetched_images=prefetched_images,
-            room_info=room_info,
-            user_info=user_info,
-            target_groups=target_groups,
-            target_users=target_users,
-        )
-        failed_groups, failed_users = failed_target_ids(delivery)
-        if not delivery.attempted or not failed_groups and not failed_users:
+        queue_active = self._queue_enabled() and self._get_channel_service is not None
+        queued_pairs: list[tuple[PlannedTarget, str]] = []
+        effective_room = room_info if room_info is not None else state.room_info
+        effective_user = user_info if user_info is not None else state.user_info
+        start_ts = int(state.start_time or 0)
+        session_id = state.session_id or state.make_session_id(start_ts)
+        now = self._now()
+
+        if queue_active:
+            if not state.start_delivery_recorded:
+                logger.info("房间 {} 缺少本场次开播送达记录，不发送下播通知", room_id)
+                await self._finish(room_id, state, "end")
+                return True
+
+            group_mapping = self._get_group_mapping()
+            user_mapping = self._get_user_mapping()
+            base_groups = (
+                target_groups
+                if target_groups is not None
+                else list(group_mapping.get(room_id, []))
+            )
+            base_users = (
+                target_users
+                if target_users is not None
+                else list(user_mapping.get(room_id, []))
+            )
+            # 下播通知仅面向“已收到本场开播通知且仍订阅且尚未收到下播”的有效目标！
+            eligible_groups = [
+                g
+                for g in base_groups
+                if g in group_mapping.get(room_id, [])
+                and g in state.start_delivered_groups
+                and g not in state.end_delivered_groups
+            ]
+            eligible_users = [
+                u
+                for u in base_users
+                if u in user_mapping.get(room_id, [])
+                and u in state.start_delivered_users
+                and u not in state.end_delivered_users
+            ]
+            if not eligible_groups and not eligible_users:
+                await self._finish(room_id, state, "end")
+                return True
+
+            if not state.end_observed_at:
+                state.end_observed_at = int(now.timestamp())
+            end_event_time = from_unix_timestamp(state.end_observed_at) or now
+
+            channel_svc = self._get_channel_service()
+            auto_groups: list[str] = []
+            auto_users: list[str] = []
+            pending_deliv = state.pending_end_delivery
+            for gid in eligible_groups:
+                ch = channel_for_target_id(gid)
+                dec = channel_svc.decide_for_channel(
+                    ch, end_event_time, event_time_reliable=True
+                )
+                if dec.action == "auto":
+                    auto_groups.append(gid)
+                else:
+                    queued_pairs.append(
+                        (
+                            PlannedTarget(
+                                target_type="group",
+                                target_id=gid,
+                                channel=ch,
+                                status=TARGET_STATUS_PENDING,
+                                part_progress=(
+                                    pending_deliv.group_starts.get(gid, 0)
+                                    if pending_deliv
+                                    else 0
+                                ),
+                                had_at_all_prefix=False,
+                            ),
+                            dec.reason,
+                        )
+                    )
+            for uid in eligible_users:
+                ch = channel_for_target_id(uid)
+                dec = channel_svc.decide_for_channel(
+                    ch, end_event_time, event_time_reliable=True
+                )
+                if dec.action == "auto":
+                    auto_users.append(uid)
+                else:
+                    queued_pairs.append(
+                        (
+                            PlannedTarget(
+                                target_type="user",
+                                target_id=uid,
+                                channel=ch,
+                                status=TARGET_STATUS_PENDING,
+                                part_progress=(
+                                    pending_deliv.user_starts.get(uid, 0)
+                                    if pending_deliv
+                                    else 0
+                                ),
+                                had_at_all_prefix=False,
+                            ),
+                            dec.reason,
+                        )
+                    )
+
+            if not auto_groups and not auto_users:
+                await self._enqueue_live_targets(
+                    room_id=room_id,
+                    status="end",
+                    state=state,
+                    session_id=session_id,
+                    start_time=start_ts,
+                    room_info=effective_room,
+                    user_info=effective_user,
+                    event_time=end_event_time,
+                    event_time_reliable=True,
+                    queued_pairs=queued_pairs,
+                    confirmed_groups=list(state.end_delivered_groups),
+                    confirmed_users=list(state.end_delivered_users),
+                    rendered_message=pending_deliv.message if pending_deliv else None,
+                    recovery_live=False,
+                )
+                await self._finish(room_id, state, "end")
+                return True
+
+            target_groups = auto_groups
+            target_users = auto_users
+        else:
+            end_event_time = from_unix_timestamp(state.end_observed_at) or now
+
+        queued_handled = False
+        try:
+            delivery = await self._send_notification(
+                room_id,
+                "end",
+                state,
+                prefetched_images=prefetched_images,
+                room_info=room_info,
+                user_info=user_info,
+                target_groups=target_groups,
+                target_users=target_users,
+            )
+            for target in delivery.targets:
+                if target.success:
+                    state.record_end_delivered(target.target_type, target.target_id)
+
+            streamer_name = effective_user.name if effective_user else f"房间{room_id}"
+            await self._record_auto_delivery(
+                room_id=room_id,
+                status="end",
+                session_id=session_id,
+                streamer_name=streamer_name,
+                room_info=effective_room,
+                event_time=end_event_time,
+                delivery=delivery,
+                pending=state.pending_end_delivery,
+            )
+
+            failed_groups, failed_users = failed_target_ids(delivery)
+            if queue_active and (failed_groups or failed_users):
+                channel_svc = self._get_channel_service()
+                pending_deliv = state.pending_end_delivery
+                online_failed_groups = []
+                online_failed_users = []
+                for gid in failed_groups:
+                    ch = channel_for_target_id(gid)
+                    dec = channel_svc.decide_for_channel(
+                        ch, end_event_time, event_time_reliable=True
+                    )
+                    if dec.action == "queue":
+                        queued_pairs.append(
+                            (
+                                PlannedTarget(
+                                    target_type="group",
+                                    target_id=gid,
+                                    channel=ch,
+                                    status=TARGET_STATUS_FAILED,
+                                    part_progress=(
+                                        pending_deliv.group_starts.get(gid, 0)
+                                        if pending_deliv
+                                        else 0
+                                    ),
+                                    had_at_all_prefix=False,
+                                ),
+                                dec.reason,
+                            )
+                        )
+                    else:
+                        online_failed_groups.append(gid)
+                for uid in failed_users:
+                    ch = channel_for_target_id(uid)
+                    dec = channel_svc.decide_for_channel(
+                        ch, end_event_time, event_time_reliable=True
+                    )
+                    if dec.action == "queue":
+                        queued_pairs.append(
+                            (
+                                PlannedTarget(
+                                    target_type="user",
+                                    target_id=uid,
+                                    channel=ch,
+                                    status=TARGET_STATUS_FAILED,
+                                    part_progress=(
+                                        pending_deliv.user_starts.get(uid, 0)
+                                        if pending_deliv
+                                        else 0
+                                    ),
+                                    had_at_all_prefix=False,
+                                ),
+                                dec.reason,
+                            )
+                        )
+                    else:
+                        online_failed_users.append(uid)
+                failed_groups, failed_users = online_failed_groups, online_failed_users
+
+            if queue_active and queued_pairs:
+                pending_deliv = state.pending_end_delivery
+                try:
+                    await self._enqueue_live_targets(
+                        room_id=room_id,
+                        status="end",
+                        state=state,
+                        session_id=session_id,
+                        start_time=start_ts,
+                        room_info=effective_room,
+                        user_info=effective_user,
+                        event_time=end_event_time,
+                        event_time_reliable=True,
+                        queued_pairs=queued_pairs,
+                        confirmed_groups=list(state.end_delivered_groups),
+                        confirmed_users=list(state.end_delivered_users),
+                        rendered_message=(
+                            pending_deliv.message if pending_deliv else None
+                        ),
+                        recovery_live=False,
+                    )
+                except Exception:
+                    logger.opt(exception=True).warning(
+                        "房间 {} 下播通知离线目标入队失败，保留待重试", room_id
+                    )
+                    for pt, _ in queued_pairs:
+                        if (
+                            pt.target_type == "group"
+                            and pt.target_id not in failed_groups
+                        ):
+                            failed_groups.append(pt.target_id)
+                        elif (
+                            pt.target_type == "user"
+                            and pt.target_id not in failed_users
+                        ):
+                            failed_users.append(pt.target_id)
+            queued_handled = True
+        except BaseException:
+            if not queued_handled:
+                self._restore_queued_to_pending_delivery(
+                    state.pending_end_delivery, queued_pairs
+                )
+            raise
+
+        if (not delivery.attempted and not failed_groups and not failed_users) or (
+            not failed_groups and not failed_users
+        ):
             await self._finish(room_id, state, "end")
             return True
 
@@ -432,6 +1128,98 @@ class LiveNotificationDelivery:
             state.pending_end_delivery.users = failed_users
         await self._persist(room_id)
         return False
+
+    async def _enqueue_live_targets(
+        self,
+        *,
+        room_id: str,
+        status: str,
+        state: LiveRoomState,
+        session_id: str,
+        start_time: int,
+        room_info: Optional[RoomInfo],
+        user_info: Optional[UserInfo],
+        event_time: Optional[datetime],
+        event_time_reliable: bool,
+        queued_pairs: list[tuple[PlannedTarget, str]],
+        confirmed_groups: list[str],
+        confirmed_users: list[str],
+        rendered_message: Optional[Message] = None,
+        recovery_live: bool = False,
+        session: Any = None,
+    ) -> None:
+        if self._get_queue_store is None or not queued_pairs:
+            return
+        streamer_name = (user_info.name if user_info else None) or f"房间{room_id}"
+        at_all_cfg = bool(self._get_at_all().get(room_id, True))
+        reasons = [r for _, r in queued_pairs]
+        reason = (
+            REASON_LIVE_RECOVERY
+            if REASON_LIVE_RECOVERY in reasons
+            else (
+                REASON_OFFLINE_BACKLOG
+                if REASON_OFFLINE_BACKLOG in reasons
+                else (
+                    REASON_CHANNEL_OFFLINE
+                    if REASON_CHANNEL_OFFLINE in reasons
+                    else reasons[0]
+                )
+            )
+        )
+        targets: list[PlannedTarget] = []
+        seen: set[tuple[str, str]] = set()
+        for gid in confirmed_groups:
+            seen.add(("group", gid))
+            ch = channel_for_target_id(gid)
+            targets.append(
+                PlannedTarget(
+                    target_type="group",
+                    target_id=gid,
+                    channel=ch,
+                    status=TARGET_STATUS_SENT,
+                    had_at_all_prefix=bool(
+                        at_all_cfg and status == "start" and ch == CHANNEL_OFFICIAL_QQ
+                    ),
+                )
+            )
+        for uid in confirmed_users:
+            seen.add(("user", uid))
+            targets.append(
+                PlannedTarget(
+                    target_type="user",
+                    target_id=uid,
+                    channel=channel_for_target_id(uid),
+                    status=TARGET_STATUS_SENT,
+                    had_at_all_prefix=False,
+                )
+            )
+        for pt, _ in queued_pairs:
+            if (pt.target_type, pt.target_id) in seen:
+                continue
+            seen.add((pt.target_type, pt.target_id))
+            targets.append(pt)
+
+        req = build_live_enqueue_request(
+            room_id=room_id,
+            status=status,
+            session_id=session_id,
+            start_time=start_time,
+            streamer_name=streamer_name,
+            enqueue_reason=reason,
+            targets=targets,
+            event_time=event_time,
+            event_time_reliable=event_time_reliable,
+            observed_at=self._now(),
+            at_all_configured=at_all_cfg and status == "start",
+            room_info=room_info,
+            user_info=user_info,
+            duration_seconds=state.get_duration_seconds() if status == "end" else 0,
+            start_delivery_recorded=state.start_delivery_recorded,
+            recovery_live=recovery_live,
+            rendered_message=rendered_message,
+            card_enabled=self._sender.template_uses_card(status),
+        )
+        await self._get_queue_store().enqueue(req, session=session)
 
     async def retry_pending(
         self,
@@ -591,21 +1379,37 @@ class LiveNotificationDelivery:
         async def checkpoint(_kind: str, _target: str, _next_part: int) -> None:
             await self._persist(room_id)
 
-        delivery = await self._sender.send_notification(
-            status=status,
-            streamer_name=streamer_name,
-            room_info=effective_room_info,
-            target_groups=groups,
-            target_users=users,
-            user_info=effective_user_info,
-            duration_seconds=duration_seconds,
-            at_all_enabled=self._get_at_all().get(room_id, True),
-            prefetched_images=prefetched_images,
-            pending=getattr(state, f"pending_{status}_delivery"),
-            on_prepared=prepared,
-            on_part_sent=checkpoint,
-            is_target_active=is_target_active,
-        )
+        send_kwargs: dict[str, Any] = {
+            "status": status,
+            "streamer_name": streamer_name,
+            "room_info": effective_room_info,
+            "target_groups": groups,
+            "target_users": users,
+            "user_info": effective_user_info,
+            "duration_seconds": duration_seconds,
+            "at_all_enabled": self._get_at_all().get(room_id, True),
+            "prefetched_images": prefetched_images,
+            "pending": getattr(state, f"pending_{status}_delivery"),
+            "on_prepared": prepared,
+            "on_part_sent": checkpoint,
+            "is_target_active": is_target_active,
+        }
+        if self._get_rate_limiter is not None and self._queue_enabled():
+            try:
+                if (
+                    "rate_limiter"
+                    in inspect.signature(self._sender.send_notification).parameters
+                ):
+                    interval_seconds, auto_rate_limit_enabled = (
+                        self._get_rate_limit_settings()
+                    )
+                    send_kwargs["rate_limiter"] = self._get_rate_limiter()
+                    send_kwargs["interval_seconds"] = interval_seconds
+                    send_kwargs["auto_rate_limit_enabled"] = auto_rate_limit_enabled
+            except TypeError, ValueError:
+                pass
+
+        delivery = await self._sender.send_notification(**send_kwargs)
         if delivery.all_succeeded:
             return delivery
 
