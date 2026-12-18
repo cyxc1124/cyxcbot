@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from nonebot.log import logger
@@ -10,6 +12,31 @@ from shared.config.service import get_config_service
 from shared.monitor.poll_schedule import (
     compute_dynamic_poll_schedule,
     compute_live_poll_schedule,
+)
+from shared.push import (
+    ACTIVE_QUEUE_STATUSES,
+    EVENT_TYPE_DYNAMIC,
+    EVENT_TYPE_LIVE_END,
+    EVENT_TYPE_LIVE_START,
+    EVENT_TYPE_PINNED,
+    EVENT_TYPE_TWEET,
+    EVENT_TYPE_VIDEO,
+    OUTCOME_ABORTED,
+    OUTCOME_FAILED,
+    OUTCOME_PARTIAL,
+    PLATFORM_BILIBILI,
+    PLATFORM_X,
+    QUEUE_STATUS_PENDING,
+    TARGET_STATUS_FAILED,
+    TARGET_STATUS_PENDING,
+    TARGET_STATUS_REJECTED,
+    TARGET_STATUS_SENT,
+    TARGET_STATUS_UNSUBSCRIBED,
+    get_channel_availability_service,
+    get_push_dispatcher,
+    get_push_queue_store,
+    validate_dynamic_online_push_timeout,
+    validate_push_target_interval,
 )
 
 
@@ -408,3 +435,409 @@ def get_x_monitor_details() -> List[Dict[str, Any]]:
             }
         )
     return details
+
+
+def _serialize_queue_target(target) -> Dict[str, Any]:
+    return {
+        "id": target.id,
+        "channel": target.channel,
+        "target_type": target.target_type,
+        "target_id": target.target_id,
+        "status": target.status,
+        "part_progress": target.part_progress,
+        "total_parts": target.total_parts,
+        "last_error": target.last_error,
+        "sent_at": target.sent_at,
+    }
+
+
+def _serialize_queue_item(item) -> Dict[str, Any]:
+    targets = list(item.targets or [])
+    counts = {
+        "total": len(targets),
+        "pending": sum(1 for t in targets if t.status == TARGET_STATUS_PENDING),
+        "sent": sum(1 for t in targets if t.status == TARGET_STATUS_SENT),
+        "failed": sum(1 for t in targets if t.status == TARGET_STATUS_FAILED),
+        "rejected": sum(1 for t in targets if t.status == TARGET_STATUS_REJECTED),
+        "unsubscribed": sum(
+            1 for t in targets if t.status == TARGET_STATUS_UNSUBSCRIBED
+        ),
+    }
+    return {
+        "id": item.id,
+        "platform": item.platform,
+        "source_plugin": item.source_plugin,
+        "event_type": item.event_type,
+        "source_key": item.source_key,
+        "source_name": item.source_name,
+        "event_id": item.event_id,
+        "event_time": item.event_time,
+        "event_time_reliable": item.event_time_reliable,
+        "observed_at": item.observed_at,
+        "enqueue_reason": item.enqueue_reason,
+        "status": item.status,
+        "status_reason": item.status_reason,
+        "last_outcome": item.last_outcome,
+        "last_attempt_at": item.last_attempt_at,
+        "summary": item.summary,
+        "source_url": item.source_url,
+        "media_status": item.media_status,
+        "media_note": item.media_note,
+        "at_all_configured": item.at_all_configured,
+        "current_batch_id": item.current_batch_id,
+        "version": item.version,
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+        "target_counts": counts,
+        "targets": [_serialize_queue_target(t) for t in targets],
+    }
+
+
+def _serialize_batch(batch) -> Dict[str, Any]:
+    return {
+        "id": batch.id,
+        "status": batch.status,
+        "created_by": batch.created_by,
+        "total_items": batch.total_items,
+        "completed_items": batch.completed_items,
+        "failed_items": batch.failed_items,
+        "aborted_items": batch.aborted_items,
+        "interval_seconds": batch.interval_seconds,
+        "at_all": batch.at_all,
+        "abort_requested": batch.abort_requested,
+        "error": batch.error,
+        "created_at": batch.created_at,
+        "started_at": batch.started_at,
+        "finished_at": batch.finished_at,
+        "updated_at": batch.updated_at,
+    }
+
+
+def _serialize_delivery_record(
+    record, queue_item_status: Optional[str]
+) -> Dict[str, Any]:
+    try:
+        raw_targets = json.loads(record.targets_json or "[]")
+        if not isinstance(raw_targets, list):
+            raw_targets = []
+    except json.JSONDecodeError:
+        raw_targets = []
+    return {
+        "id": record.id,
+        "queue_item_id": record.queue_item_id,
+        "batch_id": record.batch_id,
+        "trigger_mode": record.trigger_mode,
+        "action": record.action,
+        "outcome": record.outcome,
+        "platform": record.platform,
+        "source_plugin": record.source_plugin,
+        "event_type": record.event_type,
+        "source_key": record.source_key,
+        "source_name": record.source_name,
+        "event_id": record.event_id,
+        "event_time": record.event_time,
+        "summary": record.summary,
+        "source_url": record.source_url,
+        "actor": record.actor,
+        "target_total": record.target_total,
+        "target_succeeded": record.target_succeeded,
+        "target_failed": record.target_failed,
+        "target_rejected": record.target_rejected,
+        "target_skipped": record.target_skipped,
+        "targets": raw_targets,
+        "reason": record.reason,
+        "created_at": record.created_at,
+        "queue_item_status": queue_item_status,
+        "can_re_release": bool(
+            record.queue_item_id is not None
+            and queue_item_status == QUEUE_STATUS_PENDING
+            and record.outcome in (OUTCOME_PARTIAL, OUTCOME_FAILED, OUTCOME_ABORTED)
+        ),
+    }
+
+
+def _resolve_category_filters(
+    category: Optional[str],
+    platform: Optional[str],
+    event_types: Optional[list[str]],
+) -> tuple[Optional[str], Optional[list[str]], bool]:
+    """Resolve category + explicit platform/event_type filters by intersection.
+
+    Returns ``(resolved_platform, resolved_event_types, is_empty_conflict)``.
+    """
+    category_spec: dict[str, tuple[str, list[str]]] = {
+        "bilibili_dynamic": (
+            PLATFORM_BILIBILI,
+            [EVENT_TYPE_DYNAMIC, EVENT_TYPE_VIDEO, EVENT_TYPE_PINNED],
+        ),
+        "bilibili_live": (
+            PLATFORM_BILIBILI,
+            [EVENT_TYPE_LIVE_START, EVENT_TYPE_LIVE_END],
+        ),
+        "x_tweet": (PLATFORM_X, [EVENT_TYPE_TWEET]),
+    }
+    if category in category_spec:
+        cat_platform, cat_types = category_spec[category]
+        if platform and platform != cat_platform:
+            return cat_platform, [], True
+        if event_types:
+            intersected = [t for t in event_types if t in cat_types]
+            if not intersected:
+                return cat_platform, [], True
+            return cat_platform, intersected, False
+        return cat_platform, cat_types, False
+    return platform, event_types, False
+
+
+async def get_push_summary() -> Dict[str, Any]:
+    summary = await get_push_queue_store().get_pending_summary()
+    channels = get_channel_availability_service().snapshot_all()
+    summary["channels"] = {
+        ch: {
+            "channel": state.channel,
+            "available": state.available,
+            "unavailable_since": state.unavailable_since,
+            "recovered_at": state.recovered_at,
+            "last_seen_available_at": state.last_seen_available_at,
+        }
+        for ch, state in channels.items()
+    }
+    return summary
+
+
+async def list_push_queue(
+    *,
+    status: str = QUEUE_STATUS_PENDING,
+    category: Optional[str] = None,
+    platform: Optional[str] = None,
+    event_types: Optional[list[str]] = None,
+    source_key: Optional[str] = None,
+    search: Optional[str] = None,
+    start_time: Optional[datetime] = None,
+    end_time: Optional[datetime] = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> Dict[str, Any]:
+    resolved_platform, resolved_types, is_empty_conflict = _resolve_category_filters(
+        category, platform, event_types
+    )
+    store = get_push_queue_store()
+    if is_empty_conflict:
+        pending_total = await store.count_pending()
+        return {
+            "items": [],
+            "total": 0,
+            "pending_total": pending_total,
+            "page": page,
+            "page_size": page_size,
+        }
+    status_filter: Optional[str] = None
+    statuses_filter: Optional[list[str]] = None
+    if status == "active":
+        statuses_filter = list(ACTIVE_QUEUE_STATUSES)
+    elif status and status != "all":
+        status_filter = status
+
+    items, total = await store.list_items(
+        status=status_filter,
+        statuses=statuses_filter,
+        platform=resolved_platform,
+        event_types=resolved_types,
+        source_key=source_key,
+        search=search,
+        start_time=start_time,
+        end_time=end_time,
+        page=page,
+        page_size=page_size,
+    )
+    pending_total = await store.count_pending()
+    return {
+        "items": [_serialize_queue_item(item) for item in items],
+        "total": total,
+        "pending_total": pending_total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+async def get_push_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
+    item = await get_push_queue_store().get_item(item_id)
+    if item is None:
+        return None
+    detail = _serialize_queue_item(item)
+    records_rows, _ = await get_push_dispatcher().list_records(
+        source_key=item.source_key,
+        platform=item.platform,
+        event_types=[item.event_type],
+        queue_item_id=item.id,
+        event_id=item.event_id,
+        page=1,
+        page_size=20,
+    )
+    detail["records"] = [
+        _serialize_delivery_record(rec, item_status)
+        for rec, item_status in records_rows
+    ]
+    return detail
+
+
+async def release_push_items(
+    item_ids: list[int],
+    *,
+    actor: str,
+    at_all: bool = False,
+) -> Dict[str, Any]:
+    dispatcher = get_push_dispatcher()
+    result = await dispatcher.release_items(
+        item_ids,
+        actor=actor,
+        at_all=at_all,
+    )
+    batch_dict = None
+    if result.batch_id is not None:
+        batch = await dispatcher.get_batch(result.batch_id)
+        if batch is not None:
+            batch_dict = _serialize_batch(batch)
+    return {
+        "batch": batch_dict,
+        "accepted_ids": result.accepted_ids,
+        "results": [
+            {
+                "item_id": r.item_id,
+                "status": r.status,
+                "message": r.message,
+                "current_status": r.current_status,
+            }
+            for r in result.results
+        ],
+        "interval_seconds": result.interval_seconds,
+        "at_all": result.at_all,
+    }
+
+
+async def ignore_push_items(
+    item_ids: list[int],
+    *,
+    actor: str,
+    reason: str = "",
+) -> Dict[str, Any]:
+    ignored_ids, results = await get_push_queue_store().ignore_items(
+        item_ids, actor=actor, reason=reason.strip()
+    )
+    return {
+        "ignored_ids": ignored_ids,
+        "results": [
+            {
+                "item_id": r.item_id,
+                "status": r.status,
+                "message": r.message,
+                "current_status": r.current_status,
+            }
+            for r in results
+        ],
+    }
+
+
+async def list_push_batches(
+    *, status: Optional[str] = None, limit: int = 20
+) -> Dict[str, Any]:
+    batches = await get_push_dispatcher().list_batches(status=status, limit=limit)
+    return {"items": [_serialize_batch(b) for b in batches]}
+
+
+async def get_push_batch(batch_id: int) -> Optional[Dict[str, Any]]:
+    batch = await get_push_dispatcher().get_batch(batch_id)
+    return _serialize_batch(batch) if batch is not None else None
+
+
+async def abort_push_batch(batch_id: int, *, actor: str) -> Optional[Dict[str, Any]]:
+    batch = await get_push_dispatcher().abort_batch(batch_id, actor=actor)
+    if batch is None:
+        return None
+    pending_count = await get_push_queue_store().count_pending()
+    return {
+        "batch": _serialize_batch(batch),
+        "pending_count": pending_count,
+    }
+
+
+async def list_push_records(
+    *,
+    trigger_mode: Optional[str] = None,
+    outcome: Optional[str] = None,
+    category: Optional[str] = None,
+    platform: Optional[str] = None,
+    event_types: Optional[list[str]] = None,
+    source_key: Optional[str] = None,
+    search: Optional[str] = None,
+    start_time: Optional[datetime] = None,
+    end_time: Optional[datetime] = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> Dict[str, Any]:
+    resolved_platform, resolved_types, is_empty_conflict = _resolve_category_filters(
+        category, platform, event_types
+    )
+    if is_empty_conflict:
+        return {
+            "items": [],
+            "total": 0,
+            "page": page,
+            "page_size": page_size,
+        }
+    rows, total = await get_push_dispatcher().list_records(
+        trigger_mode=trigger_mode,
+        outcome=outcome,
+        platform=resolved_platform,
+        event_types=resolved_types,
+        source_key=source_key,
+        search=search,
+        start_time=start_time,
+        end_time=end_time,
+        page=page,
+        page_size=page_size,
+    )
+    return {
+        "items": [
+            _serialize_delivery_record(rec, item_status) for rec, item_status in rows
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def get_push_settings() -> Dict[str, Any]:
+    snap = get_config_service().get_snapshot()
+    return {
+        "push_target_interval_seconds": snap.push_target_interval_seconds,
+        "push_auto_rate_limit_enabled": snap.push_auto_rate_limit_enabled,
+        "dynamic_online_push_timeout_minutes": snap.dynamic_online_push_timeout_minutes,
+    }
+
+
+async def update_push_settings(
+    *,
+    push_target_interval_seconds: Optional[int] = None,
+    push_auto_rate_limit_enabled: Optional[bool] = None,
+    dynamic_online_push_timeout_minutes: Optional[int] = None,
+) -> Dict[str, Any]:
+    updates: dict[str, str] = {}
+    if push_target_interval_seconds is not None:
+        validated = validate_push_target_interval(push_target_interval_seconds)
+        updates["push_target_interval_seconds"] = str(validated)
+    if push_auto_rate_limit_enabled is not None:
+        updates["push_auto_rate_limit_enabled"] = str(
+            bool(push_auto_rate_limit_enabled)
+        ).lower()
+    if dynamic_online_push_timeout_minutes is not None:
+        validated_timeout = validate_dynamic_online_push_timeout(
+            dynamic_online_push_timeout_minutes
+        )
+        updates["dynamic_online_push_timeout_minutes"] = str(validated_timeout)
+
+    svc = get_config_service()
+    if updates:
+        await svc.set_settings(updates)
+        await svc.reload()
+    return get_push_settings()

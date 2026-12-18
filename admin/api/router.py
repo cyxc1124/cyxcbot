@@ -17,6 +17,7 @@ from admin.api.v1 import (
     monitors,
     private,
     proxies,
+    push,
     rust_players,
     rust_rcon,
     rust_rcon_custom,
@@ -43,6 +44,7 @@ api_router.include_router(douyin.router)
 api_router.include_router(x.router)
 api_router.include_router(targets.router)
 api_router.include_router(monitors.router)
+api_router.include_router(push.router)
 api_router.include_router(connections.router)
 api_router.include_router(groups.router)
 api_router.include_router(private.router)
