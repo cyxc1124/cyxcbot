@@ -149,6 +149,7 @@ def build_dynamic_enqueue_request(
     at_all_configured: bool,
     rendered_message: Optional[Message] = None,
     screenshot_enabled: bool = True,
+    previous_pinned_id: Optional[int] = None,
 ) -> PushEnqueueRequest:
     """Build a PushEnqueueRequest for a Bilibili dynamic, video, or pinned item."""
     event_type = dynamic_event_type(dynamic, is_pinned=is_pinned)
@@ -210,6 +211,11 @@ def build_dynamic_enqueue_request(
         }
 
     resolved_event_time = event_time if event_time_reliable else None
+    if is_pinned:
+        payload["previous_pinned_id"] = previous_pinned_id
+        if observed_at is not None:
+            payload["pin_observed_at"] = observed_at.isoformat()
+
     return PushEnqueueRequest(
         platform=PLATFORM_BILIBILI,
         source_plugin=PLUGIN_DYNAMIC_MONITOR,
@@ -311,8 +317,51 @@ class DynamicPushHandler:
     ) -> ReleaseValidationResult:
         """Re-check item validity before manual release.
 
-        Manual release is NEVER blocked by ``online_push_timeout_minutes`` (#461).
+        - Manual release is NEVER blocked by ``online_push_timeout_minutes`` (#461).
+        - Pinned dynamic reminders MUST re-verify current Bilibili pinned status (#463):
+          unpinned/replaced -> ``expired``; API failure -> ``unverifiable`` (never blindly send).
         """
+        if item.event_type != EVENT_TYPE_PINNED:
+            return ReleaseValidationResult(status="valid")
+
+        fetcher = self._monitor.fetcher if self._monitor is not None else None
+        if fetcher is None:
+            return ReleaseValidationResult(
+                status="unverifiable",
+                reason="动态抓取器未就绪，暂无法核实 UP 主当前置顶状态",
+            )
+
+        cookie = self._active_config().bilibili_cookie or None
+        try:
+            result = await fetcher.fetch_user_dynamics(
+                item.source_key, cookie=cookie, after_id=None
+            )
+        except Exception as exc:
+            logger.opt(exception=True).warning(
+                "放行前复核 UP主 {} 置顶状态异常", item.source_key
+            )
+            return ReleaseValidationResult(
+                status="unverifiable",
+                reason=f"无法核实 UP 主当前置顶状态（{exc}），已保留待发送",
+            )
+
+        if not result:
+            return ReleaseValidationResult(
+                status="unverifiable",
+                reason="获取 UP 主当前置顶状态失败，暂不发送并保留待决",
+            )
+
+        _, current_pinned_id = result
+        if current_pinned_id is None:
+            return ReleaseValidationResult(
+                status="expired",
+                reason="UP 主已取消置顶，该置顶提醒已失效",
+            )
+        if str(current_pinned_id) != str(item.event_id):
+            return ReleaseValidationResult(
+                status="expired",
+                reason=f"UP 主置顶动态已更换为 {current_pinned_id}，旧置顶提醒已失效",
+            )
         return ReleaseValidationResult(status="valid")
 
     async def prepare_message(
