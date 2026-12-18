@@ -18,18 +18,63 @@ async def init_shared_services():
     from shared.adapter.official_runtime import apply_official_runtime, on_config_reload
     from shared.config.service import get_config_service
     from shared.logging.levels import on_config_reload as reload_log_levels
+    from shared.push import (
+        get_channel_availability_service,
+        get_push_queue_store,
+        install_channel_lifecycle_hooks,
+    )
 
     try:
         svc = get_config_service()
         svc.register_reload_callback(reload_log_levels)
+        install_channel_lifecycle_hooks(driver)
         snapshot = await svc.load()
         await reload_log_levels(snapshot)
         svc.register_reload_callback(on_config_reload)
         # 首连由 QQ 适配器的 on_ready 启动，避免同一 AppID 建立两个连接。
         await apply_official_runtime(snapshot, start_websocket=False)
+        try:
+            store = get_push_queue_store()
+            await get_channel_availability_service().record_process_startup()
+            await store.recover_interrupted_items()
+            await store.cleanup_terminal_items()
+            _register_push_cleanup_job(store)
+        except Exception as exc:
+            logger.warning("推送队列启动恢复失败: {}", exc)
         logger.info("共享服务初始化完成")
     except Exception as exc:
         logger.warning("共享服务初始化失败: {}", exc)
+
+
+def _register_push_cleanup_job(store) -> None:
+    """Register periodic cleanup of aged terminal push items and orphan media."""
+    try:
+        from nonebot_plugin_apscheduler import scheduler
+    except Exception:
+        return
+
+    async def _cleanup_push_queue_job() -> None:
+        try:
+            deleted, pruned = await store.cleanup_terminal_items()
+            if deleted or pruned:
+                logger.info(
+                    "定时清理推送队列终态记录 {} 条、无引用媒体 {} 个",
+                    deleted,
+                    pruned,
+                )
+        except Exception:
+            logger.opt(exception=True).warning("定时清理推送队列终态记录失败")
+
+    try:
+        scheduler.add_job(
+            _cleanup_push_queue_job,
+            "interval",
+            hours=24,
+            id="push_queue_terminal_cleanup",
+            replace_existing=True,
+        )
+    except Exception:
+        logger.debug("注册推送队列定时清理任务失败（忽略）")
 
 
 @driver.on_startup

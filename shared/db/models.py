@@ -638,3 +638,241 @@ class AiImageCache(Model):
     edited_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class PushChannelState(Model):
+    """按实际推送通道（onebot / official_qq）持久化可用性与恢复时间。"""
+
+    __tablename__ = "shared_db_pushchannelstate"
+
+    channel: Mapped[str] = mapped_column(String(32), primary_key=True)
+    available: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    unavailable_since: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    recovered_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_seen_available_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class PushBatch(Model):
+    """管理员人工放行批次状态与进度。"""
+
+    __tablename__ = "shared_db_pushbatch"
+    __table_args__ = (
+        Index("ix_pushbatch_status_created", "status", "created_at"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    aborted_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    interval_seconds: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    at_all: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    abort_requested: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class PushQueueItem(Model):
+    """跨监控插件的统一待发送消息记录。"""
+
+    __tablename__ = "shared_db_pushqueueitem"
+    __table_args__ = (
+        Index("ix_pushqueueitem_status_event_time_id", "status", "event_time", "id"),
+        Index(
+            "ix_pushqueueitem_platform_event_status",
+            "platform",
+            "event_type",
+            "status",
+        ),
+        Index(
+            "ix_pushqueueitem_source_status",
+            "source_plugin",
+            "source_key",
+            "status",
+        ),
+        Index("ix_pushqueueitem_status_resolved", "status", "resolved_at"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    dedupe_key: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    platform: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_plugin: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    event_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_time: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    event_time_reliable: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False
+    )
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    enqueue_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    source_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    media_status: Mapped[str] = mapped_column(
+        String(32), default="none", nullable=False
+    )
+    media_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    at_all_configured: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    current_batch_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("shared_db_pushbatch.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    status_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    last_outcome: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    targets: Mapped[list["PushQueueTarget"]] = relationship(
+        back_populates="item",
+        cascade="all, delete-orphan",
+        order_by="PushQueueTarget.id",
+    )
+
+
+class PushQueueTarget(Model):
+    """单条待发送消息的原计划接收目标与分段投递进度。"""
+
+    __tablename__ = "shared_db_pushqueuetarget"
+    __table_args__ = (
+        UniqueConstraint(
+            "item_id",
+            "target_type",
+            "target_id",
+            name="uq_pushqueuetarget_item_target",
+        ),
+        Index("ix_pushqueuetarget_item_status", "item_id", "status"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("shared_db_pushqueueitem.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    part_progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_parts: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    plan_fingerprint: Mapped[str] = mapped_column(
+        String(128), default="", nullable=False
+    )
+    had_at_all_prefix: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    sent_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    item: Mapped["PushQueueItem"] = relationship(back_populates="targets")
+
+
+class PushDeliveryRecord(Model):
+    """推送发送与人工处理记录（自动推送 / 人工补发 / 忽略 / 失效）。"""
+
+    __tablename__ = "shared_db_pushdeliveryrecord"
+    __table_args__ = (
+        Index("ix_pushdeliveryrecord_created_id", "created_at", "id"),
+        Index(
+            "ix_pushdeliveryrecord_mode_outcome_created",
+            "trigger_mode",
+            "outcome",
+            "created_at",
+        ),
+        Index(
+            "ix_pushdeliveryrecord_platform_created",
+            "platform",
+            "created_at",
+        ),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    queue_item_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("shared_db_pushqueueitem.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    batch_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("shared_db_pushbatch.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    trigger_mode: Mapped[str] = mapped_column(String(32), nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    platform: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_plugin: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    event_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_time: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    source_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    actor: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    target_total: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    target_succeeded: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    target_failed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    target_rejected: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    target_skipped: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    targets_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )

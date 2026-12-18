@@ -1,0 +1,23 @@
+# 统一推送队列共享层（`shared/push/`）
+
+为 `dynamic_monitor`、`live_monitor`、`x_monitor` 及 Web Admin 提供统一的待发送队列、通道恢复判定、持久化媒体与旧快照兼容能力。
+
+## 核心职责
+
+- **独立通道恢复判定**（`channel_state.py`）：
+  - 分别维护 `onebot` 与 `official_qq` 的 `available`、`unavailable_since`、`recovered_at` 和 `last_seen_available_at`。
+  - 进程启动时将全部通道重置为离线，确保即使经历非正常退出（如断电 / SIGKILL），各通道首次连回也会写入新的 `recovered_at`。
+  - 多 OneBot 账号仅在最后一个断开时才标记 `onebot` 离线；单条消息发送失败不会把通道标为离线。
+  - 按 `event_time < recovered_at`、通道离线或 `event_time_reliable=False` 判定积压，仅将受影响通道的目标转入待发送队列。
+- **队列与事务一致性**（`queue_store.py`）：
+  - 所有写入接口支持传入调用方的 SQLAlchemy `AsyncSession`，允许监控插件在**同一个数据库事务**内完成入队、移出旧重试状态和推进游标。
+  - 按 `(platform, dedupe_kind, source_key, event_id)` 去重：同一动态的普通发布/新投稿（`dynamic`）与置顶变更（`pinned`）使用独立命名空间，互不覆盖。
+  - 已被管理员忽略（`ignored`）或已完成（`completed`）的记录不会被重复轮询或延迟翻页复活。
+  - 仅 `status == "pending"` 的记录计入待管理员决策总数；同一条消息有多个目标或分段仅计 1 条。
+  - 启动时调用 `recover_interrupted_items()`，将中断前停留在 `queued` / `sending` 的条目退回 `pending`，并保留已确认的目标和分段进度。
+- **持久化媒体生命周期**（`media.py`）：
+  - 队列媒体保存在 `data/push_media/`（`push-media://<sha256>[.ext]`），不受 `shared/notify/pending_media.py` 12 小时清理影响。
+  - 终态清理（`cleanup_terminal_items()`）仅清理超过保留期的终态（`completed` / `ignored` / `expired`）记录，并只删除不再被任何队列记录引用的媒体文件。
+  - 缺失媒体还原为 `MISSING_PENDING_MEDIA` 占位段，保持官方 QQ 续传分段下标对齐。
+- **旧版本状态兼容**（`legacy_compat.py`）：
+  - 支持将旧 `PendingDelivery`（动态/直播）和旧 X `pending_*` 列转换为统一入队请求，保留已确认目标与分段偏移；缺失可靠发布时间时固定标注 `event_time_reliable=False`。
