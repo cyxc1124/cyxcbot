@@ -56,7 +56,7 @@ git push origin refs/tags/v2.11.8:refs/tags/v2.11.8
 git push gitlab refs/tags/v2.11.8:refs/tags/v2.11.8
 ```
 
-`v*` tag 会触发 GitHub 推送 GHCR 镜像与 Windows 包（GitHub Release），以及 GitLab 推送 Registry 镜像。两端 tag 应指向同一个 annotated tag 对象；若已有同名 tag 指向不同对象，停止并询问，不强推覆盖。
+`v*` tag 会触发 GitHub 推送 GHCR 镜像与 Windows 包（GitHub Release），以及 GitLab 经 Kaniko 推送 Registry 镜像（测试门禁已在 GitHub Actions 完成，GitLab 仅执行镜像构建；稳定版 `v*` tag 会同步更新 GitLab Registry 的 `:latest`，预发布 tag 如 `v3.4.0-rc.1` 不覆盖 `:latest`）。两端 tag 应指向同一个 annotated tag 对象；若已有同名 tag 指向不同对象，停止并询问，不强推覆盖。
 
 GitHub Release 创建后补中文手写说明，下方接自动生成的 PR 列表（可删改条目）；模板、可写和不可写内容见 [AGENTS.md「Release 文案」](../AGENTS.md#release-文案)。
 
@@ -72,4 +72,4 @@ GitHub Release 创建后补中文手写说明，下方接自动生成的 PR 列�
 
 现网镜像 repository 与 Kaniko 推送的 GitLab Registry 一致，不要改成 GHCR 或 Harbor。模板改动先改仓内 `deploy/helm`，再同步到现网；现网 overlay 含拉取密钥，不要把密钥拷回本仓。
 
-GitLab CI 拉取 Docker Hub 基础镜像走 Harbor 代理，例如 `harbor.cyxc.club/dockerhub/library/python:3.15`、`harbor.cyxc.club/dockerhub/martizih/kaniko:v1.28.3-debug`。
+GitLab CI 拉取 Docker Hub 基础镜像走 Harbor 代理，例如 `harbor.cyxc.club/dockerhub/martizih/kaniko:v1.28.3-debug`。
