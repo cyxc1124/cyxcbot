@@ -21,3 +21,12 @@
   - 缺失媒体还原为 `MISSING_PENDING_MEDIA` 占位段，保持官方 QQ 续传分段下标对齐。
 - **旧版本状态兼容**（`legacy_compat.py`）：
   - 支持将旧 `PendingDelivery`（动态/直播）和旧 X `pending_*` 列转换为统一入队请求，保留已确认目标与分段偏移；缺失可靠发布时间时固定标注 `event_time_reliable=False`。
+- **跨插件同目标限速**（`rate_limiter.py`）：
+  - 按 `(channel, target_type, target_id)` 共享发送时钟，B 站动态、直播与 X 推文及不同批次共用间隔。
+  - 人工批量补发始终保留正间隔（默认 15 秒）；自动推送支持独立开关（`push_auto_rate_limit_enabled`），与人工补发交错时同样遵守补发间隔，并在同一目标等待队列中优先于积压补发。
+  - 按实际发送时间计算，不同目标互不阻塞，不限制命令与链接解析回复。
+- **人工放行调度器**（`dispatcher.py`）：
+  - 仅放行管理员显式选中的记录，按原始事件时间从早到晚调度，默认关闭 `@全体` 并通过 `resolve_effective_start()` 对齐分段下标。
+  - 发送前复核有效性与当前订阅关系，只发给原计划中仍订阅且未成功的目标，绝不发给新增目标。
+  - 中止批次、通道再次离线或进程重启时立即停止剩余投递、保存已确认目标与分段进度，未完成部分回到 `pending`。
+  - 推送参数（`push_target_interval_seconds`、`push_auto_rate_limit_enabled`、`dynamic_online_push_timeout_minutes`）经 `ConfigService` 热重载生效，修改设置不会放行历史消息。
