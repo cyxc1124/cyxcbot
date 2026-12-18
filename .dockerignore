@@ -8,7 +8,6 @@ __pycache__
 *.pyo
 *.pyd
 .Python
-env
 pip-log.txt
 pip-delete-this-directory.txt
 .tox
@@ -19,21 +18,25 @@ nosetests.xml
 coverage.xml
 *.cover
 *.log
-.git
-.mypy_cache
-.pytest_cache
-.hypothesis
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.nonebot/
+.python-version
 
 # 虚拟环境
+.venv/
 venv/
 env/
 ENV/
 env.bak/
 venv.bak/
 
-# IDE相关
+# IDE 与本地工具索引
 .vscode/
 .idea/
+.codegraph/
 *.swp
 *.swo
 *~
@@ -47,12 +50,30 @@ venv.bak/
 ehthumbs.db
 Thumbs.db
 
-# 项目特定
+# 本地配置、运行数据与临时文件（避免本地构建将数据库或敏感配置打入上下文）
 .env
-*.log
+.env.*
+data/
+logs/
+temp/
+tmp/
+*.db
+*.sqlite
+*.sqlite3
+bot.session
+
+# 非容器构建目录与文件
 test_*.py
 tests/
 .github/
+.gitlab-ci.yml
+renovate.json
+.nvmrc
+pyproject.toml
+cyxcbot.spec
+hooks/
+deploy/
+docs/
 README.md
 *.md
 
@@ -60,7 +81,8 @@ README.md
 build/
 dist/
 *.egg-info/
+*.zip
 
 # Web 前端（在 Docker 多阶段构建中编译，避免使用本地过时产物）
 web/node_modules/
-web/dist/ 
+web/dist/
