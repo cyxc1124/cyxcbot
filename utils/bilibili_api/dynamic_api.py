@@ -315,10 +315,16 @@ class DynamicFetcher:
 
             author_type = author_info.get("type", "AUTHOR_TYPE_NORMAL")
 
-            # 提取时间戳
-            timestamp = author_module.get("pub_ts") or item.get(
-                "pub_ts", int(time.time())
-            )
+            # 提取时间戳：缺失或 0 时标注不可信，防止误将当前时间当作原始发布时间。
+            raw_pub_ts = author_module.get("pub_ts")
+            if raw_pub_ts in (None, "", 0):
+                raw_pub_ts = item.get("pub_ts")
+            if raw_pub_ts in (None, "", 0):
+                timestamp: int | float | str = int(time.time())
+                timestamp_reliable = False
+            else:
+                timestamp = raw_pub_ts
+                timestamp_reliable = True
 
             # 提取动态类型 - 只需基本类型信息用于描述
             bili_dynamic_type = item.get("type", "DYNAMIC_TYPE_WORD")
@@ -420,6 +426,7 @@ class DynamicFetcher:
                     key: (modules.get("module_stat", {}).get(key) or {}).get("count", 0)
                     for key in ("like", "comment", "forward")
                 },
+                timestamp_reliable=timestamp_reliable,
             )
 
             if live_room_id:
