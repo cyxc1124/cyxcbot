@@ -395,10 +395,12 @@ async def test_concurrent_admin_actions_and_abort_plus_offline_channel(api_env) 
             json={"items": [{"id": o2.item_id, "version": 1}]},
         )
     ).json()
-    assert rel_off["batch"] is not None
-    await dispatcher.wait_for_batch(rel_off["batch"]["id"])
+    assert rel_off["batch"] is None
+    assert (
+        rel_off["accepted_ids"] == [] and rel_off["results"][0]["status"] == "conflict"
+    )
 
-    # Item returned to pending with failure reason, record has can_re_release=True!
+    # No attempt should be recorded when no eligible channel is online.
     summary = (await client.get("/api/v1/push/summary", headers=admin_headers)).json()
     assert summary["pending_count"] == 1
     assert summary["channels"]["onebot"]["available"] is False
@@ -410,9 +412,7 @@ async def test_concurrent_admin_actions_and_abort_plus_offline_channel(api_env) 
             params={"platform": "bilibili", "category": "bilibili_live"},
         )
     ).json()
-    assert recs["total"] == 1
-    assert recs["items"][0]["outcome"] in ("failed", "aborted")
-    assert recs["items"][0]["can_re_release"] is True
+    assert recs["total"] == 0
 
     # Reconnect OneBot, enqueue 2 items with 15s interval, start batch, abort via API!
     await ch_svc.record_channel_connected(CHANNEL_ONEBOT)
@@ -444,7 +444,9 @@ async def test_concurrent_admin_actions_and_abort_plus_offline_channel(api_env) 
         )
     ).json()
     batch_id = rel_abort["batch"]["id"]
-    await asyncio.sleep(0.05)  # o2 sends immediately; o3 sleeps 15s
+    async with asyncio.timeout(5):
+        while (await dispatcher.get_batch(batch_id)).completed_items != 1:
+            await asyncio.sleep(0.01)
 
     abort_resp = (
         await client.post(
@@ -774,3 +776,135 @@ async def test_records_can_re_release_excludes_terminal_outcomes_after_reopen(
     )
     assert mixed.json()["ignored_ids"] == [new_cycle.item_id]
     assert [r["status"] for r in mixed.json()["results"]] == ["conflict", "ignored"]
+
+
+async def test_manual_confirmation_and_idempotent_replay(api_env):
+    store = api_env["store"]
+    client = api_env["client"]
+    dispatcher = api_env["dispatcher"]
+    headers = api_env["admin_headers"]
+    handler = _SimpleHandler({"100": {"10001"}})
+    dispatcher.register_handler("dynamic_monitor", handler)
+    out = await store.enqueue(
+        PushEnqueueRequest(
+            platform="bilibili",
+            source_plugin="dynamic_monitor",
+            event_type=EVENT_TYPE_DYNAMIC,
+            source_key="100",
+            event_id="22",
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget("group", "10001", status="uncertain")],
+        )
+    )
+    endpoint = "/api/v1/push/queue/release"
+    detail = (
+        await client.get(f"/api/v1/push/queue/{out.item_id}", headers=headers)
+    ).json()
+    assert detail["target_counts"]["uncertain"] == 1
+    body = {"items": [{"id": out.item_id, "version": detail["version"]}]}
+    assert (await client.post(endpoint, headers=headers, json=body)).json()[
+        "batch"
+    ] is None
+    assert not handler.sent
+    body.update(command_id="confirm1", allow_uncertain=True)
+    a, b = await asyncio.gather(
+        *(client.post(endpoint, headers=headers, json=body) for _ in range(2))
+    )
+    batch_id = a.json()["batch"]["id"]
+    assert b.json()["batch"]["id"] == batch_id
+    await dispatcher.wait_for_batch(batch_id)
+    assert handler.sent == [("22", "10001")]
+    body["at_all"] = True
+    assert (await client.post(endpoint, headers=headers, json=body)).status_code == 409
+
+
+def _claim_request(*targets):
+    return PushEnqueueRequest(
+        platform="bilibili",
+        source_plugin="dynamic_monitor",
+        event_type=EVENT_TYPE_DYNAMIC,
+        source_key="100",
+        event_id="201",
+        event_time=datetime(2026, 12, 18, 6, tzinfo=timezone.utc),
+        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        targets=[PlannedTarget("group", gid) for gid in targets],
+    )
+
+
+@pytest.mark.parametrize("change", ["control", "second_channel", "reconnect"])
+async def test_between_claim_and_load(api_env, monkeypatch, change):
+    store, d, channels = api_env["store"], api_env["dispatcher"], api_env["ch_svc"]
+    c, headers = api_env["client"], api_env["admin_headers"]
+    out = await store.enqueue(_claim_request("10001"))
+    h = _SimpleHandler({"100": {"10001", "OPENID_B"}})
+    d.register_handler("dynamic_monitor", h)
+    # Pause before the first queue read, after the release transaction commits.
+    entered, resume = asyncio.Event(), asyncio.Event()
+    read = store.get_item
+
+    async def delayed(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await read(*args, **kwargs)
+
+    shown = (await c.get("/api/v1/push/queue", headers=headers)).json()["items"][0]
+    assert [t["target_id"] for t in shown["targets"]] == ["10001"]
+    monkeypatch.setattr(store, "get_item", delayed)
+    response = (
+        await c.post(
+            "/api/v1/push/queue/release",
+            headers=headers,
+            json={"items": [{"id": shown["id"], "version": shown["version"]}]},
+        )
+    ).json()
+    assert response["accepted_ids"] == [out.item_id]
+    await asyncio.wait_for(entered.wait(), 3)
+    try:
+        if change == "second_channel":
+            await store.enqueue(_claim_request("OPENID_B"))
+        elif change == "reconnect":
+            await channels.record_channel_disconnected(
+                CHANNEL_ONEBOT, still_connected=False
+            )
+            await channels.record_channel_connected(
+                CHANNEL_ONEBOT, at=datetime(2026, 12, 19, 18, tzinfo=timezone.utc)
+            )
+    finally:
+        resume.set()
+    await d.wait_for_batch(response["batch"]["id"])
+    sent = [target for event, target in h.sent]
+    row = await read(out.item_id)
+    if change == "second_channel":
+        assert "OPENID_B" not in sent, (sent, row.status)
+    elif change == "reconnect":
+        assert not sent, (sent, row.status)
+    else:
+        assert sent == ["10001"] and row.status == "completed"
+        return
+    assert row.status == "pending"
+
+
+async def test_removing_then_readding_same_id_does_not_revive_old_plan(api_env):
+    store = api_env["store"]
+    d = api_env["dispatcher"]
+    handler = _SimpleHandler({"100": {"10001", "10002"}})
+    d.register_handler("dynamic_monitor", handler)
+    out = await store.enqueue(
+        PushEnqueueRequest(
+            platform="bilibili",
+            source_plugin="dynamic_monitor",
+            event_type=EVENT_TYPE_DYNAMIC,
+            source_key="100",
+            event_id="22",
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget("group", "10001"), PlannedTarget("group", "10002")],
+        )
+    )
+    async with d.session() as db, db.begin():
+        await store.revoke_removed(db, "dynamic_monitor", "100", {("group", "10002")})
+    row = await store.get_item(out.item_id)
+    assert row.targets[0].status == "unsubscribed" and row.version > 1
+    await d.release_items(
+        [row.id], expected_versions={row.id: row.version}, wait_for_completion=True
+    )
+    assert handler.sent == [("22", "10002")]

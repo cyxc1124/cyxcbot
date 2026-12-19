@@ -977,7 +977,11 @@ class PushQueueStore:
                 T.item_id == item_id,
                 T.target_type == target_type,
                 T.target_id == target_id,
-                T.status.in_(SENDABLE_TARGET_STATUSES),
+                or_(
+                    T.status.in_(SENDABLE_TARGET_STATUSES),
+                    (T.status == TARGET_STATUS_UNSUBSCRIBED)
+                    & T.in_flight_part.is_not(None),
+                ),
                 T.part_progress <= part_progress,
             ]
             if batch_id is not None:
@@ -1509,6 +1513,61 @@ class PushQueueStore:
                 if result is not _retry:
                     return bool(result)
             return False
+
+    async def revoke_removed(
+        self,
+        session: AsyncSession,
+        plugin: str,
+        source: str,
+        keep: set[tuple[str, str]] | None = None,
+    ) -> None:
+        """Retire a removed subscription in the same transaction as the mapping edit."""
+        items = (
+            await session.scalars(
+                select(PushQueueItem)
+                .options(selectinload(PushQueueItem.targets))
+                .where(
+                    PushQueueItem.source_plugin == plugin,
+                    PushQueueItem.source_key == source,
+                    PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
+                )
+                .order_by(PushQueueItem.id)
+            )
+        ).all()
+        for item in items:
+            removed = [
+                t.id
+                for t in item.targets
+                if t.status in SENDABLE_TARGET_STATUSES
+                and (keep is None or (t.target_type, t.target_id) not in keep)
+            ]
+            if not removed:
+                continue
+            change = await session.execute(
+                update(PushQueueItem)
+                .where(
+                    PushQueueItem.id == item.id,
+                    PushQueueItem.version == item.version,
+                    PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
+                )
+                .values(version=PushQueueItem.version + 1)
+            )
+            if not change.rowcount:
+                raise ValueError("推送记录已变化，请刷新后重新保存订阅")
+            await session.execute(
+                update(PushQueueTarget)
+                .where(
+                    PushQueueTarget.id.in_(removed),
+                    PushQueueTarget.status.in_(SENDABLE_TARGET_STATUSES),
+                )
+                .values(status=TARGET_STATUS_UNSUBSCRIBED, last_error="原订阅已取消")
+            )
+            await session.refresh(item, ["targets"])
+            status = active_status(item.targets)
+            if status is None:
+                await self.expire_item(item.id, reason="原订阅已取消", session=session)
+            else:
+                item.status = status
 
     async def expire_by_source(
         self,

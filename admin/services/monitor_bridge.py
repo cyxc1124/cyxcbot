@@ -27,11 +27,14 @@ from shared.push import (
     PLATFORM_BILIBILI,
     PLATFORM_X,
     QUEUE_STATUS_PENDING,
+    SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_FAILED,
     TARGET_STATUS_PENDING,
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
+    TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
+    TRIGGER_MODE_MANUAL,
     get_channel_availability_service,
     get_push_dispatcher,
     get_push_queue_store,
@@ -437,13 +440,20 @@ def get_x_monitor_details() -> List[Dict[str, Any]]:
     return details
 
 
+def _target_status(target) -> str:
+    if target.owner_batch_id is not None and target.status in SENDABLE_TARGET_STATUSES:
+        return "sending"
+    return target.status
+
+
 def _serialize_queue_target(target) -> Dict[str, Any]:
     return {
         "id": target.id,
         "channel": target.channel,
         "target_type": target.target_type,
         "target_id": target.target_id,
-        "status": target.status,
+        "status": _target_status(target),
+        "owner_batch_id": target.owner_batch_id,
         "part_progress": target.part_progress,
         "total_parts": target.total_parts,
         "last_error": target.last_error,
@@ -455,9 +465,15 @@ def _serialize_queue_item(item) -> Dict[str, Any]:
     targets = list(item.targets or [])
     counts = {
         "total": len(targets),
-        "pending": sum(1 for t in targets if t.status == TARGET_STATUS_PENDING),
+        "pending": sum(
+            1 for t in targets if _target_status(t) == TARGET_STATUS_PENDING
+        ),
+        "sending": sum(1 for t in targets if _target_status(t) == "sending"),
+        "uncertain": sum(
+            1 for t in targets if _target_status(t) == TARGET_STATUS_UNCERTAIN
+        ),
         "sent": sum(1 for t in targets if t.status == TARGET_STATUS_SENT),
-        "failed": sum(1 for t in targets if t.status == TARGET_STATUS_FAILED),
+        "failed": sum(1 for t in targets if _target_status(t) == TARGET_STATUS_FAILED),
         "rejected": sum(1 for t in targets if t.status == TARGET_STATUS_REJECTED),
         "unsubscribed": sum(
             1 for t in targets if t.status == TARGET_STATUS_UNSUBSCRIBED
@@ -596,6 +612,7 @@ async def get_push_summary() -> Dict[str, Any]:
         ch: {
             "channel": state.channel,
             "available": state.available,
+            "epoch": state.epoch,
             "unavailable_since": state.unavailable_since,
             "recovered_at": state.recovered_at,
             "last_seen_available_at": state.last_seen_available_at,
@@ -687,6 +704,8 @@ async def release_push_items(
     *,
     actor: str,
     at_all: bool = False,
+    command_id: str | None = None,
+    allow_uncertain: bool = False,
 ) -> Dict[str, Any]:
     dispatcher = get_push_dispatcher()
     result = await dispatcher.release_items(
@@ -694,6 +713,8 @@ async def release_push_items(
         expected_versions=expected_versions,
         actor=actor,
         at_all=at_all,
+        command_id=command_id,
+        allow_uncertain=allow_uncertain,
     )
     batch_dict = None
     if result.batch_id is not None:
@@ -752,10 +773,16 @@ async def list_push_batches(
 
 async def get_push_batch(batch_id: int) -> Optional[Dict[str, Any]]:
     batch = await get_push_dispatcher().get_batch(batch_id)
-    return _serialize_batch(batch) if batch is not None else None
+    return (
+        _serialize_batch(batch)
+        if batch is not None and batch.trigger_mode == TRIGGER_MODE_MANUAL
+        else None
+    )
 
 
 async def abort_push_batch(batch_id: int, *, actor: str) -> Optional[Dict[str, Any]]:
+    if await get_push_batch(batch_id) is None:
+        return None
     batch = await get_push_dispatcher().abort_batch(batch_id, actor=actor)
     if batch is None:
         return None

@@ -5,7 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    field_validator,
+)
 
 from shared.push.settings import (
     DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
@@ -21,6 +28,7 @@ from shared.push.settings import (
 class PushChannelStatusResponse(BaseModel):
     channel: str
     available: bool
+    epoch: int
     unavailable_since: Optional[datetime] = None
     recovered_at: Optional[datetime] = None
     last_seen_available_at: Optional[datetime] = None
@@ -44,6 +52,7 @@ class PushQueueTargetResponse(BaseModel):
     target_type: str
     target_id: str
     status: str
+    owner_batch_id: int | None = None
     part_progress: int = 0
     total_parts: Optional[int] = None
     last_error: Optional[str] = None
@@ -53,6 +62,8 @@ class PushQueueTargetResponse(BaseModel):
 class PushTargetCountsResponse(BaseModel):
     total: int = 0
     pending: int = 0
+    uncertain: int = 0
+    sending: int = 0
     sent: int = 0
     failed: int = 0
     rejected: int = 0
@@ -128,7 +139,11 @@ class PushActionRequest(BaseModel):
 
 
 class PushReleaseRequest(PushActionRequest):
-    at_all: bool = False
+    command_id: str | None = Field(
+        default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    allow_uncertain: StrictBool = False
+    at_all: StrictBool = False
 
 
 class PushIgnoreRequest(PushActionRequest):
