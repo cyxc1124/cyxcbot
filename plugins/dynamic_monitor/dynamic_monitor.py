@@ -4,6 +4,7 @@ UP主动态监控核心模块
 """
 
 import asyncio
+import json
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -47,8 +48,13 @@ from shared.push import (
 from shared.push.types import (
     EVENT_TYPE_PINNED,
     EVENT_TYPE_VIDEO,
+    PLATFORM_BILIBILI,
+    QUEUE_STATUS_EXPIRED,
     QUEUE_STATUS_PENDING,
+    REASON_PINNED_CHANGE_BACKLOG,
     SENDABLE_TARGET_STATUSES,
+    TARGET_STATUS_UNCERTAIN,
+    dedupe_key_for,
 )
 from utils.bilibili_api import DynamicFetcher
 from utils.screenshot import (
@@ -78,6 +84,7 @@ class _StalePoll(Exception):
 
 
 _REASON_PRIORITY = (
+    REASON_PINNED_CHANGE_BACKLOG,
     REASON_OFFLINE_BACKLOG,
     REASON_CHANNEL_OFFLINE,
     REASON_UNRELIABLE_EVENT_TIME,
@@ -155,6 +162,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self.pinned_dynamic_ids: Dict[str, Optional[int]] = {}  # UID -> 当前置顶动态ID
         # 每次移除/重新启用 UID 时递增，用于忽略过期的 in-flight 检查
         self._check_generation: Dict[str, int] = {}
+        # 仅本进程、当前连续在线期间的成功轮询可证明置顶在此期间发生变化。
+        self._pin_baselines: dict[tuple[str, str], tuple[int, datetime]] = {}
         self.is_running = False
         self.session: Optional[aiohttp.ClientSession] = None
         self.fetcher: Optional[DynamicFetcher] = None
@@ -277,6 +286,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self.initialized_uids.pop(uid, None)
         self.pinned_dynamic_ids.pop(uid, None)
         self._delivery_locks.pop(uid, None)
+        self._clear_pin_baselines(uid)
         for key in [key for key in self._pending_targets if key[0] == uid]:
             self._pending_targets.pop(key, None)
             self._legacy_entries.pop(key, None)
@@ -397,14 +407,28 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     if not req.event_time_reliable:
                         req.event_time = None
                     if req.targets:
-                        requests.append(req)
+                        requests.append((req, bool(data.get("enqueued_in_cycle"))))
                     if is_pinned:
                         pin_id = int(dyn_id)
                     else:
                         last_id = max(last_id, int(dyn_id))
                 async with get_session() as session, session.begin():
-                    for req in requests:
-                        await store.enqueue(req, session=session)
+                    for req, already_enqueued in requests:
+                        new_cycle = (
+                            req.event_type == EVENT_TYPE_PINNED and not already_enqueued
+                        )
+                        if new_cycle:
+                            await store.expire_by_source(
+                                PLUGIN_DYNAMIC_MONITOR,
+                                uid,
+                                [EVENT_TYPE_PINNED],
+                                reason="迁移时发现更新的置顶提醒",
+                                exclude_event_id=req.event_id,
+                                session=session,
+                            )
+                        await store.enqueue(
+                            req, session=session, reopen_terminal=new_cycle
+                        )
                     await self._state_store.persist(
                         uid,
                         last_dynamic_ids={uid: last_id},
@@ -466,6 +490,13 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self.config = Config.from_service()
         new_uids_set = set(self.config.dynamic_monitor_mapping.keys())
 
+        if old_cookie != self.config.bilibili_cookie:
+            self._pin_baselines.clear()
+            if self._push_handler is not None:
+                # 执行器按处理器身份合并在途复核。切换账号后不能复用旧账号的结果。
+                self._push_handler = DynamicPushHandler(self)
+                self._register_push_handler()
+
         removed_uids = old_uids - new_uids_set
         for uid in removed_uids:
             self._remove_uid(uid)
@@ -480,6 +511,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         readded_uids = new_uids_set - old_uids
         for uid in readded_uids:
             self._bump_check_generation(uid)
+            self._clear_pin_baselines(uid)
             self.last_dynamic_ids[uid] = 0
             self.initialized_uids[uid] = False
             self.pinned_dynamic_ids[uid] = None
@@ -625,6 +657,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             if self.initialized_uids.get(uid)
             else None
         )
+        poll_started = self._now()
+        poll_epochs = self._online_epochs() if self._is_queue_active() else {}
         result = await self.fetcher.fetch_user_dynamics(
             uid, cookie=cookie, after_id=after_id
         )
@@ -636,6 +670,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         if not self._check_still_valid(uid, check_generation):
             return True
 
+        if cookie != (self.config.bilibili_cookie or None):
+            return False
         dynamics, new_pinned_id = result
         stale_pinned = [
             key
@@ -683,11 +719,19 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self.pinned_dynamic_ids[uid] = new_pinned_id
             self.initialized_uids[uid] = True
             await self._persist_state(uid, check_generation=check_generation)
+            if poll_epochs and self._check_still_valid(uid, check_generation):
+                self._mark_pinned_verified(uid, poll_started, poll_epochs)
             return True
 
         if self._is_queue_active():
             return await self._stage_feed(
-                uid, dynamics, new_pinned_id, new_dynamics, check_generation
+                uid,
+                dynamics,
+                new_pinned_id,
+                new_dynamics,
+                check_generation,
+                poll_started,
+                poll_epochs,
             )
 
         # 处理置顶动态变化（只有在非首次启动时才推送置顶动态变化）
@@ -754,21 +798,60 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
         return True
 
+    def _online_epochs(self) -> dict[str, int]:
+        states = self._get_channel_service().snapshot_all()
+        return {ch: state.epoch for ch, state in states.items() if state.available}
+
+    def _clear_pin_baselines(self, uid: str) -> None:
+        for key in [key for key in self._pin_baselines if key[0] == uid]:
+            del self._pin_baselines[key]
+
+    def _mark_pinned_verified(
+        self, uid: str, at: datetime, epochs: dict[str, int]
+    ) -> None:
+        self._clear_pin_baselines(uid)
+        for channel, epoch in self._online_epochs().items():
+            if epochs.get(channel) == epoch:
+                self._pin_baselines[uid, channel] = (epoch, at)
+
+    def _has_pin_baseline(self, uid: str, channel: str) -> bool:
+        baseline = self._pin_baselines.get((uid, channel))
+        state = self._get_channel_service().get_state(channel)
+        return bool(
+            state.available
+            and baseline
+            and baseline[0] == state.epoch
+            and (state.recovered_at is None or baseline[1] >= state.recovered_at)
+        )
+
     async def _stage_feed(
-        self, uid, dynamics, pinned_id, new_dynamics, generation
+        self,
+        uid: str,
+        dynamics: list,
+        pinned_id: int | None,
+        new_dynamics: list,
+        generation: int,
+        poll_started: datetime,
+        poll_epochs: dict[str, int],
     ) -> bool:
-        """按 ID 连续提交采集结果。网络投递在事务外运行，不阻塞后续事件落库。"""
+        """各类游标独立推进。网络投递在事务外运行，不阻塞后续事件落库。"""
         current = self.pinned_dynamic_ids.get(uid)
+        pin_saved = True
         if pinned_id != current:
             pinned = find_pinned_dynamic(dynamics, pinned_id) if pinned_id else None
-            if pinned and should_notify_pinned_change(pinned_id, current):
-                if not await self._stage_dynamic(
-                    uid, pinned, is_pinned=True, generation=generation
-                ):
-                    return False
+            if pinned_id and pinned is None:
+                # 缺少正文时不能跳过整个置顶轮次，下次再取。
+                pin_saved = False
             else:
-                self.pinned_dynamic_ids[uid] = pinned_id
-                await self._persist_state(uid, check_generation=generation)
+                pin_saved = await self._stage_dynamic(
+                    uid,
+                    pinned,
+                    is_pinned=True,
+                    generation=generation,
+                    observed_at=poll_started,
+                )
+        if pin_saved and self._check_still_valid(uid, generation):
+            self._mark_pinned_verified(uid, poll_started, poll_epochs)
         for dynamic in sorted(new_dynamics, key=lambda d: d.id):
             if dynamic.id <= self.last_dynamic_ids.get(uid, 0):
                 continue
@@ -776,7 +859,25 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 uid, dynamic, is_pinned=False, generation=generation
             ):
                 return False
-        return True
+        return pin_saved
+
+    async def _pin_origin(self, uid: str, current: int | None, db) -> int | None:
+        """未送达的 A → B → C 沿用 A，任一分段可能已发出则保留真实变更。"""
+        if current is None:
+            return None
+        key = dedupe_key_for(PLATFORM_BILIBILI, EVENT_TYPE_PINNED, uid, str(current))
+        previous = await self._get_queue_store().get_by_dedupe_key(key, session=db)
+        if not previous or previous.status != QUEUE_STATUS_EXPIRED:
+            return current
+        if any(
+            t.part_progress > 0
+            or t.in_flight_part is not None
+            or t.status in (TARGET_STATUS_SENT, TARGET_STATUS_UNCERTAIN)
+            for t in previous.targets
+        ):
+            return current
+        payload = json.loads(previous.payload_json or "{}")
+        return int(payload.get("previous_pinned_id") or current)
 
     def _hold_reason(self, channel, event_time, reliable) -> str:
         decision = self._get_channel_service().decide_for_channel(
@@ -789,15 +890,20 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return ""
 
     async def _stage_dynamic(
-        self, uid: str, dynamic: Any, *, is_pinned: bool, generation: int
+        self,
+        uid: str,
+        dynamic: Any,
+        *,
+        is_pinned: bool,
+        generation: int,
+        observed_at: datetime | None = None,
     ) -> bool:
         if not self._check_still_valid(uid, generation):
             return False
         config = self.config
         dispatcher = self._get_dispatcher()
-        states = dispatcher.channel_service.snapshot_all()
-        epochs = {ch: state.epoch for ch, state in states.items() if state.available}
-        observed_at = self._now()
+        epochs = self._online_epochs()
+        observed_at = observed_at or self._now()
         event_time = from_unix_timestamp(getattr(dynamic, "timestamp", None))
         reliable = bool(event_time and getattr(dynamic, "timestamp_reliable", True))
         targets = [
@@ -808,47 +914,77 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             )
             for target_id in dict.fromkeys(mapping.get(uid, []))
         ]
-        if not targets:
+        if not targets and dynamic is not None:
             return False
         reasons = []
         auto_targets = set()
         for target in targets:
-            reason = self._hold_reason(target.channel, event_time, reliable)
+            if is_pinned:
+                reason = self._hold_reason(target.channel, observed_at, True)
+                if not reason and not self._has_pin_baseline(uid, target.channel):
+                    reason = REASON_PINNED_CHANGE_BACKLOG
+            else:
+                reason = self._hold_reason(target.channel, event_time, reliable)
             if reason:
                 reasons.append(reason)
             else:
                 auto_targets.add((target.target_type, target.target_id))
 
-        request = build_dynamic_enqueue_request(
-            uid=uid,
-            dynamic=dynamic,
-            is_pinned=is_pinned,
-            enqueue_reason=_select_enqueue_reason(reasons),
-            targets=targets,
-            event_time=event_time,
-            event_time_reliable=reliable,
-            observed_at=observed_at,
-            at_all_configured=config.dynamic_at_all.get(uid, False),
-            screenshot_enabled=config.enable_screenshot,
+        request = (
+            build_dynamic_enqueue_request(
+                uid=uid,
+                dynamic=dynamic,
+                is_pinned=is_pinned,
+                enqueue_reason=_select_enqueue_reason(reasons),
+                targets=targets,
+                event_time=event_time,
+                event_time_reliable=reliable,
+                observed_at=observed_at,
+                at_all_configured=config.dynamic_at_all.get(uid, False),
+                screenshot_enabled=config.enable_screenshot,
+            )
+            if dynamic is not None
+            else None
         )
         interval, enabled = self._get_rate_limit_settings()
         last_id = self.last_dynamic_ids.get(uid, 0)
-        pin_id = self.pinned_dynamic_ids.get(uid)
+        previous_pin = self.pinned_dynamic_ids.get(uid)
+        pin_id = previous_pin
         if is_pinned:
-            pin_id = dynamic.id
+            pin_id = dynamic.id if dynamic is not None else None
         else:
             last_id = max(last_id, dynamic.id)
 
+        staged = None
         try:
             async with get_session() as db, db.begin():
-                staged = await dispatcher.stage_event(
-                    request,
-                    session=db,
-                    auto_targets=auto_targets,
-                    epochs=epochs,
-                    interval_seconds=interval,
-                    auto_rate_limit_enabled=enabled,
-                )
+                if is_pinned:
+                    await dispatcher.store.expire_by_source(
+                        PLUGIN_DYNAMIC_MONITOR,
+                        uid,
+                        [EVENT_TYPE_PINNED],
+                        reason="UP 主取消置顶或置顶已变更",
+                        session=db,
+                    )
+                    # 撤销旧计划后再取进度，避免读完进度到撤销之间又有新分段发出。
+                    origin = await self._pin_origin(uid, previous_pin, db)
+                    if (
+                        not should_notify_pinned_change(pin_id, previous_pin)
+                        or pin_id == origin
+                    ):
+                        request = None
+                    elif request is not None:
+                        request.payload["previous_pinned_id"] = origin
+                if request is not None:
+                    staged = await dispatcher.stage_event(
+                        request,
+                        session=db,
+                        auto_targets=auto_targets,
+                        epochs=epochs,
+                        interval_seconds=interval,
+                        auto_rate_limit_enabled=enabled,
+                        reopen_terminal=is_pinned,
+                    )
                 await self._state_store.persist(
                     uid,
                     last_dynamic_ids={uid: last_id},
@@ -864,13 +1000,15 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             return False
         except Exception:
             logger.opt(exception=True).error(
-                "动态 {} 及游标保存失败，保留原游标", dynamic.id
+                "UP主 {} 动态及游标保存失败，保留原游标", uid
             )
             return False
 
         if self._check_still_valid(uid, generation):
             self.last_dynamic_ids[uid] = last_id
             self.pinned_dynamic_ids[uid] = pin_id
+        if staged is None:
+            return True
         task = dispatcher.start_auto(staged)
         if task is not None:
             self._spawn_delivery_task(
@@ -901,7 +1039,9 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         ):
             return
         reasons = [
-            self._hold_reason(t.channel, item.event_time, item.event_time_reliable)
+            self._hold_reason(t.channel, item.observed_at, True)
+            if item.event_type == EVENT_TYPE_PINNED
+            else self._hold_reason(t.channel, item.event_time, item.event_time_reliable)
             for t in members
             if t.status in SENDABLE_TARGET_STATUSES and t.owner_batch_id is None
         ]
