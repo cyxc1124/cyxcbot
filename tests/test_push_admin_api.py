@@ -908,3 +908,114 @@ async def test_removing_then_readding_same_id_does_not_revive_old_plan(api_env):
         [row.id], expected_versions={row.id: row.version}, wait_for_completion=True
     )
     assert handler.sent == [("22", "10002")]
+
+
+@pytest.mark.parametrize("change", ["reconnect", "alter"])
+async def test_offline_idempotence(api_env, change):
+    c, headers, d, store, ch = [
+        api_env[k] for k in ("client", "admin_headers", "dispatcher", "store", "ch_svc")
+    ]
+    h = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", h)
+    out = await store.enqueue(_claim_request("10001"))
+    await ch.record_channel_disconnected(CHANNEL_ONEBOT, still_connected=False)
+    body = dict(command_id="cmd1", items=[{"id": out.item_id, "version": 1}])
+    endpoint = "/api/v1/push/queue/release"
+    first = await c.post(endpoint, headers=headers, json=body)
+    assert first.json()["accepted_ids"] == []
+    await ch.record_channel_connected(CHANNEL_ONEBOT)
+    if change == "alter":
+        body["at_all"] = True
+    second = await c.post(endpoint, headers=headers, json=body)
+    if second.json().get("batch"):
+        await d.wait_for_batch(second.json()["batch"]["id"])
+    if change == "alter":
+        assert second.status_code == 409
+    else:
+        assert first.json() == second.json()
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "ok", "restart"])
+async def test_removal_in_flight(api_env, monkeypatch, outcome):
+    from types import SimpleNamespace
+
+    from nonebot.adapters.onebot.v11 import Message
+
+    from admin.api.v1 import targets
+    from shared.adapter import outbound
+    from shared.db.models import DynamicTarget, DynamicTargetGroup
+
+    c, headers, d, store = [
+        api_env[k] for k in ("client", "admin_headers", "dispatcher", "store")
+    ]
+    monkeypatch.setattr(targets, "get_session", dispatcher_mod.get_session)
+    async with d.session() as db, db.begin():
+        target = DynamicTarget(
+            uid="100",
+            name="Test",
+            enabled=True,
+            groups=[DynamicTargetGroup(group_id="10001")],
+        )
+        db.add(target)
+        await db.flush()
+        tid = target.id
+    h = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", h)
+    out = await store.enqueue(_claim_request("10001"))
+    sent = []
+    enter, resume = asyncio.Event(), asyncio.Event()
+
+    async def bot_send(**kw):
+        sent.append(kw["group_id"])
+        if len(sent) == 1:
+            enter.set()
+            await resume.wait()
+            if outcome != "ok":
+                raise TimeoutError()
+
+    monkeypatch.setattr(
+        outbound, "iter_onebot_bots", lambda: [SimpleNamespace(send_group_msg=bot_send)]
+    )
+
+    async def send(item, prepared, target, *, can_send, on_part_sent, **kw):
+        try:
+            await outbound.send_group(
+                target.target_id,
+                Message("hello"),
+                can_send=can_send,
+                on_part_sent=on_part_sent,
+            )
+        except TimeoutError:
+            return TargetSendResult(False, error="timeout")
+        return TargetSendResult(True, part_progress=1)
+
+    h.send_to_target = send
+    first = await d.release_items([out.item_id])
+    await asyncio.wait_for(enter.wait(), 2)
+    try:
+        for enabled in [False, True]:
+            res = await c.patch(
+                f"/api/v1/dynamic-targets/{tid}",
+                json={"enabled": enabled},
+                headers=headers,
+            )
+            assert res.status_code == 200, res.text
+            if not enabled:
+                t = (await store.get_item(out.item_id)).targets[0]
+                assert t.status == "unsubscribed"
+        if outcome == "restart":
+            await store.recover_interrupted_items()
+    finally:
+        resume.set()
+    await d.wait_for_batch(first.batch_id)
+    d.rate_limiter.reset()
+    current = await store.get_item(out.item_id)
+    body = dict(
+        items=[{"id": out.item_id, "version": current.version}], allow_uncertain=True
+    )
+    result = (
+        await c.post("/api/v1/push/queue/release", headers=headers, json=body)
+    ).json()
+    if result.get("batch"):
+        await d.wait_for_batch(result["batch"]["id"])
+    assert len(sent) == 1

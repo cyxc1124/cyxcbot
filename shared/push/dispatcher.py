@@ -307,8 +307,8 @@ class PushDispatcher:
                                 raise ValueError("同一操作标识不能用于不同的放行请求")
                             data = json.loads(prior.result_json)
                             return ReleaseBatchResult(
-                                prior.id,
-                                prior.status,
+                                prior.id if data["accepted_ids"] else None,
+                                prior.status if data["accepted_ids"] else None,
                                 data["accepted_ids"],
                                 [ItemActionResult(**r) for r in data["results"]],
                                 prior.interval_seconds,
@@ -339,18 +339,7 @@ class PushDispatcher:
                         epochs=epochs,
                         allow_uncertain=allow_uncertain,
                     )
-                    if not accepted_ids:
-                        await session.delete(batch)
-                        return ReleaseBatchResult(
-                            batch_id=None,
-                            batch_status=None,
-                            accepted_ids=[],
-                            results=results,
-                            interval_seconds=interval,
-                            at_all=bool(at_all),
-                        )
                     batch.total_items = len(accepted_ids)
-
                     if command_key:
                         batch.result_json = json.dumps(
                             dict(
@@ -358,6 +347,17 @@ class PushDispatcher:
                                 results=[asdict(r) for r in results],
                             ),
                             ensure_ascii=False,
+                        )
+                    if not accepted_ids:
+                        if command_key:
+                            # A rejected command stays rejected even if the channel reconnects.
+                            batch.trigger_mode = "command"
+                            batch.status = BATCH_STATUS_COMPLETED
+                            batch.finished_at = utcnow()
+                        else:
+                            await session.delete(batch)
+                        return ReleaseBatchResult(
+                            None, None, [], results, interval, bool(at_all)
                         )
             task = self._launch(
                 batch_id, accepted_ids, actor or "admin", bool(at_all), interval

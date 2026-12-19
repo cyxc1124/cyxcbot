@@ -1033,7 +1033,11 @@ class PushQueueStore:
                 T.item_id == item_id,
                 T.target_type == target_type,
                 T.target_id == target_id,
-                T.status.in_(SENDABLE_TARGET_STATUSES),
+                T.status.in_(
+                    SENDABLE_TARGET_STATUSES | {TARGET_STATUS_UNSUBSCRIBED}
+                    if batch_id is not None and status == TARGET_STATUS_SENT
+                    else SENDABLE_TARGET_STATUSES
+                ),
             ]
             if batch_id is not None:
                 filters.append(T.owner_batch_id == batch_id)
@@ -1135,6 +1139,17 @@ class PushQueueStore:
             )
             return res.rowcount == 1
 
+    @staticmethod
+    def _settle_interrupted(target: PushQueueTarget) -> None:
+        if target.in_flight_part is None:
+            return
+        target.in_flight_part = None
+        if target.status in SENDABLE_TARGET_STATUSES:
+            target.status = TARGET_STATUS_UNCERTAIN
+            target.last_error = "送达待核实，请确认后再放行"
+        elif target.status == TARGET_STATUS_UNSUBSCRIBED:
+            target.last_error = "原订阅已取消，在途请求送达情况未知，不能重发"
+
     async def finalize_item_after_attempt(
         self,
         item_id: int,
@@ -1204,10 +1219,7 @@ class PushQueueStore:
                     continue
                 for target in members:
                     target.owner_batch_id = None
-                    if target.in_flight_part is not None:
-                        target.status = TARGET_STATUS_UNCERTAIN
-                        target.last_error = "送达待核实，请确认后再放行"
-                        target.in_flight_part = None
+                    self._settle_interrupted(target)
                 owners = {
                     t.owner_batch_id
                     for t in item.targets
@@ -1691,10 +1703,7 @@ class PushQueueStore:
             for row in in_flight_rows:
                 for target in row.targets:
                     target.owner_batch_id = None
-                    if target.in_flight_part is not None:
-                        target.status = TARGET_STATUS_UNCERTAIN
-                        target.in_flight_part = None
-                        target.last_error = "重启前的投递没有确认回执，请核实后再放行"
+                    self._settle_interrupted(target)
                 has_sendable = any(
                     t.status in SENDABLE_TARGET_STATUSES for t in row.targets
                 )
