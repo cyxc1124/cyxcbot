@@ -9,13 +9,16 @@ B站直播监控核心模块
 """
 
 import asyncio
+from collections.abc import Callable
 from datetime import datetime
 from typing import Dict, Optional, Set
 
 import aiohttp
 from nonebot.log import logger
+from nonebot_plugin_orm import get_session
 
 from shared.config.service import get_config_service
+from shared.db.defaults import utcnow
 from shared.monitor.background_task import spawn_background_task
 from shared.monitor.base import PollingMonitorMixin
 from shared.monitor.check_cycle import CheckCycleLogger
@@ -23,6 +26,26 @@ from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import (
     LIVE_DANMAKU_CLIENT_START_GAP_SECONDS,
     resolve_live_poll_interval_seconds,
+)
+from shared.push import (
+    CHANNEL_OFFICIAL_QQ,
+    EVENT_TYPE_LIVE_END,
+    EVENT_TYPE_LIVE_START,
+    PLUGIN_LIVE_MONITOR,
+    REASON_LIVE_RECOVERY,
+    TARGET_STATUS_PENDING,
+    ChannelAvailabilityService,
+    PlannedTarget,
+    PushDispatcher,
+    PushQueueStore,
+    TargetRateLimiter,
+    channel_for_target_id,
+    ensure_utc,
+    from_unix_timestamp,
+    get_channel_availability_service,
+    get_push_dispatcher,
+    get_push_queue_store,
+    get_target_rate_limiter,
 )
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo, api_manager
 
@@ -36,6 +59,7 @@ from .danmaku_client import DanmakuClient
 from .models import LiveRoomState
 from .notification_delivery import LiveNotificationDelivery
 from .poll_scheduler import register_poll_job, remove_poll_job
+from .push_handler import LivePushHandler
 from .sender import LiveNotificationSender
 from .state_store import LiveMonitorStateStore
 
@@ -84,7 +108,17 @@ class LiveMonitor(PollingMonitorMixin):
 
     _monitor_label = "直播监控"
 
-    def __init__(self, config: Config):
+    def __init__(
+        self,
+        config: Config,
+        *,
+        channel_service: Optional[ChannelAvailabilityService] = None,
+        queue_store: Optional[PushQueueStore] = None,
+        rate_limiter: Optional[TargetRateLimiter] = None,
+        dispatcher: Optional[PushDispatcher] = None,
+        clock: Optional[Callable[[], datetime]] = None,
+        use_push_queue: Optional[bool] = None,
+    ):
         self.config = config
         self.is_running = False
         # 房间状态缓存: room_id -> LiveRoomState
@@ -105,6 +139,13 @@ class LiveMonitor(PollingMonitorMixin):
             templates=config.message_templates,
         )
         self._state_store = LiveMonitorStateStore()
+        self._channel_service = channel_service
+        self._queue_store = queue_store
+        self._rate_limiter = rate_limiter
+        self._dispatcher = dispatcher
+        self._clock: Callable[[], datetime] = clock or utcnow
+        self._use_push_queue_override = use_push_queue
+        self._push_handler: Optional[LivePushHandler] = None
         self._delivery = LiveNotificationDelivery(
             self._sender,
             get_group_mapping=lambda: self.config.live_monitor_mapping,
@@ -112,10 +153,56 @@ class LiveMonitor(PollingMonitorMixin):
             get_at_all=lambda: self.config.live_at_all,
             persist_state=lambda room_id: self._persist_state(room_id),
             is_current_state=self._is_current_room_state,
+            get_channel_service=self._get_channel_service,
+            get_queue_store=self._get_queue_store,
+            get_rate_limiter=self._get_rate_limiter,
+            is_queue_active=self._is_queue_active,
+            clock=self._now,
         )
         self._cycle_logger = CheckCycleLogger("直播监控")
         self.last_check_at: Optional[str] = None
         self.checks_total = 0
+
+    def _get_channel_service(self) -> ChannelAvailabilityService:
+        return self._channel_service or get_channel_availability_service()
+
+    def _get_queue_store(self) -> PushQueueStore:
+        return self._queue_store or get_push_queue_store()
+
+    def _get_rate_limiter(self) -> TargetRateLimiter:
+        return self._rate_limiter or get_target_rate_limiter()
+
+    def _get_dispatcher(self) -> PushDispatcher:
+        return self._dispatcher or get_push_dispatcher()
+
+    def _now(self) -> datetime:
+        now = ensure_utc(self._clock())
+        assert now is not None
+        return now
+
+    def _is_queue_active(self) -> bool:
+        override = getattr(self, "_use_push_queue_override", None)
+        if override is not None:
+            return bool(override)
+        if (
+            getattr(self, "_channel_service", None) is not None
+            or getattr(self, "_queue_store", None) is not None
+            or getattr(self, "_push_handler", None) is not None
+        ):
+            return True
+        return get_channel_availability_service().has_recorded_lifecycle()
+
+    def _register_push_handler(self) -> None:
+        if self._push_handler is None:
+            self._push_handler = LivePushHandler(self)
+        self._get_dispatcher().register_handler(PLUGIN_LIVE_MONITOR, self._push_handler)
+
+    def _unregister_push_handler(self) -> None:
+        if self._push_handler is None:
+            return
+        dispatcher = self._get_dispatcher()
+        if dispatcher.get_handler(PLUGIN_LIVE_MONITOR) is self._push_handler:
+            dispatcher.register_handler(PLUGIN_LIVE_MONITOR, LivePushHandler(None))
 
     def _configured_room_ids(self) -> list[str]:
         return list(self.config.live_monitor_mapping.keys())
@@ -199,6 +286,7 @@ class LiveMonitor(PollingMonitorMixin):
                 self._is_active_room(room_id)
                 and self._is_current_room_state(room_id, state)
             ),
+            include_session_ledger=self._is_queue_active(),
         )
 
     async def reload_config(self):
@@ -372,6 +460,7 @@ class LiveMonitor(PollingMonitorMixin):
 
         # 初始化资源
         await self.init_resources()
+        self._register_push_handler()
 
         # 每次启动都重新建立基准，避免启动时已开播的房间误推送
         for room_id in self.room_states:
@@ -421,6 +510,7 @@ class LiveMonitor(PollingMonitorMixin):
             self._ws_session = None
 
         remove_poll_job()
+        self._unregister_push_handler()
 
         # api_manager 与 B 站链接解析共用，不在此关闭；进程退出时由插件 shutdown 关闭。
 
@@ -663,7 +753,7 @@ class LiveMonitor(PollingMonitorMixin):
             await self._delivery.retry_prepared(room_id, state)
 
     async def _initialize_room(self, room_id: str) -> bool:
-        """记录房间当前直播状态作为基准，不触发推送"""
+        """首次订阅建立基准；已有持久化状态的房间重启/恢复时先核实当前场次再按规则入队。"""
         if not self._is_active_room(room_id):
             return False
 
@@ -671,8 +761,10 @@ class LiveMonitor(PollingMonitorMixin):
         if not state:
             return False
 
+        queue_active = self._is_queue_active()
+
         try:
-            if state.pending_start or state.pending_end:
+            if not queue_active and (state.pending_start or state.pending_end):
                 self.initialized_rooms[room_id] = True
                 await self._delivery.retry_prepared(room_id, state)
                 logger.info("房间 {} 已恢复待投递直播通知", room_id)
@@ -682,22 +774,50 @@ class LiveMonitor(PollingMonitorMixin):
                 int(room_id)
             )
 
-            if room_info:
-                if not self._is_active_room(room_id):
-                    return False
-                if not self._is_current_room_state(room_id, state):
+            if not room_info:
+                if queue_active and state.has_persisted_state:
+                    state.recovery_status = (
+                        "恢复核实直播间状态失败，暂不发送并等待下次核实"
+                    )
+                    try:
+                        await self._persist_state(room_id)
+                    except Exception:
+                        logger.debug("持久化房间 {} 核实失败状态出错（忽略）", room_id)
+                logger.warning("无法获取房间 {} 的初始状态", room_id)
+                return False
+
+            if not self._is_active_room(room_id):
+                return False
+            if not self._is_current_room_state(room_id, state):
+                return False
+
+            async with self._delivery._lock_for(room_id):
+                if self.initialized_rooms.get(room_id, False):
+                    return True
+                if not self._is_active_room(room_id) or not self._is_current_room_state(
+                    room_id, state
+                ):
                     return False
 
+                if queue_active and state.has_persisted_state:
+                    await self._reconcile_room_recovery_unlocked(
+                        room_id, state, room_info, user_info
+                    )
+                    return True
+
+                # 首次订阅：只记录当前直播状态为基准，不触发自动推送也不入队。
                 state.room_info = room_info
                 state.user_info = user_info
                 state.previous_status = room_info.live_status
                 state.clear_pending_start()
                 state.clear_pending_end()
+                state.recovery_status = None
 
                 if room_info.is_living():
                     state.start_time = room_info.live_start_time or int(
-                        datetime.now().timestamp()
+                        self._now().timestamp()
                     )
+                    state.begin_session(state.start_time)
                     streamer_name = user_info.name if user_info else f"房间{room_id}"
                     logger.info(
                         "房间 {} ({}) 首次基准：当前正在直播，不推送",
@@ -705,20 +825,455 @@ class LiveMonitor(PollingMonitorMixin):
                         streamer_name,
                     )
                 else:
+                    state.start_delivery_recorded = True
                     streamer_name = user_info.name if user_info else f"房间{room_id}"
                     logger.info(
                         "房间 {} ({}) 首次基准：当前未开播", room_id, streamer_name
                     )
 
-                self.initialized_rooms[room_id] = True
                 await self._persist_state(room_id)
+                self.initialized_rooms[room_id] = True
                 return True
-
-            logger.warning("无法获取房间 {} 的初始状态", room_id)
         except Exception:
+            if queue_active and state.has_persisted_state:
+                state.recovery_status = "恢复核实直播间状态异常，暂不发送并等待下次核实"
+                try:
+                    await self._persist_state(room_id)
+                except Exception:
+                    pass
             logger.opt(exception=True).error("初始化房间 {} 状态失败", room_id)
 
         return False
+
+    async def _reconcile_room_recovery(
+        self,
+        room_id: str,
+        state: LiveRoomState,
+        room_info: RoomInfo,
+        user_info: Optional[UserInfo],
+    ) -> None:
+        """按场次与已送达台账核实恢复后的直播状态，避免盲发或重放历史通知（#464）。"""
+        async with self._delivery._lock_for(room_id):
+            await self._reconcile_room_recovery_unlocked(
+                room_id, state, room_info, user_info
+            )
+
+    async def _reconcile_room_recovery_unlocked(
+        self,
+        room_id: str,
+        state: LiveRoomState,
+        room_info: RoomInfo,
+        user_info: Optional[UserInfo],
+    ) -> None:
+        """已持有房间锁时执行恢复对账，并在事务失败时完整回滚内存状态。"""
+        if self.initialized_rooms.get(room_id, False):
+            return
+        if not self._is_active_room(room_id) or not self._is_current_room_state(
+            room_id, state
+        ):
+            return
+
+        store = self._get_queue_store()
+        channel_svc = self._get_channel_service()
+        now = self._now()
+        configured_groups = list(self.config.live_monitor_mapping.get(room_id, []))
+        configured_users = list(self.config.live_monitor_user_mapping.get(room_id, []))
+
+        auto_start_after: Optional[tuple[int, str]] = None
+
+        async with self._state_store._persist_locks[room_id]:
+            prev_status = state.previous_status
+            prev_session_id = state.session_id or (
+                state.make_session_id(state.start_time) if state.start_time else ""
+            )
+            curr_is_live = room_info.is_living()
+            curr_start_time = int(room_info.live_start_time or 0) if curr_is_live else 0
+            curr_session_id = (
+                state.make_session_id(curr_start_time)
+                if curr_is_live and curr_start_time > 0
+                else ""
+            )
+            # B 站直播中偶尔返回 live_start_time=0：若上次已为 LIVE，仍按同场次处理，不清空已送达台账。
+            same_live_session = bool(
+                curr_is_live
+                and prev_status == LiveStatus.LIVE
+                and (
+                    curr_start_time == 0
+                    or (curr_session_id and curr_session_id == prev_session_id)
+                )
+            )
+
+            # 快照内存状态，若事务回滚则完整恢复，绝不留下半更新内存状态。
+            state_snapshot = {
+                "previous_status": state.previous_status,
+                "start_time": state.start_time,
+                "session_id": state.session_id,
+                "room_info": state.room_info,
+                "user_info": state.user_info,
+                "last_live_room_info": state.last_live_room_info,
+                "last_live_user_info": state.last_live_user_info,
+                "pending_start": state.pending_start,
+                "pending_start_groups": list(state.pending_start_groups),
+                "pending_start_users": list(state.pending_start_users),
+                "pending_start_delivery": state.pending_start_delivery,
+                "pending_end": state.pending_end,
+                "pending_end_groups": list(state.pending_end_groups),
+                "pending_end_users": list(state.pending_end_users),
+                "pending_end_delivery": state.pending_end_delivery,
+                "start_delivery_recorded": state.start_delivery_recorded,
+                "start_delivered_groups": list(state.start_delivered_groups),
+                "start_delivered_users": list(state.start_delivered_users),
+                "end_delivered_groups": list(state.end_delivered_groups),
+                "end_delivered_users": list(state.end_delivered_users),
+                "recovery_status": state.recovery_status,
+                "end_observed_at": state.end_observed_at,
+                "observation_epoch": state.observation_epoch,
+                "has_persisted_state": state.has_persisted_state,
+            }
+
+            try:
+                async with get_session() as session:
+                    async with session.begin():
+                        if curr_is_live:
+                            effective_session_id = curr_session_id or (
+                                prev_session_id if same_live_session else None
+                            )
+                            # 清理旧场次（含离线期间已结束的多次开播/下播）提醒，只关注最新场次。
+                            await store.expire_by_source(
+                                PLUGIN_LIVE_MONITOR,
+                                str(room_id),
+                                [EVENT_TYPE_LIVE_START, EVENT_TYPE_LIVE_END],
+                                reason="直播间当前处于新场次直播，旧场次提醒已失效",
+                                exclude_event_id=effective_session_id,
+                                session=session,
+                            )
+                            if not same_live_session:
+                                state.begin_session(curr_start_time)
+                                planned_groups = configured_groups
+                                planned_users = configured_users
+                            elif state.pending_start:
+                                if (
+                                    state.pending_start_groups
+                                    or state.pending_start_users
+                                ):
+                                    planned_groups = [
+                                        g
+                                        for g in state.pending_start_groups
+                                        if g in configured_groups
+                                        and g not in state.start_delivered_groups
+                                    ]
+                                    planned_users = [
+                                        u
+                                        for u in state.pending_start_users
+                                        if u in configured_users
+                                        and u not in state.start_delivered_users
+                                    ]
+                                elif state.start_delivery_recorded:
+                                    planned_groups = [
+                                        g
+                                        for g in configured_groups
+                                        if g not in state.start_delivered_groups
+                                    ]
+                                    planned_users = [
+                                        u
+                                        for u in configured_users
+                                        if u not in state.start_delivered_users
+                                    ]
+                                else:
+                                    planned_groups = []
+                                    planned_users = []
+                            else:
+                                # 同场次且无 pending_start（首次基准、已送达、已拒收或已在待发送队列中），
+                                # 不为新增目标或首次基准误补发「正在直播」。
+                                planned_groups = []
+                                planned_users = []
+
+                            effective_start_time = curr_start_time or (
+                                int(state.start_time or 0) if same_live_session else 0
+                            )
+                            event_time = from_unix_timestamp(effective_start_time)
+                            event_time_reliable = event_time is not None
+                            auto_groups, auto_users, raw_queued = (
+                                channel_svc.partition_targets(
+                                    planned_groups,
+                                    planned_users,
+                                    event_time,
+                                    event_time_reliable=event_time_reliable,
+                                )
+                            )
+                            pending_deliv = (
+                                state.pending_start_delivery
+                                if same_live_session
+                                else None
+                            )
+                            queued_pairs: list[tuple[PlannedTarget, str]] = []
+                            for pt, _reason in raw_queued:
+                                starts = (
+                                    (
+                                        pending_deliv.group_starts
+                                        if pt.target_type == "group"
+                                        else pending_deliv.user_starts
+                                    )
+                                    if pending_deliv
+                                    else {}
+                                )
+                                prog = starts.get(pt.target_id, 0)
+                                queued_pairs.append(
+                                    (
+                                        PlannedTarget(
+                                            target_type=pt.target_type,
+                                            target_id=pt.target_id,
+                                            channel=pt.channel,
+                                            status=TARGET_STATUS_PENDING,
+                                            part_progress=prog,
+                                            had_at_all_prefix=bool(
+                                                prog > 0
+                                                and pending_deliv is not None
+                                                and pending_deliv.at_all
+                                                and pt.target_type == "group"
+                                                and pt.channel == CHANNEL_OFFICIAL_QQ
+                                            ),
+                                        ),
+                                        REASON_LIVE_RECOVERY,
+                                    )
+                                )
+
+                            if queued_pairs:
+                                await self._delivery._enqueue_live_targets(
+                                    room_id=room_id,
+                                    status="start",
+                                    state=state,
+                                    session_id=state.session_id
+                                    or state.make_session_id(effective_start_time),
+                                    start_time=effective_start_time,
+                                    room_info=room_info,
+                                    user_info=user_info,
+                                    event_time=event_time,
+                                    event_time_reliable=event_time_reliable,
+                                    queued_pairs=queued_pairs,
+                                    confirmed_groups=list(state.start_delivered_groups),
+                                    confirmed_users=list(state.start_delivered_users),
+                                    rendered_message=(
+                                        pending_deliv.message if pending_deliv else None
+                                    ),
+                                    recovery_live=True,
+                                    session=session,
+                                )
+
+                            state.sync_observed_status(
+                                room_info,
+                                room_info.live_status,
+                                new_user_info=user_info,
+                                start_time=effective_start_time,
+                            )
+                            state.clear_pending_start()
+                            state.clear_pending_end()
+                            state.recovery_status = None
+                            if auto_groups or auto_users:
+                                state.pending_start = True
+                                state.pending_start_groups = auto_groups
+                                state.pending_start_users = auto_users
+                                auto_start_after = (
+                                    effective_start_time,
+                                    state.session_id,
+                                )
+                            await self._state_store.persist(
+                                room_id, state, session=session
+                            )
+                        else:
+                            # 房间当前已下播：所有未发出的开播/正在直播提醒立即失效。
+                            await store.expire_by_source(
+                                PLUGIN_LIVE_MONITOR,
+                                str(room_id),
+                                [EVENT_TYPE_LIVE_START],
+                                reason="直播间当前已下播，旧场次开播提醒已失效",
+                                session=session,
+                            )
+                            if (
+                                prev_status == LiveStatus.LIVE or state.pending_end
+                            ) and state.start_delivery_recorded:
+                                # 仅对“已确认收到本场开播通知且仍订阅且尚未收到下播”的目标生成下播待发送。
+                                if state.pending_end and (
+                                    state.pending_end_groups or state.pending_end_users
+                                ):
+                                    base_end_groups = [
+                                        g
+                                        for g in state.pending_end_groups
+                                        if g in state.start_delivered_groups
+                                    ]
+                                    base_end_users = [
+                                        u
+                                        for u in state.pending_end_users
+                                        if u in state.start_delivered_users
+                                    ]
+                                else:
+                                    base_end_groups = list(state.start_delivered_groups)
+                                    base_end_users = list(state.start_delivered_users)
+
+                                eligible_groups = [
+                                    g
+                                    for g in base_end_groups
+                                    if g in configured_groups
+                                    and g not in state.end_delivered_groups
+                                ]
+                                eligible_users = [
+                                    u
+                                    for u in base_end_users
+                                    if u in configured_users
+                                    and u not in state.end_delivered_users
+                                ]
+                                pending_end_deliv = state.pending_end_delivery
+                                end_queued: list[tuple[PlannedTarget, str]] = [
+                                    (
+                                        PlannedTarget(
+                                            target_type="group",
+                                            target_id=gid,
+                                            channel=channel_for_target_id(gid),
+                                            status=TARGET_STATUS_PENDING,
+                                            part_progress=(
+                                                pending_end_deliv.group_starts.get(
+                                                    gid, 0
+                                                )
+                                                if pending_end_deliv
+                                                else 0
+                                            ),
+                                            had_at_all_prefix=False,
+                                        ),
+                                        REASON_LIVE_RECOVERY,
+                                    )
+                                    for gid in eligible_groups
+                                ] + [
+                                    (
+                                        PlannedTarget(
+                                            target_type="user",
+                                            target_id=uid,
+                                            channel=channel_for_target_id(uid),
+                                            status=TARGET_STATUS_PENDING,
+                                            part_progress=(
+                                                pending_end_deliv.user_starts.get(
+                                                    uid, 0
+                                                )
+                                                if pending_end_deliv
+                                                else 0
+                                            ),
+                                            had_at_all_prefix=False,
+                                        ),
+                                        REASON_LIVE_RECOVERY,
+                                    )
+                                    for uid in eligible_users
+                                ]
+                                if end_queued:
+                                    await self._delivery._enqueue_live_targets(
+                                        room_id=room_id,
+                                        status="end",
+                                        state=state,
+                                        session_id=prev_session_id
+                                        or state.make_session_id(state.start_time),
+                                        start_time=state.start_time,
+                                        room_info=room_info,
+                                        user_info=user_info or state.user_info,
+                                        event_time=now,
+                                        event_time_reliable=True,
+                                        queued_pairs=end_queued,
+                                        confirmed_groups=list(
+                                            state.end_delivered_groups
+                                        ),
+                                        confirmed_users=list(state.end_delivered_users),
+                                        rendered_message=(
+                                            pending_end_deliv.message
+                                            if pending_end_deliv
+                                            else None
+                                        ),
+                                        recovery_live=False,
+                                        session=session,
+                                    )
+                            else:
+                                # 保留最近已送达开播的合法待发送下播项，避免再次重启/重连误将其失效。
+                                preserve_end_session = (
+                                    prev_session_id
+                                    if (
+                                        state.start_delivery_recorded
+                                        and prev_session_id
+                                        and (
+                                            state.start_delivered_groups
+                                            or state.start_delivered_users
+                                        )
+                                    )
+                                    else None
+                                )
+                                await store.expire_by_source(
+                                    PLUGIN_LIVE_MONITOR,
+                                    str(room_id),
+                                    [EVENT_TYPE_LIVE_END],
+                                    reason="离线期间无已通知场次或缺少送达证据，不补发下播提醒",
+                                    exclude_event_id=preserve_end_session,
+                                    session=session,
+                                )
+
+                            state.sync_observed_status(
+                                room_info,
+                                room_info.live_status,
+                                new_user_info=user_info,
+                            )
+                            state.clear_pending_start()
+                            state.clear_pending_end()
+                            state.recovery_status = None
+                            await self._state_store.persist(
+                                room_id, state, session=session
+                            )
+            except BaseException:
+                for attr, value in state_snapshot.items():
+                    setattr(state, attr, value)
+                raise
+
+            self.initialized_rooms[room_id] = True
+
+        if auto_start_after is not None:
+            # 恢复后新开播（如 18:01 > 18:00）的目标按正常自动推送发出。
+            await self._delivery.deliver_start(
+                room_id,
+                state,
+                room_info=room_info,
+                user_info=user_info,
+            )
+
+    async def record_manual_delivery(
+        self,
+        room_id: str,
+        *,
+        event_type: str,
+        event_id: str,
+        target_type: str,
+        target_id: str,
+    ) -> None:
+        """通过叶级持久化锁原子更新场次送达台账并写库，避免与恢复事务竞争且不获取房间锁。"""
+        async with self._state_store._persist_locks[room_id]:
+            room_state = self.room_states.get(room_id)
+            if room_state is None:
+                return
+            if event_type == EVENT_TYPE_LIVE_START:
+                if room_state.session_id in ("", event_id):
+                    room_state.session_id = event_id
+                    room_state.record_start_delivered(target_type, target_id)
+                else:
+                    return
+            elif event_type == EVENT_TYPE_LIVE_END:
+                if room_state.session_id in ("", event_id):
+                    room_state.record_end_delivered(target_type, target_id)
+                else:
+                    return
+            else:
+                return
+            if not self._is_active_room(room_id):
+                return
+            async with get_session() as db:
+                async with db.begin():
+                    await self._state_store.persist(
+                        room_id,
+                        room_state,
+                        session=db,
+                        check_still_valid=lambda: self._is_active_room(room_id),
+                    )
 
     async def _init_room_states(self):
         """初始化所有房间的状态（首次启动时）"""
@@ -917,6 +1472,9 @@ async def start_live_monitor():
 
         # 检查是否有配置的房间
         if not config.live_monitor_mapping:
+            get_push_dispatcher().register_handler(
+                PLUGIN_LIVE_MONITOR, LivePushHandler(None)
+            )
             logger.warning("未配置任何直播间监控，跳过启动")
             return
 
@@ -948,7 +1506,12 @@ async def start_live_monitor():
 
         except Exception:
             logger.opt(exception=True).error("启动直播监控失败")
+            if live_monitor_instance is not None:
+                live_monitor_instance._unregister_push_handler()
             live_monitor_instance = None
+            get_push_dispatcher().register_handler(
+                PLUGIN_LIVE_MONITOR, LivePushHandler(None)
+            )
 
 
 async def stop_live_monitor():
@@ -969,3 +1532,6 @@ async def stop_live_monitor():
         except Exception:
             logger.opt(exception=True).error("停止直播监控时出错")
             live_monitor_instance = None
+            get_push_dispatcher().register_handler(
+                PLUGIN_LIVE_MONITOR, LivePushHandler(None)
+            )

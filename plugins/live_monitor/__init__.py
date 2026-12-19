@@ -45,6 +45,18 @@ __plugin_meta__ = PluginMetadata(
 driver = get_driver()
 
 
+@driver.on_startup
+async def _():
+    """启动时注册直播推送兜底处理器，确保无活跃监控实例或初始化失败时仍可人工放行历史队列项。"""
+    from shared.push import PLUGIN_LIVE_MONITOR, get_push_dispatcher
+
+    from .push_handler import LivePushHandler
+
+    dispatcher = get_push_dispatcher()
+    if dispatcher.get_handler(PLUGIN_LIVE_MONITOR) is None:
+        dispatcher.register_handler(PLUGIN_LIVE_MONITOR, LivePushHandler(None))
+
+
 @driver.on_bot_connect
 async def _(bot):
     """机器人连接后开始监控"""

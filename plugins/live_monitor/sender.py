@@ -4,10 +4,11 @@
 参考 stream_notify 的推送方式实现
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from functools import partial
-from typing import Iterable, List, Optional, Union
+from typing import Any, Iterable, List, Optional, Union
 
 from nonebot.adapters.onebot.v11.message import Message, MessageSegment
 from nonebot.log import logger
@@ -298,6 +299,9 @@ class LiveNotificationSender:
         on_prepared: Callable[[PendingDelivery], Awaitable[None]] | None = None,
         on_part_sent: DeliveryProgressCallback | None = None,
         is_target_active: Callable[[str, str], bool] | None = None,
+        rate_limiter: Any = None,
+        interval_seconds: int = 15,
+        auto_rate_limit_enabled: bool = False,
     ) -> DeliveryResult:
         """沿目标协议发送开播/下播通知，续传复用已准备的消息。"""
         target_users = target_users or []
@@ -352,35 +356,104 @@ class LiveNotificationSender:
             if on_part_sent is not None:
                 await on_part_sent(kind, target, next_part)
 
+        async def _dispatch_group(group: str) -> TargetDelivery | None:
+            if is_target_active is not None and not is_target_active("group", group):
+                return None
+            can_send = (
+                (lambda target=group: is_target_active("group", target))
+                if is_target_active is not None
+                else None
+            )
+            if rate_limiter is None:
+                return await self._send_group_message(
+                    group,
+                    pending.message,
+                    status,
+                    pending=pending,
+                    on_part_sent=checkpoint,
+                    can_send=can_send,
+                )
+            from shared.push.types import channel_for_target_id
+
+            async with rate_limiter.acquire_slot(
+                channel_for_target_id(group),
+                "group",
+                group,
+                mode="auto",
+                interval_seconds=interval_seconds,
+                auto_rate_limit_enabled=auto_rate_limit_enabled,
+            ) as lease:
+                if is_target_active is not None and not is_target_active(
+                    "group", group
+                ):
+                    return None
+                res = await self._send_group_message(
+                    group,
+                    pending.message,
+                    status,
+                    pending=pending,
+                    on_part_sent=checkpoint,
+                    can_send=can_send,
+                )
+                if res is not None and res.success:
+                    lease.mark_sent()
+                return res
+
+        async def _dispatch_user(user: str) -> TargetDelivery | None:
+            if is_target_active is not None and not is_target_active("user", user):
+                return None
+            can_send = (
+                (lambda target=user: is_target_active("user", target))
+                if is_target_active is not None
+                else None
+            )
+            if rate_limiter is None:
+                return await self._send_private_message(
+                    user,
+                    pending.message,
+                    status,
+                    pending=pending,
+                    on_part_sent=checkpoint,
+                    can_send=can_send,
+                )
+            from shared.push.types import channel_for_target_id
+
+            async with rate_limiter.acquire_slot(
+                channel_for_target_id(user),
+                "user",
+                user,
+                mode="auto",
+                interval_seconds=interval_seconds,
+                auto_rate_limit_enabled=auto_rate_limit_enabled,
+            ) as lease:
+                if is_target_active is not None and not is_target_active("user", user):
+                    return None
+                res = await self._send_private_message(
+                    user,
+                    pending.message,
+                    status,
+                    pending=pending,
+                    on_part_sent=checkpoint,
+                    can_send=can_send,
+                )
+                if res is not None and res.success:
+                    lease.mark_sent()
+                return res
+
+        if rate_limiter is not None and (len(pending.groups) + len(pending.users)) > 1:
+            gathered = await asyncio.gather(
+                *(_dispatch_group(g) for g in pending.groups),
+                *(_dispatch_user(u) for u in pending.users),
+            )
+            return DeliveryResult(targets=[r for r in gathered if r is not None])
+
         targets = []
         for group in pending.groups:
-            if is_target_active is not None and not is_target_active("group", group):
-                continue
-            result = await self._send_group_message(
-                group,
-                pending.message,
-                status,
-                pending=pending,
-                on_part_sent=checkpoint,
-                can_send=(lambda target=group: is_target_active("group", target))
-                if is_target_active is not None
-                else None,
-            )
+            result = await _dispatch_group(group)
             if result is not None:
                 targets.append(result)
         for user in pending.users:
-            if is_target_active is not None and not is_target_active("user", user):
-                continue
-            result = await self._send_private_message(
-                user,
-                pending.message,
-                status,
-                pending=pending,
-                on_part_sent=checkpoint,
-                can_send=(lambda target=user: is_target_active("user", target))
-                if is_target_active is not None
-                else None,
-            )
+            result = await _dispatch_user(user)
             if result is not None:
                 targets.append(result)
         return DeliveryResult(targets=targets)
