@@ -11,7 +11,7 @@
   - 按 `event_time < recovered_at`、通道离线或 `event_time_reliable=False` 判定积压，仅将受影响通道的目标转入待发送队列。
 - **队列与事务一致性**（`queue_store.py`）：
   - 所有写入接口支持传入调用方的 SQLAlchemy `AsyncSession`，允许监控插件在**同一个数据库事务**内完成入队、移出旧重试状态和推进游标。
-  - 按 `(platform, dedupe_kind, source_key, event_id)` 去重：同一动态的普通发布/新投稿（`dynamic`）与置顶变更（`pinned`）使用独立命名空间，互不覆盖。
+  - 按 `(platform, dedupe_kind, source_key, event_id)` 去重：同一动态的普通发布/新投稿（`dynamic`）与置顶变更（`pinned`）使用独立命名空间，互不覆盖。重新置顶开启新一轮时分配新的队列 ID，旧记录与发送历史保持关联。放行和忽略支持按管理员查看的版本逐项核对，过期选择返回冲突。
   - 已被管理员忽略（`ignored`）或已完成（`completed`）的记录不会被重复轮询或延迟翻页复活。
   - 仅 `status == "pending"` 的记录计入待管理员决策总数；同一条消息有多个目标或分段仅计 1 条。
   - 启动时调用 `recover_interrupted_items()`，将中断前停留在 `queued` / `sending` 的条目退回 `pending`，并保留已确认的目标和分段进度。
@@ -27,7 +27,7 @@
   - 按实际发送时间计算，不同目标互不阻塞，不限制命令与链接解析回复。
 - **人工放行调度器**（`dispatcher.py`）：
   - 仅放行管理员显式选中的记录，按原始事件时间从早到晚调度，默认关闭 `@全体` 并通过 `resolve_effective_start()` 对齐分段下标。
-  - 发送前复核有效性与当前订阅关系，只发给原计划中仍订阅且未成功的目标，绝不发给新增目标。
+  - 每个目标等待限速结束后重新核对批次归属、提醒有效性、最新订阅关系和投递进度，只发给原计划中仍订阅且未成功的目标，绝不发给新增目标。
   - 中止批次、通道再次离线或进程重启时立即停止剩余投递、保存已确认目标与分段进度，未完成部分回到 `pending`。
   - 推送参数（`push_target_interval_seconds`、`push_auto_rate_limit_enabled`、`dynamic_online_push_timeout_minutes`）经 `ConfigService` 热重载生效，修改设置不会放行历史消息。
 
@@ -37,8 +37,10 @@
 
 - `GET /api/v1/push/summary`：轻量级待发送总数（`pending_count`）、按平台/类型计数、运行中批次计数及双通道可用状态，与未筛选待发送列表口径一致。
 - `GET /api/v1/push/queue` / `GET /api/v1/push/queue/{item_id}`：分页筛选（状态、分类、平台、事件类型、作者/房间、关键词、时间范围）及只读目标与分段进度详情。
-- `POST /api/v1/push/queue/release`：对显式选中的 `item_ids` 发起单条或批量放行（默认 `at_all=false`），返回批次信息与逐条结果（含并发冲突、失效等原因）。
-- `POST /api/v1/push/queue/ignore`：对显式选中的 `item_ids` 确认忽略并写入处理记录。
+- `POST /api/v1/push/queue/release`：对显式选中的 `items` 发起单条或批量放行（默认 `at_all=false`），返回批次信息与逐条结果（含并发冲突、失效等原因）。
+- `POST /api/v1/push/queue/ignore`：对显式选中的 `items` 确认忽略并写入处理记录。
 - `GET /api/v1/push/batches` / `GET /api/v1/push/batches/{batch_id}` / `POST /api/v1/push/batches/{batch_id}/abort`：查看批次进度并支持立即中止。
 - `GET /api/v1/push/records`：分页查询自动推送、人工补发、忽略和失效记录，并标注哪些记录当前仍可再次放行（`can_re_release`）。
 - `GET /api/v1/push/settings` / `PATCH /api/v1/push/settings`：读写跨插件目标间隔、自动限速开关与 B 站动态在线推送时限，保存后热生效且不放行历史消息。
+
+放行和忽略均提交 `{"items":[{"id":12,"version":3}]}`，版本来自管理员看到的记录。缺少版本、重复 ID 或自定义接收人会被拒绝（HTTP 422）。批量操作逐条返回结果，版本变化的条目返回 `conflict`，请刷新后重新确认。

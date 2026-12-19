@@ -670,7 +670,8 @@ async def get_push_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
         platform=item.platform,
         event_types=[item.event_type],
         queue_item_id=item.id,
-        event_id=item.event_id,
+        # 同一动态可多次置顶，按动态 ID 匹配会串入上一轮的发送记录。
+        event_id=None if item.event_type == EVENT_TYPE_PINNED else item.event_id,
         page=1,
         page_size=20,
     )
@@ -682,14 +683,15 @@ async def get_push_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
 
 
 async def release_push_items(
-    item_ids: list[int],
+    expected_versions: dict[int, int],
     *,
     actor: str,
     at_all: bool = False,
 ) -> Dict[str, Any]:
     dispatcher = get_push_dispatcher()
     result = await dispatcher.release_items(
-        item_ids,
+        list(expected_versions),
+        expected_versions=expected_versions,
         actor=actor,
         at_all=at_all,
     )
@@ -716,13 +718,16 @@ async def release_push_items(
 
 
 async def ignore_push_items(
-    item_ids: list[int],
+    expected_versions: dict[int, int],
     *,
     actor: str,
     reason: str = "",
 ) -> Dict[str, Any]:
     ignored_ids, results = await get_push_queue_store().ignore_items(
-        item_ids, actor=actor, reason=reason.strip()
+        list(expected_versions),
+        expected_versions=expected_versions,
+        actor=actor,
+        reason=reason.strip(),
     )
     return {
         "ignored_ids": ignored_ids,

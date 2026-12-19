@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from shared.push.settings import (
     DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
@@ -103,21 +103,35 @@ class PushQueueDetailResponse(PushQueueItemResponse):
 PositiveItemId = Annotated[StrictInt, Field(ge=1, le=9_223_372_036_854_775_807)]
 
 
-class PushReleaseRequest(BaseModel):
-    """Explicitly select queue item IDs to release; custom recipients are forbidden."""
-
+class PushSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    item_ids: list[PositiveItemId] = Field(..., min_length=1, max_length=200)
+    id: PositiveItemId
+    version: PositiveItemId
+
+
+class PushActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[PushSelection] = Field(min_length=1, max_length=200)
+
+    @field_validator("items")
+    @classmethod
+    def unique_items(cls, items: list[PushSelection]) -> list[PushSelection]:
+        if len({item.id for item in items}) != len(items):
+            raise ValueError("同一消息只能选择一次")
+        return items
+
+    @property
+    def expected_versions(self) -> dict[int, int]:
+        return {item.id: item.version for item in self.items}
+
+
+class PushReleaseRequest(PushActionRequest):
     at_all: bool = False
 
 
-class PushIgnoreRequest(BaseModel):
-    """Explicitly select queue item IDs to confirm ignore."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    item_ids: list[PositiveItemId] = Field(..., min_length=1, max_length=200)
+class PushIgnoreRequest(PushActionRequest):
     reason: str = Field(default="", max_length=300)
 
 
