@@ -50,7 +50,7 @@ async def freeze_members(
     db: AsyncSession,
     item: PushQueueItem,
     batch_id: int,
-    epochs: dict[str, int] | None,
+    epochs: dict[str, int],
     recipients: set[tuple[str, str]] | None,
     *,
     allow_uncertain: bool,
@@ -60,23 +60,18 @@ async def freeze_members(
         t
         for t in item.targets
         if pending_for_admin(t)
+        and t.channel in epochs
         and (recipients is None or (t.target_type, t.target_id) in recipients)
         and (allow_uncertain or t.status != TARGET_STATUS_UNCERTAIN)
     ]
     if not selected:
         return False
-    if epochs is None:
-        epochs = {
-            r.channel: r.epoch
-            for r in (await db.scalars(select(PushChannelState))).all()
-            if r.available
-        }
     for t in selected:
         db.add(
             PushPlanTarget(
                 batch_id=batch_id,
                 target_pk=t.id,
-                epoch=epochs.get(t.channel, -1),
+                epoch=epochs[t.channel],
                 start_part=t.part_progress,
                 approved_version=item.version - 1,
                 plan_fingerprint=t.plan_fingerprint,
