@@ -646,6 +646,9 @@ class PushChannelState(Model):
     __tablename__ = "shared_db_pushchannelstate"
 
     channel: Mapped[str] = mapped_column(String(32), primary_key=True)
+    epoch: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     available: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     unavailable_since: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -672,6 +675,14 @@ class PushBatch(Model):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)
+    trigger_mode: Mapped[str] = mapped_column(
+        String(16), default="manual", server_default="manual", nullable=False
+    )
+    command_key: Mapped[Optional[str]] = mapped_column(
+        String(64), unique=True, index=True
+    )
+    request_signature: Mapped[Optional[str]] = mapped_column(String(64))
+    result_json: Mapped[Optional[str]] = mapped_column(Text)
     created_by: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -801,6 +812,8 @@ class PushQueueTarget(Model):
     target_type: Mapped[str] = mapped_column(String(16), nullable=False)
     target_id: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    owner_batch_id: Mapped[Optional[int]] = mapped_column(Integer, index=True)
+    in_flight_part: Mapped[Optional[int]] = mapped_column(Integer)
     part_progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_parts: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     plan_fingerprint: Mapped[str] = mapped_column(
@@ -818,6 +831,26 @@ class PushQueueTarget(Model):
     )
 
     item: Mapped["PushQueueItem"] = relationship(back_populates="targets")
+
+
+class PushPlanTarget(Model):
+    """一次授权的固定成员。投递进度保存在目标行，不能从后来加入的目标扩展名单。"""
+
+    __tablename__ = "shared_db_pushplantarget"
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("shared_db_pushbatch.id", ondelete="CASCADE"), primary_key=True
+    )
+    target_pk: Mapped[int] = mapped_column(
+        ForeignKey("shared_db_pushqueuetarget.id", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    start_part: Mapped[int] = mapped_column(Integer, nullable=False)
+    approved_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    plan_fingerprint: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=""
+    )
 
 
 class PushDeliveryRecord(Model):

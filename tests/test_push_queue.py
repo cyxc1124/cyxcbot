@@ -1502,3 +1502,97 @@ async def test_stale_queue_selection_cannot_affect_new_recipients(isolated_push_
     assert not (await store.ignore_items(ids))[0]
     assert (await store.get_item(fresh.item_id)).status == QUEUE_STATUS_PENDING
     assert (await store.get_by_dedupe_key(out.dedupe_key)).id == fresh.item_id
+
+
+async def test_approved_membership_and_unknown_receipt(isolated_push_db):
+    """A new target remains pending while the original plan is sending."""
+    get_session, _ = isolated_push_db
+    svc = ChannelAvailabilityService()
+    await svc.record_process_startup()
+    connected = await svc.record_channel_connected(CHANNEL_ONEBOT)
+    store = PushQueueStore()
+
+    def request(gid):
+        return PushEnqueueRequest(
+            platform="bilibili",
+            source_plugin="dynamic_monitor",
+            event_type="dynamic",
+            source_key="12",
+            event_id="300",
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget("group", gid)],
+        )
+
+    async def batch():
+        async with get_session() as db, db.begin():
+            row = PushBatch(total_items=1)
+            db.add(row)
+            await db.flush()
+            return row.id
+
+    out = await store.enqueue(request("10001"))
+    a = await batch()
+    assert (await store.claim_for_release([out.item_id], batch_id=a))[0] == [
+        out.item_id
+    ]
+    first = await store.get_item(out.item_id)
+    ta = first.targets[0]
+    assert await store.plan_epochs(a) == {ta.id: connected.epoch}
+    await store.enqueue(request("10002"))
+    assert await store.count_pending() == 1
+    assert await store.mark_sending(out.item_id, batch_id=a)
+    assert await store.count_pending() == 1
+    b = await batch()
+    assert (await store.claim_for_release([out.item_id], batch_id=b))[0] == [
+        out.item_id
+    ]
+    second = await store.get_item(out.item_id)
+    tb = second.targets[1]
+    assert await store.plan_epochs(b) == {tb.id: connected.epoch}
+    assert not await store.reserve_part(a, tb.id, 0, connected.epoch)
+    assert await store.reserve_part(a, ta.id, 0, connected.epoch)
+    assert not await store.reserve_part(a, ta.id, 0, connected.epoch)
+    await svc.record_channel_disconnected(CHANNEL_ONEBOT, still_connected=False)
+    restored = await svc.record_channel_connected(CHANNEL_ONEBOT)
+    assert restored.epoch > connected.epoch
+    assert not await store.reserve_part(b, tb.id, 0, connected.epoch)
+    assert not await store.reserve_part(b, tb.id, 0, restored.epoch)
+    await store.recover_interrupted_items()
+    current = await store.get_item(out.item_id)
+    assert [t.status for t in current.targets] == ["uncertain", "pending"]
+    assert all(t.owner_batch_id is None for t in current.targets)
+    c = await batch()
+    await store.claim_for_release([out.item_id], batch_id=c)
+    assert await store.plan_epochs(c) == {tb.id: restored.epoch}
+    assert await store.count_pending() == 1
+
+
+async def test_competing_approvals_have_only_one_owner(isolated_push_db):
+    get_session, _ = isolated_push_db
+    store = PushQueueStore()
+    out = await store.enqueue(
+        PushEnqueueRequest(
+            platform="x",
+            source_plugin="x_monitor",
+            event_type="tweet",
+            source_key="demo",
+            event_id="305",
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget("group", "10001")],
+        )
+    )
+    async with get_session() as db, db.begin():
+        batches = [PushBatch(total_items=1) for _ in range(2)]
+        db.add_all(batches)
+        await db.flush()
+        ids = [row.id for row in batches]
+    results = await asyncio.gather(
+        *(
+            store.claim_for_release(
+                [out.item_id], batch_id=bid, expected_versions={out.item_id: 1}
+            )
+            for bid in ids
+        )
+    )
+    assert sum(len(accepted) for accepted, _ in results) == 1
+    assert sorted([len(await store.plan_epochs(bid)) for bid in ids]) == [0, 1]
