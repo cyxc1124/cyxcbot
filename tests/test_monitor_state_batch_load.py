@@ -1157,9 +1157,7 @@ async def test_x_retry_reconciles_recipients_after_restart(
     else:
         assert await restarted._send_tweet_notification("author", tweet)
     assert accepted[kept] == before[kept]
-    assert accepted[new] - before[new] == (
-        0 if change in ("cancel", "only_done", "cancel_crash") else 1
-    )
+    assert accepted[new] == before[new]
     assert accepted[old] - before[old] == (
         1 if change in ("add", "template", "crash") else 0
     )
@@ -1220,12 +1218,7 @@ async def test_x_legacy_replaced_recipient_is_not_counted_without_send(
         url="",
     )
     await instance._deliver_new_tweets("author", [tweet], 0)
-    assert instance.sender.send_message.await_count == 1
-    assert (
-        instance.sender.send_message.await_args.args[1:3] == (["2002"], [])
-        if scope == "group"
-        else instance.sender.send_message.await_args.args[1:3] == ([], ["2002"])
-    )
+    instance.sender.send_message.assert_not_awaited()
     assert instance.last_tweet_ids["author"] == "200"
 
 
@@ -1234,7 +1227,7 @@ async def test_x_legacy_replaced_recipient_is_not_counted_without_send(
 @pytest.mark.parametrize(
     "replace_during", ["persist", "failure", "success", "readd_pending", "readd_done"]
 )
-async def test_x_inflight_replacement_retains_cursor_until_new_target_sent(
+async def test_x_inflight_replacement_never_expands_original_roster(
     db_context, monkeypatch, scope, replace_during
 ):
     from unittest.mock import AsyncMock
@@ -1306,12 +1299,15 @@ async def test_x_inflight_replacement_retains_cursor_until_new_target_sent(
         name="Author",
         url="",
     )
-    assert not await monitor._send_tweet_notification("author", tweet)
-    assert monitor.last_tweet_ids["author"] == "100"
     assert await monitor._send_tweet_notification("author", tweet)
-    assert monitor.sender.send_message.await_args.args[1:3] == (
-        (["2002"], []) if scope == "group" else ([], ["2002"])
-    )
+    if replace_during == "persist":
+        monitor.sender.send_message.assert_not_awaited()
+    else:
+        monitor.sender.send_message.assert_awaited_once()
+        assert monitor.sender.send_message.await_args.args[1:3] == (
+            (["1001"], []) if scope == "group" else ([], ["1001"])
+        )
+    assert "author" not in monitor._pending_tweet_delivery
     assert monitor.last_tweet_ids["author"] == "200"
 
 

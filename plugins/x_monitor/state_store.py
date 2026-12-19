@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional, Tuple
+import asyncio
+from collections import defaultdict
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from nonebot_plugin_orm import get_session
 from sqlalchemy import select
@@ -23,6 +25,9 @@ PendingDelivery = Tuple[str, str, List[Tuple[str, int]], List[Tuple[str, int]]]
 
 class XMonitorStateStore:
     """负责 XMonitor 运行时状态的加载、持久化与删除。"""
+
+    def __init__(self) -> None:
+        self._persist_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def load(
         self,
@@ -76,6 +81,34 @@ class XMonitorStateStore:
                         initialized_usernames[username] = False
                         pending_tweet_delivery.pop(username, None)
 
+    async def _write_row(
+        self,
+        session: Any,
+        username: str,
+        *,
+        last_tweet_ids: Dict[str, str],
+        initialized_usernames: Dict[str, bool],
+        pending_tweet_delivery: Dict[str, PendingDelivery],
+        check_still_valid: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        row = await session.get(XMonitorState, username)
+        if check_still_valid is not None and not check_still_valid():
+            return
+        if not row:
+            row = XMonitorState(username=username)
+            session.add(row)
+        row.last_tweet_id = last_tweet_ids.get(username, "0")
+        row.initialized = initialized_usernames.get(username, False)
+        pending = pending_tweet_delivery.get(username)
+        if pending:
+            row.pending_tweet_id = encode_pending_tweet_ref(pending[0], pending[1])
+            row.pending_group_ids = encode_pending_targets(pending[2])
+            row.pending_user_ids = encode_pending_targets(pending[3])
+        else:
+            row.pending_tweet_id = None
+            row.pending_group_ids = ""
+            row.pending_user_ids = ""
+
     async def persist(
         self,
         username: str,
@@ -84,34 +117,38 @@ class XMonitorStateStore:
         initialized_usernames: Dict[str, bool],
         pending_tweet_delivery: Dict[str, PendingDelivery],
         check_still_valid: Optional[Callable[[], bool]] = None,
+        session: Any = None,
     ) -> None:
         if check_still_valid is not None and not check_still_valid():
             return
-        async with get_session() as session:
-            async with session.begin():
-                row = await session.get(XMonitorState, username)
-                if check_still_valid is not None and not check_still_valid():
-                    return
-                if not row:
-                    row = XMonitorState(username=username)
-                    session.add(row)
-                row.last_tweet_id = last_tweet_ids.get(username, "0")
-                row.initialized = initialized_usernames.get(username, False)
-                pending = pending_tweet_delivery.get(username)
-                if pending:
-                    row.pending_tweet_id = encode_pending_tweet_ref(
-                        pending[0], pending[1]
+        if session is not None:
+            await self._write_row(
+                session,
+                username,
+                last_tweet_ids=last_tweet_ids,
+                initialized_usernames=initialized_usernames,
+                pending_tweet_delivery=pending_tweet_delivery,
+                check_still_valid=check_still_valid,
+            )
+            return
+        async with self._persist_locks[username]:
+            if check_still_valid is not None and not check_still_valid():
+                return
+            async with get_session() as db:
+                async with db.begin():
+                    await self._write_row(
+                        db,
+                        username,
+                        last_tweet_ids=last_tweet_ids,
+                        initialized_usernames=initialized_usernames,
+                        pending_tweet_delivery=pending_tweet_delivery,
+                        check_still_valid=check_still_valid,
                     )
-                    row.pending_group_ids = encode_pending_targets(pending[2])
-                    row.pending_user_ids = encode_pending_targets(pending[3])
-                else:
-                    row.pending_tweet_id = None
-                    row.pending_group_ids = ""
-                    row.pending_user_ids = ""
 
     async def delete(self, username: str) -> None:
-        async with get_session() as session:
-            async with session.begin():
-                row = await session.get(XMonitorState, username)
-                if row:
-                    await session.delete(row)
+        async with self._persist_locks[username]:
+            async with get_session() as session:
+                async with session.begin():
+                    row = await session.get(XMonitorState, username)
+                    if row:
+                        await session.delete(row)
