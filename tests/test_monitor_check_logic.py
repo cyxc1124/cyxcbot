@@ -1,4 +1,4 @@
-"""Tests for extracted live/dynamic monitor helper modules (issue #99)."""
+"""Tests for extracted dynamic monitor helper modules (issue #99)."""
 
 from __future__ import annotations
 
@@ -42,16 +42,6 @@ def _load_check_logic():
     )
 
 
-def _load_notification_delivery():
-    plugin_root = ROOT / "plugins" / "live_monitor"
-    _ensure_package("plugins", ROOT / "plugins")
-    _ensure_package("plugins.live_monitor", plugin_root)
-    return _load_module(
-        "plugins.live_monitor.notification_delivery",
-        plugin_root / "notification_delivery.py",
-    )
-
-
 def _dynamic(dynamic_id: int, timestamp: int = 0):
     return SimpleNamespace(id=dynamic_id, timestamp=timestamp)
 
@@ -85,25 +75,3 @@ def test_find_pinned_dynamic():
     dynamics = [_dynamic(1), _dynamic(2), _dynamic(3)]
     assert check_logic.find_pinned_dynamic(dynamics, 2) is dynamics[1]
     assert check_logic.find_pinned_dynamic(dynamics, 9) is None
-
-
-def test_failed_target_ids_splits_groups_and_users():
-    delivery_mod = _load_module(
-        "shared.notify.delivery",
-        ROOT / "shared" / "notify" / "delivery.py",
-    )
-    notification_delivery = _load_notification_delivery()
-    delivery = delivery_mod.DeliveryResult(
-        targets=[
-            delivery_mod.TargetDelivery(
-                target_type="group", target_id="1", success=True
-            ),
-            delivery_mod.TargetDelivery(
-                target_type="group", target_id="2", success=False
-            ),
-            delivery_mod.TargetDelivery(
-                target_type="user", target_id="9", success=False
-            ),
-        ],
-    )
-    assert notification_delivery.failed_target_ids(delivery) == (["2"], ["9"])

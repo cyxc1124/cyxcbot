@@ -100,6 +100,12 @@ async def live_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         async with session_factory() as session:
             yield session
 
+    monkeypatch.setattr(lm_sender_mod, "messaging_bots", lambda: [MagicMock()])
+    monkeypatch.setattr(
+        lm_sender_mod.LiveNotificationSender,
+        "_generate_card_if_needed",
+        AsyncMock(return_value=None),
+    )
     monkeypatch.setattr(channel_state_mod, "get_session", _get_session)
     monkeypatch.setattr(queue_store_mod, "get_session", _get_session)
     monkeypatch.setattr(dispatcher_mod, "get_session", _get_session)
@@ -144,7 +150,6 @@ def _make_live_monitor(
         rate_limiter=limiter,
         dispatcher=dispatcher,
         clock=lambda: now_box[0],
-        use_push_queue=True,
     )
     monitor.is_running = True
     monitor.room_states["777"] = LiveRoomState(room_id=777)
@@ -256,7 +261,7 @@ async def test_scenario_2_still_live_at_recovery_and_pre_release_rechecks(
             "get_room_and_user_info",
             AsyncMock(side_effect=RuntimeError("api down")),
         ),
-        patch.object(lm_push_handler_mod, "send_group", manual_send),
+        patch.object(lm_sender_mod, "send_group", manual_send),
     ):
         await dispatcher.release_items(
             [item_id], actor="admin", wait_for_completion=True
@@ -272,7 +277,7 @@ async def test_scenario_2_still_live_at_recovery_and_pre_release_rechecks(
             "get_room_and_user_info",
             AsyncMock(return_value=(_room(status=LiveStatus.PREPARING), _user())),
         ),
-        patch.object(lm_push_handler_mod, "send_group", manual_send),
+        patch.object(lm_sender_mod, "send_group", manual_send),
     ):
         await dispatcher.release_items(
             [item_id], actor="admin", wait_for_completion=True
@@ -345,7 +350,7 @@ async def test_scenario_3_partial_start_end_only_targets_confirmed_a(live_env) -
             "get_room_and_user_info",
             AsyncMock(return_value=(_room(status=LiveStatus.PREPARING), _user())),
         ),
-        patch.object(lm_push_handler_mod, "send_group", side_effect=fake_send_group),
+        patch.object(lm_sender_mod, "send_group", side_effect=fake_send_group),
     ):
         await dispatcher.release_items(
             [items[0].id], actor="admin", wait_for_completion=True
@@ -905,8 +910,7 @@ async def test_live_manual_release_and_online_delivery_no_abba_deadlock(
                 return_value=(_room(status=LiveStatus.LIVE, start_ts=start_ts), _user())
             ),
         ),
-        patch.object(lm_handler_mod, "send_group", side_effect=slow_manual_send),
-        patch.object(lm_sender_mod, "send_group", AsyncMock()),
+        patch.object(lm_sender_mod, "send_group", side_effect=slow_manual_send),
     ):
         await asyncio.wait_for(
             asyncio.gather(
@@ -973,7 +977,7 @@ async def test_live_fallback_sender_zero_start_session_and_enqueue_failure_reten
     assert monitor.room_states["777"].start_time == 0
     assert monitor.room_states["777"].session_id != f"777:{old_start}"
 
-    # 3. deliver_start preserves offline queued_pairs when _enqueue_live_targets fails transiently.
+    # 计划写入失败时所有目标保持未消费，下次观测重建完整事件。
     m2 = _make_live_monitor(
         now_box=now_box,
         channel_svc=channel_svc,
@@ -986,26 +990,32 @@ async def test_live_fallback_sender_zero_start_session_and_enqueue_failure_reten
     s2 = m2.room_states["777"]
     s2.previous_status = LiveStatus.PREPARING
     new_ts = int(_utc(18, 4).timestamp())
-    s2.begin_session(new_ts)
+
     with (
-        patch.object(lm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
-        patch.object(lm_sender_mod, "send_group", AsyncMock()),
         patch.object(
-            m2._delivery,
-            "_enqueue_live_targets",
-            AsyncMock(side_effect=RuntimeError("db blip")),
+            lm_mod.api_manager,
+            "get_room_and_user_info",
+            AsyncMock(
+                return_value=(_room(status=LiveStatus.LIVE, start_ts=new_ts), _user())
+            ),
         ),
+        patch.object(lm_sender_mod, "send_group", AsyncMock()) as send,
     ):
-        ok = await m2._delivery.deliver_start(
-            "777",
-            s2,
-            room_info=_room(status=LiveStatus.LIVE, start_ts=new_ts),
-            user_info=_user(),
-        )
-    assert ok is False
-    assert s2.pending_start is True
-    assert "OPENID_OFF" in s2.pending_start_groups
-    assert "10001" not in s2.pending_start_groups
+        with patch.object(
+            dispatcher, "stage_event", AsyncMock(side_effect=RuntimeError("db blip"))
+        ):
+            assert not await m2._check_room_status("777")
+            send.assert_not_awaited()
+            assert s2.previous_status == LiveStatus.PREPARING
+            assert s2.session_id == ""
+        assert await m2._check_room_status("777")
+        send.assert_awaited_once()
+        items, _ = await store.list_items()
+        item = next(i for i in items if i.event_id == s2.session_id)
+        assert {t.target_id: t.status for t in item.targets} == {
+            "10001": "sent",
+            "OPENID_OFF": "pending",
+        }
 
 
 @pytest.mark.asyncio
@@ -1014,14 +1024,10 @@ async def test_round4_zero_start_session_isolation_end_observed_at_and_send_exc_
 ) -> None:
     """Round-4 regressions:
     1) Consecutive live sessions with live_start_time=0 get distinct session_ids.
-    2) deliver_end anchors end_observed_at and queues stale end after channel reconnect.
-    3) _send_notification exception in deliver_start/deliver_end preserves offline queued_pairs.
+    2) Preserve end_observed_at and queue stale ends after channel reconnect.
+    3) An automatic send failure must preserve offline targets.
     4) record_manual_delivery persists start ledger atomically under persist lock.
     """
-    from nonebot.adapters.onebot.v11 import Message
-
-    from shared.notify.delivery import PendingDelivery
-
     now_box, channel_svc, store, limiter, dispatcher, _ = live_env
     now_box[0] = _utc(18, 0)
     await channel_svc.record_channel_disconnected(CHANNEL_ONEBOT, at=_utc(14, 0))
@@ -1063,18 +1069,18 @@ async def test_round4_zero_start_session_isolation_end_observed_at_and_send_exc_
         patch.object(lm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
         patch.object(lm_sender_mod, "send_group", send_mock),
     ):
-        ok = await m_end._delivery.deliver_end(
-            "777",
-            se,
-            room_info=_room(status=LiveStatus.PREPARING),
-            user_info=_user(),
-        )
+        with patch.object(
+            lm_mod.api_manager,
+            "get_room_and_user_info",
+            return_value=(_room(status=LiveStatus.PREPARING), _user()),
+        ):
+            ok = await m_end._check_room_status("777")
     assert ok is True
     assert send_mock.await_count == 0
     end_items, _ = await store.list_items(status=QUEUE_STATUS_PENDING)
     assert any(it.event_type == EVENT_TYPE_LIVE_END for it in end_items)
 
-    # 3. _send_notification exception preserves offline queued_pairs on pending_start_delivery.
+    # 自动目标发送异常时离线目标与失败目标都已在统一队列。
     m_exc = _make_live_monitor(
         now_box=now_box,
         channel_svc=channel_svc,
@@ -1085,29 +1091,28 @@ async def test_round4_zero_start_session_isolation_end_observed_at_and_send_exc_
     )
     m_exc.initialized_rooms["777"] = True
     sx = m_exc.room_states["777"]
-    sx.begin_session(int(_utc(18, 12).timestamp()))
-    sx.pending_start = True
-    sx.pending_start_delivery = PendingDelivery(
-        message=Message("live start"),
-        groups=["10001"],
-        users=[],
-    )
-    with patch.object(
-        m_exc._delivery,
-        "_send_notification",
-        AsyncMock(side_effect=RuntimeError("boom")),
+    now_box[0] = _utc(18, 13)
+    with (
+        patch.object(
+            lm_mod.api_manager,
+            "get_room_and_user_info",
+            return_value=(
+                _room(status=LiveStatus.LIVE, start_ts=int(_utc(18, 12).timestamp())),
+                _user(),
+            ),
+        ),
+        patch.object(
+            lm_sender_mod, "send_group", AsyncMock(side_effect=RuntimeError("boom"))
+        ) as send,
     ):
-        with pytest.raises(RuntimeError, match="boom"):
-            await m_exc._delivery.deliver_start(
-                "777",
-                sx,
-                room_info=_room(
-                    status=LiveStatus.LIVE,
-                    start_ts=int(_utc(18, 12).timestamp()),
-                ),
-                user_info=_user(),
-            )
-    assert "OPENID_OFF" in sx.pending_start_delivery.groups
+        assert await m_exc._check_room_status("777")
+    assert send.await_count == 2
+    items, _ = await store.list_items()
+    item = next(i for i in items if i.event_id == sx.session_id)
+    assert {t.target_id: t.status for t in item.targets} == {
+        "10001": "failed",
+        "OPENID_OFF": "pending",
+    }
 
     # 4. record_manual_delivery persists start ledger atomically under persist lock.
     await m_exc.record_manual_delivery(
@@ -1128,8 +1133,8 @@ async def test_round5_cancel_restore_finish_rollback_and_zero_start_online_trans
     live_env,
 ) -> None:
     """Round-5 regressions:
-    1) CancelledError during _enqueue_live_targets preserves offline queued_pairs on pending_start_delivery.
-    2) _finish() rolls back end_observed_at when _persist() fails.
+    1) CancelledError during staging preserves the full legacy pending set.
+    2) A failed state write rolls back end_observed_at.
     3) Online PREPARING->LIVE with live_start_time=0 uses synthetic session_id & payload start_time=0
        so validate_before_release does not falsely expire when Bilibili later supplies real start_time.
     """
@@ -1140,7 +1145,7 @@ async def test_round5_cancel_restore_finish_rollback_and_zero_start_online_trans
     await channel_svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18, 0))
     now_box[0] = _utc(18, 5)
 
-    # 1. CancelledError during _enqueue_live_targets restores OPENID_OFF onto pending_start_delivery.
+    # 1. Cancellation leaves online and offline targets available for ingestion.
     m1 = _make_live_monitor(
         now_box=now_box,
         channel_svc=channel_svc,
@@ -1152,35 +1157,36 @@ async def test_round5_cancel_restore_finish_rollback_and_zero_start_online_trans
     m1.initialized_rooms["777"] = True
     s1 = m1.room_states["777"]
     ts_live = int(_utc(18, 5).timestamp())
-    s1.begin_session(ts_live)
+    s1.pending_start = True
+    s1.pending_start_groups = ["10001", "OPENID_OFF"]
     with (
-        patch.object(lm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
-        patch.object(lm_sender_mod, "send_group", AsyncMock()),
         patch.object(
-            m1._delivery,
-            "_enqueue_live_targets",
-            AsyncMock(side_effect=asyncio.CancelledError()),
+            lm_mod.api_manager,
+            "get_room_and_user_info",
+            return_value=(_room(status=LiveStatus.LIVE, start_ts=ts_live), _user()),
         ),
+        patch.object(lm_sender_mod, "send_group", AsyncMock()) as send,
+        patch.object(dispatcher, "stage_event", side_effect=asyncio.CancelledError()),
     ):
         with pytest.raises(asyncio.CancelledError):
-            await m1._delivery.deliver_start(
-                "777",
-                s1,
-                room_info=_room(status=LiveStatus.LIVE, start_ts=ts_live),
-                user_info=_user(),
-            )
-    assert s1.pending_start_delivery is not None
-    assert "OPENID_OFF" in s1.pending_start_delivery.groups
-
-    # 2. _finish() restores end_observed_at on _persist() failure.
+            await m1._check_room_status("777")
+    send.assert_not_awaited()
+    assert s1.pending_start_groups == ["10001", "OPENID_OFF"]
+    assert await store.count_pending() == 0
     s1.pending_end = True
     s1.pending_end_groups = ["10001"]
     s1.end_observed_at = int(_utc(18, 4).timestamp())
-    with patch.object(
-        m1._delivery, "_persist", AsyncMock(side_effect=RuntimeError("db down"))
+    with (
+        patch.object(
+            m1._state_store, "persist", AsyncMock(side_effect=RuntimeError("db down"))
+        ),
+        patch.object(
+            lm_mod.api_manager,
+            "get_room_and_user_info",
+            return_value=(_room(status=LiveStatus.PREPARING), _user()),
+        ),
     ):
-        with pytest.raises(RuntimeError, match="db down"):
-            await m1._delivery._finish("777", s1, "end")
+        assert not await m1._check_room_status("777")
     assert s1.end_observed_at == int(_utc(18, 4).timestamp())
     assert s1.pending_end is True
 
@@ -1205,17 +1211,12 @@ async def test_round5_cancel_restore_finish_rollback_and_zero_start_online_trans
         patch.object(lm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
         patch.object(lm_sender_mod, "send_group", send_mock),
     ):
-        await m3._delivery.deliver_observed_live_start(
-            "777",
-            s3,
-            room_info=zero_room,
-            user_info=_user(),
-            prefetched=None,
-            observed_status=LiveStatus.LIVE,
-            start_time=int(_utc(18, 6).timestamp()),
-            confirm_observed_status=m3._confirm_observed_status,
-            retry_pending=m3._delivery.retry_pending_unlocked,
-        )
+        with patch.object(
+            lm_mod.api_manager,
+            "get_room_and_user_info",
+            return_value=(zero_room, _user()),
+        ):
+            assert await m3._check_room_status("777")
     # Must NOT auto-send when authoritative live_start_time == 0; must enqueue with synthetic session_id.
     assert send_mock.await_count == 0
     assert s3.session_id.startswith("777:0:")
@@ -1325,6 +1326,7 @@ async def test_live_start_reconnect_while_waiting(live_env):
     now[0] = _utc(18, 2)
     clock = _VirtualClock()
     limiter = TargetRateLimiter(clock=clock, sleep=clock.sleep)
+    dispatcher = PushDispatcher(store=store, channel_service=svc, rate_limiter=limiter)
     m = _make_live_monitor(
         now_box=now,
         channel_svc=svc,

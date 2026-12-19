@@ -1,8 +1,8 @@
-"""Unified push queue adapter and manual release handler for Bilibili live monitor."""
+"""直播通知快照、统一发送前复核及单目标回执。"""
 
 from __future__ import annotations
 
-import base64
+import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -11,21 +11,20 @@ from typing import TYPE_CHECKING, Any, Optional
 from nonebot.adapters.onebot.v11.message import Message, MessageSegment
 from nonebot.log import logger
 
-from shared.adapter.outbound import convert_onebot_message, send_group, send_user
+from shared.adapter.outbound import convert_onebot_message
 from shared.adapter.qq_errors import is_terminal_qq_error_text
-from shared.notify.at_all import LIVE_AT_ALL_FALLBACK
 from shared.notify.delivery import DeliveryCancelledError
+from shared.notify.pending_media import MISSING_PENDING_MEDIA
 from shared.push.dispatcher import (
     PreparedPushMessage,
     ReleaseValidationResult,
     TargetSendResult,
+    get_push_dispatcher,
 )
 from shared.push.media import (
-    PUSH_MEDIA_PREFIX,
     inspect_media_refs,
     materialize_push_segments,
     promote_pending_segments,
-    store_bytes,
 )
 from shared.push.types import (
     CHANNEL_OFFICIAL_QQ,
@@ -37,11 +36,14 @@ from shared.push.types import (
     MEDIA_STATUS_NONE,
     PLATFORM_BILIBILI,
     PLUGIN_LIVE_MONITOR,
+    SENDABLE_TARGET_STATUSES,
     PlannedTarget,
     PushEnqueueRequest,
-    channel_for_target_id,
+    ensure_utc,
 )
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo, api_manager
+
+from .models import assess_session
 
 if TYPE_CHECKING:
     from shared.db.models import PushQueueItem, PushQueueTarget
@@ -76,31 +78,7 @@ def _promote_message_segments(
     raw_segments = [
         {"type": seg.type, "data": dict(seg.data)} for seg in Message(message)
     ]
-    promoted, stored_refs, missing_refs = promote_pending_segments(raw_segments)
-    final_segments: list[dict[str, Any]] = []
-    all_refs = list(stored_refs)
-    for seg in promoted:
-        data = seg.get("data")
-        if seg.get("type") == "image" and isinstance(data, dict):
-            file_val = data.get("file")
-            if isinstance(file_val, str) and file_val.startswith("base64://"):
-                try:
-                    raw_bytes = base64.b64decode(file_val[len("base64://") :])
-                    ref = store_bytes(raw_bytes, ext=".png")
-                    all_refs.append(ref)
-                    final_segments.append(
-                        {"type": "image", "data": {**data, "file": ref}}
-                    )
-                    continue
-                except Exception:
-                    logger.opt(exception=True).warning(
-                        "持久化直播卡片图片失败，保留原始段"
-                    )
-            elif isinstance(file_val, str) and file_val.startswith(PUSH_MEDIA_PREFIX):
-                all_refs.append(file_val)
-        final_segments.append(seg)
-
-    unique_refs = list(dict.fromkeys(all_refs))
+    final_segments, unique_refs, missing_refs = promote_pending_segments(raw_segments)
     if missing_refs:
         return (
             final_segments,
@@ -166,9 +144,7 @@ def build_live_enqueue_request(
         payload["segments"] = segments
     else:
         media_status = MEDIA_STATUS_DEFERRED if card_enabled else MEDIA_STATUS_NONE
-        media_note = (
-            "直播卡片将在人工放行时按最新房间信息生成" if card_enabled else None
-        )
+        media_note = "直播卡片将在首次投递前生成" if card_enabled else None
 
     return PushEnqueueRequest(
         platform=PLATFORM_BILIBILI,
@@ -227,6 +203,11 @@ class LivePushHandler:
             int, tuple[Optional[RoomInfo], Optional[UserInfo]]
         ] = {}
 
+    def _store(self):
+        if self._monitor is not None:
+            return self._monitor._get_dispatcher().store
+        return get_push_dispatcher().store
+
     def _active_config(self):
         if self._monitor is not None:
             return self._monitor.config
@@ -275,76 +256,61 @@ class LivePushHandler:
             except json.JSONDecodeError:
                 payload = {}
 
-        if (
-            item.event_type == EVENT_TYPE_LIVE_END
-            and payload.get("start_delivery_recorded") is False
+        monitor = self._monitor
+        state = monitor.room_states.get(item.source_key) if monitor else None
+        epoch = state.observation_epoch if state else 0
+        if item.event_type not in (EVENT_TYPE_LIVE_START, EVENT_TYPE_LIVE_END):
+            return ReleaseValidationResult("expired", "未知的直播事件")
+        if not state or not state.session_id:
+            return ReleaseValidationResult("unverifiable", "尚未恢复房间场次，等待核实")
+        if state.session_id != item.event_id:
+            return ReleaseValidationResult("expired", "场次已变更，旧提醒已失效")
+        start = item.event_type == EVENT_TYPE_LIVE_START
+        if start and state.previous_status != LiveStatus.LIVE:
+            return ReleaseValidationResult("expired", "本场已下播")
+        if not start and (
+            payload.get("start_delivery_recorded") is False
+            or not state.start_delivery_recorded
+            or not (state.start_delivered_groups or state.start_delivered_users)
         ):
-            return ReleaseValidationResult(
-                status="expired",
-                reason="旧记录缺少该场次开播送达证据，不再盲发下播提醒",
-            )
-
+            return ReleaseValidationResult("expired", "缺少该场次开播送达证据")
+        config = self._active_config()
         try:
-            try:
-                room_info, user_info = await api_manager.get_room_and_user_info(
-                    int(item.source_key)
-                )
-            except RuntimeError:
-                if (
-                    api_manager._api is None
-                    or api_manager._session is None
-                    or api_manager._session.closed
-                ):
-                    await api_manager.init(self._active_config().bilibili_cookie)
-                    room_info, user_info = await api_manager.get_room_and_user_info(
-                        int(item.source_key)
-                    )
-                else:
-                    raise
-        except Exception as exc:
-            logger.opt(exception=True).warning(
-                "放行前复核房间 {} 直播状态异常", item.source_key
+            room_info, user_info = await api_manager.get_room_and_user_info(
+                int(item.source_key)
             )
+        except Exception:
+            logger.warning("复核房间 {} 直播状态异常", item.source_key)
             return ReleaseValidationResult(
                 status="unverifiable",
-                reason=f"无法核实房间 {item.source_key} 当前直播状态（{exc}），已保留待决",
+                reason=f"无法核实房间 {item.source_key} 当前直播状态，已保留待决",
             )
 
-        if room_info is None:
+        if (
+            monitor.room_states.get(item.source_key) is not state
+            or config is not self._active_config()
+            or state.observation_epoch != epoch
+        ):
+            return ReleaseValidationResult("unverifiable", "复核期间房间观测已改变")
+        observed_at = ensure_utc(item.observed_at)
+        decision = assess_session(
+            room_info,
+            was_live=start,
+            has_receipts=bool(
+                state.start_delivered_groups or state.start_delivered_users
+            ),
+            known_start=max(state.known_start, int(payload.get("start_time") or 0)),
+            observed_at=state.session_observed_at
+            or (int(observed_at.timestamp()) if observed_at else 0),
+        )
+        if decision in ("stale", "unknown"):
             return ReleaseValidationResult(
-                status="unverifiable",
-                reason=f"获取房间 {item.source_key} 当前直播状态失败，暂不发送并保留待决",
+                "unverifiable", "房间快照过期或无法核实，保留待决"
             )
-
-        if item.event_type == EVENT_TYPE_LIVE_START:
-            if not room_info.is_living():
-                return ReleaseValidationResult(
-                    status="expired",
-                    reason="该场直播已经下播，开播/正在直播提醒已失效",
-                )
-            expected_start = int(payload.get("start_time") or 0)
-            current_start = int(getattr(room_info, "live_start_time", 0) or 0)
-            if (
-                expected_start > 0
-                and current_start > 0
-                and current_start != expected_start
-            ):
-                return ReleaseValidationResult(
-                    status="expired",
-                    reason="直播间已重新开播进入新场次，旧场次开播提醒已失效",
-                )
-            self._cache_validated_snapshot(item.id, room_info, user_info)
-            return ReleaseValidationResult(status="valid")
-
-        if item.event_type == EVENT_TYPE_LIVE_END:
-            if room_info.is_living():
-                return ReleaseValidationResult(
-                    status="expired",
-                    reason="直播间当前已重新开播，旧场次下播提醒已失效",
-                )
-            self._cache_validated_snapshot(item.id, room_info, user_info)
-            return ReleaseValidationResult(status="valid")
-
+        if decision == "new" or (start and decision == "ended"):
+            return ReleaseValidationResult(
+                "expired", "本场已下播或已进入新场次，旧提醒已失效"
+            )
         self._cache_validated_snapshot(item.id, room_info, user_info)
         return ReleaseValidationResult(status="valid")
 
@@ -366,24 +332,13 @@ class LivePushHandler:
         media_status: Optional[str] = None
         media_note: Optional[str] = None
         segments = payload.get("segments")
-        if isinstance(segments, list) and segments:
-            materialized, missing_refs = materialize_push_segments(segments)
-            message = Message(
-                MessageSegment(seg["type"], seg.get("data") or {})
-                for seg in materialized
-                if isinstance(seg, dict) and seg.get("type")
+        frozen = bool(isinstance(segments, list) and segments)
+        if not frozen:
+            room_info = (
+                _deserialize_room_info(payload.get("room_info")) or validated_room
             )
-            if missing_refs:
-                media_status = MEDIA_STATUS_DEGRADED
-                media_note = (
-                    f"历史直播快照有 {len(missing_refs)} 项图片缺失，已跳过缺失段"
-                )
-        else:
-            room_info = validated_room or _deserialize_room_info(
-                payload.get("room_info")
-            )
-            user_info = validated_user or _deserialize_user_info(
-                payload.get("user_info")
+            user_info = (
+                _deserialize_user_info(payload.get("user_info")) or validated_user
             )
             streamer_name = (user_info.name if user_info else None) or str(
                 payload.get("streamer_name")
@@ -414,21 +369,51 @@ class LivePushHandler:
                     duration_seconds=duration,
                 )
 
-        official_base_parts = len(convert_onebot_message(message))
-        official_parts = official_base_parts + (
-            1
-            if at_all
-            and item.event_type == EVENT_TYPE_LIVE_START
-            and official_base_parts > 0
-            else 0
+            # 不把新渲染的结果冒充旧偏移对应的快照。其他无历史偏移的目标仍可独立发送。
+            unknown_plan = any(
+                t.status in SENDABLE_TARGET_STATUSES
+                and t.part_progress
+                and not t.plan_fingerprint
+                for t in item.targets
+            )
+            segments, media_status, media_note = _promote_message_segments(message)
+            store = self._store()
+            if not unknown_plan and not await store.update_item_payload_segments(
+                item.id, segments, batch_id=item.current_batch_id
+            ):
+                # 同一事件的另一批次可能已先冻结正文，必须复用胜出的快照。
+                saved = await store.get_item(item.id)
+                segments = (
+                    json.loads(saved.payload_json or "{}").get("segments")
+                    if saved
+                    else None
+                )
+                if not segments:
+                    raise RuntimeError("直播消息快照未保存")
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                segments, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        materialized, missing_refs = materialize_push_segments(segments)
+        message = Message(
+            MessageSegment(seg["type"], seg.get("data") or {}) for seg in materialized
         )
+        official = convert_onebot_message(message)
+        if not any(kind != MISSING_PENDING_MEDIA for kind, _ in official):
+            raise ValueError("直播通知没有可发送的正文")
+        if missing_refs:
+            media_status = MEDIA_STATUS_DEGRADED
+            media_note = f"历史直播快照有 {len(missing_refs)} 项图片缺失，已跳过缺失段"
         return PreparedPushMessage(
             payload=message,
             media_status=media_status,
             media_note=media_note,
+            fingerprint=fingerprint,
+            frozen_segments=frozen,
             total_parts_by_channel={
                 CHANNEL_ONEBOT: 1,
-                CHANNEL_OFFICIAL_QQ: max(1, official_parts),
+                CHANNEL_OFFICIAL_QQ: len(official),
             },
             at_all_prefix_channels=(
                 frozenset({CHANNEL_OFFICIAL_QQ})
@@ -454,14 +439,26 @@ class LivePushHandler:
             and target.target_type == "group"
             and item.event_type == EVENT_TYPE_LIVE_START
         )
-        ch = target.channel or channel_for_target_id(target.target_id)
-        if ch == CHANNEL_OFFICIAL_QQ:
-            official_parts = len(convert_onebot_message(message))
-            if use_at_all and official_parts > 0:
-                official_parts += 1
-            total_parts = max(1, official_parts)
-        else:
-            total_parts = prepared.total_parts_by_channel.get(ch, 1)
+        if self._monitor is not None:
+            state = self._monitor.room_states.get(item.source_key)
+            if not state or state.session_id != item.event_id:
+                return TargetSendResult(
+                    False, actually_attempted=False, error="场次已变化"
+                )
+            if (
+                item.event_type == EVENT_TYPE_LIVE_END
+                and target.target_id
+                not in getattr(state, f"start_delivered_{target.target_type}s")
+            ):
+                return TargetSendResult(
+                    False,
+                    terminal_rejected=True,
+                    actually_attempted=False,
+                    error="目标缺少本场开播送达证据",
+                )
+        total_parts = prepared.total_parts_by_channel[target.channel] + int(
+            use_at_all and target.channel in prepared.at_all_prefix_channels
+        )
         last_part = effective_start
 
         async def _track_part(next_part: int) -> None:
@@ -470,26 +467,17 @@ class LivePushHandler:
             await on_part_sent(next_part)
 
         try:
-            if target.target_type == "group":
-                await send_group(
-                    target.target_id,
-                    message,
-                    at_all=use_at_all,
-                    at_all_fallback=LIVE_AT_ALL_FALLBACK,
-                    start=effective_start,
-                    on_part_sent=_track_part,
-                    can_send=can_send,
-                )
-            else:
-                await send_user(
-                    target.target_id,
-                    message,
-                    start=effective_start,
-                    on_part_sent=_track_part,
-                    can_send=can_send,
-                )
+            await self._active_sender().send_to_target(
+                target.target_type,
+                target.target_id,
+                message,
+                at_all=use_at_all,
+                start=effective_start,
+                on_part_sent=_track_part,
+                can_send=can_send,
+            )
 
-            # 通过叶级持久化锁原子更新场次送达台账并写库，避免与恢复事务竞争且严禁持有房间锁导致 AB-BA 死锁。
+            # 目标执行槽仍被占用，记录回执时不能等待房间锁。
             if self._monitor is not None:
                 try:
                     await self._monitor.record_manual_delivery(
@@ -500,8 +488,8 @@ class LivePushHandler:
                         target_id=target.target_id,
                     )
                 except Exception:
-                    logger.debug(
-                        "更新房间 {} 场次送达台账失败（忽略）", item.source_key
+                    logger.warning(
+                        "房间 {} 台账暂未更新，将从推送回执恢复", item.source_key
                     )
 
             return TargetSendResult(
@@ -522,7 +510,7 @@ class LivePushHandler:
             terminal = is_terminal_qq_error_text(err_text)
             if not terminal:
                 logger.opt(exception=True).warning(
-                    "人工放行直播提醒 {} 到 {}:{} 失败",
+                    "投递直播提醒 {} 到 {}:{} 失败",
                     item.event_id,
                     target.target_type,
                     target.target_id,

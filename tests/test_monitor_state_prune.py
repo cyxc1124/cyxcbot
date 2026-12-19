@@ -140,8 +140,7 @@ async def db_context():
         LiveTarget,
     ) = _ensure_real_db_modules()
 
-    db_url = os.environ["SQLALCHEMY_DATABASE_URL"]
-    engine = create_async_engine(db_url)
+    engine = create_async_engine(_shared_sqlite_url())
     async with engine.begin() as conn:
         await conn.run_sync(Model.metadata.create_all)
 

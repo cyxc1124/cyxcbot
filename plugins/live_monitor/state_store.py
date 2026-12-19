@@ -61,6 +61,9 @@ class LiveMonitorStateStore:
                                 else ""
                             )
                         )
+                        state.session_observed_at = int(
+                            data.get("session_observed_at") or 0
+                        )
                         state.start_delivered_groups = list(
                             data.get("start_delivered_groups") or []
                         )
@@ -114,7 +117,6 @@ class LiveMonitorStateStore:
         state: LiveRoomState,
         *,
         check_still_valid: Callable[[], bool] | None = None,
-        include_session_ledger: bool = True,
     ) -> None:
         row = await session.get(LiveMonitorState, room_id)
         if check_still_valid is not None and not check_still_valid():
@@ -122,25 +124,23 @@ class LiveMonitorStateStore:
         if not row:
             row = LiveMonitorState(room_id=room_id)
             session.add(row)
-        row.previous_status = (
-            state.previous_status.name if state.previous_status else None
-        )
+        row.previous_status = state.previous_status.name
         row.start_time = state.start_time or None
         row.streamer_name = state.user_info.name if state.user_info else None
         data: dict[str, Any] = {}
-        if include_session_ledger:
-            data.update(
-                {
-                    "session_id": state.session_id,
-                    "start_delivered_groups": list(state.start_delivered_groups),
-                    "start_delivered_users": list(state.start_delivered_users),
-                    "end_delivered_groups": list(state.end_delivered_groups),
-                    "end_delivered_users": list(state.end_delivered_users),
-                    "start_delivery_recorded": bool(state.start_delivery_recorded),
-                    "recovery_status": state.recovery_status,
-                    "end_observed_at": int(state.end_observed_at or 0),
-                }
-            )
+        data.update(
+            {
+                "session_id": state.session_id,
+                "session_observed_at": state.session_observed_at,
+                "start_delivered_groups": list(state.start_delivered_groups),
+                "start_delivered_users": list(state.start_delivered_users),
+                "end_delivered_groups": list(state.end_delivered_groups),
+                "end_delivered_users": list(state.end_delivered_users),
+                "start_delivery_recorded": bool(state.start_delivery_recorded),
+                "recovery_status": state.recovery_status,
+                "end_observed_at": int(state.end_observed_at or 0),
+            }
+        )
         if state.pending_start or state.pending_end:
             for status in ("start", "end"):
                 for suffix in ("", "_groups", "_users"):
@@ -150,11 +150,10 @@ class LiveMonitorStateStore:
                 data[f"pending_{status}_delivery"] = (
                     delivery.to_data() if delivery else None
                 )
-        if state.pending_start or state.pending_end or include_session_ledger:
-            if state.last_live_room_info is not None:
-                data["last_live_room_info"] = state.last_live_room_info.to_dict()
-            if state.last_live_user_info is not None:
-                data["last_live_user_info"] = state.last_live_user_info.to_dict()
+        if state.last_live_room_info is not None:
+            data["last_live_room_info"] = state.last_live_room_info.to_dict()
+        if state.last_live_user_info is not None:
+            data["last_live_user_info"] = state.last_live_user_info.to_dict()
         row.pending_notifications = json.dumps(data, ensure_ascii=False)
         state.has_persisted_state = True
 
@@ -165,7 +164,6 @@ class LiveMonitorStateStore:
         *,
         check_still_valid: Callable[[], bool] | None = None,
         session: Any = None,
-        include_session_ledger: bool = True,
     ) -> None:
         if check_still_valid is not None and not check_still_valid():
             return
@@ -175,7 +173,6 @@ class LiveMonitorStateStore:
                 room_id,
                 state,
                 check_still_valid=check_still_valid,
-                include_session_ledger=include_session_ledger,
             )
             return
         async with self._persist_locks[room_id]:
@@ -186,7 +183,6 @@ class LiveMonitorStateStore:
                         room_id,
                         state,
                         check_still_valid=check_still_valid,
-                        include_session_ledger=include_session_ledger,
                     )
 
     async def delete(self, room_id: str) -> None:
