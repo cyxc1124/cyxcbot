@@ -485,10 +485,10 @@ async def test_failed_first_post_recovery_pinned_enqueue_still_queues_on_retry(
 
 
 @pytest.mark.asyncio
-async def test_multi_hop_unsent_pin_carries_original_prev_id_and_repin_reopens_expired(
+async def test_multi_hop_unsent_pin_carries_original_prev_id_and_repin_starts_new_cycle(
     pinned_env,
 ) -> None:
-    """A->B->C 沿用原置顶 A；C->B 复置顶能重开历史失效项；最终回退到 A 时清理旧提醒且不误报 A。"""
+    """A->B->C 沿用原置顶 A；C->B 复置顶分配新一轮 ID；最终回退到 A 时清理旧提醒且不误报 A。"""
     import json
 
     now_box, channel_svc, store, limiter, dispatcher = pinned_env
@@ -516,6 +516,7 @@ async def test_multi_hop_unsent_pin_carries_original_prev_id_and_repin_reopens_e
     await monitor._drain_pending_deliveries()
     items, _ = await store.list_items(status=QUEUE_STATUS_PENDING)
     assert [i.event_id for i in items] == ["200"]
+    first_b_id = items[0].id
     assert json.loads(items[0].payload_json)["previous_pinned_id"] == 100
 
     # 2. B(200) -> C(300): B 失效，C 继承 previous_pinned_id=100（而非 200）
@@ -534,6 +535,8 @@ async def test_multi_hop_unsent_pin_carries_original_prev_id_and_repin_reopens_e
     await monitor._drain_pending_deliveries()
     items, _ = await store.list_items(status=QUEUE_STATUS_PENDING)
     assert [i.event_id for i in items] == ["200"]
+    assert items[0].id != first_b_id
+    assert (await store.get_item(first_b_id)).status == QUEUE_STATUS_EXPIRED
     assert json.loads(items[0].payload_json)["previous_pinned_id"] == 100
 
     # 4. B(200) -> A(100): 恢复为原置顶 A 且中间从未发出，B 失效且不为 A 生成新提醒！
@@ -861,3 +864,39 @@ async def test_round5_pinned_migration_verified_at_partial_progress_and_reload(
         await m2.reload_config()
     assert ("1001", 260) not in m2._pinned_enqueued_in_cycle
     assert ("1001", 260) not in m2._pinned_partially_sent
+
+
+async def test_manual_pin_cancelled_while_waiting_for_rate_limit(pinned_env):
+    from test_push_dispatcher import _VirtualClock
+
+    now, channels, store, _, _ = pinned_env
+    clock = _VirtualClock()
+    limiter = TargetRateLimiter(clock=clock, sleep=clock.sleep)
+    dispatcher = PushDispatcher(
+        store=store, channel_service=channels, rate_limiter=limiter
+    )
+    await channels.record_channel_connected(CHANNEL_ONEBOT)
+    m = _make_monitor(
+        now_box=now,
+        channel_svc=channels,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        last_id=500,
+    )
+    item = _dyn(200, ts=_utc(2026, 5, 1, 12), is_pinned=True)
+    m.fetcher.fetch_user_dynamics = AsyncMock(return_value=([item], 200))
+    await m._check_user_dynamic("1001")
+    await m._drain_pending_deliveries()
+    queued = (await store.list_items())[0][0]
+    async with limiter.acquire_slot(
+        CHANNEL_ONEBOT, "group", "20001", mode="manual"
+    ) as slot:
+        slot.mark_sent()
+    with patch.object(dm_push_handler_mod, "send_group", AsyncMock()) as send:
+        batch = await dispatcher.release_items([queued.id])
+        await clock.wait_for_sleepers()
+        m.fetcher.fetch_user_dynamics.return_value = ([], None)
+        await clock.drive_until(dispatcher.wait_for_batch(batch.batch_id))
+        send.assert_not_awaited()
+    assert (await store.get_item(queued.id)).status == QUEUE_STATUS_EXPIRED
