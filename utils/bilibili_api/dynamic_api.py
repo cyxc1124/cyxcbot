@@ -316,11 +316,16 @@ class DynamicFetcher:
             author_type = author_info.get("type", "AUTHOR_TYPE_NORMAL")
 
             # 提取时间戳：缺失或 0 时标注不可信，防止误将当前时间当作原始发布时间。
-            raw_pub_ts = author_module.get("pub_ts")
-            if raw_pub_ts in (None, "", 0):
-                raw_pub_ts = item.get("pub_ts")
-            if raw_pub_ts in (None, "", 0):
-                timestamp: int | float | str = int(time.time())
+            raw_pub_ts = next(
+                (
+                    value
+                    for value in (author_module.get("pub_ts"), item.get("pub_ts"))
+                    if value is not None and str(value).strip() not in ("", "0")
+                ),
+                None,
+            )
+            if raw_pub_ts is None:
+                timestamp: int | float | str = 0
                 timestamp_reliable = False
             else:
                 timestamp = raw_pub_ts

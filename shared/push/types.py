@@ -43,11 +43,14 @@ TERMINAL_QUEUE_STATUSES = frozenset(
 TARGET_STATUS_PENDING = "pending"
 TARGET_STATUS_SENT = "sent"
 TARGET_STATUS_FAILED = "failed"
+TARGET_STATUS_UNCERTAIN = "uncertain"
 TARGET_STATUS_REJECTED = "rejected"
 TARGET_STATUS_UNSUBSCRIBED = "unsubscribed"
 TARGET_STATUS_SKIPPED = "skipped"
 
-SENDABLE_TARGET_STATUSES = frozenset({TARGET_STATUS_PENDING, TARGET_STATUS_FAILED})
+SENDABLE_TARGET_STATUSES = frozenset(
+    {TARGET_STATUS_PENDING, TARGET_STATUS_FAILED, TARGET_STATUS_UNCERTAIN}
+)
 TERMINAL_TARGET_STATUSES = frozenset(
     {
         TARGET_STATUS_SENT,
@@ -153,6 +156,7 @@ class ChannelAvailability:
 
     channel: str
     available: bool
+    epoch: int = 0
     unavailable_since: Optional[datetime] = None
     recovered_at: Optional[datetime] = None
     last_seen_available_at: Optional[datetime] = None

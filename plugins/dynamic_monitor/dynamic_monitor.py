@@ -4,13 +4,11 @@ UP主动态监控核心模块
 """
 
 import asyncio
-import inspect
-import json
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 import aiohttp
 from nonebot.adapters.onebot.v11.message import Message
@@ -27,45 +25,30 @@ from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
 from shared.notify.delivery import PendingDelivery
 from shared.push import (
-    ACTION_PUSH,
-    ACTIVE_QUEUE_STATUSES,
-    CHANNEL_OFFICIAL_QQ,
     DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
-    EVENT_TYPE_PINNED,
-    KNOWN_CHANNELS,
-    OUTCOME_FAILED,
-    OUTCOME_PARTIAL,
-    OUTCOME_SUCCESS,
-    PLATFORM_BILIBILI,
     PLUGIN_DYNAMIC_MONITOR,
     REASON_CHANNEL_OFFLINE,
     REASON_LEGACY_PENDING,
     REASON_OFFLINE_BACKLOG,
     REASON_ONLINE_TIMEOUT,
-    REASON_PINNED_CHANGE_BACKLOG,
     REASON_UNRELIABLE_EVENT_TIME,
-    TARGET_STATUS_FAILED,
-    TARGET_STATUS_PENDING,
-    TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
-    TRIGGER_MODE_AUTO,
     ChannelAvailabilityService,
-    DeliveryDecision,
-    DeliveryRecordInput,
     PlannedTarget,
     PushDispatcher,
-    PushEnqueueRequest,
     PushQueueStore,
     TargetRateLimiter,
-    TargetRecordSnapshot,
     build_request_from_legacy_dynamic_entry,
     channel_for_target_id,
     ensure_utc,
     from_unix_timestamp,
-    get_channel_availability_service,
     get_push_dispatcher,
-    get_push_queue_store,
-    get_target_rate_limiter,
+)
+from shared.push.types import (
+    EVENT_TYPE_PINNED,
+    EVENT_TYPE_VIDEO,
+    QUEUE_STATUS_PENDING,
+    SENDABLE_TARGET_STATUSES,
 )
 from utils.bilibili_api import DynamicFetcher
 from utils.screenshot import (
@@ -85,14 +68,16 @@ from .poll_scheduler import register_poll_job, remove_poll_job
 from .push_handler import (
     DynamicPushHandler,
     build_dynamic_enqueue_request,
-    build_dynamic_summary,
-    dynamic_event_type,
 )
 from .sender import DynamicSender
 from .state_store import DynamicMonitorStateStore
 
+
+class _StalePoll(Exception):
+    pass
+
+
 _REASON_PRIORITY = (
-    REASON_PINNED_CHANGE_BACKLOG,
     REASON_OFFLINE_BACKLOG,
     REASON_CHANNEL_OFFLINE,
     REASON_UNRELIABLE_EVENT_TIME,
@@ -105,7 +90,7 @@ def _select_enqueue_reason(reasons: list[str]) -> str:
     for preferred in _REASON_PRIORITY:
         if preferred in reasons:
             return preferred
-    return reasons[0] if reasons else REASON_OFFLINE_BACKLOG
+    return reasons[0] if reasons else ""
 
 
 # 全局截图并发与排队上限；超出并发时排队等待，不降级跳过
@@ -189,36 +174,22 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self._state_store = DynamicMonitorStateStore()
         # uid, dynamic_id, is_pinned -> 尚未成功的群/好友。重试不再发给已成功目标。
         self._pending_targets: Dict[tuple[str, int | str, bool], PendingDelivery] = {}
-        self._channel_service = channel_service
-        self._queue_store = queue_store
-        self._rate_limiter = rate_limiter
+        self._legacy_entries: dict[tuple[str, int | str, bool], dict[str, Any]] = {}
+        if dispatcher is None and any((channel_service, queue_store, rate_limiter)):
+            dispatcher = PushDispatcher(
+                store=queue_store,
+                channel_service=channel_service,
+                rate_limiter=rate_limiter,
+            )
         self._dispatcher = dispatcher
         self._clock: Callable[[], datetime] = clock or utcnow
         self._push_handler: Optional[DynamicPushHandler] = None
-        self._last_notify_outcomes: Dict[tuple[str, int | str, bool], str] = {}
-        self._pending_event_times: Dict[
-            tuple[str, int | str, bool], tuple[Optional[datetime], bool]
-        ] = {}
-        # (uid, channel) -> 最近一次在该通道在线状态下完成置顶核实的 UTC 时间。
-        # 重启或通道重连后未再次核实前，观察到的置顶变化按离线积压入队，不自动补发。
-        self._pinned_verified_at: Dict[tuple[str, str], datetime] = {}
-        self._pending_pin_observed_at: Dict[tuple[str, int | str, bool], datetime] = {}
-        # 追踪同一次置顶重试周期中是否已入队/已对部分目标在线送达，防止重复 reopen_terminal 擦除 sent 记录
-        # 或在部分送达后误判为“从未发过”而静默吞掉复原通知。
-        self._pinned_enqueued_in_cycle: Set[tuple[str, int | str]] = set()
-        self._pinned_partially_sent: Set[tuple[str, int | str]] = set()
 
     def _get_channel_service(self) -> ChannelAvailabilityService:
-        return (
-            getattr(self, "_channel_service", None)
-            or get_channel_availability_service()
-        )
+        return self._get_dispatcher().channel_service
 
     def _get_queue_store(self) -> PushQueueStore:
-        return getattr(self, "_queue_store", None) or get_push_queue_store()
-
-    def _get_rate_limiter(self) -> TargetRateLimiter:
-        return getattr(self, "_rate_limiter", None) or get_target_rate_limiter()
+        return self._get_dispatcher().store
 
     def _get_dispatcher(self) -> PushDispatcher:
         return getattr(self, "_dispatcher", None) or get_push_dispatcher()
@@ -230,16 +201,11 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return now
 
     def _is_queue_active(self) -> bool:
-        override = getattr(self, "_use_push_queue_override", None)
-        if override is not None:
-            return bool(override)
-        if (
-            getattr(self, "_channel_service", None) is not None
-            or getattr(self, "_queue_store", None) is not None
-            or getattr(self, "_push_handler", None) is not None
-        ):
-            return True
-        return get_channel_availability_service().has_recorded_lifecycle()
+        # init_resources 注册处理器。未初始化队列的独立调用方兼容原有快照投递。
+        return (
+            getattr(self, "_push_handler", None) is not None
+            or getattr(self, "_dispatcher", None) is not None
+        )
 
     def _is_online_timed_out(
         self,
@@ -313,16 +279,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self._delivery_locks.pop(uid, None)
         for key in [key for key in self._pending_targets if key[0] == uid]:
             self._pending_targets.pop(key, None)
-        for key in [key for key in self._pending_event_times if key[0] == uid]:
-            self._pending_event_times.pop(key, None)
-        for key in [key for key in self._pending_pin_observed_at if key[0] == uid]:
-            self._pending_pin_observed_at.pop(key, None)
-        for key in [key for key in self._pinned_verified_at if key[0] == uid]:
-            self._pinned_verified_at.pop(key, None)
-        for pkey in [k for k in self._pinned_enqueued_in_cycle if k[0] == uid]:
-            self._pinned_enqueued_in_cycle.discard(pkey)
-        for pkey in [k for k in self._pinned_partially_sent if k[0] == uid]:
-            self._pinned_partially_sent.discard(pkey)
+            self._legacy_entries.pop(key, None)
 
     async def _init_new_uids(self, uids: List[str]) -> None:
         results = await run_with_concurrency(uids, self._check_user_dynamic)
@@ -366,6 +323,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
     async def init_resources(self):
         """初始化资源"""
+        self._dispatcher = self._get_dispatcher()
         self.session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
         self.fetcher = DynamicFetcher(self.session, self.config.bilibili_cookie)
         self.sender = DynamicSender(templates=self.config.message_templates)
@@ -400,16 +358,19 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             initialized_uids=self.initialized_uids,
             pinned_dynamic_ids=self.pinned_dynamic_ids,
             pending_targets=self._pending_targets,
-            pinned_enqueued_in_cycle=self._pinned_enqueued_in_cycle,
+            legacy_entries=self._legacy_entries,
         )
 
-    async def _migrate_legacy_pending_deliveries(self) -> None:
+    async def _migrate_legacy_pending_deliveries(
+        self, *, only_uid: str | None = None
+    ) -> None:
         """将旧版 DynamicMonitorState.pending_deliveries 原子迁入统一待发送队列。"""
         by_uid: Dict[str, list[tuple[tuple[str, int | str, bool], PendingDelivery]]] = (
             defaultdict(list)
         )
         for key, pending in list(self._pending_targets.items()):
-            by_uid[key[0]].append((key, pending))
+            if only_uid is None or key[0] == only_uid:
+                by_uid[key[0]].append((key, pending))
 
         if not by_uid:
             return
@@ -418,85 +379,56 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         for uid, entries in by_uid.items():
             if not self._is_active_uid(uid):
                 continue
-            old_last_id = self.last_dynamic_ids.get(uid, 0)
-            old_pinned = self.pinned_dynamic_ids.get(uid)
-            old_enqueued_in_cycle = {
-                k for k in self._pinned_enqueued_in_cycle if k[0] == uid
-            }
-            migrated_keys: list[tuple[str, int | str, bool]] = []
+            generation = self._check_generation.get(uid, 0)
+            last_id = self.last_dynamic_ids.get(uid, 0)
+            pin_id = self.pinned_dynamic_ids.get(uid)
             try:
-                async with get_session() as session:
-                    async with session.begin():
-                        for key, pending in entries:
-                            _, dyn_id, is_pinned = key
-                            enqueued_in_cycle = bool(
-                                is_pinned
-                                and (uid, dyn_id) in self._pinned_enqueued_in_cycle
-                            )
-                            data = {
-                                "dynamic_id": dyn_id,
-                                "is_pinned": is_pinned,
-                                **pending.to_data(),
-                            }
-                            req = build_request_from_legacy_dynamic_entry(uid, data)
-                            outcome = None
-                            if req.targets:
-                                if is_pinned and not enqueued_in_cycle:
-                                    await store.expire_by_source(
-                                        PLUGIN_DYNAMIC_MONITOR,
-                                        str(uid),
-                                        [EVENT_TYPE_PINNED],
-                                        reason=f"UP主置顶已更换为新动态 {dyn_id}，旧置顶提醒已失效",
-                                        exclude_event_id=str(dyn_id),
-                                        session=session,
-                                    )
-                                outcome = await store.enqueue(
-                                    req,
-                                    session=session,
-                                    reopen_terminal=bool(
-                                        is_pinned and not enqueued_in_cycle
-                                    ),
-                                )
-                            if not is_pinned:
-                                try:
-                                    dyn_int = int(dyn_id)
-                                    self.last_dynamic_ids[uid] = max(
-                                        self.last_dynamic_ids.get(uid, 0), dyn_int
-                                    )
-                                except TypeError, ValueError:
-                                    pass
-                            elif outcome is None or outcome.action != "already_expired":
-                                try:
-                                    self.pinned_dynamic_ids[uid] = int(dyn_id)
-                                except TypeError, ValueError:
-                                    pass
-                            self._pending_targets.pop(key, None)
-                            self._pinned_enqueued_in_cycle.discard((uid, dyn_id))
-                            migrated_keys.append(key)
-
-                        await self._state_store.persist(
-                            uid,
-                            last_dynamic_ids=self.last_dynamic_ids,
-                            initialized_uids=self.initialized_uids,
-                            pinned_dynamic_ids=self.pinned_dynamic_ids,
-                            pending_targets=self._pending_targets,
-                            pinned_enqueued_in_cycle=self._pinned_enqueued_in_cycle,
-                            session=session,
-                        )
-                logger.info(
-                    "UP主 {} 已将 {} 条旧版失败投递快照迁移至统一待发送队列",
-                    uid,
-                    len(migrated_keys),
-                )
-            except Exception:
-                self.last_dynamic_ids[uid] = old_last_id
-                self.pinned_dynamic_ids[uid] = old_pinned
-                self._pinned_enqueued_in_cycle.update(old_enqueued_in_cycle)
+                requests = []
                 for key, pending in entries:
-                    self._pending_targets[key] = pending
+                    _, dyn_id, is_pinned = key
+                    data = self._legacy_entries.get(key) or {
+                        "dynamic_id": dyn_id,
+                        "is_pinned": is_pinned,
+                        **pending.to_data(),
+                    }
+                    req = build_request_from_legacy_dynamic_entry(uid, data)
+                    if not is_pinned and data.get("event_type") == EVENT_TYPE_VIDEO:
+                        req.event_type = EVENT_TYPE_VIDEO
+                    if not req.event_time_reliable:
+                        req.event_time = None
+                    if req.targets:
+                        requests.append(req)
+                    if is_pinned:
+                        pin_id = int(dyn_id)
+                    else:
+                        last_id = max(last_id, int(dyn_id))
+                async with get_session() as session, session.begin():
+                    for req in requests:
+                        await store.enqueue(req, session=session)
+                    await self._state_store.persist(
+                        uid,
+                        last_dynamic_ids={uid: last_id},
+                        initialized_uids=self.initialized_uids,
+                        pinned_dynamic_ids={uid: pin_id},
+                        pending_targets={},
+                        session=session,
+                    )
+                    if not self._check_still_valid(uid, generation):
+                        raise _StalePoll()
+            except _StalePoll:
+                continue
+            except Exception:
                 logger.opt(exception=True).warning(
                     "迁移 UP主 {} 旧版待重试快照到统一队列失败，已回滚保留原状态", uid
                 )
+                continue
+            if self._check_still_valid(uid, generation):
+                self.last_dynamic_ids[uid] = last_id
+                self.pinned_dynamic_ids[uid] = pin_id
+                for key, _ in entries:
+                    self._pending_targets.pop(key, None)
+                    self._legacy_entries.pop(key, None)
+                logger.info("UP主 {} 已迁移 {} 条旧版投递快照", uid, len(entries))
 
     async def _persist_state(self, uid: str, *, check_generation: Optional[int] = None):
         """持久化单个 UID 的监控状态"""
@@ -512,7 +444,6 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             initialized_uids=self.initialized_uids,
             pinned_dynamic_ids=self.pinned_dynamic_ids,
             pending_targets=self._pending_targets,
-            pinned_enqueued_in_cycle=getattr(self, "_pinned_enqueued_in_cycle", None),
             check_still_valid=lambda: (
                 self._is_active_uid(uid)
                 and (
@@ -554,16 +485,6 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self.pinned_dynamic_ids[uid] = None
             for key in [key for key in self._pending_targets if key[0] == uid]:
                 self._pending_targets.pop(key, None)
-            for key in [key for key in self._pending_event_times if key[0] == uid]:
-                self._pending_event_times.pop(key, None)
-            for key in [key for key in self._pending_pin_observed_at if key[0] == uid]:
-                self._pending_pin_observed_at.pop(key, None)
-            for key in [key for key in self._pinned_verified_at if key[0] == uid]:
-                self._pinned_verified_at.pop(key, None)
-            for pkey in [k for k in self._pinned_enqueued_in_cycle if k[0] == uid]:
-                self._pinned_enqueued_in_cycle.discard(pkey)
-            for pkey in [k for k in self._pinned_partially_sent if k[0] == uid]:
-                self._pinned_partially_sent.discard(pkey)
             await self._delete_persisted_state(uid)
         if readded_uids:
             logger.info(
@@ -664,7 +585,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         remove_poll_job()
         await self._cancel_reload_tasks()
 
-        # 等待后台投递完成后再关闭 session/截图服务，避免慢投递被中断后游标不前进
+        # 等待后台投递完成后再关闭 session/截图服务。
         await self._drain_pending_deliveries()
 
         self._unregister_push_handler()
@@ -687,6 +608,14 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
         logger.debug("检查UP主 {} 的动态", uid)
 
+        if self._is_queue_active() and any(
+            key[0] == uid for key in self._pending_targets
+        ):
+            # 旧版快照迁移失败时，禁止将其当作新事件自动重放。
+            await self._migrate_legacy_pending_deliveries(only_uid=uid)
+            if any(key[0] == uid for key in self._pending_targets):
+                return False
+
         # 获取用户的动态列表
         current_pinned_id = self.pinned_dynamic_ids.get(uid)
         # 获取Cookie（如果配置了）
@@ -696,7 +625,6 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             if self.initialized_uids.get(uid)
             else None
         )
-        poll_started_at = self._now()
         result = await self.fetcher.fetch_user_dynamics(
             uid, cookie=cookie, after_id=after_id
         )
@@ -715,31 +643,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             if key[0] == uid and key[2] and key[1] != new_pinned_id
         ]
         for key in stale_pinned:
-            self._pending_targets.pop(key, None)
-        for key in [
-            key
-            for key in self._pending_pin_observed_at
-            if key[0] == uid and key[2] and key[1] != new_pinned_id
-        ]:
-            self._pending_pin_observed_at.pop(key, None)
-        for key in [
-            key
-            for key in self._pending_event_times
-            if key[0] == uid and key[2] and key[1] != new_pinned_id
-        ]:
-            self._pending_event_times.pop(key, None)
-        for pkey in [
-            k
-            for k in self._pinned_enqueued_in_cycle
-            if k[0] == uid and k[1] != new_pinned_id
-        ]:
-            self._pinned_enqueued_in_cycle.discard(pkey)
-        for pkey in [
-            k
-            for k in self._pinned_partially_sent
-            if k[0] == uid and k[1] != new_pinned_id
-        ]:
-            self._pinned_partially_sent.discard(pkey)
+            self._pending_targets.pop(key)
 
         # 检查是否有新动态
         last_dynamic_id = self.last_dynamic_ids.get(uid, 0)
@@ -778,32 +682,16 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 self.last_dynamic_ids[uid] = new_last_dynamic_id
             self.pinned_dynamic_ids[uid] = new_pinned_id
             self.initialized_uids[uid] = True
-            self._mark_pinned_verified(uid, poll_started_at)
             await self._persist_state(uid, check_generation=check_generation)
             return True
 
-        # 先快照本轮开始前各通道是否已完成恢复后置顶核实，再在轮询结束时推进核实时间。
-        pinned_verified_snapshot = {
-            ch: self._pinned_verified_at.get((uid, ch)) for ch in KNOWN_CHANNELS
-        }
+        if self._is_queue_active():
+            return await self._stage_feed(
+                uid, dynamics, new_pinned_id, new_dynamics, check_generation
+            )
 
         # 处理置顶动态变化（只有在非首次启动时才推送置顶动态变化）
         pinned_updated = False
-        pinned_delivery_spawned = False
-        (
-            reverted_to_original,
-            carried_prev_pinned,
-        ) = await self._reconcile_pinned_queue_on_poll(
-            uid,
-            new_pinned_id=new_pinned_id,
-            current_pinned_id=current_pinned_id,
-            expire_superseded=(new_pinned_id == current_pinned_id),
-        )
-        effective_previous_pinned_id = (
-            carried_prev_pinned
-            if carried_prev_pinned is not None
-            else current_pinned_id
-        )
         if new_pinned_id != current_pinned_id:
             if not self._check_still_valid(uid, check_generation):
                 return True
@@ -815,10 +703,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             )
 
             should_update_pinned_id = True
-            # 若恢复为原置顶且中间提醒从未发送过，旧提醒已标记失效，不再生成重复提醒。
-            if not reverted_to_original and should_notify_pinned_change(
-                new_pinned_id, current_pinned_id
-            ):
+            # 只有当前置顶动态ID存在且有变化时，才推送置顶动态通知
+            if should_notify_pinned_change(new_pinned_id, current_pinned_id):
                 pinned_dynamic = find_pinned_dynamic(dynamics, new_pinned_id)
                 if (
                     pinned_dynamic is None
@@ -833,36 +719,18 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                             uid,
                             pinned_dynamic,
                             new_pinned_id,
-                            effective_previous_pinned_id,
+                            current_pinned_id,
                             check_generation,
-                            pinned_verified_snapshot=pinned_verified_snapshot,
-                            verified_at=poll_started_at,
                         ),
                         target=(uid, check_generation),
                     )
                     should_update_pinned_id = False
-                    pinned_delivery_spawned = True
 
             if should_update_pinned_id:
                 if not self._check_still_valid(uid, check_generation):
                     return True
-                if new_pinned_id is not None and not reverted_to_original:
-                    try:
-                        await self._get_queue_store().expire_by_source(
-                            PLUGIN_DYNAMIC_MONITOR,
-                            str(uid),
-                            [EVENT_TYPE_PINNED],
-                            reason=f"UP主置顶已更换为新动态 {new_pinned_id}，旧置顶提醒已失效",
-                            exclude_event_id=str(new_pinned_id),
-                        )
-                    except Exception:
-                        logger.debug("清理 UP主 {} 过期置顶提醒失败（忽略）", uid)
                 self.pinned_dynamic_ids[uid] = new_pinned_id
                 pinned_updated = True
-
-        # 仅当本轮未派生异步置顶投递任务时才在此推进核实时间；异步投递失败不得提前推进。
-        if not pinned_delivery_spawned:
-            self._mark_pinned_verified(uid, poll_started_at)
 
         # 如果有新动态，处理推送
         to_deliver: List = []
@@ -886,6 +754,163 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
         return True
 
+    async def _stage_feed(
+        self, uid, dynamics, pinned_id, new_dynamics, generation
+    ) -> bool:
+        """按 ID 连续提交采集结果。网络投递在事务外运行，不阻塞后续事件落库。"""
+        current = self.pinned_dynamic_ids.get(uid)
+        if pinned_id != current:
+            pinned = find_pinned_dynamic(dynamics, pinned_id) if pinned_id else None
+            if pinned and should_notify_pinned_change(pinned_id, current):
+                if not await self._stage_dynamic(
+                    uid, pinned, is_pinned=True, generation=generation
+                ):
+                    return False
+            else:
+                self.pinned_dynamic_ids[uid] = pinned_id
+                await self._persist_state(uid, check_generation=generation)
+        for dynamic in sorted(new_dynamics, key=lambda d: d.id):
+            if dynamic.id <= self.last_dynamic_ids.get(uid, 0):
+                continue
+            if not await self._stage_dynamic(
+                uid, dynamic, is_pinned=False, generation=generation
+            ):
+                return False
+        return True
+
+    def _hold_reason(self, channel, event_time, reliable) -> str:
+        decision = self._get_channel_service().decide_for_channel(
+            channel, event_time, event_time_reliable=reliable
+        )
+        if decision.action == "queue":
+            return decision.reason
+        if self._is_online_timed_out(event_time, reliable):
+            return REASON_ONLINE_TIMEOUT
+        return ""
+
+    async def _stage_dynamic(
+        self, uid: str, dynamic: Any, *, is_pinned: bool, generation: int
+    ) -> bool:
+        if not self._check_still_valid(uid, generation):
+            return False
+        config = self.config
+        dispatcher = self._get_dispatcher()
+        states = dispatcher.channel_service.snapshot_all()
+        epochs = {ch: state.epoch for ch, state in states.items() if state.available}
+        observed_at = self._now()
+        event_time = from_unix_timestamp(getattr(dynamic, "timestamp", None))
+        reliable = bool(event_time and getattr(dynamic, "timestamp_reliable", True))
+        targets = [
+            PlannedTarget(kind, target_id, channel_for_target_id(target_id))
+            for kind, mapping in (
+                ("group", config.dynamic_monitor_mapping),
+                ("user", config.dynamic_monitor_user_mapping),
+            )
+            for target_id in dict.fromkeys(mapping.get(uid, []))
+        ]
+        if not targets:
+            return False
+        reasons = []
+        auto_targets = set()
+        for target in targets:
+            reason = self._hold_reason(target.channel, event_time, reliable)
+            if reason:
+                reasons.append(reason)
+            else:
+                auto_targets.add((target.target_type, target.target_id))
+
+        request = build_dynamic_enqueue_request(
+            uid=uid,
+            dynamic=dynamic,
+            is_pinned=is_pinned,
+            enqueue_reason=_select_enqueue_reason(reasons),
+            targets=targets,
+            event_time=event_time,
+            event_time_reliable=reliable,
+            observed_at=observed_at,
+            at_all_configured=config.dynamic_at_all.get(uid, False),
+            screenshot_enabled=config.enable_screenshot,
+        )
+        interval, enabled = self._get_rate_limit_settings()
+        last_id = self.last_dynamic_ids.get(uid, 0)
+        pin_id = self.pinned_dynamic_ids.get(uid)
+        if is_pinned:
+            pin_id = dynamic.id
+        else:
+            last_id = max(last_id, dynamic.id)
+
+        try:
+            async with get_session() as db, db.begin():
+                staged = await dispatcher.stage_event(
+                    request,
+                    session=db,
+                    auto_targets=auto_targets,
+                    epochs=epochs,
+                    interval_seconds=interval,
+                    auto_rate_limit_enabled=enabled,
+                )
+                await self._state_store.persist(
+                    uid,
+                    last_dynamic_ids={uid: last_id},
+                    initialized_uids=self.initialized_uids,
+                    pinned_dynamic_ids={uid: pin_id},
+                    session=db,
+                )
+                if self.config is not config or not self._check_still_valid(
+                    uid, generation
+                ):
+                    raise _StalePoll()
+        except _StalePoll:
+            return False
+        except Exception:
+            logger.opt(exception=True).error(
+                "动态 {} 及游标保存失败，保留原游标", dynamic.id
+            )
+            return False
+
+        if self._check_still_valid(uid, generation):
+            self.last_dynamic_ids[uid] = last_id
+            self.pinned_dynamic_ids[uid] = pin_id
+        task = dispatcher.start_auto(staged)
+        if task is not None:
+            self._spawn_delivery_task(
+                self._observe_auto(task, staged.item_id, auto_targets)
+            )
+        return True
+
+    async def _observe_auto(self, task, item_id, auto_targets) -> None:
+        """只读取执行结果，不在采集端重试或重新授权。"""
+        await task
+        store = self._get_queue_store()
+        item = await store.get_item(item_id)
+        if item is None:
+            return
+        members = [
+            t for t in item.targets if (t.target_type, t.target_id) in auto_targets
+        ]
+        if item.event_type != EVENT_TYPE_PINNED and any(
+            t.status == TARGET_STATUS_SENT for t in members
+        ):
+            self.new_dynamics_total += 1
+
+        # 混合通道的原待决目标已有原因，不用另一通道的后续变化覆盖它。
+        if (
+            item.enqueue_reason
+            or item.status != QUEUE_STATUS_PENDING
+            or len(members) != len(item.targets)
+        ):
+            return
+        reasons = [
+            self._hold_reason(t.channel, item.event_time, item.event_time_reliable)
+            for t in members
+            if t.status in SENDABLE_TARGET_STATUSES and t.owner_batch_id is None
+        ]
+        reason = _select_enqueue_reason([r for r in reasons if r])
+        if reason:
+            await store.update_pending_reason(
+                item.id, reason, expected_version=item.version
+            )
+
     async def _deliver_new_dynamics(
         self,
         uid: str,
@@ -894,11 +919,9 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         *,
         persist_pinned: bool = False,
     ) -> None:
-        """后台按 ID 顺序投递动态；离线积压/超时项原子入队并推进游标，在线瞬时失败保留游标待重试。"""
+        """未接入队列的独立调用兼容路径。"""
         async with self._delivery_locks[uid]:
-            auto_pushed_ids: List[int] = []
-            resolved_ids: List[int] = []
-            needs_cursor_persist = False
+            delivered_dynamic_ids: List[int] = []
             for dynamic in sorted(dynamics, key=lambda x: x.id):
                 if (
                     dynamic.id <= self.last_dynamic_ids.get(uid, 0)
@@ -907,226 +930,31 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     continue
                 if not self._check_still_valid(uid, check_generation):
                     break
-                outcome_key = (uid, dynamic.id, False)
-                self._last_notify_outcomes.pop(outcome_key, None)
                 delivered = await self._send_dynamic_notification(
                     uid, dynamic, check_generation=check_generation
                 )
-                outcome = self._last_notify_outcomes.pop(
-                    outcome_key, "sent" if delivered else "retry"
-                )
-                if not delivered or outcome == "retry":
+                if not delivered:
                     logger.warning(
                         "UP主 {} 动态 {} 通知投递失败，保留游标待重试",
                         uid,
                         dynamic.id,
                     )
                     break
-                resolved_ids.append(dynamic.id)
-                if outcome == "sent":
-                    auto_pushed_ids.append(dynamic.id)
-                    needs_cursor_persist = True
+                delivered_dynamic_ids.append(dynamic.id)
 
-            if auto_pushed_ids:
-                self.new_dynamics_total += len(auto_pushed_ids)
+            if delivered_dynamic_ids:
+                self.new_dynamics_total += len(delivered_dynamic_ids)
 
-            if (needs_cursor_persist or persist_pinned) and self._check_still_valid(
+            if (delivered_dynamic_ids or persist_pinned) and self._check_still_valid(
                 uid, check_generation
             ):
-                if resolved_ids:
+                if delivered_dynamic_ids:
                     self.last_dynamic_ids[uid] = max(
-                        self.last_dynamic_ids.get(uid, 0), max(resolved_ids)
+                        self.last_dynamic_ids.get(uid, 0), max(delivered_dynamic_ids)
                     )
-                    for dynamic_id in resolved_ids:
+                    for dynamic_id in delivered_dynamic_ids:
                         self._pending_targets.pop((uid, dynamic_id, False), None)
-                        self._pending_event_times.pop((uid, dynamic_id, False), None)
                 await self._persist_state(uid, check_generation=check_generation)
-
-    def _mark_pinned_verified(self, uid: str, at: datetime) -> None:
-        channel_service = self._get_channel_service()
-        for ch in KNOWN_CHANNELS:
-            if channel_service.is_available(ch):
-                self._pinned_verified_at[(uid, ch)] = at
-
-    def _decide_for_channel_event(
-        self,
-        uid: str,
-        channel: str,
-        *,
-        is_pinned: bool,
-        event_time: Optional[datetime],
-        event_time_reliable: bool,
-        pinned_verified_snapshot: Optional[dict[str, Optional[datetime]]] = None,
-    ) -> DeliveryDecision:
-        channel_service = self._get_channel_service()
-        if not is_pinned:
-            return channel_service.decide_for_channel(
-                channel, event_time, event_time_reliable=event_time_reliable
-            )
-        state = channel_service.get_state(channel)
-        if not state.available:
-            return DeliveryDecision(action="queue", reason=REASON_CHANNEL_OFFLINE)
-        verified_at = (
-            pinned_verified_snapshot.get(channel)
-            if pinned_verified_snapshot is not None
-            else self._pinned_verified_at.get((uid, channel))
-        )
-        if verified_at is None:
-            return DeliveryDecision(action="queue", reason=REASON_PINNED_CHANGE_BACKLOG)
-        if state.recovered_at is not None and verified_at < state.recovered_at:
-            return DeliveryDecision(action="queue", reason=REASON_PINNED_CHANGE_BACKLOG)
-        return DeliveryDecision(action="auto", reason="")
-
-    def _partition_targets_for_event(
-        self,
-        uid: str,
-        group_ids: list[str],
-        user_ids: list[str],
-        *,
-        is_pinned: bool,
-        event_time: Optional[datetime],
-        event_time_reliable: bool,
-        pinned_verified_snapshot: Optional[dict[str, Optional[datetime]]] = None,
-    ) -> tuple[list[str], list[str], list[tuple[PlannedTarget, str]]]:
-        auto_groups: list[str] = []
-        auto_users: list[str] = []
-        queued: list[tuple[PlannedTarget, str]] = []
-        for gid in group_ids:
-            ch = channel_for_target_id(gid)
-            decision = self._decide_for_channel_event(
-                uid,
-                ch,
-                is_pinned=is_pinned,
-                event_time=event_time,
-                event_time_reliable=event_time_reliable,
-                pinned_verified_snapshot=pinned_verified_snapshot,
-            )
-            if decision.action == "auto":
-                auto_groups.append(gid)
-            else:
-                queued.append(
-                    (
-                        PlannedTarget(target_type="group", target_id=gid, channel=ch),
-                        decision.reason,
-                    )
-                )
-        for user_id in user_ids:
-            ch = channel_for_target_id(user_id)
-            decision = self._decide_for_channel_event(
-                uid,
-                ch,
-                is_pinned=is_pinned,
-                event_time=event_time,
-                event_time_reliable=event_time_reliable,
-                pinned_verified_snapshot=pinned_verified_snapshot,
-            )
-            if decision.action == "auto":
-                auto_users.append(user_id)
-            else:
-                queued.append(
-                    (
-                        PlannedTarget(
-                            target_type="user", target_id=user_id, channel=ch
-                        ),
-                        decision.reason,
-                    )
-                )
-        return auto_groups, auto_users, queued
-
-    async def _reconcile_pinned_queue_on_poll(
-        self,
-        uid: str,
-        *,
-        new_pinned_id: Optional[int],
-        current_pinned_id: Optional[int],
-        expire_superseded: bool = True,
-    ) -> tuple[bool, Optional[int]]:
-        """按当前置顶状态清理失效的旧置顶提醒。
-
-        返回 ``(reverted_to_original, carried_previous_pinned_id)``：
-        - 若恢复为原置顶且中间提醒从未发给任何目标，标记旧提醒失效并返回 ``(True, None)``；
-        - 若连续多次变更且中间提醒从未发给任何目标，沿用最早未发送前的原置顶 ID 供后续复原判断。
-        """
-        if not self._is_queue_active():
-            return False, None
-        store = self._get_queue_store()
-        try:
-            active_items, _ = await store.list_items(
-                statuses=list(ACTIVE_QUEUE_STATUSES),
-                event_types=[EVENT_TYPE_PINNED],
-                source_key=str(uid),
-                page=1,
-                page_size=50,
-            )
-        except Exception:
-            return False, None
-
-        if not active_items:
-            return False, None
-
-        if new_pinned_id is None:
-            try:
-                await store.expire_by_source(
-                    PLUGIN_DYNAMIC_MONITOR,
-                    str(uid),
-                    [EVENT_TYPE_PINNED],
-                    reason="UP主已取消置顶，旧置顶提醒已失效",
-                )
-            except Exception:
-                logger.debug("清理 UP主 {} 已取消置顶提醒失败（忽略）", uid)
-            return False, None
-
-        carried_prev_id: Optional[int] = None
-        if new_pinned_id != current_pinned_id:
-            for item in active_items:
-                if any(
-                    t.status == TARGET_STATUS_SENT or (t.part_progress or 0) > 0
-                    for t in item.targets
-                ):
-                    continue
-                try:
-                    payload = json.loads(item.payload_json or "{}")
-                except json.JSONDecodeError:
-                    payload = {}
-                prev_id = payload.get("previous_pinned_id")
-                if prev_id is not None and str(prev_id) == str(new_pinned_id):
-                    try:
-                        await store.expire_by_source(
-                            PLUGIN_DYNAMIC_MONITOR,
-                            str(uid),
-                            [EVENT_TYPE_PINNED],
-                            reason="UP主置顶已恢复为原状态，旧置顶提醒已失效",
-                        )
-                    except Exception:
-                        logger.debug("清理 UP主 {} 恢复原置顶提醒失败（忽略）", uid)
-                    return True, None
-                if (
-                    prev_id is not None
-                    and carried_prev_id is None
-                    and str(item.event_id) != str(new_pinned_id)
-                ):
-                    try:
-                        carried_prev_id = int(prev_id)
-                    except TypeError, ValueError:
-                        pass
-
-        if expire_superseded:
-            stale_reason = (
-                f"UP主置顶已更换为新动态 {new_pinned_id}，旧置顶提醒已失效"
-                if new_pinned_id != current_pinned_id
-                else "置顶动态已变更，旧置顶提醒已失效"
-            )
-            try:
-                await store.expire_by_source(
-                    PLUGIN_DYNAMIC_MONITOR,
-                    str(uid),
-                    [EVENT_TYPE_PINNED],
-                    reason=stale_reason,
-                    exclude_event_id=str(new_pinned_id),
-                )
-            except Exception:
-                logger.debug("清理 UP主 {} 过期置顶提醒失败（忽略）", uid)
-        return False, carried_prev_id
 
     async def _deliver_pinned_change(
         self,
@@ -1135,9 +963,6 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         new_pinned_id: int,
         current_pinned_id: Optional[int],
         check_generation: int,
-        *,
-        pinned_verified_snapshot: Optional[dict[str, Optional[datetime]]] = None,
-        verified_at: Optional[datetime] = None,
     ) -> None:
         """后台投递置顶动态变更通知。"""
         async with self._delivery_locks[uid]:
@@ -1146,57 +971,21 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             if not self._check_still_valid(uid, check_generation):
                 return
 
-            outcome_key = (uid, pinned_dynamic.id, True)
-            self._last_notify_outcomes.pop(outcome_key, None)
-            extra_kwargs: dict[str, Any] = {}
-            try:
-                params = inspect.signature(self._send_dynamic_notification).parameters
-                if "previous_pinned_id" in params:
-                    extra_kwargs["previous_pinned_id"] = current_pinned_id
-                if "pinned_verified_snapshot" in params:
-                    extra_kwargs["pinned_verified_snapshot"] = pinned_verified_snapshot
-            except TypeError, ValueError:
-                pass
             should_update_pinned_id = await self._send_dynamic_notification(
                 uid,
                 pinned_dynamic,
                 is_pinned=True,
                 check_generation=check_generation,
-                **extra_kwargs,
             )
-            outcome = self._last_notify_outcomes.pop(
-                outcome_key, "sent" if should_update_pinned_id else "retry"
-            )
-            if not should_update_pinned_id or outcome == "retry":
+            if not should_update_pinned_id:
                 logger.warning("UP主 {} 置顶动态通知投递失败，保留旧置顶游标", uid)
-                return
-
-            if outcome == "queued":
-                # 游标已在原子入队事务中推进并持久化，确认入队后再推进核实时间。
-                self._mark_pinned_verified(uid, verified_at or self._now())
                 return
 
             if not self._check_still_valid(uid, check_generation):
                 return
             self.pinned_dynamic_ids[uid] = new_pinned_id
             self._pending_targets.pop((uid, pinned_dynamic.id, True), None)
-            self._pending_event_times.pop((uid, pinned_dynamic.id, True), None)
-            self._pending_pin_observed_at.pop((uid, pinned_dynamic.id, True), None)
-            self._pinned_enqueued_in_cycle.discard((uid, pinned_dynamic.id))
-            self._pinned_partially_sent.discard((uid, pinned_dynamic.id))
             await self._persist_state(uid, check_generation=check_generation)
-            self._mark_pinned_verified(uid, verified_at or self._now())
-            if self._is_queue_active():
-                try:
-                    await self._get_queue_store().expire_by_source(
-                        PLUGIN_DYNAMIC_MONITOR,
-                        str(uid),
-                        [EVENT_TYPE_PINNED],
-                        reason=f"UP主置顶已更换为新动态 {new_pinned_id}，旧置顶提醒已失效",
-                        exclude_event_id=str(new_pinned_id),
-                    )
-                except Exception:
-                    logger.debug("清理 UP主 {} 旧置顶提醒失败（忽略）", uid)
 
     async def _fetch_dynamic_screenshot(
         self,
@@ -1267,195 +1056,6 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             return real_name
         return f"UP主_{dynamic.uid}"
 
-    async def _enqueue_and_advance(
-        self,
-        *,
-        uid: str,
-        dynamic: Any,
-        is_pinned: bool,
-        request: PushEnqueueRequest,
-        check_generation: Optional[int],
-        advance_cursor: bool = True,
-    ) -> bool:
-        """Atomically enqueue a message into PushQueueStore and advance monitor cursor."""
-        if not self._is_active_uid(uid):
-            return False
-        if check_generation is not None and not self._check_still_valid(
-            uid, check_generation
-        ):
-            return False
-
-        store = self._get_queue_store()
-        pending_key = (uid, dynamic.id, is_pinned)
-        old_last_id = self.last_dynamic_ids.get(uid, 0)
-        old_pinned = self.pinned_dynamic_ids.get(uid)
-        old_pending = self._pending_targets.get(pending_key)
-
-        def check_fn() -> bool:
-            return self._is_active_uid(uid) and (
-                check_generation is None
-                or self._check_still_valid(uid, check_generation)
-            )
-
-        class _StaleEnqueueError(Exception):
-            pass
-
-        try:
-            async with get_session() as session:
-                async with session.begin():
-                    if not check_fn():
-                        return False
-                    if is_pinned:
-                        await store.expire_by_source(
-                            PLUGIN_DYNAMIC_MONITOR,
-                            str(uid),
-                            [EVENT_TYPE_PINNED],
-                            reason=f"UP主置顶已更换为新动态 {dynamic.id}，旧置顶提醒已失效",
-                            exclude_event_id=str(dynamic.id),
-                            session=session,
-                        )
-                    reopen_for_pin = bool(
-                        is_pinned
-                        and (uid, dynamic.id) not in self._pinned_enqueued_in_cycle
-                    )
-                    await store.enqueue(
-                        request, session=session, reopen_terminal=reopen_for_pin
-                    )
-                    if not check_fn():
-                        raise _StaleEnqueueError()
-                    if advance_cursor:
-                        if is_pinned:
-                            self.pinned_dynamic_ids[uid] = int(dynamic.id)
-                        else:
-                            self.last_dynamic_ids[uid] = max(
-                                old_last_id, int(dynamic.id)
-                            )
-                        self._pending_targets.pop(pending_key, None)
-                        await self._state_store.persist(
-                            uid,
-                            last_dynamic_ids=self.last_dynamic_ids,
-                            initialized_uids=self.initialized_uids,
-                            pinned_dynamic_ids=self.pinned_dynamic_ids,
-                            pending_targets=self._pending_targets,
-                            pinned_enqueued_in_cycle=self._pinned_enqueued_in_cycle,
-                            check_still_valid=check_fn,
-                            session=session,
-                        )
-                        if not check_fn():
-                            raise _StaleEnqueueError()
-            if advance_cursor:
-                self._pending_event_times.pop(pending_key, None)
-                self._pending_pin_observed_at.pop(pending_key, None)
-                if is_pinned:
-                    self._pinned_enqueued_in_cycle.discard((uid, dynamic.id))
-                    self._pinned_partially_sent.discard((uid, dynamic.id))
-            logger.info(
-                "动态已转入统一待发送队列: uid={} dynamic_id={} type={} reason={} targets={}",
-                uid,
-                dynamic.id,
-                request.event_type,
-                request.enqueue_reason,
-                len(request.targets),
-            )
-            return True
-        except _StaleEnqueueError:
-            return False
-        except Exception:
-            if check_fn():
-                self.last_dynamic_ids[uid] = old_last_id
-                self.pinned_dynamic_ids[uid] = old_pinned
-                if old_pending is not None:
-                    self._pending_targets[pending_key] = old_pending
-            logger.opt(exception=True).error(
-                "动态 {} 写入统一待发送队列失败，已回滚游标待下次重试", dynamic.id
-            )
-            return False
-
-    async def _record_auto_delivery(
-        self,
-        *,
-        uid: str,
-        dynamic: Any,
-        is_pinned: bool,
-        event_time: Optional[datetime],
-        targets: list[TargetRecordSnapshot],
-        reason: Optional[str] = None,
-    ) -> None:
-        if not targets:
-            return
-        sent = sum(1 for t in targets if t.status == TARGET_STATUS_SENT)
-        failed = sum(
-            1
-            for t in targets
-            if t.status in (TARGET_STATUS_FAILED, TARGET_STATUS_REJECTED)
-        )
-        if sent > 0 and failed == 0:
-            outcome = OUTCOME_SUCCESS
-        elif sent > 0:
-            outcome = OUTCOME_PARTIAL
-        else:
-            outcome = OUTCOME_FAILED
-        try:
-            await self._get_queue_store().record_delivery(
-                DeliveryRecordInput(
-                    trigger_mode=TRIGGER_MODE_AUTO,
-                    action=ACTION_PUSH,
-                    outcome=outcome,
-                    platform=PLATFORM_BILIBILI,
-                    source_plugin=PLUGIN_DYNAMIC_MONITOR,
-                    event_type=dynamic_event_type(dynamic, is_pinned=is_pinned),
-                    source_key=str(uid),
-                    source_name=str(getattr(dynamic, "name", "") or f"UP主_{uid}"),
-                    event_id=str(dynamic.id),
-                    event_time=event_time,
-                    summary=build_dynamic_summary(dynamic, is_pinned=is_pinned),
-                    source_url=str(
-                        getattr(dynamic, "url", "")
-                        or f"https://t.bilibili.com/{dynamic.id}"
-                    ),
-                    actor="system",
-                    targets=tuple(targets),
-                    reason=reason,
-                )
-            )
-        except Exception:
-            logger.debug("记录动态 {} 自动推送审计记录失败（忽略）", dynamic.id)
-
-    async def _call_sender_send_message(
-        self,
-        message: Message,
-        group_ids: List[str],
-        user_ids: List[str],
-        *,
-        at_all_enabled: bool,
-        group_starts: dict[str, int],
-        user_starts: dict[str, int],
-        on_part_sent: Any,
-        is_target_active: Any,
-    ):
-        assert self.sender is not None
-        send_fn = self.sender.send_message
-        kwargs: dict[str, Any] = {
-            "at_all_enabled": at_all_enabled,
-            "group_starts": group_starts,
-            "user_starts": user_starts,
-            "on_part_sent": on_part_sent,
-            "is_target_active": is_target_active,
-        }
-        if self._is_queue_active():
-            try:
-                params = inspect.signature(send_fn).parameters
-                if "rate_limiter" in params:
-                    interval_seconds, auto_rate_limit_enabled = (
-                        self._get_rate_limit_settings()
-                    )
-                    kwargs["rate_limiter"] = self._get_rate_limiter()
-                    kwargs["interval_seconds"] = interval_seconds
-                    kwargs["auto_rate_limit_enabled"] = auto_rate_limit_enabled
-            except TypeError, ValueError:
-                pass
-        return await send_fn(message, group_ids, user_ids, **kwargs)
-
     async def _send_dynamic_notification(
         self,
         uid: str,
@@ -1463,304 +1063,38 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         is_pinned: bool = False,
         *,
         check_generation: Optional[int] = None,
-        previous_pinned_id: Optional[int] = None,
-        pinned_verified_snapshot: Optional[dict[str, Optional[datetime]]] = None,
     ) -> bool:
-        """发送或入队动态通知；返回 True 表示本条已解决（已送达或已原子入队）。"""
-        outcome = await self._process_dynamic_notification(
-            uid,
-            dynamic,
-            is_pinned=is_pinned,
-            check_generation=check_generation,
-            previous_pinned_id=previous_pinned_id,
-            pinned_verified_snapshot=pinned_verified_snapshot,
-        )
-        outcomes = getattr(self, "_last_notify_outcomes", None)
-        if isinstance(outcomes, dict):
-            outcomes[(uid, dynamic.id, is_pinned)] = outcome
-        return outcome != "retry"
-
-    async def _process_dynamic_notification(
-        self,
-        uid: str,
-        dynamic,
-        is_pinned: bool = False,
-        *,
-        check_generation: Optional[int] = None,
-        previous_pinned_id: Optional[int] = None,
-        pinned_verified_snapshot: Optional[dict[str, Optional[datetime]]] = None,
-    ) -> Literal["sent", "queued", "retry"]:
-        """判定并执行动态自动推送或转入统一待发送队列。"""
+        """发送动态通知；重试复用消息快照，并跳过已确认发送的分段。"""
         if check_generation is not None and not self._check_still_valid(
             uid, check_generation
         ):
-            return "retry"
+            return False
 
-        queue_active = self._is_queue_active()
-        pending_key = (uid, dynamic.id, is_pinned)
-        pending_event_times = getattr(self, "_pending_event_times", None)
-        raw_ts = getattr(dynamic, "timestamp", None)
-        if raw_ts is not None:
-            parsed_ts = from_unix_timestamp(raw_ts)
-            event_time_reliable = bool(
-                getattr(dynamic, "timestamp_reliable", True) and parsed_ts is not None
+        if self._is_queue_active():
+            return await self._stage_dynamic(
+                uid,
+                dynamic,
+                is_pinned=is_pinned,
+                generation=self._check_generation.get(uid, 0)
+                if check_generation is None
+                else check_generation,
             )
-            event_time = parsed_ts if event_time_reliable else None
-            if isinstance(pending_event_times, dict):
-                pending_event_times[pending_key] = (event_time, event_time_reliable)
-        elif (
-            isinstance(pending_event_times, dict) and pending_key in pending_event_times
-        ):
-            event_time, event_time_reliable = pending_event_times[pending_key]
-        else:
-            event_time = None
-            event_time_reliable = False
-        now = self._now()
-        # 置顶变更的在线超时以首次观察到置顶操作的时间为准，跨重试保持同一锚点。
-        pending_pin_times = getattr(self, "_pending_pin_observed_at", None)
-        if is_pinned:
-            if isinstance(pending_pin_times, dict):
-                timeout_anchor = pending_pin_times.setdefault(pending_key, now)
-            else:
-                timeout_anchor = now
-            timeout_anchor_reliable = True
-        else:
-            timeout_anchor = event_time
-            timeout_anchor_reliable = event_time_reliable
 
-        if not hasattr(self, "_pinned_enqueued_in_cycle"):
-            self._pinned_enqueued_in_cycle = set()
-        if not hasattr(self, "_pinned_partially_sent"):
-            self._pinned_partially_sent = set()
-
+        pending_key = (uid, dynamic.id, is_pinned)
         pending_targets = self._pending_targets
         pending = pending_targets.get(pending_key)
-        queued_pairs: list[tuple[PlannedTarget, str]] = []
-
-        if pending is not None:
-            # 已移除的目标不再投递；新增目标从下一条动态开始。
-            pending.groups = [
-                gid
-                for gid in pending.groups
-                if gid in self.config.dynamic_monitor_mapping.get(uid, [])
-            ]
-            pending.users = [
-                user_id
-                for user_id in pending.users
-                if user_id in self.config.dynamic_monitor_user_mapping.get(uid, [])
-            ]
-            if not pending.groups and not pending.users:
-                await self._persist_state(uid, check_generation=check_generation)
-                return "sent"
-
-            if not queue_active:
-                if pending.expired():
-                    logger.warning(
-                        "动态通知重发超时，放弃未送达目标: uid={} dynamic_id={}",
-                        uid,
-                        dynamic.id,
-                    )
-                    pending.groups, pending.users = [], []
-                    await self._persist_state(uid, check_generation=check_generation)
-                    return "sent"
-                auto_groups, auto_users = list(pending.groups), list(pending.users)
-            else:
-                auto_groups, auto_users, raw_queued = self._partition_targets_for_event(
-                    uid,
-                    pending.groups,
-                    pending.users,
-                    is_pinned=is_pinned,
-                    event_time=event_time,
-                    event_time_reliable=event_time_reliable,
-                    pinned_verified_snapshot=pinned_verified_snapshot,
-                )
-                for pt, reason in raw_queued:
-                    starts = (
-                        pending.group_starts
-                        if pt.target_type == "group"
-                        else pending.user_starts
-                    )
-                    prog = starts.get(pt.target_id, 0)
-                    queued_pairs.append(
-                        (
-                            PlannedTarget(
-                                target_type=pt.target_type,
-                                target_id=pt.target_id,
-                                channel=pt.channel,
-                                status=TARGET_STATUS_PENDING,
-                                part_progress=prog,
-                                had_at_all_prefix=bool(
-                                    prog > 0
-                                    and pending.at_all
-                                    and pt.target_type == "group"
-                                    and pt.channel == CHANNEL_OFFICIAL_QQ
-                                ),
-                            ),
-                            reason,
-                        )
-                    )
-
-                if (
-                    self._is_online_timed_out(
-                        timeout_anchor, timeout_anchor_reliable, now
-                    )
-                    or pending.expired()
-                ):
-                    for gid in auto_groups:
-                        ch = channel_for_target_id(gid)
-                        prog = pending.group_starts.get(gid, 0)
-                        queued_pairs.append(
-                            (
-                                PlannedTarget(
-                                    target_type="group",
-                                    target_id=gid,
-                                    channel=ch,
-                                    status=TARGET_STATUS_PENDING,
-                                    part_progress=prog,
-                                    had_at_all_prefix=bool(
-                                        prog > 0
-                                        and pending.at_all
-                                        and ch == CHANNEL_OFFICIAL_QQ
-                                    ),
-                                ),
-                                REASON_ONLINE_TIMEOUT,
-                            )
-                        )
-                    for user_id in auto_users:
-                        queued_pairs.append(
-                            (
-                                PlannedTarget(
-                                    target_type="user",
-                                    target_id=user_id,
-                                    channel=channel_for_target_id(user_id),
-                                    status=TARGET_STATUS_PENDING,
-                                    part_progress=pending.user_starts.get(user_id, 0),
-                                    had_at_all_prefix=False,
-                                ),
-                                REASON_ONLINE_TIMEOUT,
-                            )
-                        )
-                    auto_groups, auto_users = [], []
-
-                if not auto_groups and not auto_users:
-                    effective_prev_pin = (
-                        None
-                        if (
-                            is_pinned
-                            and (uid, dynamic.id) in self._pinned_partially_sent
-                        )
-                        else previous_pinned_id
-                    )
-                    req = build_dynamic_enqueue_request(
-                        uid=uid,
-                        dynamic=dynamic,
-                        is_pinned=is_pinned,
-                        enqueue_reason=_select_enqueue_reason(
-                            [r for _, r in queued_pairs]
-                        ),
-                        targets=[t for t, _ in queued_pairs],
-                        event_time=event_time,
-                        event_time_reliable=event_time_reliable,
-                        observed_at=now,
-                        at_all_configured=pending.at_all,
-                        rendered_message=pending.message,
-                        screenshot_enabled=self.config.enable_screenshot,
-                        previous_pinned_id=effective_prev_pin,
-                    )
-                    persisted = await self._enqueue_and_advance(
-                        uid=uid,
-                        dynamic=dynamic,
-                        is_pinned=is_pinned,
-                        request=req,
-                        check_generation=check_generation,
-                        advance_cursor=True,
-                    )
-                    if persisted:
-                        pending.groups, pending.users = [], []
-                        return "queued"
-                    return "retry"
-        else:
-            planned_groups = list(self.config.dynamic_monitor_mapping.get(uid, []))
-            planned_users = list(self.config.dynamic_monitor_user_mapping.get(uid, []))
-            if not planned_groups and not planned_users:
+        if pending is None:
+            if not self.config.dynamic_monitor_mapping.get(
+                uid, []
+            ) and not self.config.dynamic_monitor_user_mapping.get(uid, []):
                 logger.warning("UP主 {} 没有配置推送目标", uid)
-                return "retry"
-
-            at_all_cfg = bool(self.config.dynamic_at_all.get(uid, False))
-
-            if queue_active:
-                # 截图前先做离线/恢复边界与在线推送时限判定，积压消息延迟到人工放行时再截图。
-                auto_groups, auto_users, queued_pairs = (
-                    self._partition_targets_for_event(
-                        uid,
-                        planned_groups,
-                        planned_users,
-                        is_pinned=is_pinned,
-                        event_time=event_time,
-                        event_time_reliable=event_time_reliable,
-                        pinned_verified_snapshot=pinned_verified_snapshot,
-                    )
-                )
-                if self._is_online_timed_out(
-                    timeout_anchor, timeout_anchor_reliable, now
-                ):
-                    for gid in auto_groups:
-                        queued_pairs.append(
-                            (
-                                PlannedTarget(
-                                    target_type="group",
-                                    target_id=gid,
-                                    channel=channel_for_target_id(gid),
-                                ),
-                                REASON_ONLINE_TIMEOUT,
-                            )
-                        )
-                    for user_id in auto_users:
-                        queued_pairs.append(
-                            (
-                                PlannedTarget(
-                                    target_type="user",
-                                    target_id=user_id,
-                                    channel=channel_for_target_id(user_id),
-                                ),
-                                REASON_ONLINE_TIMEOUT,
-                            )
-                        )
-                    auto_groups, auto_users = [], []
-            else:
-                auto_groups, auto_users = planned_groups, planned_users
+                return False
 
             dynamic.name = await self._resolve_author_name(dynamic)
             if check_generation is not None and not self._check_still_valid(
                 uid, check_generation
             ):
-                return "retry"
-
-            if queue_active and not auto_groups and not auto_users:
-                req = build_dynamic_enqueue_request(
-                    uid=uid,
-                    dynamic=dynamic,
-                    is_pinned=is_pinned,
-                    enqueue_reason=_select_enqueue_reason([r for _, r in queued_pairs]),
-                    targets=[t for t, _ in queued_pairs],
-                    event_time=event_time,
-                    event_time_reliable=event_time_reliable,
-                    observed_at=now,
-                    at_all_configured=at_all_cfg,
-                    rendered_message=None,
-                    screenshot_enabled=self.config.enable_screenshot,
-                    previous_pinned_id=previous_pinned_id,
-                )
-                persisted = await self._enqueue_and_advance(
-                    uid=uid,
-                    dynamic=dynamic,
-                    is_pinned=is_pinned,
-                    request=req,
-                    check_generation=check_generation,
-                    advance_cursor=True,
-                )
-                return "queued" if persisted else "retry"
-
+                return False
             logger.info(
                 "发现新动态: {} - {}", dynamic.name, dynamic.get_type_description()
             )
@@ -1770,8 +1104,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             if check_generation is not None and not self._check_still_valid(
                 uid, check_generation
             ):
-                return "retry"
-
+                return False
             message = self.sender.build_dynamic_message(
                 dynamic,
                 screenshot_image,
@@ -1780,125 +1113,39 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     not self.config.enable_screenshot or screenshot_image is None
                 ),
             )
-
-            if queue_active:
-                # 截图排队完成后在实际发送前再次复核通道可用性与在线推送时限。
-                post_now = self._now()
-                auto_groups, auto_users, post_queued = (
-                    self._partition_targets_for_event(
-                        uid,
-                        auto_groups,
-                        auto_users,
-                        is_pinned=is_pinned,
-                        event_time=event_time,
-                        event_time_reliable=event_time_reliable,
-                        pinned_verified_snapshot=pinned_verified_snapshot,
-                    )
-                )
-                queued_pairs.extend(post_queued)
-                if self._is_online_timed_out(
-                    timeout_anchor, timeout_anchor_reliable, post_now
-                ):
-                    for gid in auto_groups:
-                        queued_pairs.append(
-                            (
-                                PlannedTarget(
-                                    target_type="group",
-                                    target_id=gid,
-                                    channel=channel_for_target_id(gid),
-                                ),
-                                REASON_ONLINE_TIMEOUT,
-                            )
-                        )
-                    for user_id in auto_users:
-                        queued_pairs.append(
-                            (
-                                PlannedTarget(
-                                    target_type="user",
-                                    target_id=user_id,
-                                    channel=channel_for_target_id(user_id),
-                                ),
-                                REASON_ONLINE_TIMEOUT,
-                            )
-                        )
-                    auto_groups, auto_users = [], []
-
-                if not auto_groups and not auto_users:
-                    req = build_dynamic_enqueue_request(
-                        uid=uid,
-                        dynamic=dynamic,
-                        is_pinned=is_pinned,
-                        enqueue_reason=_select_enqueue_reason(
-                            [r for _, r in queued_pairs]
-                        ),
-                        targets=[t for t, _ in queued_pairs],
-                        event_time=event_time,
-                        event_time_reliable=event_time_reliable,
-                        observed_at=post_now,
-                        at_all_configured=at_all_cfg,
-                        rendered_message=Message(message),
-                        screenshot_enabled=self.config.enable_screenshot,
-                        previous_pinned_id=previous_pinned_id,
-                    )
-                    persisted = await self._enqueue_and_advance(
-                        uid=uid,
-                        dynamic=dynamic,
-                        is_pinned=is_pinned,
-                        request=req,
-                        check_generation=check_generation,
-                        advance_cursor=True,
-                    )
-                    return "queued" if persisted else "retry"
-
-            # 持久化 pending 时同时包含尚未入队的离线通道目标，防止在线投递中途崩溃导致重启后丢失离线目标。
-            persisted_groups = list(
-                dict.fromkeys(
-                    [
-                        *auto_groups,
-                        *(
-                            pt.target_id
-                            for pt, _ in queued_pairs
-                            if pt.target_type == "group"
-                        ),
-                    ]
-                )
-            )
-            persisted_users = list(
-                dict.fromkeys(
-                    [
-                        *auto_users,
-                        *(
-                            pt.target_id
-                            for pt, _ in queued_pairs
-                            if pt.target_type == "user"
-                        ),
-                    ]
-                )
-            )
             pending = PendingDelivery(
                 Message(message),
-                persisted_groups,
-                persisted_users,
-                at_all_cfg,
+                list(self.config.dynamic_monitor_mapping.get(uid, [])),
+                list(self.config.dynamic_monitor_user_mapping.get(uid, [])),
+                self.config.dynamic_at_all.get(uid, False),
             )
             pending_targets[pending_key] = pending
 
+        # 已移除的目标不再投递；新增目标从下一条动态开始。
+        pending.groups = [
+            gid
+            for gid in pending.groups
+            if gid in self.config.dynamic_monitor_mapping.get(uid, [])
+        ]
+        pending.users = [
+            user_id
+            for user_id in pending.users
+            if user_id in self.config.dynamic_monitor_user_mapping.get(uid, [])
+        ]
+        if pending.expired():
+            pending.groups, pending.users = [], []
+        if not pending.groups and not pending.users:
+            await self._persist_state(uid, check_generation=check_generation)
+            return True
+
         await self._persist_state(uid, check_generation=check_generation)
 
-        checkpoint_lock = asyncio.Lock()
-
         async def checkpoint(target_type: str, target_id: str, next_part: int) -> None:
-            async with checkpoint_lock:
-                starts = (
-                    pending.group_starts
-                    if target_type == "group"
-                    else pending.user_starts
-                )
-                starts[target_id] = next_part
-                await self._persist_state(uid, check_generation=check_generation)
-
-        # 发送器跳过被取消的目标，不会把它们列为失败。单独保留需要转入待发送的目标。
-        deferred: dict[tuple[str, str], str] = {}
+            starts = (
+                pending.group_starts if target_type == "group" else pending.user_starts
+            )
+            starts[target_id] = next_part
+            await self._persist_state(uid, check_generation=check_generation)
 
         def is_target_active(target_type: str, target_id: str) -> bool:
             if pending_targets.get(pending_key) is not pending:
@@ -1912,32 +1159,12 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 if target_type == "group"
                 else self.config.dynamic_monitor_user_mapping
             )
-            if target_id not in mapping.get(uid, []):
-                return False
-            if queue_active:
-                decision = self._decide_for_channel_event(
-                    uid,
-                    channel_for_target_id(target_id),
-                    is_pinned=is_pinned,
-                    event_time=event_time,
-                    event_time_reliable=event_time_reliable,
-                    pinned_verified_snapshot=pinned_verified_snapshot,
-                )
-                if decision.action == "queue":
-                    deferred[target_type, target_id] = decision.reason
-                    return False
-                if (
-                    self._is_online_timed_out(timeout_anchor, timeout_anchor_reliable)
-                    or pending.expired()
-                ):
-                    deferred[target_type, target_id] = REASON_ONLINE_TIMEOUT
-                    return False
-            return True
+            return target_id in mapping.get(uid, [])
 
-        delivery = await self._call_sender_send_message(
+        delivery = await self.sender.send_message(
             pending.message,
-            list(auto_groups),
-            list(auto_users),
+            pending.groups,
+            pending.users,
             at_all_enabled=pending.at_all,
             group_starts=pending.group_starts,
             user_starts=pending.user_starts,
@@ -1947,104 +1174,36 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         if check_generation is not None and not self._check_still_valid(
             uid, check_generation
         ):
-            return "retry"
-
-        for (kind, target_id), reason in deferred.items():
-            channel = channel_for_target_id(target_id)
-            starts = pending.group_starts if kind == "group" else pending.user_starts
-            offset = starts.get(target_id, 0)
-            queued_pairs.append(
-                (
-                    PlannedTarget(
-                        target_type=kind,
-                        target_id=target_id,
-                        channel=channel,
-                        part_progress=offset,
-                        had_at_all_prefix=bool(
-                            offset
-                            and kind == "group"
-                            and pending.at_all
-                            and channel == CHANNEL_OFFICIAL_QQ
-                        ),
-                    ),
-                    reason,
-                )
+            return False
+        if delivery.all_succeeded:
+            group_count, user_count = len(pending.groups), len(pending.users)
+            # 先留下完成标记，调用方推进游标时再原子清理。
+            pending.groups, pending.users = [], []
+            await self._persist_state(uid, check_generation=check_generation)
+            logger.info(
+                "动态通知已推送: uid={} dynamic_id={} groups={} users={} pinned={}",
+                uid,
+                dynamic.id,
+                group_count,
+                user_count,
+                is_pinned,
             )
+            return True
 
-        succeeded_groups: List[str] = []
-        succeeded_users: List[str] = []
         failed_groups: List[str] = []
         failed_users: List[str] = []
         rejected: List[str] = []
-        rejected_targets: list[tuple[str, str, Optional[str]]] = []
-        target_errors: dict[tuple[str, str], Optional[str]] = {}
-        audit_snapshots: list[TargetRecordSnapshot] = []
-
         for target in delivery.targets:
-            ch = channel_for_target_id(target.target_id)
-            starts = (
-                pending.group_starts
-                if target.target_type == "group"
-                else pending.user_starts
-            )
-            part_prog = starts.get(target.target_id, 1 if target.success else 0)
             if target.success:
-                if target.target_type == "group":
-                    succeeded_groups.append(target.target_id)
-                elif target.target_type == "user":
-                    succeeded_users.append(target.target_id)
-                audit_snapshots.append(
-                    TargetRecordSnapshot(
-                        channel=ch,
-                        target_type=target.target_type,
-                        target_id=target.target_id,
-                        status=TARGET_STATUS_SENT,
-                        part_progress=part_prog,
-                    )
-                )
                 continue
             label = f"{target.target_type}:{target.target_id}"
-            target_errors[(target.target_type, target.target_id)] = target.error
             if is_terminal_qq_error_text(target.error):
                 rejected.append(label)
-                rejected_targets.append(
-                    (target.target_type, target.target_id, target.error)
-                )
-                audit_snapshots.append(
-                    TargetRecordSnapshot(
-                        channel=ch,
-                        target_type=target.target_type,
-                        target_id=target.target_id,
-                        status=TARGET_STATUS_REJECTED,
-                        part_progress=part_prog,
-                        error=target.error,
-                    )
-                )
                 continue
             if target.target_type == "group":
                 failed_groups.append(target.target_id)
             elif target.target_type == "user":
                 failed_users.append(target.target_id)
-            audit_snapshots.append(
-                TargetRecordSnapshot(
-                    channel=ch,
-                    target_type=target.target_type,
-                    target_id=target.target_id,
-                    status=TARGET_STATUS_FAILED,
-                    part_progress=part_prog,
-                    error=target.error,
-                )
-            )
-
-        if queue_active and audit_snapshots:
-            await self._record_auto_delivery(
-                uid=uid,
-                dynamic=dynamic,
-                is_pinned=is_pinned,
-                event_time=event_time,
-                targets=audit_snapshots,
-            )
-
         if rejected:
             logger.info(
                 "动态通知不再重试被平台拒绝的目标: uid={} dynamic_id={} targets={}",
@@ -2052,319 +1211,21 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 dynamic.id,
                 rejected,
             )
-
-        # 检查瞬时失败的目标：若对应通道已离线或超过在线推送时限，转入统一待发送队列。
-        after_now = self._now()
-        online_retry_groups: List[str] = []
-        online_retry_users: List[str] = []
-
-        if not queue_active:
-            online_retry_groups = list(failed_groups)
-            online_retry_users = list(failed_users)
-        else:
-            timed_out_after = (
-                self._is_online_timed_out(
-                    timeout_anchor, timeout_anchor_reliable, after_now
-                )
-                or pending.expired()
-            )
-            for gid in failed_groups:
-                ch = channel_for_target_id(gid)
-                decision = self._decide_for_channel_event(
-                    uid,
-                    ch,
-                    is_pinned=is_pinned,
-                    event_time=event_time,
-                    event_time_reliable=event_time_reliable,
-                    pinned_verified_snapshot=pinned_verified_snapshot,
-                )
-                if decision.action == "queue" or timed_out_after:
-                    reason = (
-                        decision.reason
-                        if decision.action == "queue"
-                        else REASON_ONLINE_TIMEOUT
-                    )
-                    prog = pending.group_starts.get(gid, 0)
-                    queued_pairs.append(
-                        (
-                            PlannedTarget(
-                                target_type="group",
-                                target_id=gid,
-                                channel=ch,
-                                status=TARGET_STATUS_FAILED,
-                                part_progress=prog,
-                                had_at_all_prefix=bool(
-                                    prog > 0
-                                    and pending.at_all
-                                    and ch == CHANNEL_OFFICIAL_QQ
-                                ),
-                                last_error=target_errors.get(("group", gid)),
-                            ),
-                            reason,
-                        )
-                    )
-                else:
-                    online_retry_groups.append(gid)
-
-            for user_id in failed_users:
-                ch = channel_for_target_id(user_id)
-                decision = self._decide_for_channel_event(
-                    uid,
-                    ch,
-                    is_pinned=is_pinned,
-                    event_time=event_time,
-                    event_time_reliable=event_time_reliable,
-                    pinned_verified_snapshot=pinned_verified_snapshot,
-                )
-                if decision.action == "queue" or timed_out_after:
-                    reason = (
-                        decision.reason
-                        if decision.action == "queue"
-                        else REASON_ONLINE_TIMEOUT
-                    )
-                    queued_pairs.append(
-                        (
-                            PlannedTarget(
-                                target_type="user",
-                                target_id=user_id,
-                                channel=ch,
-                                status=TARGET_STATUS_FAILED,
-                                part_progress=pending.user_starts.get(user_id, 0),
-                                had_at_all_prefix=False,
-                                last_error=target_errors.get(("user", user_id)),
-                            ),
-                            reason,
-                        )
-                    )
-                else:
-                    online_retry_users.append(user_id)
-
-        any_delivered = bool(
-            succeeded_groups
-            or succeeded_users
-            or any(v > 0 for v in pending.group_starts.values())
-            or any(v > 0 for v in pending.user_starts.values())
-        )
-
-        if queued_pairs:
-            combined_targets: list[PlannedTarget] = []
-            seen_targets: set[tuple[str, str]] = set()
-            for gid in succeeded_groups:
-                seen_targets.add(("group", gid))
-                ch = channel_for_target_id(gid)
-                combined_targets.append(
-                    PlannedTarget(
-                        target_type="group",
-                        target_id=gid,
-                        channel=ch,
-                        status=TARGET_STATUS_SENT,
-                        part_progress=pending.group_starts.get(gid, 1),
-                        had_at_all_prefix=bool(
-                            pending.at_all and ch == CHANNEL_OFFICIAL_QQ
-                        ),
-                    )
-                )
-            for user_id in succeeded_users:
-                seen_targets.add(("user", user_id))
-                combined_targets.append(
-                    PlannedTarget(
-                        target_type="user",
-                        target_id=user_id,
-                        channel=channel_for_target_id(user_id),
-                        status=TARGET_STATUS_SENT,
-                        part_progress=pending.user_starts.get(user_id, 1),
-                        had_at_all_prefix=False,
-                    )
-                )
-            for ttype, tid, err in rejected_targets:
-                if (ttype, tid) in seen_targets:
-                    continue
-                seen_targets.add((ttype, tid))
-                combined_targets.append(
-                    PlannedTarget(
-                        target_type="group" if ttype == "group" else "user",
-                        target_id=tid,
-                        channel=channel_for_target_id(tid),
-                        status=TARGET_STATUS_REJECTED,
-                        last_error=err,
-                    )
-                )
-            for pt, _ in queued_pairs:
-                if (pt.target_type, pt.target_id) in seen_targets:
-                    continue
-                seen_targets.add((pt.target_type, pt.target_id))
-                combined_targets.append(pt)
-
-            effective_prev_pin = (
-                None
-                if (
-                    is_pinned
-                    and (
-                        any_delivered
-                        or (uid, dynamic.id) in self._pinned_partially_sent
-                    )
-                )
-                else previous_pinned_id
-            )
-            req = build_dynamic_enqueue_request(
-                uid=uid,
-                dynamic=dynamic,
-                is_pinned=is_pinned,
-                enqueue_reason=_select_enqueue_reason([r for _, r in queued_pairs]),
-                targets=combined_targets,
-                event_time=event_time,
-                event_time_reliable=event_time_reliable,
-                observed_at=after_now,
-                at_all_configured=pending.at_all,
-                rendered_message=pending.message,
-                screenshot_enabled=self.config.enable_screenshot,
-                previous_pinned_id=effective_prev_pin,
-            )
-            if not online_retry_groups and not online_retry_users:
-                persisted = await self._enqueue_and_advance(
-                    uid=uid,
-                    dynamic=dynamic,
-                    is_pinned=is_pinned,
-                    request=req,
-                    check_generation=check_generation,
-                    advance_cursor=True,
-                )
-                if not persisted:
-                    if check_generation is not None and not self._check_still_valid(
-                        uid, check_generation
-                    ):
-                        return "retry"
-                    if is_pinned and any_delivered:
-                        self._pinned_partially_sent.add((uid, dynamic.id))
-                    # 保留未入队成功的离线/待续目标，剔除已送达目标避免下次重试漏发或重发。
-                    pending.groups = list(
-                        dict.fromkeys(
-                            pt.target_id
-                            for pt, _ in queued_pairs
-                            if pt.target_type == "group"
-                        )
-                    )
-                    pending.users = list(
-                        dict.fromkeys(
-                            pt.target_id
-                            for pt, _ in queued_pairs
-                            if pt.target_type == "user"
-                        )
-                    )
-                    self._pending_targets[pending_key] = pending
-                    await self._persist_state(uid, check_generation=check_generation)
-                    return "retry"
-                pending.groups, pending.users = [], []
-                return "sent" if (succeeded_groups or succeeded_users) else "queued"
-
-            # 置顶变更若尚未对任何在线目标送达成功（含官方多段进度），则不提前失效旧置顶或写入全未送达新项，
-            # 保留旧置顶与游标一致，待下轮重试统一原子处理。
-            if is_pinned and not any_delivered:
-                for pt, _ in queued_pairs:
-                    if (
-                        pt.target_type == "group"
-                        and pt.target_id not in online_retry_groups
-                    ):
-                        online_retry_groups.append(pt.target_id)
-                    elif (
-                        pt.target_type == "user"
-                        and pt.target_id not in online_retry_users
-                    ):
-                        online_retry_users.append(pt.target_id)
-            else:
-                # 既有需要待发送队列接管的离线通道目标，又有仍在线待重试的目标：
-                # 先入队离线部分；若本次入队失败，把离线目标一并留在 pending 中等待下次重试。
-                class _MixedStaleError(Exception):
-                    pass
-
-                try:
-                    async with get_session() as session:
-                        async with session.begin():
-                            if (
-                                check_generation is not None
-                                and not self._check_still_valid(uid, check_generation)
-                            ):
-                                raise _MixedStaleError()
-                            if is_pinned:
-                                await self._get_queue_store().expire_by_source(
-                                    PLUGIN_DYNAMIC_MONITOR,
-                                    str(uid),
-                                    [EVENT_TYPE_PINNED],
-                                    reason=f"UP主置顶已更换为新动态 {dynamic.id}，旧置顶提醒已失效",
-                                    exclude_event_id=str(dynamic.id),
-                                    session=session,
-                                )
-                            reopen_for_pin = bool(
-                                is_pinned
-                                and (uid, dynamic.id)
-                                not in self._pinned_enqueued_in_cycle
-                            )
-                            await self._get_queue_store().enqueue(
-                                req, session=session, reopen_terminal=reopen_for_pin
-                            )
-                            if (
-                                check_generation is not None
-                                and not self._check_still_valid(uid, check_generation)
-                            ):
-                                raise _MixedStaleError()
-                    if is_pinned:
-                        if check_generation is not None and not self._check_still_valid(
-                            uid, check_generation
-                        ):
-                            return "retry"
-                        self._pinned_enqueued_in_cycle.add((uid, dynamic.id))
-                except _MixedStaleError:
-                    return "retry"
-                except Exception:
-                    logger.opt(exception=True).warning(
-                        "写入动态 {} 部分离线待发送目标失败，将随 pending 一并重试",
-                        dynamic.id,
-                    )
-                    for pt, _ in queued_pairs:
-                        if (
-                            pt.target_type == "group"
-                            and pt.target_id not in online_retry_groups
-                        ):
-                            online_retry_groups.append(pt.target_id)
-                        elif (
-                            pt.target_type == "user"
-                            and pt.target_id not in online_retry_users
-                        ):
-                            online_retry_users.append(pt.target_id)
-
-        if not online_retry_groups and not online_retry_users:
-            group_count, user_count = len(auto_groups), len(auto_users)
-            # 先留下完成标记，调用方推进游标时再原子清理。
+        if not failed_groups and not failed_users:
             pending.groups, pending.users = [], []
             await self._persist_state(uid, check_generation=check_generation)
-            if delivery.all_succeeded:
-                logger.info(
-                    "动态通知已推送: uid={} dynamic_id={} groups={} users={} pinned={}",
-                    uid,
-                    dynamic.id,
-                    group_count,
-                    user_count,
-                    is_pinned,
-                )
-            return "sent"
-
-        if is_pinned and any_delivered:
-            if check_generation is not None and not self._check_still_valid(
-                uid, check_generation
-            ):
-                return "retry"
-            self._pinned_partially_sent.add((uid, dynamic.id))
-        pending.groups = online_retry_groups
-        pending.users = online_retry_users
+            return True
+        pending.groups = failed_groups
+        pending.users = failed_users
         await self._persist_state(uid, check_generation=check_generation)
         logger.warning(
             "动态通知投递未全部成功: uid={} dynamic_id={} failed={}",
             uid,
             dynamic.id,
-            [f"group:{gid}" for gid in online_retry_groups]
-            + [f"user:{user_id}" for user_id in online_retry_users],
+            [f"group:{gid}" for gid in failed_groups]
+            + [f"user:{user_id}" for user_id in failed_users],
         )
-        return "retry"
+        return False
 
     async def get_latest_dynamic(self, uid: str) -> Message:
         """构建最新动态查询结果，由调用方沿原事件回复。"""
