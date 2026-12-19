@@ -839,3 +839,86 @@ async def test_round5_official_multipart_freezes_segments_and_concurrent_persist
         monitor._persist_state("1001"),
         monitor._persist_state("1001"),
     )
+
+
+@pytest.mark.parametrize("change", ["timeout", "reconnect"])
+async def test_late_check(push_env, change):
+    from test_push_dispatcher import _VirtualClock
+
+    now, svc, store, _, d, _db = push_env
+    v = _VirtualClock()
+    limiter = TargetRateLimiter(clock=v, sleep=v.sleep)
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(10))
+    now[0] = _utc(17, 59).replace(second=55)
+    m = _build_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=d,
+        timeout_minutes=240 if change == "timeout" else 0,
+    )
+    m.fetcher.fetch_user_dynamics = AsyncMock(
+        return_value=([_dyn(401, ts=_utc(14))], None)
+    )
+    async with limiter.acquire_slot(
+        CHANNEL_ONEBOT, "group", "20001", mode="manual", interval_seconds=15
+    ) as slot:
+        slot.mark_sent()
+    called = []
+
+    async def fake_send(gid, msg, can_send, **kwargs):
+        if can_send():
+            called.append(gid)
+
+    with patch.object(dm_sender_mod, "send_group", side_effect=fake_send):
+        await m._check_user_dynamic("1001")
+        await v.wait_for_sleepers()
+        now[0] = _utc(18)
+        if change == "reconnect":
+            await svc.record_channel_disconnected(
+                CHANNEL_ONEBOT, at=now[0], still_connected=False
+            )
+            await svc.record_channel_connected(CHANNEL_ONEBOT, at=now[0])
+        await v.drive_until(m._drain_pending_deliveries())
+    assert (called, await store.count_pending()) == ([], 1)
+
+    item = (await store.list_items())[0][0]
+    assert item.enqueue_reason == (
+        REASON_ONLINE_TIMEOUT if change == "timeout" else REASON_OFFLINE_BACKLOG
+    )
+    assert m.last_dynamic_ids["1001"] == 401
+    assert m.new_dynamics_total == 0
+
+
+async def test_auto_part_resume_preserved_when_time_limit_crossed(push_env):
+    from shared.notify.delivery import DeliveryCancelledError
+
+    now, svc, store, limiter, dispatcher, _ = push_env
+    await svc.record_channel_connected(CHANNEL_OFFICIAL_QQ, at=_utc(10))
+    now[0] = _utc(17, 59)
+    m = _build_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        groups=["OPENID_OFFICIAL"],
+        at_all=True,
+        timeout_minutes=240,
+    )
+
+    async def send_one_part(gid, msg, *, can_send, on_part_sent, **kwargs):
+        assert can_send()
+        await on_part_sent(1)
+        now[0] = _utc(18)
+        if not can_send():
+            raise DeliveryCancelledError("已超时")
+
+    with patch.object(dm_sender_mod, "send_group", side_effect=send_one_part):
+        result = await m._process_dynamic_notification("1001", _dyn(402, ts=_utc(14)))
+    assert result == "queued"
+    items, count = await store.list_items()
+    assert count == 1
+    target = items[0].targets[0]
+    assert target.part_progress == 1 and target.had_at_all_prefix
