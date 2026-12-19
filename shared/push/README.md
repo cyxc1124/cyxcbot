@@ -11,7 +11,7 @@
   - 按 `event_time < recovered_at`、通道离线或 `event_time_reliable=False` 判定积压，仅将受影响通道的目标转入待发送队列。
 - **队列与事务一致性**（`queue_store.py`）：
   - 所有写入接口支持传入调用方的 SQLAlchemy `AsyncSession`，允许监控插件在**同一个数据库事务**内完成入队、移出旧重试状态和推进游标。
-  - 按 `(platform, dedupe_kind, source_key, event_id)` 去重：同一动态的普通发布/新投稿（`dynamic`）与置顶变更（`pinned`）使用独立命名空间，互不覆盖。
+  - 按 `(platform, dedupe_kind, source_key, event_id)` 去重：同一动态的普通发布/新投稿（`dynamic`）与置顶变更（`pinned`）使用独立命名空间，互不覆盖。重新置顶开启新一轮时分配新的队列 ID，旧记录与发送历史保持关联。放行和忽略支持按管理员查看的版本逐项核对，过期选择返回冲突。
   - 已被管理员忽略（`ignored`）或已完成（`completed`）的记录不会被重复轮询或延迟翻页复活。
   - 仅 `status == "pending"` 的记录计入待管理员决策总数；同一条消息有多个目标或分段仅计 1 条。
   - 启动时调用 `recover_interrupted_items()`，将中断前停留在 `queued` / `sending` 的条目退回 `pending`，并保留已确认的目标和分段进度。
