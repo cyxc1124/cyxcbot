@@ -152,7 +152,7 @@ async def push_queue_detail(_: AdminUser, item_id: int = ItemId):
 @router.post("/queue/release", response_model=PushReleaseResponse)
 async def push_queue_release(body: PushReleaseRequest, admin: AdminUser):
     data = await release_push_items(
-        body.item_ids,
+        body.expected_versions,
         actor=admin.username,
         at_all=body.at_all,
     )
@@ -162,7 +162,7 @@ async def push_queue_release(body: PushReleaseRequest, admin: AdminUser):
 @router.post("/queue/ignore", response_model=PushIgnoreResponse)
 async def push_queue_ignore(body: PushIgnoreRequest, admin: AdminUser):
     data = await ignore_push_items(
-        body.item_ids,
+        body.expected_versions,
         actor=admin.username,
         reason=body.reason,
     )

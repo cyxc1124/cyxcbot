@@ -196,7 +196,7 @@ async def test_permissions_and_forbid_custom_recipients(api_env) -> None:
         await client.post(
             "/api/v1/push/queue/release",
             headers=viewer_headers,
-            json={"item_ids": [1]},
+            json={"items": [{"id": 1, "version": 1}]},
         )
     ).status_code == 403
     assert (
@@ -211,7 +211,11 @@ async def test_permissions_and_forbid_custom_recipients(api_env) -> None:
     bad_release = await client.post(
         "/api/v1/push/queue/release",
         headers=admin_headers,
-        json={"item_ids": [1], "groups": ["99999"], "target_ids": ["99999"]},
+        json={
+            "items": [{"id": 1, "version": 1}],
+            "groups": ["99999"],
+            "target_ids": ["99999"],
+        },
     )
     assert bad_release.status_code == 422
 
@@ -297,7 +301,7 @@ async def test_summary_and_queue_count_consistency_release_ignore_abort(
         await client.post(
             "/api/v1/push/queue/release",
             headers=admin_headers,
-            json={"item_ids": [dyn_out.item_id]},
+            json={"items": [{"id": dyn_out.item_id, "version": 1}]},
         )
     ).json()
     assert rel_resp["accepted_ids"] == [dyn_out.item_id]
@@ -309,7 +313,10 @@ async def test_summary_and_queue_count_consistency_release_ignore_abort(
         await client.post(
             "/api/v1/push/queue/ignore",
             headers=admin_headers,
-            json={"item_ids": [tw_out.item_id], "reason": "过时忽略"},
+            json={
+                "items": [{"id": tw_out.item_id, "version": 1}],
+                "reason": "过时忽略",
+            },
         )
     ).json()
     assert ign_resp["ignored_ids"] == [tw_out.item_id]
@@ -352,12 +359,12 @@ async def test_concurrent_admin_actions_and_abort_plus_offline_channel(api_env) 
         client.post(
             "/api/v1/push/queue/ignore",
             headers=admin_headers,
-            json={"item_ids": [o1.item_id]},
+            json={"items": [{"id": o1.item_id, "version": 1}]},
         ),
         client.post(
             "/api/v1/push/queue/ignore",
             headers=admin_headers,
-            json={"item_ids": [o1.item_id]},
+            json={"items": [{"id": o1.item_id, "version": 1}]},
         ),
     )
     ignored_counts = len(resp_a.json()["ignored_ids"]) + len(
@@ -385,7 +392,7 @@ async def test_concurrent_admin_actions_and_abort_plus_offline_channel(api_env) 
         await client.post(
             "/api/v1/push/queue/release",
             headers=admin_headers,
-            json={"item_ids": [o2.item_id]},
+            json={"items": [{"id": o2.item_id, "version": 1}]},
         )
     ).json()
     assert rel_off["batch"] is not None
@@ -425,7 +432,15 @@ async def test_concurrent_admin_actions_and_abort_plus_offline_channel(api_env) 
         await client.post(
             "/api/v1/push/queue/release",
             headers=admin_headers,
-            json={"item_ids": [o2.item_id, o3.item_id]},
+            json={
+                "items": [
+                    {
+                        "id": o2.item_id,
+                        "version": (await store.get_item(o2.item_id)).version,
+                    },
+                    {"id": o3.item_id, "version": 1},
+                ]
+            },
         )
     ).json()
     batch_id = rel_abort["batch"]["id"]
@@ -642,14 +657,14 @@ async def test_push_api_input_validation_bounds_strict_ints_and_filter_intersect
         await client.post(
             "/api/v1/push/queue/release",
             headers=admin_headers,
-            json={"item_ids": [10**25]},
+            json={"items": [{"id": 10**25, "version": 1}]},
         )
     ).status_code == 422
     assert (
         await client.post(
             "/api/v1/push/queue/ignore",
             headers=admin_headers,
-            json={"item_ids": [0, -1]},
+            json={"items": [{"id": 0, "version": 1}, {"id": -1, "version": 1}]},
         )
     ).status_code == 422
     assert (
@@ -687,7 +702,7 @@ async def test_push_api_input_validation_bounds_strict_ints_and_filter_intersect
 async def test_records_can_re_release_excludes_terminal_outcomes_after_reopen(
     api_env,
 ) -> None:
-    """队列项重新打开为 pending 后，历史上 expired/ignored/success 审计记录不得显示可再次放行。"""
+    """同一动态再次置顶后，上一轮的操作与历史记录不能指向新一轮。"""
     client: httpx.AsyncClient = api_env["client"]
     admin_headers = api_env["admin_headers"]
     store: PushQueueStore = api_env["store"]
@@ -704,8 +719,9 @@ async def test_records_can_re_release_excludes_terminal_outcomes_after_reopen(
             targets=[PlannedTarget(target_type="group", target_id="10001")],
         )
     )
+    seen = {"id": o.item_id, "version": (await store.get_item(o.item_id)).version}
     await store.expire_item(o.item_id, reason="已被新置顶替代")
-    await store.enqueue(
+    new_cycle = await store.enqueue(
         PushEnqueueRequest(
             platform="bilibili",
             source_plugin="dynamic_monitor",
@@ -722,5 +738,39 @@ async def test_records_can_re_release_excludes_terminal_outcomes_after_reopen(
     assert resp.status_code == 200
     items = resp.json()["items"]
     expired_rec = next(r for r in items if r["outcome"] == "expired")
-    assert expired_rec["queue_item_status"] == "pending"
+    assert expired_rec["queue_item_status"] == "expired"
     assert expired_rec["can_re_release"] is False
+
+    assert new_cycle.item_id != o.item_id
+    detail = await client.get(
+        f"/api/v1/push/queue/{new_cycle.item_id}", headers=admin_headers
+    )
+    assert detail.json()["records"] == []
+    for action in ("release", "ignore"):
+        path = f"/api/v1/push/queue/{action}"
+        legacy = await client.post(
+            path, headers=admin_headers, json={"item_ids": [o.item_id]}
+        )
+        assert legacy.status_code == 422
+        stale = await client.post(path, headers=admin_headers, json={"items": [seen]})
+        assert stale.json()["results"][0]["status"] in ("conflict", "expired")
+        changed = await client.post(
+            path,
+            headers=admin_headers,
+            json={"items": [{"id": new_cycle.item_id, "version": 2}]},
+        )
+        assert changed.json()["results"][0]["status"] == "conflict"
+    assert (await store.get_item(new_cycle.item_id)).status == QUEUE_STATUS_PENDING
+
+    mixed = await client.post(
+        "/api/v1/push/queue/ignore",
+        headers=admin_headers,
+        json={
+            "items": [
+                seen,
+                {"id": new_cycle.item_id, "version": detail.json()["version"]},
+            ]
+        },
+    )
+    assert mixed.json()["ignored_ids"] == [new_cycle.item_id]
+    assert [r["status"] for r in mixed.json()["results"]] == ["conflict", "ignored"]
