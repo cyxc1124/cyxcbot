@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import unquote, urlparse
@@ -21,7 +23,8 @@ from shared.config.shared_media import (
     ensure_shared_media_dir,
 )
 from shared.notify.at_all import X_AT_ALL_FALLBACK
-from shared.push.dispatcher import (
+from shared.notify.delivery import PENDING_DELIVERY_MAX_AGE_SECONDS
+from shared.push.contracts import (
     PreparedPushMessage,
     ReleaseValidationResult,
     TargetSendResult,
@@ -32,6 +35,7 @@ from shared.push.types import (
     CHANNEL_ONEBOT,
     EVENT_TYPE_TWEET,
     MEDIA_STATUS_AVAILABLE,
+    MEDIA_STATUS_DEFERRED,
     MEDIA_STATUS_DEGRADED,
     MEDIA_STATUS_MISSING,
     MEDIA_STATUS_NONE,
@@ -41,6 +45,7 @@ from shared.push.types import (
     PlannedTarget,
     PushEnqueueRequest,
     channel_for_target_id,
+    ensure_utc,
 )
 from utils.x_api.models import TweetItem, TweetMediaItem
 
@@ -89,13 +94,13 @@ def persist_tweet_media_to_push_store(
         media_ref: Optional[str] = None
         if item.file_path is not None:
             path = Path(item.file_path)
-            if path.is_file() and path.stat().st_size > 0:
-                try:
+            try:
+                if path.is_file() and path.stat().st_size > 0:
                     media_ref = store_file(path)
-                except Exception:
-                    logger.opt(exception=True).warning(
-                        "持久化 X 推文 {} 媒体文件失败: {}", tweet.id, path
-                    )
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "持久化 X 推文 {} 媒体文件失败: {}", tweet.id, path
+                )
         if media_ref:
             saved_count += 1
             entries.append(
@@ -249,6 +254,29 @@ def _localize_push_media_for_delivery(message: Message) -> Message:
     return localized
 
 
+def _body_fingerprint(
+    batches: list[Message], official_parts: list[tuple[str, Any]]
+) -> str:
+    """Bind the actual ordered body, independent of @all and local mount paths."""
+    canonical = []
+    for batch in batches:
+        parts = []
+        for seg in batch:
+            data = dict(seg.data)
+            path = _file_uri_to_path(data.get("file", ""))
+            if path is not None:
+                # Every media path here comes from the content-addressed push store.
+                data["file"] = path.name
+            parts.append((seg.type, data))
+        canonical.append(parts)
+    encoded = json.dumps(
+        [canonical, [kind for kind, _ in official_parts]],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return "x3:" + sha256(encoded.encode()).hexdigest()
+
+
 class XPushHandler:
     """Implements PushPluginHandler for X tweet queue items."""
 
@@ -274,6 +302,22 @@ class XPushHandler:
         groups = set(cfg.x_monitor_mapping.get(source_key, []))
         users = set(cfg.x_monitor_user_mapping.get(source_key, []))
         return groups, users
+
+    def can_auto_send(self, item: "PushQueueItem", target: "PushQueueTarget") -> bool:
+        monitor = self._monitor
+        observed = ensure_utc(item.observed_at)
+        if monitor is None or not monitor.is_running or observed is None:
+            return False
+        if (
+            monitor._now() - observed
+        ).total_seconds() > PENDING_DELIVERY_MAX_AGE_SECONDS:
+            return False
+        mapping = (
+            monitor.config.x_monitor_mapping
+            if target.target_type == "group"
+            else monitor.config.x_monitor_user_mapping
+        )
+        return target.target_id in mapping.get(item.source_key, [])
 
     async def validate_before_release(
         self, item: "PushQueueItem"
@@ -302,6 +346,17 @@ class XPushHandler:
         if isinstance(tweet_data, dict):
             tweet = TweetItem.from_snapshot_dict(tweet_data)
             media_entries = payload.get("media") or []
+            if item.media_status == MEDIA_STATUS_DEFERRED and self._monitor is not None:
+                # A manual release may race initial download or follow a process restart.
+                tweet.media_items = [
+                    TweetMediaItem(kind=entry["kind"], url=entry["url"])
+                    for entry in media_entries
+                ]
+                await asyncio.shield(self._monitor.prepare_media(item.id, tweet))
+                current = await self._monitor._get_dispatcher().store.get_item(item.id)
+                if current is None or current.dedupe_key != item.dedupe_key:
+                    raise ValueError("推文记录已变化")
+                media_entries = json.loads(current.payload_json)["media"]
             available_items: list[TweetMediaItem] = []
             missing_count = 0
             total_media = len(media_entries)
@@ -334,9 +389,11 @@ class XPushHandler:
                 media_status = MEDIA_STATUS_AVAILABLE
                 media_note = None
 
-            message = _localize_push_media_for_delivery(
-                sender.build_tweet_message(tweet)
-            )
+            message = sender.build_tweet_message(tweet)
+            if not message:
+                message = Message(
+                    MessageSegment.text(f"{tweet.text}\n{tweet.url or item.source_url}")
+                )
         else:
             # 旧版 XMonitorState.pending_* 迁移记录未保存正文：先尝试通过 X API 按 ID 补抓。
             refetched: Optional[TweetItem] = None
@@ -399,9 +456,7 @@ class XPushHandler:
                                 )
                             )
                     refetched.media_items = durable_items
-                    message = _localize_push_media_for_delivery(
-                        sender.build_tweet_message(refetched)
-                    )
+                    message = sender.build_tweet_message(refetched)
                 finally:
                     cleanup_media_files(downloaded)
             else:
@@ -417,46 +472,76 @@ class XPushHandler:
                 )
                 is_legacy_fallback = True
 
-        batches = reply_batches(message) or ([message] if message else [])
-        plan_fp = sender.plan_fingerprint(message, at_all_enabled=at_all)
-        base_fp = sender.plan_fingerprint(message, at_all_enabled=False)
-        at_all_fp = sender.plan_fingerprint(message, at_all_enabled=True)
-        official_base_parts = len(convert_onebot_message(message))
-        official_at_all_parts = (
-            len(convert_onebot_message(Message(f"{X_AT_ALL_FALLBACK} ") + message))
-            if at_all
-            else official_base_parts
-        )
-        official_adds_prefix_part = official_at_all_parts > official_base_parts
-        total_onebot = len(batches) + (1 if at_all else 0)
-        total_official = official_at_all_parts if at_all else official_base_parts
-        prefix_channels = (
-            frozenset({CHANNEL_ONEBOT, CHANNEL_OFFICIAL_QQ})
-            if official_adds_prefix_part
-            else frozenset({CHANNEL_ONEBOT})
-        )
+        batches = reply_batches(message)
+        if not batches:
+            raise ValueError("推文模板没有生成可发送内容")
+        # Official QQ flattens the X batches and may merge @all with the first text.
+        flat = Message([seg for batch in batches for seg in batch])
+        official_parts = convert_onebot_message(flat)
+        prefix_channels = {CHANNEL_ONEBOT}
+        if len(convert_onebot_message(Message(f"{X_AT_ALL_FALLBACK} ") + flat)) > len(
+            official_parts
+        ):
+            prefix_channels.add(CHANNEL_OFFICIAL_QQ)
+        compatible = frozenset()
+        if not is_legacy_fallback and media_status in (
+            None,
+            MEDIA_STATUS_AVAILABLE,
+            MEDIA_STATUS_NONE,
+        ):
+            compatible = frozenset(
+                sender.plan_fingerprint(message, at_all_enabled=enabled)
+                for enabled in (False, True)
+            )
+        if (
+            payload.get("snapshot_kind") == "x_legacy_pending"
+            and item.current_batch_id is not None
+        ):
+            # Legacy state kept one v2 fingerprint for the whole roster, but no per-group
+            # prefix flag. Its @all bit must come from that plan, never today's config.
+            from shared.push.dispatcher import get_push_dispatcher
 
+            dispatcher = (
+                self._monitor._get_dispatcher()
+                if self._monitor
+                else get_push_dispatcher()
+            )
+            old_at_all = sender.plan_fingerprint(message, at_all_enabled=True)
+            for target in item.targets:
+                if (
+                    target.owner_batch_id != item.current_batch_id
+                    or target.target_type != "group"
+                    or not target.part_progress
+                    or target.plan_fingerprint.startswith("x3:")
+                ):
+                    continue
+                had_prefix = (
+                    target.channel in prefix_channels
+                    and target.plan_fingerprint == old_at_all
+                    and old_at_all in compatible
+                )
+                if target.had_at_all_prefix != had_prefix:
+                    await dispatcher.store.update_target_progress(
+                        item.id,
+                        target.target_type,
+                        target.target_id,
+                        batch_id=item.current_batch_id,
+                        part_progress=target.part_progress,
+                        had_at_all_prefix=had_prefix,
+                    )
+        fingerprint = _body_fingerprint(batches, official_parts)
+        localized = _localize_push_media_for_delivery(message)
         return PreparedPushMessage(
-            payload={
-                "message": message,
-                "batches": batches,
-                "plan_fingerprint": plan_fp,
-                "base_plan_fingerprint": base_fp,
-                "at_all_plan_fingerprint": at_all_fp,
-                "saved_plan_fingerprint": str(payload.get("plan_fingerprint") or ""),
-                "saved_base_fingerprint": str(
-                    payload.get("base_plan_fingerprint") or ""
-                ),
-                "is_legacy_fallback": is_legacy_fallback,
-                "official_base_parts": max(1, official_base_parts),
-            },
+            payload={"message": localized, "batches": reply_batches(localized)},
             media_status=media_status,
             media_note=media_note,
             total_parts_by_channel={
-                CHANNEL_ONEBOT: max(1, total_onebot),
-                CHANNEL_OFFICIAL_QQ: max(1, total_official),
+                CHANNEL_ONEBOT: len(batches),
+                CHANNEL_OFFICIAL_QQ: len(official_parts),
             },
-            at_all_prefix_channels=prefix_channels,
+            fingerprint=fingerprint,
+            compatible_fingerprints=compatible,
+            at_all_prefix_channels=frozenset(prefix_channels),
         )
 
     async def send_to_target(
@@ -471,45 +556,25 @@ class XPushHandler:
         can_send: Callable[[], bool],
     ) -> TargetSendResult:
         sender = self._active_sender()
-        data = prepared.payload
-        batches: list[Message] = data["batches"]
-        plan_fp: str = data["plan_fingerprint"]
-        base_fp: str = data["base_plan_fingerprint"]
-        saved_base_fp: str = data["saved_base_fingerprint"]
-        is_legacy_fallback = bool(data.get("is_legacy_fallback", False))
+        batches: list[Message] = prepared.payload["batches"]
         ch = target.channel or channel_for_target_id(target.target_id)
-        if target.target_type == "group" and at_all:
-            total_parts = prepared.total_parts_by_channel.get(ch, max(1, len(batches)))
-        elif ch == CHANNEL_OFFICIAL_QQ:
-            total_parts = int(data.get("official_base_parts") or 1)
-        else:
-            total_parts = max(1, len(batches))
-
-        # 旧版待重试记录降级为单条链接提示时，允许从 0 重发而不因旧指纹死锁。
-        if is_legacy_fallback and effective_start > 0:
-            effective_start = 0
-
-        # 若目标已确认发过中途分段，需确认模板/媒体结构未变化，避免错用旧续传下标。
-        if effective_start > 0:
-            expected_fp = (target.plan_fingerprint or "").strip()
-            allowed_fps = {
-                fp
-                for fp in (plan_fp, base_fp, data.get("at_all_plan_fingerprint") or "")
-                if fp
-            }
-            if saved_base_fp and saved_base_fp == base_fp:
-                # 仅关闭 @全体 引起的指纹变化已在 effective_start 对齐。
-                if data["saved_plan_fingerprint"]:
-                    allowed_fps.add(data["saved_plan_fingerprint"])
-            if expected_fp and expected_fp not in allowed_fps:
-                return TargetSendResult(
-                    success=False,
-                    part_progress=target.part_progress,
-                    total_parts=total_parts,
-                    plan_fingerprint=expected_fp,
-                    error=f"发送计划或模板已变更（{expected_fp} -> {plan_fp}），为避免错位未自动沿用旧分段下标",
-                    actually_attempted=False,
-                )
+        prefix = (
+            target.target_type == "group"
+            and at_all
+            and ch in prepared.at_all_prefix_channels
+        )
+        total_parts = prepared.total_parts_by_channel[ch] + int(prefix)
+        fingerprint = prepared.body_fingerprint()
+        if effective_start > total_parts or (
+            effective_start > 0
+            and target.plan_fingerprint != fingerprint
+            and target.plan_fingerprint not in prepared.compatible_fingerprints
+        ):
+            return TargetSendResult(
+                success=False,
+                error="发送计划已变更，无法安全续发",
+                actually_attempted=False,
+            )
 
         last_part = effective_start
 
@@ -527,8 +592,8 @@ class XPushHandler:
                 batches,
                 start=effective_start,
                 at_all_enabled=at_all,
-                expected_fingerprint="",
-                actual_fingerprint=plan_fp,
+                expected_fingerprint=fingerprint,
+                actual_fingerprint=fingerprint,
                 on_progress=_on_progress,
                 can_send=can_send,
             )
@@ -537,8 +602,8 @@ class XPushHandler:
                 target.target_id,
                 batches,
                 start=effective_start,
-                expected_fingerprint="",
-                actual_fingerprint=base_fp,
+                expected_fingerprint=fingerprint,
+                actual_fingerprint=fingerprint,
                 on_progress=_on_progress,
                 can_send=can_send,
             )
@@ -548,7 +613,7 @@ class XPushHandler:
                 success=True,
                 part_progress=max(last_part, total_parts),
                 total_parts=total_parts,
-                plan_fingerprint=plan_fp if target.target_type == "group" else base_fp,
+                plan_fingerprint=fingerprint,
             )
 
         err_raw = str(td.error or "")
@@ -565,7 +630,7 @@ class XPushHandler:
             if max(last_part, resume) > effective_start
             else None,
             total_parts=total_parts,
-            plan_fingerprint=plan_fp if target.target_type == "group" else base_fp,
+            plan_fingerprint=fingerprint,
             error=clean_err or err_raw,
             actually_attempted=not cancelled,
         )

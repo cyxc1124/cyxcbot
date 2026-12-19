@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -178,11 +180,11 @@ def _make_x_monitor(
         x_display_names={"demo_user": "DemoUser"},
         message_templates=templates or XMessageTemplates(),
     )
+    assert dispatcher.store is store
+    assert dispatcher.channel_service is channel_svc
+    dispatcher._rate_limiter = limiter
     monitor = XMonitor(
         cfg,
-        channel_service=channel_svc,
-        queue_store=store,
-        rate_limiter=limiter,
         dispatcher=dispatcher,
         clock=lambda: now_box[0],
     )
@@ -596,10 +598,10 @@ async def test_unreliable_created_at_and_db_rollback_atomicity(x_push_env) -> No
 
 
 @pytest.mark.asyncio
-async def test_x_official_at_all_uses_dedicated_part0_and_legacy_fallback_no_deadlock(
+async def test_x_official_prefix_and_legacy_fallback_unsafe_resume(
     x_push_env,
 ) -> None:
-    """官方 QQ @全体 走 outbound 独立 Part 0；图片放行转 base64；旧版中途续传降级不死锁。"""
+    """官方 QQ 前缀与正文合并，图片转 base64，旧分段指纹不匹配时不重发。"""
     now_box, _vclock, channel_svc, store, limiter, dispatcher, get_session, tmp_path = (
         x_push_env
     )
@@ -727,7 +729,7 @@ async def test_x_official_at_all_uses_dedicated_part0_and_legacy_fallback_no_dea
     )
 
     # 3. Legacy x_legacy_pending item with part_progress=1 + old fingerprint tries get_tweet_by_id
-    #    and degrades cleanly without fingerprint mismatch deadlock when deleted.
+    #    but cannot safely reuse a partial offset for a link-only fallback.
     async with get_session() as session:
         async with session.begin():
             from sqlalchemy import delete as sa_delete
@@ -762,19 +764,19 @@ async def test_x_official_at_all_uses_dedicated_part0_and_legacy_fallback_no_dea
         )
     monitor.client.get_tweet_by_id.assert_awaited_once_with("903")
     done_legacy = await store.get_item(legacy_item.id)
-    assert done_legacy is not None and done_legacy.status == QUEUE_STATUS_COMPLETED
-    assert len(released_msgs) == 1 and "903" in str(released_msgs[0])
+    assert done_legacy is not None and done_legacy.status == QUEUE_STATUS_PENDING
+    assert done_legacy.targets[0].part_progress == 1
+    assert done_legacy.targets[0].plan_fingerprint == "v2:old_mismatch_fp"
+    assert "不能安全续发" in done_legacy.status_reason
+    assert not released_msgs
 
 
 @pytest.mark.asyncio
 async def test_x_dual_channel_queued_target_not_marked_sent_on_retry_or_restart(
     x_push_env,
 ) -> None:
-    """双通道部分入队目标标记为 QUEUED_TARGET，后续在线目标再回退入队或重启迁移时不得覆写为 SENT。"""
-    from plugins.x_monitor.delivery_retry import QUEUED_TARGET
-    from shared.push import TARGET_STATUS_PENDING
-
-    now_box, _, channel_svc, store, limiter, dispatcher, _, _ = x_push_env
+    """双通道一次入队，在线目标失败或重启均不得将离线目标覆写为 SENT。"""
+    now_box, _, channel_svc, store, limiter, dispatcher, get_session, _ = x_push_env
     await channel_svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18, 0))
     # Official QQ offline
     now_box[0] = _utc(18, 2)
@@ -801,9 +803,18 @@ async def test_x_dual_channel_queued_target_not_marked_sent_on_retry_or_restart(
             "demo_user", t_mix, check_generation=None
         )
     assert res1 == "retry"
-    pending_entry = monitor._pending_tweet_delivery.get("demo_user")
-    assert pending_entry is not None
-    assert ("OPENID_OFF", QUEUED_TARGET) in pending_entry[2]
+    async with get_session() as db:
+        cursor = await db.get(XMonitorState, "demo_user")
+        assert cursor.last_tweet_id == "910"
+        assert cursor.pending_tweet_id is None
+    item = await store.get_by_dedupe_key("x:tweet:demo_user:910")
+    assert {t.target_id: t.status for t in item.targets} == {
+        "10001": TARGET_STATUS_FAILED,
+        "OPENID_OFF": TARGET_STATUS_PENDING,
+    }
+    await monitor._load_persisted_states()
+    await monitor._migrate_legacy_pending_deliveries()
+    assert not monitor._pending_tweet_delivery
 
     # Round 2: OneBot also goes offline -> falls back to queue -> OPENID_OFF MUST stay PENDING!
     await channel_svc.record_channel_disconnected(CHANNEL_ONEBOT)
@@ -816,7 +827,7 @@ async def test_x_dual_channel_queued_target_not_marked_sent_on_retry_or_restart(
     assert item is not None
     by_tid = {tg.target_id: tg.status for tg in item.targets}
     assert by_tid["OPENID_OFF"] == TARGET_STATUS_PENDING
-    assert by_tid["10001"] in (TARGET_STATUS_PENDING, "failed")
+    assert by_tid["10001"] == TARGET_STATUS_FAILED
 
 
 @pytest.mark.asyncio
@@ -918,10 +929,7 @@ async def test_x_legacy_refetch_video_persists_durably_and_accepts_at_all_fp(
 async def test_x_known_groups_respects_queued_target_and_legacy_all_done_no_phantom(
     x_push_env,
 ) -> None:
-    """full_roster 重试成功时不得把已入队目标重新加入 failed_groups；全 @done 旧记录迁移不得产生空 pending 项。"""
-    from plugins.x_monitor.delivery_retry import QUEUED_TARGET
-    from shared.push import TARGET_STATUS_PENDING
-
+    """自动重试成功不重复入队，全 @done 旧记录迁移不得产生空 pending 项。"""
     now_box, _, channel_svc, store, limiter, dispatcher, get_session, _ = x_push_env
     await channel_svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18, 0))
     now_box[0] = _utc(18, 2)
@@ -937,43 +945,22 @@ async def test_x_known_groups_respects_queued_target_and_legacy_all_done_no_phan
     )
     t = _tweet("930", created_at=_iso(18, 1), text="双通道成功重试推文")
 
-    # Attempt 1: 10001 fails transiently, OPENID_OFF enqueues -> OPENID_OFF recorded as QUEUED_TARGET.
-    with (
-        patch.object(xm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
-        patch.object(
-            xm_sender_mod, "send_group", AsyncMock(side_effect=RuntimeError("temp err"))
-        ),
-    ):
-        assert (
-            await monitor._process_tweet_notification(
-                "demo_user", t, check_generation=None
-            )
-            == "retry"
-        )
-    assert ("OPENID_OFF", QUEUED_TARGET) in monitor._pending_tweet_delivery[
-        "demo_user"
-    ][2]
-
-    # Attempt 2: 10001 succeeds -> completes cleanly without re-enqueuing OPENID_OFF as failed!
+    send = AsyncMock(side_effect=[RuntimeError("temp err"), None])
     enqueue_spy = AsyncMock(wraps=store.enqueue)
     with (
-        patch.object(xm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
-        patch.object(xm_sender_mod, "send_group", AsyncMock()),
+        patch.object(xm_sender_mod, "send_group", send),
         patch.object(store, "enqueue", enqueue_spy),
     ):
-        assert (
-            await monitor._process_tweet_notification(
-                "demo_user", t, check_generation=None
-            )
-            == "sent"
-        )
-    assert enqueue_spy.await_count == 0
+        assert await monitor._process_tweet_notification("demo_user", t) == "sent"
+        assert await monitor._process_tweet_notification("demo_user", t) == "queued"
+    assert [call.args[0] for call in send.await_args_list] == ["10001", "10001"]
+    assert enqueue_spy.await_count == 1
+    assert not monitor._pending_tweet_delivery
     item = await store.get_by_dedupe_key("x:tweet:demo_user:930")
-    assert item is not None
-    assert (
-        next(tg for tg in item.targets if tg.target_id == "OPENID_OFF").status
-        == TARGET_STATUS_PENDING
-    )
+    assert {t.target_id: t.status for t in item.targets} == {
+        "10001": TARGET_STATUS_SENT,
+        "OPENID_OFF": TARGET_STATUS_PENDING,
+    }
 
     # All-COMPLETED legacy pending row must advance cursor without creating a phantom pending item.
     async with get_session() as session:
@@ -1007,14 +994,12 @@ async def test_round5_x_empty_after_filter_and_enqueue_toctou_rollback(
     """Round-5 regressions:
     1) After filtering completed/queued targets, 0 remaining targets immediately advances cursor
        without downloading media or creating a phantom PushQueueItem.
-    2) _enqueue_and_advance rolls back DB & avoids corrupting last_tweet_ids on reload TOCTOU.
+    2) Staging rolls back DB & avoids corrupting last_tweet_ids on reload TOCTOU.
     """
     from plugins.x_monitor.delivery_retry import (
         QUEUED_TARGET,
         encode_pending_tweet_ref,
     )
-    from plugins.x_monitor.push_handler import build_x_enqueue_request
-    from shared.push import REASON_OFFLINE_BACKLOG, PlannedTarget
 
     now_box, _, channel_svc, store, limiter, dispatcher, _, _ = x_push_env
     await channel_svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18, 0))
@@ -1055,18 +1040,8 @@ async def test_round5_x_empty_after_filter_and_enqueue_toctou_rollback(
     assert "demo_user" not in monitor._pending_tweet_delivery
     assert await store.get_by_dedupe_key("x:tweet:demo_user:940") is None
 
-    # 2. _enqueue_and_advance rolls back transaction & leaves re-added user's cursor untouched on generation bump.
+    # 2. Staging rolls back transaction & leaves re-added user's cursor untouched on generation bump.
     t_toctou = _tweet("945", created_at=_iso(17, 50), text="竞态推文")
-    req = build_x_enqueue_request(
-        username="demo_user",
-        tweet=t_toctou,
-        enqueue_reason=REASON_OFFLINE_BACKLOG,
-        targets=[PlannedTarget(target_type="group", target_id="10001")],
-        event_time=_utc(17, 50),
-        event_time_reliable=True,
-        observed_at=_utc(18, 5),
-        at_all_configured=False,
-    )
     orig_enqueue = store.enqueue
     gen = monitor._check_generation.get("demo_user", 0)
 
@@ -1077,14 +1052,14 @@ async def test_round5_x_empty_after_filter_and_enqueue_toctou_rollback(
         return out
 
     with patch.object(store, "enqueue", side_effect=enqueue_then_reload):
-        ok = await monitor._enqueue_and_advance(
-            username="demo_user",
-            tweet=t_toctou,
-            request=req,
-            check_generation=gen,
-            advance_cursor=True,
+        assert (
+            await monitor._process_tweet_notification(
+                "demo_user",
+                t_toctou,
+                check_generation=gen,
+            )
+            == "retry"
         )
-    assert ok is False
     assert monitor.last_tweet_ids["demo_user"] == "0"
     assert await store.get_by_dedupe_key("x:tweet:demo_user:945") is None
 
@@ -1137,8 +1112,6 @@ async def test_new_group_inherits_history(x_push_env):
 
 
 async def test_x_reconnect_while_waiting(x_push_env):
-    import asyncio
-
     from test_push_dispatcher import TargetRateLimiter, _VirtualClock
 
     now, _, svc, store, _, dispatcher, _, _ = x_push_env
@@ -1181,3 +1154,338 @@ async def test_x_reconnect_while_waiting(x_push_env):
         now[0] = _utc(18, 2).replace(second=15)
         await v.drive_until(task)
     assert (sent, await store.count_pending()) == ([], 1)
+
+
+async def test_offline_x_not_dropped_on_media_error(x_push_env):
+    """The full 201 snapshot and the next cursor are durable while its download is blocked."""
+    now, _, svc, store, limiter, dispatcher, get_session, tmp_path = x_push_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(12))
+    await svc.record_channel_connected(CHANNEL_OFFICIAL_QQ, at=_utc(18))
+    now[0] = _utc(18, 2)
+    monitor = _make_x_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        groups=["10001", "OPENID_B"],
+    )
+    monitor.session = MagicMock()
+    old = _tweet(
+        "201",
+        created_at=_iso(15, 30),
+        text="archive",
+        media_items=[TweetMediaItem(kind="image", url="https://example.org/1.jpg")],
+    )
+    new = _tweet("202", created_at=_iso(18, 1), text="new")
+    monitor.client = MagicMock()
+    monitor.client.fetch_user_tweets = AsyncMock(side_effect=[[old, new], [new]])
+    monitor.client.get_tweet_by_id = AsyncMock(side_effect=RuntimeError("deleted"))
+    downloading, finish = asyncio.Event(), asyncio.Event()
+
+    async def download(*_args):
+        downloading.set()
+        await finish.wait()
+        raise OSError("CDN unavailable")
+
+    send = AsyncMock()
+    with (
+        patch.object(xm_mod, "ensure_shared_media_dir", return_value=tmp_path),
+        patch.object(xm_mod, "materialize_tweet_media", side_effect=download) as fetch,
+        patch.object(xm_sender_mod, "send_group", send),
+    ):
+        try:
+            await monitor._check_user_tweets("demo_user")
+            await asyncio.wait_for(downloading.wait(), 3)
+            async with asyncio.timeout(3):
+                while monitor.last_tweet_ids["demo_user"] != "202":
+                    await asyncio.sleep(0.01)
+            async with get_session() as db:
+                state = await db.get(XMonitorState, "demo_user")
+                assert state.last_tweet_id == "202" and not state.pending_tweet_id
+                item = await store.get_by_dedupe_key(
+                    "x:tweet:demo_user:201", session=db
+                )
+                assert {t.target_id: bool(t.owner_batch_id) for t in item.targets} == {
+                    "10001": True,
+                    "OPENID_B": False,
+                }
+                body = json.loads(item.payload_json)
+                assert body["tweet"]["text"] == "archive"
+                assert body["tweet"]["url"] == old.url
+                assert body["media"][0]["url"] == old.media_items[0].url
+        finally:
+            finish.set()
+            await monitor._drain_pending_deliveries()
+        await monitor._check_user_tweets("demo_user")
+        await monitor._drain_pending_deliveries()
+        assert monitor.client.fetch_user_tweets.await_args.kwargs["since_id"] == "202"
+        fetch.assert_awaited_once()
+        items, total = await store.list_items()
+        assert total == 1 and items[0].event_id == "201"
+        assert items[0].media_status == MEDIA_STATUS_MISSING
+        assert {t.target_id: t.status for t in items[0].targets} == {
+            "10001": TARGET_STATUS_SENT,
+            "OPENID_B": TARGET_STATUS_PENDING,
+        }
+        assert [
+            c.args[0] for c in send.await_args_list if "archive" in str(c.args[1])
+        ] == ["10001"]
+        send.reset_mock()
+        await dispatcher.release_items([items[0].id], wait_for_completion=True)
+        send.assert_awaited_once()
+        assert send.await_args.args[0] == "OPENID_B"
+        assert "archive" in str(send.await_args.args[1])
+        assert old.url in str(send.await_args.args[1])
+        monitor.client.get_tweet_by_id.assert_not_awaited()
+
+
+async def test_auto_plan_rollback_leaves_no_cursor_or_work(x_push_env):
+    from sqlalchemy import select
+
+    from shared.db.models import PushBatch, PushPlanTarget
+
+    now, _, svc, store, limiter, dispatcher, get_session, _ = x_push_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18))
+    now[0] = _utc(18, 2)
+    monitor = _make_x_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        groups=["10001", "OPENID_B"],
+    )
+    monitor.session = MagicMock()
+    monitor.client.fetch_user_tweets = AsyncMock(
+        return_value=[
+            _tweet(
+                "41",
+                created_at=_iso(18, 1),
+                media_items=[TweetMediaItem("image", "https://example.org/a.jpg")],
+            ),
+            _tweet("42", created_at=_iso(18, 1)),
+        ]
+    )
+    with (
+        patch.object(
+            monitor._state_store, "persist", side_effect=RuntimeError("db failure")
+        ),
+        patch.object(xm_mod, "materialize_tweet_media") as download,
+        patch.object(dispatcher, "start_auto") as start,
+    ):
+        await monitor._check_user_tweets("demo_user")
+        await monitor._drain_pending_deliveries()
+        start.assert_not_called()
+        download.assert_not_called()
+    async with get_session() as db:
+        assert await db.scalar(select(PushBatch.id)) is None
+        assert await db.scalar(select(PushPlanTarget.target_pk)) is None
+        assert await db.get(XMonitorState, "demo_user") is None
+    assert await store.list_items(status=None) == ([], 0)
+    assert monitor.last_tweet_ids["demo_user"] == "10"
+
+
+@pytest.mark.parametrize(
+    "prefix,change", [(False, False), (True, False), (False, True)]
+)
+async def test_x_real_official_parts_resume_after_reconnect(x_push_env, prefix, change):
+    from shared.adapter import outbound
+
+    now, _, svc, store, limiter, dispatcher, _, tmp_path = x_push_env
+    await svc.record_channel_connected(CHANNEL_OFFICIAL_QQ, at=_utc(18))
+    now[0] = _utc(18, 2)
+    template = "{media}{text}" if prefix else "{text}{media}"
+    monitor = _make_x_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        groups=["OPENID_A"],
+        at_all=True,
+        templates=XMessageTemplates(push=template),
+    )
+    img = tmp_path / "image.jpg"
+    img.write_bytes(b"image")
+    tweet = _tweet(
+        "402",
+        created_at=_iso(18, 1),
+        text="body",
+        media_items=[TweetMediaItem("image", "https://example.org/a.jpg", img)],
+    )
+    sent = []
+
+    async def send(*, group_openid, message, msg_seq):
+        sent.append((group_openid, msg_seq, str(message)))
+        if len(sent) == 1 + int(prefix):
+            await svc.record_channel_disconnected(
+                CHANNEL_OFFICIAL_QQ, still_connected=False
+            )
+
+    bot = MagicMock()
+    bot.send_to_group = AsyncMock(side_effect=send)
+    with (
+        patch.object(outbound, "iter_official_bots", return_value=[bot]),
+        patch.object(outbound, "_OFFICIAL_MIN_INTERVAL", 0),
+        patch.object(outbound, "_official_last_sent", {}),
+        patch.object(outbound, "_official_locks", {}),
+    ):
+        await monitor._process_tweet_notification("demo_user", tweet)
+        item = await store.get_by_dedupe_key("x:tweet:demo_user:402")
+        target = item.targets[0]
+        assert len(sent) == target.part_progress == 1 + int(prefix)
+        assert target.had_at_all_prefix is prefix
+        assert target.total_parts == 2 + int(prefix)
+        assert target.plan_fingerprint.startswith("x3:")
+        assert item.status == QUEUE_STATUS_PENDING
+        if change:
+            monitor.sender.templates = XMessageTemplates(push="{name}{media}")
+        await svc.record_channel_connected(CHANNEL_OFFICIAL_QQ, at=_utc(18, 3))
+        await dispatcher.release_items(
+            [item.id], at_all=False, wait_for_completion=True
+        )
+        done = await store.get_item(item.id)
+        if change:
+            assert len(sent) == 1
+            assert done.status == QUEUE_STATUS_PENDING
+            assert done.targets[0].part_progress == 1
+            assert "不能安全续发" in done.status_reason
+        else:
+            assert len(sent) == 2 + int(prefix)
+            assert sent[-1][1] == 2
+            assert done.status == QUEUE_STATUS_COMPLETED
+            assert done.targets[0].total_parts == done.targets[0].part_progress == 2
+            assert done.targets[0].had_at_all_prefix is False
+
+
+async def test_x_onebot_unknown_receipt_does_not_retry_or_move_to_another_bot(
+    x_push_env,
+):
+    from shared.adapter import outbound
+    from shared.push import TARGET_STATUS_UNCERTAIN
+
+    now, _, svc, store, limiter, dispatcher, _, _ = x_push_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18))
+    now[0] = _utc(18, 2)
+    monitor = _make_x_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        groups=["10001"],
+        users=["10002"],
+        at_all=True,
+    )
+    first, second = MagicMock(), MagicMock()
+    first.send_group_msg = AsyncMock(side_effect=TimeoutError())
+    first.send_private_msg = AsyncMock()
+    second.send_group_msg = AsyncMock()
+    with (
+        patch.object(xm_sender_mod, "iter_onebot_bots", return_value=[]),
+        patch.object(outbound, "iter_onebot_bots", return_value=[first, second]),
+    ):
+        await monitor._process_tweet_notification(
+            "demo_user", _tweet("405", created_at=_iso(18, 1))
+        )
+        item = await store.get_by_dedupe_key("x:tweet:demo_user:405")
+        targets = {t.target_id: t for t in item.targets}
+        assert targets["10001"].status == TARGET_STATUS_UNCERTAIN
+        assert targets["10001"].total_parts == 2
+        assert targets["10002"].status == TARGET_STATUS_SENT
+        assert targets["10002"].part_progress == targets["10002"].total_parts == 1
+        assert targets["10001"].plan_fingerprint == targets["10002"].plan_fingerprint
+        release = await dispatcher.release_items([item.id], wait_for_completion=True)
+        assert not release.accepted_ids
+        first.send_group_msg.assert_awaited_once()
+        first.send_private_msg.assert_awaited_once()
+        second.send_group_msg.assert_not_awaited()
+
+
+async def test_x_unverified_legacy_offset_never_infers_prefix_from_new_config(
+    x_push_env,
+):
+    now, _, svc, store, limiter, dispatcher, _, _ = x_push_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18))
+    monitor = _make_x_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        groups=["10001"],
+        at_all=True,
+    )
+    monitor._pending_tweet_delivery["demo_user"] = ("406", "", [("10001", 1)], [])
+    await monitor._migrate_legacy_pending_deliveries()
+    monitor.client.get_tweet_by_id = AsyncMock(
+        return_value=_tweet("406", created_at=_iso(17))
+    )
+    item = await store.get_by_dedupe_key("x:tweet:demo_user:406")
+    with patch.object(xm_sender_mod, "send_group") as send:
+        await dispatcher.release_items(
+            [item.id], at_all=False, wait_for_completion=True
+        )
+        send.assert_not_awaited()
+    current = await store.get_item(item.id)
+    assert current.status == QUEUE_STATUS_PENDING
+    assert current.targets[0].part_progress == 1
+    assert not current.targets[0].had_at_all_prefix
+    assert "不能安全续发" in current.status_reason
+
+
+@pytest.mark.parametrize(
+    "group,original_at_all", [("10001", True), ("10001", False), ("OPENID_A", True)]
+)
+async def test_migrated_v2_resume_uses_saved_prefix_policy(
+    x_push_env, group, original_at_all
+):
+    now, _, svc, store, limiter, dispatcher, _, tmp_path = x_push_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18))
+    await svc.record_channel_connected(CHANNEL_OFFICIAL_QQ, at=_utc(18))
+    monitor = _make_x_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        groups=[group],
+        at_all=not original_at_all,
+        templates=XMessageTemplates(push="{media}{text}"),
+    )
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    tweet = _tweet(
+        "407",
+        created_at=_iso(17),
+        text="body",
+        media_items=[TweetMediaItem("video", "https://example.org/v.mp4", video)],
+    )
+    old = monitor.sender.plan_fingerprint(
+        monitor.sender.build_tweet_message(tweet), at_all_enabled=original_at_all
+    )
+    monitor._pending_tweet_delivery["demo_user"] = (
+        "407",
+        ROSTER_PREFIX + old,
+        [(group, 1)],
+        [],
+    )
+    await monitor._migrate_legacy_pending_deliveries()
+    monitor.client.get_tweet_by_id = AsyncMock(return_value=tweet)
+    item = await store.get_by_dedupe_key("x:tweet:demo_user:407")
+    sent = []
+
+    async def send(gid, message, **kwargs):
+        assert gid == group
+        sent.extend(seg.type for seg in message[kwargs.get("start", 0) :])
+
+    with patch.object(xm_sender_mod, "send_group", side_effect=send):
+        await dispatcher.release_items(
+            [item.id], at_all=False, wait_for_completion=True
+        )
+    assert sent == (["video", "text"] if original_at_all else ["text"])
+    resolved = await store.get_item(item.id)
+    assert resolved.status == QUEUE_STATUS_COMPLETED
+    assert resolved.targets[0].part_progress == resolved.targets[0].total_parts == 2
+    assert resolved.targets[0].plan_fingerprint.startswith("x3:")

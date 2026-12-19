@@ -1,10 +1,9 @@
 """X 推文消息发送模块。"""
 
-import asyncio
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Dict, Iterable, List, Optional, Union
 
 from nonebot.adapters.onebot.v11.message import Message, MessageSegment
 from nonebot.log import logger
@@ -23,8 +22,6 @@ from shared.notify.delivery import (
     empty_delivery_result,
 )
 from shared.notify.message_template import build_message_from_template
-from shared.push.settings import DEFAULT_PUSH_TARGET_INTERVAL_SECONDS
-from shared.push.types import channel_for_target_id
 from utils.x_api import TweetItem
 from utils.x_api.models import TweetMediaItem
 
@@ -85,9 +82,6 @@ class XSender:
         expected_fingerprint: str = "",
         on_progress: DeliveryProgressCallback | None = None,
         is_target_active: Callable[[str, str], bool] | None = None,
-        rate_limiter: Any = None,
-        interval_seconds: int = DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
-        auto_rate_limit_enabled: bool = False,
     ) -> DeliveryResult:
         if not group_ids:
             return empty_delivery_result()
@@ -113,63 +107,25 @@ class XSender:
                 ]
             )
 
-        async def _dispatch_group(group_id: str) -> Optional[TargetDelivery]:
-            if is_target_active is not None and not is_target_active("group", group_id):
-                return None
-            start = max(0, int(starts.get(group_id, 0) or 0))
-            can_send = (
-                (lambda target=group_id: is_target_active("group", target))
-                if is_target_active is not None
-                else None
-            )
-            if rate_limiter is None:
-                return await self._send_group_batches(
-                    group_id,
-                    batches,
-                    start=start,
-                    at_all_enabled=at_all_enabled,
-                    expected_fingerprint=expected_fp,
-                    actual_fingerprint=plan_fp,
-                    on_progress=on_progress,
-                    can_send=can_send,
-                )
-            async with rate_limiter.acquire_slot(
-                channel_for_target_id(group_id),
-                "group",
-                group_id,
-                mode="auto",
-                interval_seconds=interval_seconds,
-                auto_rate_limit_enabled=auto_rate_limit_enabled,
-            ) as lease:
-                if is_target_active is not None and not is_target_active(
-                    "group", group_id
-                ):
-                    return None
-                res = await self._send_group_batches(
-                    group_id,
-                    batches,
-                    start=start,
-                    at_all_enabled=at_all_enabled,
-                    expected_fingerprint=expected_fp,
-                    actual_fingerprint=plan_fp,
-                    on_progress=on_progress,
-                    can_send=can_send,
-                )
-                if res.success:
-                    lease.mark_sent()
-                return res
-
-        if rate_limiter is not None and len(group_ids) > 1:
-            gathered = await asyncio.gather(
-                *(_dispatch_group(gid) for gid in group_ids)
-            )
-            return DeliveryResult(targets=[r for r in gathered if r is not None])
-
         targets: List[TargetDelivery] = []
         for group_id in group_ids:
-            res = await _dispatch_group(group_id)
-            if res is not None:
-                targets.append(res)
+            if is_target_active is not None and not is_target_active("group", group_id):
+                continue
+            start = max(0, int(starts.get(group_id, 0) or 0))
+            targets.append(
+                await self._send_group_batches(
+                    group_id,
+                    batches,
+                    start=start,
+                    at_all_enabled=at_all_enabled,
+                    expected_fingerprint=expected_fp,
+                    actual_fingerprint=plan_fp,
+                    on_progress=on_progress,
+                    can_send=(lambda target=group_id: is_target_active("group", target))
+                    if is_target_active is not None
+                    else None,
+                )
+            )
         return DeliveryResult(targets=targets)
 
     async def _send_group_batches(
@@ -255,9 +211,6 @@ class XSender:
         at_all_enabled: bool = False,
         on_progress: DeliveryProgressCallback | None = None,
         is_target_active: Callable[[str, str], bool] | None = None,
-        rate_limiter: Any = None,
-        interval_seconds: int = DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
-        auto_rate_limit_enabled: bool = False,
     ) -> DeliveryResult:
         if not user_ids:
             return empty_delivery_result()
@@ -283,59 +236,24 @@ class XSender:
                 ]
             )
 
-        async def _dispatch_user(user_id: str) -> Optional[TargetDelivery]:
-            if is_target_active is not None and not is_target_active("user", user_id):
-                return None
-            start = max(0, int(starts.get(user_id, 0) or 0))
-            can_send = (
-                (lambda target=user_id: is_target_active("user", target))
-                if is_target_active is not None
-                else None
-            )
-            if rate_limiter is None:
-                return await self._send_user_batches(
-                    user_id,
-                    batches,
-                    start=start,
-                    expected_fingerprint=expected_fp,
-                    actual_fingerprint=plan_fp,
-                    on_progress=on_progress,
-                    can_send=can_send,
-                )
-            async with rate_limiter.acquire_slot(
-                channel_for_target_id(user_id),
-                "user",
-                user_id,
-                mode="auto",
-                interval_seconds=interval_seconds,
-                auto_rate_limit_enabled=auto_rate_limit_enabled,
-            ) as lease:
-                if is_target_active is not None and not is_target_active(
-                    "user", user_id
-                ):
-                    return None
-                res = await self._send_user_batches(
-                    user_id,
-                    batches,
-                    start=start,
-                    expected_fingerprint=expected_fp,
-                    actual_fingerprint=plan_fp,
-                    on_progress=on_progress,
-                    can_send=can_send,
-                )
-                if res.success:
-                    lease.mark_sent()
-                return res
-
-        if rate_limiter is not None and len(user_ids) > 1:
-            gathered = await asyncio.gather(*(_dispatch_user(uid) for uid in user_ids))
-            return DeliveryResult(targets=[r for r in gathered if r is not None])
-
         targets: List[TargetDelivery] = []
         for user_id in user_ids:
-            res = await _dispatch_user(user_id)
-            if res is not None:
-                targets.append(res)
+            if is_target_active is not None and not is_target_active("user", user_id):
+                continue
+            start = max(0, int(starts.get(user_id, 0) or 0))
+            targets.append(
+                await self._send_user_batches(
+                    user_id,
+                    batches,
+                    start=start,
+                    expected_fingerprint=expected_fp,
+                    actual_fingerprint=plan_fp,
+                    on_progress=on_progress,
+                    can_send=(lambda target=user_id: is_target_active("user", target))
+                    if is_target_active is not None
+                    else None,
+                )
+            )
         return DeliveryResult(targets=targets)
 
     async def _send_user_batches(
@@ -465,39 +383,7 @@ class XSender:
         expected_fingerprint: str = "",
         on_progress: DeliveryProgressCallback | None = None,
         is_target_active: Callable[[str, str], bool] | None = None,
-        rate_limiter: Any = None,
-        interval_seconds: int = DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
-        auto_rate_limit_enabled: bool = False,
     ) -> DeliveryResult:
-        if rate_limiter is not None and group_ids and user_ids:
-            group_result, user_result = await asyncio.gather(
-                self.send_to_groups(
-                    message,
-                    group_ids,
-                    at_all_enabled=at_all_enabled,
-                    start_by_target=group_starts,
-                    expected_fingerprint=expected_fingerprint,
-                    on_progress=on_progress,
-                    is_target_active=is_target_active,
-                    rate_limiter=rate_limiter,
-                    interval_seconds=interval_seconds,
-                    auto_rate_limit_enabled=auto_rate_limit_enabled,
-                ),
-                self.send_to_users(
-                    message,
-                    user_ids,
-                    start_by_target=user_starts,
-                    expected_fingerprint=expected_fingerprint,
-                    at_all_enabled=at_all_enabled,
-                    on_progress=on_progress,
-                    is_target_active=is_target_active,
-                    rate_limiter=rate_limiter,
-                    interval_seconds=interval_seconds,
-                    auto_rate_limit_enabled=auto_rate_limit_enabled,
-                ),
-            )
-            return group_result.merge(user_result)
-
         group_result = await self.send_to_groups(
             message,
             group_ids,
@@ -506,9 +392,6 @@ class XSender:
             expected_fingerprint=expected_fingerprint,
             on_progress=on_progress,
             is_target_active=is_target_active,
-            rate_limiter=rate_limiter,
-            interval_seconds=interval_seconds,
-            auto_rate_limit_enabled=auto_rate_limit_enabled,
         )
         user_result = await self.send_to_users(
             message,
@@ -518,9 +401,6 @@ class XSender:
             at_all_enabled=at_all_enabled,
             on_progress=on_progress,
             is_target_active=is_target_active,
-            rate_limiter=rate_limiter,
-            interval_seconds=interval_seconds,
-            auto_rate_limit_enabled=auto_rate_limit_enabled,
         )
         return group_result.merge(user_result)
 
