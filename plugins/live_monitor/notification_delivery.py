@@ -386,7 +386,10 @@ class LiveNotificationDelivery:
         WebSocket 与 API 轮询会在卡片生成窗口内各自再发一次开播通知。
         """
         async with self._lock_for(room_id):
-            if state.previous_status == LiveStatus.LIVE:
+            if (
+                state.previous_status == LiveStatus.LIVE
+                and not state.has_new_live_session(room_info)
+            ):
                 return
 
             streamer_name = (
@@ -695,6 +698,8 @@ class LiveNotificationDelivery:
                 room_id,
                 "start",
                 state,
+                event_time=event_time,
+                queued_pairs=queued_pairs,
                 prefetched_images=prefetched_images,
                 room_info=room_info,
                 user_info=user_info,
@@ -990,6 +995,8 @@ class LiveNotificationDelivery:
                 room_id,
                 "end",
                 state,
+                event_time=end_event_time,
+                queued_pairs=queued_pairs,
                 prefetched_images=prefetched_images,
                 room_info=room_info,
                 user_info=user_info,
@@ -1324,6 +1331,8 @@ class LiveNotificationDelivery:
         user_info: Optional[UserInfo] = None,
         target_groups: Optional[list[str]] = None,
         target_users: Optional[list[str]] = None,
+        event_time: datetime | None,
+        queued_pairs: list[tuple[PlannedTarget, str]],
     ) -> DeliveryResult:
         """发送直播通知，全部目标投递成功时返回 all_succeeded。"""
         group_mapping = self._get_group_mapping()
@@ -1366,6 +1375,25 @@ class LiveNotificationDelivery:
             )
             return target_id in mapping.get(room_id, [])
 
+        channel_svc = (
+            self._get_channel_service()
+            if self._queue_enabled() and self._get_channel_service
+            else None
+        )
+        deferred: dict[tuple[str, str], str] = {}
+
+        def can_auto_send(kind: str, target: str) -> bool:
+            if not is_target_active(kind, target):
+                return False
+            if channel_svc is not None:
+                decision = channel_svc.decide_for_channel(
+                    channel_for_target_id(target), event_time
+                )
+                if decision.action == "queue":
+                    deferred[kind, target] = decision.reason
+                    return False
+            return True
+
         async def prepared(pending: PendingDelivery) -> None:
             pending.groups = [
                 gid for gid in pending.groups if is_target_active("group", gid)
@@ -1392,7 +1420,7 @@ class LiveNotificationDelivery:
             "pending": getattr(state, f"pending_{status}_delivery"),
             "on_prepared": prepared,
             "on_part_sent": checkpoint,
-            "is_target_active": is_target_active,
+            "is_target_active": can_auto_send,
         }
         if self._get_rate_limiter is not None and self._queue_enabled():
             try:
@@ -1410,6 +1438,34 @@ class LiveNotificationDelivery:
                 pass
 
         delivery = await self._sender.send_notification(**send_kwargs)
+        # 取消发送的目标不会出现在 DeliveryResult，仍须保留分段进度并等待人工放行。
+        pending = getattr(state, f"pending_{status}_delivery")
+        for (kind, target), reason in deferred.items():
+            channel = channel_for_target_id(target)
+            offset = 0
+            if pending:
+                starts = (
+                    pending.group_starts if kind == "group" else pending.user_starts
+                )
+                offset = starts.get(target, 0)
+            queued_pairs.append(
+                (
+                    PlannedTarget(
+                        target_type=kind,
+                        target_id=target,
+                        channel=channel,
+                        part_progress=offset,
+                        had_at_all_prefix=bool(
+                            offset
+                            and pending
+                            and pending.at_all
+                            and kind == "group"
+                            and channel == CHANNEL_OFFICIAL_QQ
+                        ),
+                    ),
+                    reason,
+                )
+            )
         if delivery.all_succeeded:
             return delivery
 

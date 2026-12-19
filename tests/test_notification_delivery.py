@@ -43,7 +43,7 @@ def _ensure_package(name: str, path: Path) -> types.ModuleType:
     return module
 
 
-def _load_module(qualified_name: str, plugin_root: Path, filename: str):
+def _load_module(monkeypatch, qualified_name: str, plugin_root: Path, filename: str):
     path = plugin_root / filename
     spec = importlib.util.spec_from_file_location(
         qualified_name,
@@ -52,16 +52,18 @@ def _load_module(qualified_name: str, plugin_root: Path, filename: str):
     )
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
-    sys.modules[qualified_name] = module
+    # 还原动态加载的模块，避免后续用例拿到不同于插件引用的发送器。
+    monkeypatch.setitem(sys.modules, qualified_name, module)
     spec.loader.exec_module(module)
     return module
 
 
 @pytest.fixture
-def dynamic_sender_module():
+def dynamic_sender_module(monkeypatch):
     _ensure_package("plugins", PLUGINS_ROOT)
     _ensure_package("plugins.dynamic_monitor", DYNAMIC_MONITOR_ROOT)
     return _load_module(
+        monkeypatch,
         "plugins.dynamic_monitor.sender",
         DYNAMIC_MONITOR_ROOT,
         "sender.py",
@@ -69,10 +71,11 @@ def dynamic_sender_module():
 
 
 @pytest.fixture
-def live_sender_module():
+def live_sender_module(monkeypatch):
     _ensure_package("plugins", PLUGINS_ROOT)
     _ensure_package("plugins.live_monitor", LIVE_MONITOR_ROOT)
     return _load_module(
+        monkeypatch,
         "plugins.live_monitor.sender",
         LIVE_MONITOR_ROOT,
         "sender.py",
@@ -80,10 +83,11 @@ def live_sender_module():
 
 
 @pytest.fixture
-def live_models_module():
+def live_models_module(monkeypatch):
     _ensure_package("plugins", PLUGINS_ROOT)
     _ensure_package("plugins.live_monitor", LIVE_MONITOR_ROOT)
     return _load_module(
+        monkeypatch,
         "plugins.live_monitor.models",
         LIVE_MONITOR_ROOT,
         "models.py",
@@ -111,16 +115,19 @@ def dynamic_monitor_module(monkeypatch):
         ),
     )
     _load_module(
+        monkeypatch,
         "plugins.dynamic_monitor.config",
         DYNAMIC_MONITOR_ROOT,
         "config.py",
     )
     _load_module(
+        monkeypatch,
         "plugins.dynamic_monitor.sender",
         DYNAMIC_MONITOR_ROOT,
         "sender.py",
     )
     module = _load_module(
+        monkeypatch,
         "plugins.dynamic_monitor.dynamic_monitor",
         DYNAMIC_MONITOR_ROOT,
         "dynamic_monitor.py",
@@ -142,21 +149,25 @@ def live_monitor_module(monkeypatch):
         MagicMock(get_session=MagicMock()),
     )
     _load_module(
+        monkeypatch,
         "plugins.live_monitor.config",
         LIVE_MONITOR_ROOT,
         "config.py",
     )
     _load_module(
+        monkeypatch,
         "plugins.live_monitor.models",
         LIVE_MONITOR_ROOT,
         "models.py",
     )
     _load_module(
+        monkeypatch,
         "plugins.live_monitor.sender",
         LIVE_MONITOR_ROOT,
         "sender.py",
     )
     module = _load_module(
+        monkeypatch,
         "plugins.live_monitor.live_monitor",
         LIVE_MONITOR_ROOT,
         "live_monitor.py",
@@ -166,10 +177,12 @@ def live_monitor_module(monkeypatch):
 
 
 @pytest.fixture
-def x_monitor_module(dynamic_monitor_module):
+def x_monitor_module(dynamic_monitor_module, monkeypatch):
     root = PLUGINS_ROOT / "x_monitor"
     _ensure_package("plugins.x_monitor", root)
-    return _load_module("plugins.x_monitor.x_monitor", root, "x_monitor.py")
+    return _load_module(
+        monkeypatch, "plugins.x_monitor.x_monitor", root, "x_monitor.py"
+    )
 
 
 @pytest.mark.asyncio

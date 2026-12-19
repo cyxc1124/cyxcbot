@@ -61,15 +61,14 @@ class LiveRoomState:
         else:
             sid = f"{self.room_id}:0:{uuid4().hex[:8]}"
         if sid != self.session_id:
+            self.clear_pending_start()
+            self.clear_pending_end()
             self.session_id = sid
             self.start_delivered_groups = []
             self.start_delivered_users = []
             self.end_delivered_groups = []
             self.end_delivered_users = []
-            self.start_delivery_recorded = True
-            self.end_observed_at = 0
-        else:
-            self.start_delivery_recorded = True
+        self.start_delivery_recorded = True
         return sid
 
     def record_start_delivered(self, target_type: str, target_id: str) -> None:
@@ -117,6 +116,16 @@ class LiveRoomState:
             )
         return snap_start > prior
 
+    def has_new_live_session(self, room_info: RoomInfo) -> bool:
+        if self.session_id.startswith(f"{self.room_id}:0:") and not getattr(
+            self.last_live_room_info, "live_start_time", 0
+        ):
+            return False
+        prior = self.start_time or getattr(
+            self.last_live_room_info, "live_start_time", 0
+        )
+        return bool(prior and self.is_newer_live_stream(room_info))
+
     def detect_status_change(
         self, new_room_info: RoomInfo
     ) -> tuple[bool, bool, LiveStatus, int]:
@@ -131,7 +140,10 @@ class LiveRoomState:
         new_status = new_room_info.live_status
         start_time = self.start_time
 
-        if old_status != LiveStatus.LIVE and new_status == LiveStatus.LIVE:
+        # 两轮检查可能错过下播，只有更晚的可信开播时间才表示换场。
+        if new_status == LiveStatus.LIVE and (
+            old_status != LiveStatus.LIVE or self.has_new_live_session(new_room_info)
+        ):
             is_live_began = True
             start_time = new_room_info.live_start_time or int(
                 datetime.now().timestamp()
@@ -150,7 +162,11 @@ class LiveRoomState:
         start_time: Optional[int] = None,
     ) -> None:
         """同步房间观测状态，与通知投递结果解耦。"""
-        if self.previous_status != new_status:
+        if self.previous_status != new_status or (
+            new_status == LiveStatus.LIVE
+            and start_time is not None
+            and self.start_time != start_time
+        ):
             self.observation_epoch += 1
         self.previous_status = new_status
         self.room_info = new_room_info

@@ -1236,3 +1236,129 @@ async def test_round5_cancel_restore_finish_rollback_and_zero_start_online_trans
     ):
         val = await handler.validate_before_release(queued)
     assert val.status == "valid"
+
+
+async def test_switch_session_without_end_signal(live_env):
+    now, svc, store, limiter, d, _ = live_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(10))
+    now[0] = _utc(18, 2)
+    m = _make_live_monitor(
+        now_box=now, channel_svc=svc, store=store, limiter=limiter, dispatcher=d
+    )
+    m.initialized_rooms["777"] = True
+    s = m.room_states["777"]
+    s.has_persisted_state = True
+    s.previous_status = LiveStatus.LIVE
+    s.start_time = int(_utc(16, 0).timestamp())
+    s.begin_session(s.start_time)
+    s.record_start_delivered("group", "10001")
+    s.room_info = _room(status=LiveStatus.LIVE, start_ts=s.start_time)
+    s.last_live_room_info = s.room_info
+    new_start = int(_utc(18, 1).timestamp())
+    room = _room(status=LiveStatus.LIVE, start_ts=new_start)
+    send = AsyncMock()
+    with (
+        patch.object(
+            lm_mod.api_manager,
+            "get_room_and_user_info",
+            AsyncMock(return_value=(room, _user())),
+        ),
+        patch.object(lm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
+        patch.object(lm_sender_mod, "send_group", send),
+    ):
+        await asyncio.gather(m._check_room_status("777"), m._handle_live_signal("777"))
+
+    assert (s.session_id, send.await_count) == (f"777:{new_start}", 1)
+
+
+async def test_recovery_new_live_doesnt_resume_old_progress(live_env):
+    from nonebot.adapters.onebot.v11.message import Message, MessageSegment
+
+    from shared.notify.delivery import PendingDelivery
+
+    now, svc, store, limiter, d, _ = live_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18))
+    m = _make_live_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=d,
+        groups=["OPENID_G1"],
+        at_all=False,
+    )
+    s = m.room_states["777"]
+    s.has_persisted_state = True
+    s.previous_status = LiveStatus.LIVE
+    s.start_time = int(_utc(13).timestamp())
+    s.begin_session(s.start_time)
+    s.pending_start = True
+    s.pending_start_groups = ["OPENID_G1"]
+    s.pending_start_delivery = PendingDelivery(
+        Message("上场内容") + MessageSegment.image("https://example.org/old.png"),
+        ["OPENID_G1"],
+        [],
+        False,
+        group_starts={"OPENID_G1": 1},
+    )
+    new_start = int(_utc(17).timestamp())
+    room = _room(status=LiveStatus.LIVE, start_ts=new_start)
+    with patch.object(
+        lm_mod.api_manager,
+        "get_room_and_user_info",
+        AsyncMock(return_value=(room, _user())),
+    ):
+        assert await m._initialize_room("777")
+    items, n = await store.list_items()
+    assert n == 1
+    assert items[0].event_id == f"777:{new_start}"
+    assert items[0].targets[0].part_progress == 0
+
+    assert not items[0].targets[0].had_at_all_prefix
+
+
+async def test_live_start_reconnect_while_waiting(live_env):
+    from test_push_dispatcher import _VirtualClock
+
+    now, svc, store, _, dispatcher, _ = live_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(12))
+    now[0] = _utc(18, 2)
+    clock = _VirtualClock()
+    limiter = TargetRateLimiter(clock=clock, sleep=clock.sleep)
+    m = _make_live_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+    )
+    m.initialized_rooms["777"] = True
+    room = _room(status=LiveStatus.LIVE, start_ts=int(_utc(18, 1).timestamp()))
+    async with limiter.acquire_slot(
+        CHANNEL_ONEBOT, "group", "10001", mode="manual"
+    ) as lease:
+        lease.mark_sent()
+    with (
+        patch.object(
+            lm_mod.api_manager,
+            "get_room_and_user_info",
+            AsyncMock(return_value=(room, _user())),
+        ),
+        patch.object(lm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
+        patch.object(lm_sender_mod, "send_group", AsyncMock()) as send,
+    ):
+        task = asyncio.create_task(m._check_room_status("777"))
+        await clock.wait_for_sleepers()
+        await svc.record_channel_disconnected(CHANNEL_ONEBOT, still_connected=False)
+        await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18, 2))
+        await clock.drive_until(task)
+        send.assert_not_awaited()
+    assert await store.count_pending() == 1
+
+
+def test_already_live_ignores_zero_and_stale_start_times():
+    state = LiveRoomState(room_id=777, start_time=100, previous_status=LiveStatus.LIVE)
+    for start in [0, 99, 100]:
+        assert not state.detect_status_change(
+            _room(status=LiveStatus.LIVE, start_ts=start)
+        )[0]

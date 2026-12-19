@@ -878,7 +878,6 @@ class LiveMonitor(PollingMonitorMixin):
         now = self._now()
         configured_groups = list(self.config.live_monitor_mapping.get(room_id, []))
         configured_users = list(self.config.live_monitor_user_mapping.get(room_id, []))
-        at_all_cfg = bool(self.config.live_at_all.get(room_id, True))
 
         auto_start_after: Optional[tuple[int, str]] = None
 
@@ -1002,7 +1001,11 @@ class LiveMonitor(PollingMonitorMixin):
                                     event_time_reliable=event_time_reliable,
                                 )
                             )
-                            pending_deliv = state.pending_start_delivery
+                            pending_deliv = (
+                                state.pending_start_delivery
+                                if same_live_session
+                                else None
+                            )
                             queued_pairs: list[tuple[PlannedTarget, str]] = []
                             for pt, _reason in raw_queued:
                                 starts = (
@@ -1025,7 +1028,8 @@ class LiveMonitor(PollingMonitorMixin):
                                             part_progress=prog,
                                             had_at_all_prefix=bool(
                                                 prog > 0
-                                                and at_all_cfg
+                                                and pending_deliv is not None
+                                                and pending_deliv.at_all
                                                 and pt.target_type == "group"
                                                 and pt.channel == CHANNEL_OFFICIAL_QQ
                                             ),
@@ -1050,9 +1054,7 @@ class LiveMonitor(PollingMonitorMixin):
                                     confirmed_groups=list(state.start_delivered_groups),
                                     confirmed_users=list(state.start_delivered_users),
                                     rendered_message=(
-                                        pending_deliv.message
-                                        if same_live_session and pending_deliv
-                                        else None
+                                        pending_deliv.message if pending_deliv else None
                                     ),
                                     recovery_live=True,
                                     session=session,
