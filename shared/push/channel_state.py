@@ -62,6 +62,12 @@ def has_runtime_bots(channel: str) -> bool:
     return False
 
 
+def _connections(channel: str) -> tuple[Any, ...]:
+    return tuple(
+        iter_official_bots() if channel == CHANNEL_OFFICIAL_QQ else iter_onebot_bots()
+    )
+
+
 class ChannelAvailabilityService:
     """Persists and evaluates per-channel availability and recovery timestamps."""
 
@@ -73,6 +79,7 @@ class ChannelAvailabilityService:
         }
         # Channels that have completed at least one connect in the current process.
         self._connected_in_process: set[str] = set()
+        self._instances: dict[str, tuple[Any, ...]] = {}
         self._lock = asyncio.Lock()
         self._disconnect_callbacks: list[ChannelDisconnectCallback] = []
 
@@ -100,6 +107,7 @@ class ChannelAvailabilityService:
             for ch in KNOWN_CHANNELS
         }
         self._connected_in_process.clear()
+        self._instances.clear()
 
     def has_recorded_lifecycle(self) -> bool:
         """Return True once startup or any bot connect/disconnect updated state."""
@@ -172,6 +180,7 @@ class ChannelAvailabilityService:
                             ),
                         )
             self._connected_in_process.clear()
+            self._instances.clear()
             self._states.update(next_states)
 
     async def record_channel_connected(
@@ -186,6 +195,9 @@ class ChannelAvailabilityService:
         async with self._lock:
             if verify_connected and not has_runtime_bots(channel):
                 return self.get_state(channel)
+            instances = _connections(channel) if verify_connected else ()
+            if verify_connected and not self.connection_unchanged(channel):
+                self._invalidate(channel, now)
             async with get_session() as session:
                 async with session.begin():
                     row = await session.get(PushChannelState, channel)
@@ -225,6 +237,8 @@ class ChannelAvailabilityService:
                         last_seen_available_at=ensure_utc(row.last_seen_available_at),
                     )
             self._states[channel] = state
+            if verify_connected:
+                self._instances[channel] = instances
             self._connected_in_process.add(channel)
             logger.info(
                 "推送通道 {} 已就绪（恢复边界: {}）",
@@ -232,6 +246,24 @@ class ChannelAvailabilityService:
                 state.recovered_at.isoformat() if state.recovered_at else "N/A",
             )
             return state
+
+    def connection_unchanged(self, channel: str) -> bool:
+        previous = self._instances.get(channel)
+        if not previous:
+            return True
+        current = _connections(channel)
+        return any(bot is old for bot in current for old in previous)
+
+    def _invalidate(self, channel, now):
+        previous = self.get_state(channel)
+        self._states[channel] = replace(
+            previous,
+            available=False,
+            epoch=previous.epoch + int(previous.available),
+            unavailable_since=now,
+        )
+        self._connected_in_process.discard(channel)
+        self._instances.pop(channel, None)
 
     async def record_channel_disconnected(
         self,
@@ -241,24 +273,29 @@ class ChannelAvailabilityService:
         still_connected: Optional[bool] = None,
     ) -> ChannelAvailability:
         """Mark *channel* unavailable if no remaining bots exist for that channel."""
-        callbacks: list[ChannelDisconnectCallback] = []
+        # NoneBot mutates its bot map before scheduling the hooks. Remember a gap
+        # observed before lock contention and distinguish replacement from overlap.
+        now = ensure_utc(at) or self._now()
+        gap = still_connected is False or (
+            still_connected is None
+            and (
+                not has_runtime_bots(channel) or not self.connection_unchanged(channel)
+            )
+        )
+        if gap:
+            self._invalidate(channel, now)
         async with self._lock:
-            is_still_connected = (
+            reconnected = (
                 has_runtime_bots(channel)
                 if still_connected is None
                 else still_connected
             )
-            if is_still_connected:
+            if reconnected and not gap:
+                if channel in self._instances:
+                    self._instances[channel] = _connections(channel)
                 return self.get_state(channel)
-            now = ensure_utc(at) or self._now()
-            previous = self.get_state(channel)
-            self._states[channel] = replace(
-                previous,
-                available=False,
-                epoch=previous.epoch + int(previous.available),
-                unavailable_since=now,
-            )
-            self._connected_in_process.discard(channel)
+            if self.get_state(channel).available:
+                self._invalidate(channel, now)
             async with get_session() as session:
                 async with session.begin():
                     row = await session.get(PushChannelState, channel)
@@ -279,18 +316,24 @@ class ChannelAvailabilityService:
                         row.updated_at = now
 
                     row.epoch = max(row.epoch or 0, self.get_state(channel).epoch, 1)
+                    if reconnected:
+                        row.available = True
+                        row.recovered_at = row.last_seen_available_at = self._now()
                     state = ChannelAvailability(
                         epoch=row.epoch,
                         channel=channel,
-                        available=False,
+                        available=row.available,
                         unavailable_since=ensure_utc(row.unavailable_since),
                         recovered_at=ensure_utc(row.recovered_at),
                         last_seen_available_at=ensure_utc(row.last_seen_available_at),
                     )
             self._states[channel] = state
+            if reconnected:
+                self._connected_in_process.add(channel)
+                self._instances[channel] = _connections(channel)
             callbacks = list(self._disconnect_callbacks)
 
-        logger.info("推送通道 {} 已离线", channel)
+        logger.info("推送通道 {} 已结束旧连接", channel)
         for cb in callbacks:
             try:
                 await cb(channel)

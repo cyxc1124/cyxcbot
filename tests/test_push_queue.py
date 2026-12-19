@@ -91,6 +91,9 @@ async def isolated_push_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(pending_media, "_last_prune", 0.0)
 
     try:
+        svc = ChannelAvailabilityService()
+        for channel in [CHANNEL_ONEBOT, CHANNEL_OFFICIAL_QQ]:
+            await svc.record_channel_connected(channel)
         yield _get_session, tmp_path
     finally:
         await engine.dispose()
@@ -708,6 +711,8 @@ async def test_claim_for_release_works_with_expire_on_commit_true(
 
     monkeypatch.setattr(queue_store_mod, "get_session", prod_like_session)
     store = PushQueueStore()
+    monkeypatch.setattr(channel_state_mod, "get_session", prod_like_session)
+    await ChannelAvailabilityService().record_channel_connected(CHANNEL_ONEBOT)
     try:
         o_newer = await store.enqueue(
             PushEnqueueRequest(
@@ -1596,3 +1601,61 @@ async def test_competing_approvals_have_only_one_owner(isolated_push_db):
     )
     assert sum(len(accepted) for accepted, _ in results) == 1
     assert sorted([len(await store.plan_epochs(bid)) for bid in ids]) == [0, 1]
+
+
+async def test_progress_owner_fence_and_last_receipt_recovery(isolated_push_db):
+    get_session, _ = isolated_push_db
+    store = PushQueueStore()
+    req = PushEnqueueRequest(
+        platform="x",
+        source_plugin="x_monitor",
+        event_type="tweet",
+        source_key="x",
+        event_id="90",
+        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        targets=[
+            PlannedTarget("group", "10001", part_progress=1, plan_fingerprint="first")
+        ],
+    )
+    i = (await store.enqueue(req)).item_id
+    req.targets = [
+        PlannedTarget("group", "10001", part_progress=3, plan_fingerprint="other")
+    ]
+    await store.enqueue(req)
+    assert (await store.get_item(i)).targets[0].part_progress == 1
+    async with get_session() as db, db.begin():
+        b = PushBatch(total_items=1)
+        db.add(b)
+        await db.flush()
+        bid = b.id
+        await store.claim_for_release([i], batch_id=bid, session=db)
+    target = (await store.get_item(i)).targets[0]
+    epoch = (await store.plan_epochs(bid))[target.id]
+    assert await store.reserve_part(bid, target.id, 1, epoch)
+    await store.update_target_progress(
+        i, "group", "10001", batch_id=bid, part_progress=2, total_parts=2
+    )
+    await store.update_target_progress(
+        i, "group", "10001", batch_id=bid, part_progress=1
+    )
+    await store.recover_interrupted_items()
+    item = await store.get_item(i)
+    assert item.status == QUEUE_STATUS_COMPLETED
+    assert item.targets[0].status == TARGET_STATUS_SENT
+    assert item.targets[0].part_progress == 2
+
+
+async def test_bot_replacement_vs_continuous_overlap(isolated_push_db, monkeypatch):
+    svc = ChannelAvailabilityService()
+    a, b, c = object(), object(), object()
+    bots = [a]
+    monkeypatch.setattr(channel_state_mod, "iter_onebot_bots", lambda: list(bots))
+    state = await svc.record_channel_connected(CHANNEL_ONEBOT, verify_connected=True)
+    bots.append(b)
+    await svc.record_channel_connected(CHANNEL_ONEBOT, verify_connected=True)
+    bots.remove(a)
+    assert (await svc.record_channel_disconnected(CHANNEL_ONEBOT)).epoch == state.epoch
+    bots[:] = [c]
+    assert not svc.connection_unchanged(CHANNEL_ONEBOT)
+    restored = await svc.record_channel_connected(CHANNEL_ONEBOT, verify_connected=True)
+    assert restored.epoch > state.epoch and restored.available
