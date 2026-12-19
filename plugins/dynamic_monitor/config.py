@@ -33,6 +33,11 @@ class Config(BaseModel):
         default=True, description="是否在推送消息中包含动态图片（网页截图或卡片）"
     )
 
+    online_push_timeout_minutes: int = Field(
+        default=0,
+        description="持续在线时的自动推送时限（分钟，0 表示仅关闭在线时限，不影响离线积压规则）",
+    )
+
     message_templates: DynamicMessageTemplates = Field(
         default_factory=DynamicMessageTemplates, description="动态推送消息模板"
     )
@@ -55,6 +60,7 @@ class Config(BaseModel):
             enable_screenshot=snap.dynamic_enable_screenshot,
             image_mode=snap.dynamic_image_mode,
             card_color_source=snap.dynamic_card_color_source,
+            online_push_timeout_minutes=snap.dynamic_online_push_timeout_minutes,
             message_templates=snap.dynamic_message_templates,
             bilibili_cookie=snap.bilibili_cookie,
         )

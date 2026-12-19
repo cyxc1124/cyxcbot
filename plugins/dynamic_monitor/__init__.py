@@ -25,6 +25,18 @@ from .config import Config
 driver = get_driver()
 
 
+@driver.on_startup
+async def _():
+    """启动时注册动态推送兜底处理器，确保无活跃监控实例或初始化失败时仍可人工放行历史队列项。"""
+    from shared.push import PLUGIN_DYNAMIC_MONITOR, get_push_dispatcher
+
+    from .push_handler import DynamicPushHandler
+
+    dispatcher = get_push_dispatcher()
+    if dispatcher.get_handler(PLUGIN_DYNAMIC_MONITOR) is None:
+        dispatcher.register_handler(PLUGIN_DYNAMIC_MONITOR, DynamicPushHandler(None))
+
+
 @driver.on_bot_connect
 async def _(bot):
     """机器人连接后开始监控"""

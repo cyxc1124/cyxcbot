@@ -1,7 +1,9 @@
 """动态监控运行时状态的 DB 持久化。"""
 
+import asyncio
 import json
-from typing import Callable, Dict, Optional
+from collections import defaultdict
+from typing import Any, Callable, Dict, Optional
 
 from nonebot_plugin_orm import get_session
 from sqlalchemy import select
@@ -13,6 +15,9 @@ from shared.notify.delivery import PendingDelivery
 class DynamicMonitorStateStore:
     """负责 DynamicMonitor 运行时状态的加载、持久化与删除。"""
 
+    def __init__(self) -> None:
+        self._persist_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
     async def load(
         self,
         *,
@@ -22,6 +27,7 @@ class DynamicMonitorStateStore:
         pinned_dynamic_ids: Dict[str, Optional[int]],
         pending_targets: dict[tuple[str, int | str, bool], PendingDelivery]
         | None = None,
+        legacy_entries: dict[tuple[str, int | str, bool], dict[str, Any]] | None = None,
     ) -> None:
         for uid in uids:
             if uid not in pinned_dynamic_ids:
@@ -54,9 +60,47 @@ class DynamicMonitorStateStore:
                             for data in json.loads(row.pending_deliveries or "[]"):
                                 key = (uid, data["dynamic_id"], data["is_pinned"])
                                 pending_targets[key] = PendingDelivery.from_data(data)
+                                if legacy_entries is not None:
+                                    # PendingDelivery 仅保留发送段和进度，迁移还需原始类型、时间及媒体引用。
+                                    legacy_entries[key] = data
                     else:
                         last_dynamic_ids[uid] = 0
                         initialized_uids[uid] = False
+
+    async def _write_row(
+        self,
+        session: Any,
+        uid: str,
+        *,
+        last_dynamic_ids: Dict[str, int],
+        initialized_uids: Dict[str, bool],
+        pinned_dynamic_ids: Dict[str, Optional[int]],
+        pending_targets: dict[tuple[str, int | str, bool], PendingDelivery]
+        | None = None,
+        check_still_valid: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        row = await session.get(DynamicMonitorState, uid)
+        if check_still_valid is not None and not check_still_valid():
+            return
+        if not row:
+            row = DynamicMonitorState(uid=uid)
+            session.add(row)
+        row.last_dynamic_id = last_dynamic_ids.get(uid, 0)
+        row.initialized = initialized_uids.get(uid, False)
+        row.pinned_dynamic_id = pinned_dynamic_ids.get(uid)
+        if pending_targets is not None:
+            row.pending_deliveries = json.dumps(
+                [
+                    {
+                        "dynamic_id": key[1],
+                        "is_pinned": key[2],
+                        **pending.to_data(),
+                    }
+                    for key, pending in pending_targets.items()
+                    if key[0] == uid
+                ],
+                ensure_ascii=False,
+            )
 
     async def persist(
         self,
@@ -68,37 +112,40 @@ class DynamicMonitorStateStore:
         pending_targets: dict[tuple[str, int | str, bool], PendingDelivery]
         | None = None,
         check_still_valid: Optional[Callable[[], bool]] = None,
+        session: Any = None,
     ) -> None:
         if check_still_valid is not None and not check_still_valid():
             return
-        async with get_session() as session:
-            async with session.begin():
-                row = await session.get(DynamicMonitorState, uid)
-                if check_still_valid is not None and not check_still_valid():
-                    return
-                if not row:
-                    row = DynamicMonitorState(uid=uid)
-                    session.add(row)
-                row.last_dynamic_id = last_dynamic_ids.get(uid, 0)
-                row.initialized = initialized_uids.get(uid, False)
-                row.pinned_dynamic_id = pinned_dynamic_ids.get(uid)
-                if pending_targets is not None:
-                    row.pending_deliveries = json.dumps(
-                        [
-                            {
-                                "dynamic_id": key[1],
-                                "is_pinned": key[2],
-                                **pending.to_data(),
-                            }
-                            for key, pending in pending_targets.items()
-                            if key[0] == uid
-                        ],
-                        ensure_ascii=False,
+        if session is not None:
+            await self._write_row(
+                session,
+                uid,
+                last_dynamic_ids=last_dynamic_ids,
+                initialized_uids=initialized_uids,
+                pinned_dynamic_ids=pinned_dynamic_ids,
+                pending_targets=pending_targets,
+                check_still_valid=check_still_valid,
+            )
+            return
+        async with self._persist_locks[uid]:
+            if check_still_valid is not None and not check_still_valid():
+                return
+            async with get_session() as db:
+                async with db.begin():
+                    await self._write_row(
+                        db,
+                        uid,
+                        last_dynamic_ids=last_dynamic_ids,
+                        initialized_uids=initialized_uids,
+                        pinned_dynamic_ids=pinned_dynamic_ids,
+                        pending_targets=pending_targets,
+                        check_still_valid=check_still_valid,
                     )
 
     async def delete(self, uid: str) -> None:
-        async with get_session() as session:
-            async with session.begin():
-                row = await session.get(DynamicMonitorState, uid)
-                if row:
-                    await session.delete(row)
+        async with self._persist_locks[uid]:
+            async with get_session() as session:
+                async with session.begin():
+                    row = await session.get(DynamicMonitorState, uid)
+                    if row:
+                        await session.delete(row)
