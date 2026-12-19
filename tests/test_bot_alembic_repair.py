@@ -553,6 +553,16 @@ def test_push_queue_migration_and_revision_repair() -> None:
             "shared_db_pushdeliveryrecord",
         }.issubset(tables)
 
+        plan = runpy.run_path(str(revisions / "81bb625ba103_push_plans.py"))
+        plan["upgrade"]()
+        assert (
+            infer_alembic_revision(_InspectorProbe(inspect(conn))) == plan["revision"]
+        )
+        plan["downgrade"]()
+        assert (
+            infer_alembic_revision(_InspectorProbe(inspect(conn)))
+            == push_tables["revision"]
+        )
         push_tables["downgrade"]()
         assert infer_alembic_revision(_InspectorProbe(inspect(conn))) == "e1f2g3h4i5j6"
         remaining = set(inspect(conn).get_table_names())

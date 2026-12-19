@@ -151,11 +151,16 @@ async def push_queue_detail(_: AdminUser, item_id: int = ItemId):
 
 @router.post("/queue/release", response_model=PushReleaseResponse)
 async def push_queue_release(body: PushReleaseRequest, admin: AdminUser):
-    data = await release_push_items(
-        body.expected_versions,
-        actor=admin.username,
-        at_all=body.at_all,
-    )
+    try:
+        data = await release_push_items(
+            body.expected_versions,
+            actor=admin.username,
+            at_all=body.at_all,
+            command_id=body.command_id,
+            allow_uncertain=body.allow_uncertain,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return PushReleaseResponse(**data)
 
 

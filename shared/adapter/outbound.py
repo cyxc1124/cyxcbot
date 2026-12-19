@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 import httpx
+from nonebot.adapters.onebot.v11.exception import ActionFailed as OneBotActionFailed
 from nonebot.adapters.onebot.v11.message import Message
 from nonebot.log import logger
 
@@ -27,7 +28,7 @@ from shared.adapter.inbound import (
     is_group_event,
     user_id_of,
 )
-from shared.adapter.qq_errors import note_qq_api_error
+from shared.adapter.qq_errors import note_qq_api_error, qq_api_code
 from shared.notify.at_all import DYNAMIC_AT_ALL_FALLBACK, resolve_at_all_prefix
 from shared.notify.delivery import DeliveryCancelledError
 from shared.notify.pending_media import MISSING_PENDING_MEDIA
@@ -180,6 +181,14 @@ async def _to_official_segment(kind: str, value: Any):
     return MessageSegment.file_image(data, file_name=name)
 
 
+async def _before_part(can_send: Callable[[], bool] | None) -> None:
+    if can_send is None:
+        return
+    reserve = getattr(can_send, "before_part", None)
+    if not can_send() or (reserve is not None and not await reserve()):
+        raise DeliveryCancelledError("推送目标已取消")
+
+
 async def _send_official_once(
     bot: Any,
     *,
@@ -195,8 +204,7 @@ async def _send_official_once(
 
     segment = await _to_official_segment(kind, value)
     payload = Message(segment)
-    if can_send is not None and not can_send():
-        raise DeliveryCancelledError("推送目标已取消")
+    await _before_part(can_send)
     if event is not None:
         # QQ 适配器在事件上递增 _reply_seq，跨批次和 Matcher 共用回复序号。
         await bot.send(event, payload)
@@ -271,6 +279,12 @@ async def _send_official_parts(
                         )
                     break
                 except Exception as exc:
+                    if hasattr(can_send, "not_sent"):
+                        if qq_api_code(exc) is None:
+                            # A timeout may include an error-code-looking ID in the URL.
+                            # Its outcome is unknown, so never resend or try another bot.
+                            raise
+                        await can_send.not_sent()
                     if limited and (_is_url_forbidden(exc) or _is_rate_limited(exc)):
                         _remember_official_reply(
                             event, remaining, sequence, accepted=False
@@ -339,7 +353,7 @@ async def _send_official_to_target(
         except DeliveryCancelledError:
             raise
         except Exception as exc:
-            if checkpoint_failed:
+            if checkpoint_failed or getattr(can_send, "in_flight", False):
                 raise
             last_exc = exc
     raise last_exc or RuntimeError("发送官方消息失败")
@@ -383,12 +397,15 @@ async def send_group(
                         fallback=at_all_fallback,
                     )
                     payload = prefix + message
-                if can_send is not None and not can_send():
-                    raise DeliveryCancelledError("推送目标已取消")
+                await _before_part(can_send)
                 await bot.send_group_msg(group_id=int(gid), message=payload)
             except DeliveryCancelledError:
                 raise
             except Exception as exc:
+                if getattr(can_send, "in_flight", False):
+                    if not isinstance(exc, OneBotActionFailed):
+                        raise
+                    await can_send.not_sent()
                 last_exc = exc
                 continue
             if on_part_sent is not None:
@@ -437,12 +454,15 @@ async def send_user(
         last_exc: Exception | None = None
         for bot in bots:
             try:
-                if can_send is not None and not can_send():
-                    raise DeliveryCancelledError("推送目标已取消")
+                await _before_part(can_send)
                 await bot.send_private_msg(user_id=int(uid), message=message)
             except DeliveryCancelledError:
                 raise
             except Exception as exc:
+                if getattr(can_send, "in_flight", False):
+                    if not isinstance(exc, OneBotActionFailed):
+                        raise
+                    await can_send.not_sent()
                 last_exc = exc
                 continue
             if on_part_sent is not None:

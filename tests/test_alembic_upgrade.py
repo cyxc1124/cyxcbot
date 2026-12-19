@@ -82,6 +82,7 @@ def test_sqlite_upgrades_from_empty_to_head(tmp_path: Path) -> None:
     assert "shared_db_aiimagecache" in tables
     assert "AUTOINCREMENT" in cache_ddl
     for push_table in (
+        "shared_db_pushplantarget",
         "shared_db_pushchannelstate",
         "shared_db_pushbatch",
         "shared_db_pushqueueitem",
