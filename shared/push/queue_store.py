@@ -142,69 +142,24 @@ class PushQueueStore:
                     seen_req_keys.add(key)
                     unique_targets.append(planned)
             if old_status in TERMINAL_QUEUE_STATUSES and reopen_terminal:
+                # 每次重新置顶都保留上一轮的 ID、目标和审计关系，只让出当前去重键。
                 res = await db.execute(
                     update(PushQueueItem)
                     .where(
                         PushQueueItem.id == existing_id,
                         PushQueueItem.version == old_version,
                         PushQueueItem.status == old_status,
+                        PushQueueItem.dedupe_key == dedupe_key,
                     )
                     .values(
-                        status=QUEUE_STATUS_PENDING,
-                        current_batch_id=None,
-                        status_reason=None,
-                        last_outcome=None,
-                        resolved_at=None,
-                        enqueue_reason=request.enqueue_reason,
-                        event_time=event_time,
-                        event_time_reliable=bool(request.event_time_reliable),
-                        observed_at=observed_at,
-                        source_name=request.source_name or existing.source_name,
-                        summary=request.summary or "",
-                        source_url=request.source_url or existing.source_url,
-                        media_status=request.media_status,
-                        media_note=request.media_note,
-                        payload_json=payload_json,
-                        at_all_configured=bool(request.at_all_configured),
-                        version=old_version + 1,
-                        updated_at=now,
+                        dedupe_key=f"archived:{existing_id}", version=old_version + 1
                     )
                     .execution_options(synchronize_session=False)
                 )
                 if res.rowcount != 1:
                     return None
-                await db.execute(
-                    delete(PushQueueTarget).where(
-                        PushQueueTarget.item_id == existing_id
-                    )
-                )
-                added = 0
-                for planned in unique_targets:
-                    db.add(
-                        PushQueueTarget(
-                            item_id=existing_id,
-                            channel=planned.resolved_channel(),
-                            target_type=planned.target_type,
-                            target_id=planned.target_id,
-                            status=planned.status,
-                            part_progress=max(0, int(planned.part_progress or 0)),
-                            total_parts=planned.total_parts,
-                            plan_fingerprint=planned.plan_fingerprint,
-                            had_at_all_prefix=bool(planned.had_at_all_prefix),
-                            last_error=planned.last_error,
-                            sent_at=ensure_utc(planned.sent_at),
-                            updated_at=now,
-                        )
-                    )
-                    added += 1
-                await db.flush()
                 db.expire(existing)
-                return EnqueueOutcome(
-                    action="merged",
-                    item_id=existing_id,
-                    dedupe_key=dedupe_key,
-                    added_targets=added,
-                )
+                return await _insert_new(db)
 
             if old_status == QUEUE_STATUS_IGNORED:
                 return EnqueueOutcome(
@@ -728,6 +683,7 @@ class PushQueueStore:
         item_ids: list[int],
         *,
         batch_id: int,
+        expected_versions: dict[int, int] | None = None,
         session: Optional[AsyncSession] = None,
     ) -> tuple[list[int], list[ItemActionResult]]:
         """Atomically transition pending items to ``queued`` for a release batch.
@@ -789,7 +745,12 @@ class PushQueueStore:
                     .where(
                         PushQueueItem.id == item_id,
                         PushQueueItem.status == QUEUE_STATUS_PENDING,
-                        PushQueueItem.version == row.version,
+                        PushQueueItem.version
+                        == (
+                            row.version
+                            if expected_versions is None
+                            else expected_versions.get(item_id, -1)
+                        ),
                     )
                     .values(
                         status=QUEUE_STATUS_QUEUED,
@@ -803,7 +764,7 @@ class PushQueueStore:
                     results_by_id[item_id] = ItemActionResult(
                         item_id=item_id,
                         status="conflict",
-                        message="该记录已被其他管理员处理，请刷新列表",
+                        message="记录已变更，请刷新后重新确认",
                     )
                     continue
                 accepted_entries.append(sort_key)
@@ -1177,6 +1138,7 @@ class PushQueueStore:
         *,
         actor: str = "",
         reason: str = "",
+        expected_versions: dict[int, int] | None = None,
         session: Optional[AsyncSession] = None,
     ) -> tuple[list[int], list[ItemActionResult]]:
         """Atomically mark selected pending items as ignored and append history."""
@@ -1249,7 +1211,12 @@ class PushQueueStore:
                     .where(
                         PushQueueItem.id == item_id,
                         PushQueueItem.status == QUEUE_STATUS_PENDING,
-                        PushQueueItem.version == row.version,
+                        PushQueueItem.version
+                        == (
+                            row.version
+                            if expected_versions is None
+                            else expected_versions.get(item_id, -1)
+                        ),
                     )
                     .values(
                         status=QUEUE_STATUS_IGNORED,
@@ -1266,7 +1233,7 @@ class PushQueueStore:
                         ItemActionResult(
                             item_id=item_id,
                             status="conflict",
-                            message="该记录已被其他管理员处理，请刷新列表",
+                            message="记录已变更，请刷新后重新确认",
                         )
                     )
                     continue
