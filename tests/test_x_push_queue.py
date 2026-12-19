@@ -1087,3 +1087,97 @@ async def test_round5_x_empty_after_filter_and_enqueue_toctou_rollback(
     assert ok is False
     assert monitor.last_tweet_ids["demo_user"] == "0"
     assert await store.get_by_dedupe_key("x:tweet:demo_user:945") is None
+
+
+async def test_new_group_inherits_history(x_push_env):
+    now, v, svc, store, limiter, dispatcher, _, _ = x_push_env
+    await svc.record_channel_connected(CHANNEL_OFFICIAL_QQ, at=_utc(18))
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18))
+    now[0] = _utc(18, 2)
+    m = _make_x_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        groups=["10001"],
+        last_id="100",
+    )
+    t = _tweet("910", created_at=_iso(18, 1), text="before subscription")
+    with (
+        patch.object(xm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
+        patch.object(
+            xm_sender_mod, "send_group", AsyncMock(side_effect=RuntimeError("temp err"))
+        ),
+    ):
+        assert (
+            await m._process_tweet_notification("demo_user", t, check_generation=None)
+            == "retry"
+        )
+    await svc.record_channel_disconnected(CHANNEL_ONEBOT, still_connected=False)
+    m.config.x_monitor_mapping["demo_user"] = ["10001", "10002"]
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18, 4))
+    now[0] = _utc(18, 5)
+    assert (
+        await m._process_tweet_notification("demo_user", t, check_generation=None)
+        == "queued"
+    )
+    item = await store.get_by_dedupe_key("x:tweet:demo_user:910")
+    sent = []
+
+    async def send(gid, msg, **kwargs):
+        sent.append(gid)
+
+    with (
+        patch.object(xm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
+        patch.object(xm_sender_mod, "send_group", side_effect=send),
+    ):
+        await dispatcher.release_items([item.id], wait_for_completion=True)
+    assert sent == ["10001"]
+
+
+async def test_x_reconnect_while_waiting(x_push_env):
+    import asyncio
+
+    from test_push_dispatcher import TargetRateLimiter, _VirtualClock
+
+    now, _, svc, store, _, dispatcher, _, _ = x_push_env
+    await svc.record_channel_connected(CHANNEL_OFFICIAL_QQ, at=_utc(18))
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=_utc(18))
+    now[0] = _utc(18, 2)
+    v = _VirtualClock()
+    limiter = TargetRateLimiter(clock=v, sleep=v.sleep)
+    m = _make_x_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        groups=["10001"],
+        last_id="100",
+    )
+    t = _tweet("910", created_at=_iso(18, 1), text="before reconnection")
+    async with limiter.acquire_slot(
+        CHANNEL_ONEBOT, "group", "10001", mode="manual", interval_seconds=15
+    ) as slot:
+        slot.mark_sent()
+    sent = []
+
+    async def send(gid, msg, can_send, **kwargs):
+        if can_send():
+            sent.append(gid)
+
+    with (
+        patch.object(xm_sender_mod, "messaging_bots", return_value=[MagicMock()]),
+        patch.object(xm_sender_mod, "send_group", side_effect=send),
+    ):
+        task = asyncio.create_task(
+            m._process_tweet_notification("demo_user", t, check_generation=None)
+        )
+        await v.wait_for_sleepers()
+        await svc.record_channel_disconnected(CHANNEL_ONEBOT, still_connected=False)
+        now[0] = _utc(18, 2).replace(second=5)
+        await svc.record_channel_connected(CHANNEL_ONEBOT, at=now[0])
+        now[0] = _utc(18, 2).replace(second=15)
+        await v.drive_until(task)
+    assert (sent, await store.count_pending()) == ([], 1)

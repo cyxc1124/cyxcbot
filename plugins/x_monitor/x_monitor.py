@@ -1008,7 +1008,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         group_starts: dict[str, int] = {}
         user_starts: dict[str, int] = {}
         expected_fp = ""
-        full_roster = True
+        roster_prefix = ROSTER_PREFIX
         pending = self._pending_tweet_delivery.get(username)
         completed_groups: set[str] = set()
         completed_users: set[str] = set()
@@ -1016,7 +1016,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         queued_users: set[str] = set()
 
         if pending and pending[0] == tweet.id:
-            full_roster = pending[1].startswith(ROSTER_PREFIX)
+            if not pending[1].startswith(ROSTER_PREFIX):
+                roster_prefix = ""
             expected_fp = pending[1].removeprefix(ROSTER_PREFIX)
             group_starts = dict(pending[2])
             user_starts = dict(pending[3])
@@ -1040,22 +1041,9 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 for uid, start in pending[3]
                 if start == QUEUED_TARGET and uid in configured_users
             }
-            retained_groups = [gid for gid in configured_groups if gid in group_starts]
-            retained_users = [uid for uid in configured_users if uid in user_starts]
-            if (
-                not full_roster
-                and not any(
-                    group_starts[gid] not in (COMPLETED_TARGET, QUEUED_TARGET)
-                    for gid in retained_groups
-                )
-                and not any(
-                    user_starts[uid] not in (COMPLETED_TARGET, QUEUED_TARGET)
-                    for uid in retained_users
-                )
-            ):
-                full_roster = True
-            group_ids = list(configured_groups) if full_roster else retained_groups
-            user_ids = list(configured_users) if full_roster else retained_users
+            # 旧快照可能只保存失败目标。名单再小也不能将后来新增的订阅带入旧帖。
+            group_ids = [gid for gid in configured_groups if gid in group_starts]
+            user_ids = [uid for uid in configured_users if uid in user_starts]
         else:
             if pending:
                 self._pending_tweet_delivery.pop(username, None)
@@ -1379,9 +1367,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 group_starts = {}
                 user_starts = {}
                 expected_fp = ""
-            progress_fp = (ROSTER_PREFIX if full_roster else "") + (
-                expected_fp or plan_fp
-            )
+            progress_fp = roster_prefix + (expected_fp or plan_fp)
 
             # 持久化 pending 时保留尚未入队的离线通道目标，避免在线发送中途崩溃导致丢失离线目标。
             unpersisted_queued_groups = [
@@ -1448,6 +1434,20 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 )
                 return target in mapping.get(username, [])
 
+            def can_auto_send(kind: str, target: str) -> bool:
+                if not is_target_active(kind, target):
+                    return False
+                if channel_service is None:
+                    return True
+                return (
+                    channel_service.decide_for_channel(
+                        channel_for_target_id(target),
+                        event_time,
+                        event_time_reliable=event_time_reliable,
+                    ).action
+                    == "auto"
+                )
+
             if check_generation is not None and not self._check_still_valid(
                 username, check_generation
             ):
@@ -1494,7 +1494,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     user_starts=auto_user_starts,
                     expected_fingerprint=expected_fp,
                     on_progress=checkpoint,
-                    is_target_active=is_target_active,
+                    is_target_active=can_auto_send,
                 )
             else:
                 delivery = empty_delivery_result()
@@ -1575,45 +1575,18 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             failed_users = [
                 pair for pair in failed_users if is_target_active("user", pair[0])
             ]
-            if full_roster:
-                known_groups = (
-                    completed_groups
-                    | queued_groups
-                    | {
-                        target.target_id
-                        for target in delivery.targets
-                        if target.target_type == "group"
-                    }
-                    | {
-                        pt.target_id
-                        for pt, _ in queued_pairs
-                        if pt.target_type == "group"
-                    }
-                )
-                known_users = (
-                    completed_users
-                    | queued_users
-                    | {
-                        target.target_id
-                        for target in delivery.targets
-                        if target.target_type == "user"
-                    }
-                    | {
-                        pt.target_id
-                        for pt, _ in queued_pairs
-                        if pt.target_type == "user"
-                    }
-                )
-                failed_groups.extend(
-                    (gid, 0)
-                    for gid in self.config.x_monitor_mapping.get(username, [])
-                    if gid not in known_groups
-                )
-                failed_users.extend(
-                    (uid, 0)
-                    for uid in self.config.x_monitor_user_mapping.get(username, [])
-                    if uid not in known_users
-                )
+            # 限速等待后通道可能已重连。发送器会跳过此类目标，保留原偏移交给下面的入队判断。
+            attempted = {(t.target_type, t.target_id) for t in delivery.targets}
+            failed_groups.extend(
+                (gid, auto_group_starts.get(gid, 0))
+                for gid in auto_groups
+                if ("group", gid) not in attempted and is_target_active("group", gid)
+            )
+            failed_users.extend(
+                (uid, auto_user_starts.get(uid, 0))
+                for uid in auto_users
+                if ("user", uid) not in attempted and is_target_active("user", uid)
+            )
 
             expired_online = bool(
                 (failed_groups or failed_users)
