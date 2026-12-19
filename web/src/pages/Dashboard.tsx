@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { createRetryHandler } from '../utils/retryLoad'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import {
   getConnectionsStatus,
   getDynamicMonitorStatus,
   getLiveMonitorStatus,
   getMonitorStatus,
+  getPushSummary,
   getSystemMonitorStatus,
   getXMonitorStatus,
 } from '../api/client'
@@ -22,10 +23,17 @@ import type {
 } from '../api/types'
 import { LoadErrorBanner } from '../components/LoadErrorBanner'
 import { PageLoading } from '../components/LoadingSpinner'
+import { PushBacklogModal } from '../components/PushBacklogModal'
 import { ResourceUsageCard } from '../components/ResourceUsageCard'
 import { StatCard } from '../components/StatCard'
 import { useLiveUptime } from '../hooks/useLiveUptime'
 import { useMountAsync } from '../hooks/useMountAsync'
+import {
+  applyBacklogCount,
+  createBacklogModalState,
+  dismissBacklogModal,
+  handleBacklogQueryError,
+} from './push/pushHelpers'
 import { formatApiError } from '../utils/apiError'
 import { formatDateTime, formatMemoryMb, formatMemoryUsage, formatStorageSize, formatUptime } from '../utils/format'
 
@@ -107,10 +115,13 @@ function officialQqSubtitle(q: OfficialQqConnectionStatus | undefined) {
 }
 
 export function DashboardPage() {
+  const navigate = useNavigate()
   const [loading, setLoading] = useLoadingOnKeyChange('dashboard')
   const [error, setError] = useState('')
   const [connectionError, setConnectionError] = useState('')
   const loadingConnections = useRef(false)
+  const loadingPushSummary = useRef(false)
+  const [backlogModal, setBacklogModal] = useState(createBacklogModalState)
   const [running, setRunning] = useState(false)
   const [uptime, setUptime] = useState(0)
   const [system, setSystem] = useState<SystemMonitorStatus | null>(null)
@@ -155,18 +166,43 @@ export function DashboardPage() {
     }
   }, [])
 
+  const loadPushSummary = useCallback(async () => {
+    if (loadingPushSummary.current) return
+    loadingPushSummary.current = true
+    try {
+      const summary = await getPushSummary()
+      setBacklogModal((prev) => applyBacklogCount(prev, summary.pending_count))
+    } catch {
+      // 查询失败绝不当作 0 条，也不阻塞概览页其他数据加载。
+      setBacklogModal((prev) => handleBacklogQueryError(prev))
+    } finally {
+      loadingPushSummary.current = false
+    }
+  }, [])
+
   const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load, setLoading])
 
   useMountAsync(load)
   useMountAsync(loadConnections)
+  useMountAsync(loadPushSummary)
 
   useEffect(() => {
     const timer = setInterval(() => {
       void load()
       void loadConnections()
+      void loadPushSummary()
     }, 30000)
     return () => clearInterval(timer)
-  }, [load, loadConnections])
+  }, [load, loadConnections, loadPushSummary])
+
+  const handleDismissBacklog = useCallback(() => {
+    setBacklogModal((prev) => dismissBacklogModal(prev))
+  }, [])
+
+  const handleGoToPushQueue = useCallback(() => {
+    setBacklogModal((prev) => dismissBacklogModal(prev))
+    navigate('/push/queue')
+  }, [navigate])
 
   const liveUptime = useLiveUptime(uptime, running)
 
@@ -359,6 +395,13 @@ export function DashboardPage() {
           <ResourceUsageCard label="磁盘" percent={system?.disk_percent} detail="根分区占用" />
         </div>
       </section>
+
+      <PushBacklogModal
+        open={backlogModal.open}
+        count={backlogModal.pendingCount ?? 0}
+        onGoToQueue={handleGoToPushQueue}
+        onDismiss={handleDismissBacklog}
+      />
     </div>
   )
 }

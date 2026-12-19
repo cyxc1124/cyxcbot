@@ -35,6 +35,9 @@ const SettingsXAccountPage = lazy(() => import('./pages/settings/SettingsXAccoun
 const XMonitorPage = lazy(() => import('./pages/XMonitor').then((module) => ({ default: module.XMonitorPage })))
 const RustRconPage = lazy(() => import('./pages/RustRcon').then((module) => ({ default: module.RustRconPage })))
 const LinkParserPage = lazy(() => import('./pages/LinkParser').then((module) => ({ default: module.LinkParserPage })))
+const PushQueuePage = lazy(() => import('./pages/push/PushQueuePage').then((module) => ({ default: module.PushQueuePage })))
+const PushRecordsPage = lazy(() => import('./pages/push/PushRecordsPage').then((module) => ({ default: module.PushRecordsPage })))
+const PushSettingsPage = lazy(() => import('./pages/push/PushSettingsPage').then((module) => ({ default: module.PushSettingsPage })))
 
 export default function App() {
   return (
@@ -53,6 +56,10 @@ export default function App() {
             <Route element={<AuthGuard />}>
               <Route element={<SidebarProvider><Layout /></SidebarProvider>}>
                 <Route index element={<DashboardPage />} />
+                <Route path="push" element={<Navigate to="/push/queue" replace />} />
+                <Route path="push/queue" element={<PushQueuePage />} />
+                <Route path="push/records" element={<PushRecordsPage />} />
+                <Route path="push/settings" element={<PushSettingsPage />} />
                 <Route path="bilibili/dynamic" element={<DynamicMonitorPage />} />
                 <Route path="bilibili/live" element={<LiveMonitorPage />} />
                 <Route path="x/subscriptions" element={<XMonitorPage />} />

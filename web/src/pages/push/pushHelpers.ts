@@ -1,0 +1,241 @@
+import type { PushCategory, PushQueueItem } from '../../api/types'
+
+export interface BacklogModalState {
+  pendingCount: number | null
+  open: boolean
+  dismissedWhilePositive: boolean
+}
+
+export function createBacklogModalState(): BacklogModalState {
+  return {
+    pendingCount: null,
+    open: false,
+    dismissedWhilePositive: false,
+  }
+}
+
+/**
+ * Update Dashboard backlog alert state on a successful pending_count fetch.
+ * - count === 0: auto-closes modal and resets dismissed flag so a future 0 -> >0 reminds again.
+ * - count > 0: opens modal unless user already dismissed while staying positive on this visit;
+ *   always refreshes pendingCount so an open modal shows live count.
+ */
+export function applyBacklogCount(state: BacklogModalState, count: number): BacklogModalState {
+  const normalized = Math.max(0, Math.floor(count))
+  if (normalized === 0) {
+    return {
+      pendingCount: 0,
+      open: false,
+      dismissedWhilePositive: false,
+    }
+  }
+  return {
+    pendingCount: normalized,
+    open: state.dismissedWhilePositive ? false : true,
+    dismissedWhilePositive: state.dismissedWhilePositive,
+  }
+}
+
+/** User clicked 「稍后处理」, close button, or pressed Esc. Never mutates queue state. */
+export function dismissBacklogModal(state: BacklogModalState): BacklogModalState {
+  return {
+    ...state,
+    open: false,
+    dismissedWhilePositive: true,
+  }
+}
+
+/** Query error must NEVER be treated as zero or alter existing modal state. */
+export function handleBacklogQueryError(state: BacklogModalState): BacklogModalState {
+  return state
+}
+
+export function toggleSelectedId(selected: Set<number>, id: number): Set<number> {
+  const next = new Set(selected)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  return next
+}
+
+export function selectAllVisible(items: PushQueueItem[]): Set<number> {
+  return new Set(items.filter((item) => item.status === 'pending').map((item) => item.id))
+}
+
+export function summarizeSelection(chosen: PushQueueItem[]) {
+  const uniqueTargets = new Set<string>()
+  for (const item of chosen) {
+    for (const target of item.targets) {
+      if (target.status === 'pending' || target.status === 'failed') {
+        uniqueTargets.add(`${target.channel}:${target.target_type}:${target.target_id}`)
+      }
+    }
+  }
+  return {
+    itemCount: chosen.length,
+    uniqueTargetCount: uniqueTargets.size,
+  }
+}
+
+export const CATEGORY_OPTIONS: { value: PushCategory; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'bilibili_dynamic', label: 'B 站动态' },
+  { value: 'bilibili_live', label: 'B 站直播' },
+  { value: 'x_tweet', label: 'X 推文' },
+]
+
+export function platformLabel(platform: string): string {
+  if (platform === 'bilibili') return 'B 站'
+  if (platform === 'x') return 'X'
+  return platform
+}
+
+export function eventTypeLabel(eventType: string): string {
+  switch (eventType) {
+    case 'dynamic':
+      return 'B 站动态'
+    case 'video':
+      return '新投稿视频'
+    case 'pinned':
+      return '置顶变更'
+    case 'live_start':
+      return '正在直播'
+    case 'live_end':
+      return '直播下播'
+    case 'tweet':
+      return 'X 推文'
+    default:
+      return eventType
+  }
+}
+
+export function enqueueReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'offline_backlog':
+      return '离线积压'
+    case 'channel_offline':
+      return '通道离线'
+    case 'online_timeout':
+      return '在线推送超时'
+    case 'unreliable_event_time':
+      return '发布时间不可靠'
+    case 'legacy_pending':
+      return '旧版本待投递'
+    case 'pinned_change_backlog':
+      return '离线置顶变更'
+    case 'live_recovery':
+      return '离线直播恢复'
+    default:
+      return reason
+  }
+}
+
+export function mediaStatusMeta(status: string): { label: string; className: string; isWarning: boolean } {
+  switch (status) {
+    case 'available':
+      return { label: '媒体已就绪', className: 'badge-success', isWarning: false }
+    case 'deferred':
+      return { label: '放行时生成图片', className: 'badge-info', isWarning: false }
+    case 'partial_missing':
+      return { label: '部分媒体缺失', className: 'badge-warning', isWarning: true }
+    case 'missing':
+      return { label: '媒体缺失', className: 'badge-danger', isWarning: true }
+    case 'degraded':
+      return { label: '降级可用', className: 'badge-warning', isWarning: true }
+    default:
+      return { label: '纯文本', className: 'badge-neutral', isWarning: false }
+  }
+}
+
+export function targetStatusMeta(status: string): { label: string; className: string } {
+  switch (status) {
+    case 'sent':
+      return { label: '已送达', className: 'badge-success' }
+    case 'pending':
+      return { label: '待发送', className: 'badge-info' }
+    case 'failed':
+      return { label: '失败待重试', className: 'badge-warning' }
+    case 'rejected':
+      return { label: '平台拒绝', className: 'badge-danger' }
+    case 'unsubscribed':
+      return { label: '已取消订阅', className: 'badge-neutral' }
+    case 'skipped':
+      return { label: '已跳过', className: 'badge-neutral' }
+    default:
+      return { label: status, className: 'badge-neutral' }
+  }
+}
+
+export function outcomeMeta(outcome: string): { label: string; className: string } {
+  switch (outcome) {
+    case 'success':
+      return { label: '成功', className: 'badge-success' }
+    case 'partial':
+      return { label: '部分完成', className: 'badge-warning' }
+    case 'failed':
+      return { label: '失败', className: 'badge-danger' }
+    case 'aborted':
+      return { label: '已中止', className: 'badge-warning' }
+    case 'ignored':
+      return { label: '已忽略', className: 'badge-neutral' }
+    case 'expired':
+      return { label: '已失效', className: 'badge-neutral' }
+    default:
+      return { label: outcome, className: 'badge-neutral' }
+  }
+}
+
+export function batchStatusMeta(status: string): { label: string; className: string } {
+  switch (status) {
+    case 'running':
+      return { label: '执行中', className: 'badge-info' }
+    case 'completed':
+      return { label: '已完成', className: 'badge-success' }
+    case 'partial':
+      return { label: '部分完成', className: 'badge-warning' }
+    case 'aborted':
+      return { label: '已中止', className: 'badge-warning' }
+    case 'failed':
+      return { label: '失败', className: 'badge-danger' }
+    default:
+      return { label: status, className: 'badge-neutral' }
+  }
+}
+
+export function channelLabel(channel: string): string {
+  if (channel === 'onebot') return 'OneBot'
+  if (channel === 'official_qq') return '官方 Bot'
+  return channel
+}
+
+export function targetTypeLabel(targetType: string): string {
+  return targetType === 'user' ? '好友' : '群'
+}
+
+export function isRecordExpired(
+  outcome: string,
+  queueItemStatus: string | null | undefined,
+): boolean {
+  if (outcome === 'expired') return true
+  const isRetryable = outcome === 'partial' || outcome === 'failed' || outcome === 'aborted'
+  return isRetryable && queueItemStatus === 'expired'
+}
+
+export function validatePushSettingsInput(intervalRaw: string, timeoutRaw: string): string | null {
+  const intervalTrimmed = intervalRaw.trim()
+  if (!/^\d+$/.test(intervalTrimmed)) {
+    return '同一目标发送间隔必须为 1–3600 之间的正整数（秒）'
+  }
+  const interval = Number(intervalTrimmed)
+  if (!Number.isSafeInteger(interval) || interval < 1 || interval > 3600) {
+    return '同一目标发送间隔必须为 1–3600 之间的正整数（秒）'
+  }
+  const timeoutTrimmed = timeoutRaw.trim()
+  if (!/^\d+$/.test(timeoutTrimmed)) {
+    return 'B 站动态在线自动推送时限必须为 0–10080 之间的整数（分钟）'
+  }
+  const timeout = Number(timeoutTrimmed)
+  if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 10080) {
+    return 'B 站动态在线自动推送时限必须为 0–10080 之间的整数（分钟）'
+  }
+  return null
+}
