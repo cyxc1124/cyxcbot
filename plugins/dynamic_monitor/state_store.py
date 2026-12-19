@@ -27,6 +27,7 @@ class DynamicMonitorStateStore:
         pinned_dynamic_ids: Dict[str, Optional[int]],
         pending_targets: dict[tuple[str, int | str, bool], PendingDelivery]
         | None = None,
+        legacy_entries: dict[tuple[str, int | str, bool], dict[str, Any]] | None = None,
     ) -> None:
         for uid in uids:
             if uid not in pinned_dynamic_ids:
@@ -59,6 +60,9 @@ class DynamicMonitorStateStore:
                             for data in json.loads(row.pending_deliveries or "[]"):
                                 key = (uid, data["dynamic_id"], data["is_pinned"])
                                 pending_targets[key] = PendingDelivery.from_data(data)
+                                if legacy_entries is not None:
+                                    # PendingDelivery 仅保留发送段和进度，迁移还需原始类型、时间及媒体引用。
+                                    legacy_entries[key] = data
                     else:
                         last_dynamic_ids[uid] = 0
                         initialized_uids[uid] = False

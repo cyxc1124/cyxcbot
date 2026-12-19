@@ -104,6 +104,8 @@ class DynamicItem:
 
     def format_beijing_time(self) -> str:
         """格式化北京时间为字符串"""
+        if not self.timestamp_reliable:
+            return "发布时间未知"
         beijing_time = datetime.fromtimestamp(
             self.timestamp, timezone(timedelta(hours=8))
         )

@@ -1,8 +1,8 @@
-"""Unified push queue adapter and manual release handler for Bilibili dynamic monitor."""
+"""Snapshot rendering and delivery for automatic and approved dynamic push plans."""
 
 from __future__ import annotations
 
-import base64
+import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -15,7 +15,6 @@ from shared.adapter.outbound import convert_onebot_message, send_group, send_use
 from shared.adapter.qq_errors import is_terminal_qq_error_text
 from shared.notify.delivery import (
     DeliveryCancelledError,
-    PendingDelivery,
 )
 from shared.push.dispatcher import (
     PreparedPushMessage,
@@ -23,11 +22,9 @@ from shared.push.dispatcher import (
     TargetSendResult,
 )
 from shared.push.media import (
-    PUSH_MEDIA_PREFIX,
     inspect_media_refs,
     materialize_push_segments,
     promote_pending_segments,
-    store_bytes,
 )
 from shared.push.queue_store import get_push_queue_store
 from shared.push.types import (
@@ -98,42 +95,22 @@ def _promote_message_segments(
     ]
     promoted, stored_refs, missing_refs = promote_pending_segments(raw_segments)
 
-    final_segments: list[dict[str, Any]] = []
-    all_refs = list(stored_refs)
-    for seg in promoted:
-        data = seg.get("data")
-        if seg.get("type") == "image" and isinstance(data, dict):
-            file_val = data.get("file")
-            if isinstance(file_val, str) and file_val.startswith("base64://"):
-                try:
-                    raw_bytes = base64.b64decode(file_val[len("base64://") :])
-                    ref = store_bytes(raw_bytes, ext=".png")
-                    all_refs.append(ref)
-                    final_segments.append(
-                        {"type": "image", "data": {**data, "file": ref}}
-                    )
-                    continue
-                except Exception:
-                    logger.opt(exception=True).warning(
-                        "持久化动态内联图片失败，保留原始段"
-                    )
-            elif isinstance(file_val, str) and file_val.startswith(PUSH_MEDIA_PREFIX):
-                all_refs.append(file_val)
-        final_segments.append(seg)
-
-    unique_refs = list(dict.fromkeys(all_refs))
     if missing_refs:
-        media_status = MEDIA_STATUS_DEGRADED
-        media_note: Optional[str] = (
-            f"消息快照中有 {len(missing_refs)} 项媒体缺失，放行时将跳过缺失媒体段"
+        return (
+            promoted,
+            MEDIA_STATUS_DEGRADED,
+            f"消息快照中有 {len(missing_refs)} 项媒体缺失，发送时将跳过缺失媒体段",
         )
-    elif unique_refs:
-        media_status, media_note = inspect_media_refs(unique_refs)
-    else:
-        media_status = MEDIA_STATUS_NONE
-        media_note = None
+    status, note = inspect_media_refs(stored_refs)
+    return promoted, status, note
 
-    return final_segments, media_status, media_note
+
+def _fingerprint(segments: list[dict[str, Any]]) -> str:
+    # 按保存的段和媒体引用计算。运行时内联图片、缺失图片占位不改变原位置。
+    data = json.dumps(
+        segments, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    return hashlib.sha256(data.encode()).hexdigest()
 
 
 def build_dynamic_enqueue_request(
@@ -185,6 +162,8 @@ def build_dynamic_enqueue_request(
         }
     )
 
+    if not event_time_reliable or event_time is None:
+        dynamic_snapshot.update(timestamp=0, timestamp_reliable=False)
     if rendered_message is not None:
         segments, media_status, media_note = _promote_message_segments(rendered_message)
         payload: dict[str, Any] = {
@@ -198,7 +177,7 @@ def build_dynamic_enqueue_request(
         has_images = bool(dynamic_snapshot.get("images"))
         if screenshot_enabled or has_images:
             media_status = MEDIA_STATUS_DEFERRED
-            media_note = "图片/截图将延迟到人工放行时生成"
+            media_note = "图片/截图将在投递前生成"
         else:
             media_status = MEDIA_STATUS_NONE
             media_note = None
@@ -234,12 +213,10 @@ def build_dynamic_enqueue_request(
 
 
 def total_parts_by_channel_for_message(
-    message: Message, *, at_all: bool
+    message: Message,
 ) -> dict[str, int]:
     """Count total delivery parts per channel for progress display."""
     official_parts = len(convert_onebot_message(message))
-    if at_all and official_parts > 0:
-        official_parts += 1
     return {
         CHANNEL_ONEBOT: 1,
         CHANNEL_OFFICIAL_QQ: max(1, official_parts),
@@ -277,28 +254,10 @@ class DynamicPushHandler:
 
         return Config.from_service()
 
-    async def _freeze_item_segments(
-        self, item: "PushQueueItem", message: Message
-    ) -> None:
-        """Persist lazily-rendered segments into item.payload_json so multi-part retries stay aligned."""
-        if item.id is None:
-            return
-        try:
-            segments, _, _ = _promote_message_segments(message)
-            if not segments:
-                return
-            store = (
-                self._monitor._get_queue_store()
-                if self._monitor is not None
-                else get_push_queue_store()
-            )
-            await store.update_item_payload_segments(
-                int(item.id),
-                segments,
-                batch_id=item.current_batch_id,
-            )
-        except Exception:
-            logger.debug("固化待发送动态 {} 渲染分段失败（忽略）", item.event_id)
+    def can_auto_send(self, item: "PushQueueItem", target: "PushQueueTarget") -> bool:
+        return self._monitor is not None and not self._monitor._hold_reason(
+            target.channel, item.event_time, item.event_time_reliable
+        )
 
     async def get_active_targets(self, source_key: str) -> tuple[set[str], set[str]]:
         cfg = self._active_config()
@@ -337,9 +296,9 @@ class DynamicPushHandler:
                 payload=message,
                 media_status=media_status,
                 media_note=media_note,
-                total_parts_by_channel=total_parts_by_channel_for_message(
-                    message, at_all=at_all
-                ),
+                total_parts_by_channel=total_parts_by_channel_for_message(message),
+                fingerprint=_fingerprint(segments),
+                frozen_segments=payload.get("snapshot_kind") != "unverified_segments",
             )
 
         # Case 2: Deferred dynamic snapshot -> lazily render screenshot/card on release.
@@ -358,7 +317,7 @@ class DynamicPushHandler:
             try:
                 dynamic.name = await self._monitor._resolve_author_name(dynamic)
             except Exception:
-                logger.debug("放行时补全UP主 {} 名称失败，沿用快照名称", dynamic.uid)
+                logger.debug("补全UP主 {} 名称失败，沿用快照名称", dynamic.uid)
 
         screenshot_image: Optional[bytes] = None
         media_status: Optional[str] = None
@@ -370,7 +329,7 @@ class DynamicPushHandler:
                 media_note = None
             else:
                 media_status = MEDIA_STATUS_DEGRADED
-                media_note = "放行时生成动态图片失败，已降级为文本与原图发送"
+                media_note = "生成动态图片失败，已降级为文本与原图发送"
         elif cfg.enable_screenshot:
             media_status = MEDIA_STATUS_DEGRADED
             media_note = "动态监控未运行，已降级为文本与原图发送"
@@ -389,15 +348,39 @@ class DynamicPushHandler:
                 not cfg.enable_screenshot or screenshot_image is None
             ),
         )
-        if screenshot_image is not None or not cfg.enable_screenshot:
-            await self._freeze_item_segments(item, message)
+        segments, status, note = _promote_message_segments(message)
+        if media_status is None:
+            media_status, media_note = status, note
+        if item.current_batch_id is not None:
+            store = (
+                self._monitor._get_queue_store()
+                if self._monitor
+                else get_push_queue_store()
+            )
+            # 旧偏移缺少相应的已保存分段时，本次新渲染不能为其补造续发依据。
+            unproven = any(
+                t.part_progress and not t.plan_fingerprint for t in item.targets
+            )
+            frozen = await store.update_item_payload_segments(
+                item.id,
+                segments,
+                batch_id=item.current_batch_id,
+                snapshot_kind="unverified_segments" if unproven else "rendered_message",
+            )
+            if not frozen:
+                # 同一事件的另一个批次可能已先固化不同的模板，只可沿用胜出的分段。
+                saved = await store.get_item(item.id)
+                if not saved or not json.loads(saved.payload_json or "{}").get(
+                    "segments"
+                ):
+                    raise RuntimeError("动态分段未能固化，等待重新确认")
+                return await self.prepare_message(saved, at_all=at_all)
         return PreparedPushMessage(
             payload=message,
             media_status=media_status,
             media_note=media_note,
-            total_parts_by_channel=total_parts_by_channel_for_message(
-                message, at_all=at_all
-            ),
+            total_parts_by_channel=total_parts_by_channel_for_message(message),
+            fingerprint=_fingerprint(segments),
         )
 
     async def send_to_target(
@@ -413,27 +396,19 @@ class DynamicPushHandler:
     ) -> TargetSendResult:
         message: Message = prepared.payload
         target_channel = target.channel or channel_for_target_id(target.target_id)
-        if target_channel == CHANNEL_OFFICIAL_QQ:
-            official_parts = len(convert_onebot_message(message))
-            if at_all and target.target_type == "group" and official_parts > 0:
-                official_parts += 1
-            total_parts = max(1, official_parts)
-        else:
-            total_parts = prepared.total_parts_by_channel.get(target_channel, 1)
+        total_parts = prepared.total_parts_by_channel[target_channel]
+        if (
+            at_all
+            and target.target_type == "group"
+            and target_channel == CHANNEL_OFFICIAL_QQ
+        ):
+            total_parts += 1
         last_part = effective_start
-        segments_frozen = False
 
         async def _track_part(next_part: int) -> None:
-            nonlocal last_part, segments_frozen
-            if (
-                not segments_frozen
-                and next_part > 0
-                and target_channel == CHANNEL_OFFICIAL_QQ
-            ):
-                segments_frozen = True
-                await self._freeze_item_segments(item, message)
-            last_part = next_part
+            nonlocal last_part
             await on_part_sent(next_part)
+            last_part = next_part
 
         try:
             if target.target_type == "group":
@@ -471,7 +446,7 @@ class DynamicPushHandler:
             terminal = is_terminal_qq_error_text(err_text)
             if not terminal:
                 logger.opt(exception=True).warning(
-                    "人工放行动态 {} 到 {}:{} 失败",
+                    "推送动态 {} 到 {}:{} 失败",
                     item.event_id,
                     target.target_type,
                     target.target_id,
@@ -483,83 +458,3 @@ class DynamicPushHandler:
                 total_parts=total_parts,
                 error=err_text,
             )
-
-
-def build_planned_targets_from_pending(
-    pending: PendingDelivery,
-    *,
-    confirmed_groups: list[str] | None = None,
-    confirmed_users: list[str] | None = None,
-    status_by_target: dict[tuple[str, str], str] | None = None,
-    error_by_target: dict[tuple[str, str], Optional[str]] | None = None,
-) -> list[PlannedTarget]:
-    """Convert PendingDelivery target lists and starts into PlannedTarget list."""
-    targets: list[PlannedTarget] = []
-    seen: set[tuple[str, str]] = set()
-    status_map = status_by_target or {}
-    error_map = error_by_target or {}
-
-    for gid in confirmed_groups or []:
-        seen.add(("group", gid))
-        ch = channel_for_target_id(gid)
-        prog = pending.group_starts.get(gid, 0)
-        targets.append(
-            PlannedTarget(
-                target_type="group",
-                target_id=gid,
-                channel=ch,
-                status="sent",
-                part_progress=prog,
-                had_at_all_prefix=bool(
-                    prog > 0 and pending.at_all and ch == CHANNEL_OFFICIAL_QQ
-                ),
-            )
-        )
-    for uid in confirmed_users or []:
-        seen.add(("user", uid))
-        targets.append(
-            PlannedTarget(
-                target_type="user",
-                target_id=uid,
-                channel=channel_for_target_id(uid),
-                status="sent",
-                part_progress=pending.user_starts.get(uid, 0),
-                had_at_all_prefix=False,
-            )
-        )
-
-    for gid in pending.groups:
-        if ("group", gid) in seen:
-            continue
-        seen.add(("group", gid))
-        ch = channel_for_target_id(gid)
-        prog = pending.group_starts.get(gid, 0)
-        targets.append(
-            PlannedTarget(
-                target_type="group",
-                target_id=gid,
-                channel=ch,
-                status=status_map.get(("group", gid), "pending"),
-                part_progress=prog,
-                had_at_all_prefix=bool(
-                    prog > 0 and pending.at_all and ch == CHANNEL_OFFICIAL_QQ
-                ),
-                last_error=error_map.get(("group", gid)),
-            )
-        )
-    for uid in pending.users:
-        if ("user", uid) in seen:
-            continue
-        seen.add(("user", uid))
-        targets.append(
-            PlannedTarget(
-                target_type="user",
-                target_id=uid,
-                channel=channel_for_target_id(uid),
-                status=status_map.get(("user", uid), "pending"),
-                part_progress=pending.user_starts.get(uid, 0),
-                had_at_all_prefix=False,
-                last_error=error_map.get(("user", uid)),
-            )
-        )
-    return targets

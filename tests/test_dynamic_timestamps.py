@@ -72,3 +72,18 @@ async def test_invalid_api_timestamp_is_skipped_before_delivery():
         {"id_str": "1", "pub_ts": "not-a-timestamp"}, "1"
     )
     assert item is None
+
+
+@pytest.mark.parametrize("value", [None, "", "   ", "\t", 0, "0", " 0 "])
+async def test_blank_timestamp_is_not_fabricated(value):
+    source = {
+        "id_str": "1",
+        "type": "DYNAMIC_TYPE_WORD",
+        "modules": {"module_author": {"pub_ts": value}},
+    }
+    missing = await DynamicFetcher(None)._parse_dynamic_item(source, "1")
+    assert missing.timestamp == 0 and not missing.timestamp_reliable
+    assert missing.format_beijing_time() == "发布时间未知"
+    source["pub_ts"] = "1700000000"
+    fallback = await DynamicFetcher(None)._parse_dynamic_item(source, "1")
+    assert fallback.timestamp_reliable and fallback.timestamp == 1700000000

@@ -1082,11 +1082,33 @@ class PushQueueStore:
                 ).execution_options(synchronize_session=False)
             )
 
+    async def update_pending_reason(
+        self, item_id: int, reason: str, *, expected_version: int
+    ) -> bool:
+        """Fill a late hold reason only for an unchanged, initially automatic event."""
+        async with _use_session(None) as db:
+            result = await db.execute(
+                update(PushQueueItem)
+                .where(
+                    PushQueueItem.id == item_id,
+                    PushQueueItem.status == QUEUE_STATUS_PENDING,
+                    PushQueueItem.version == expected_version,
+                    PushQueueItem.enqueue_reason == "",
+                )
+                .values(
+                    enqueue_reason=reason,
+                    updated_at=utcnow(),
+                    version=PushQueueItem.version + 1,
+                )
+            )
+            return result.rowcount == 1
+
     async def update_item_payload_segments(
         self,
         item_id: int,
         segments: list[dict[str, Any]],
         *,
+        snapshot_kind: Optional[str] = None,
         batch_id: Optional[int] = None,
         session: Optional[AsyncSession] = None,
     ) -> bool:
@@ -1115,6 +1137,8 @@ class PushQueueStore:
             if isinstance(payload.get("segments"), list) and payload["segments"]:
                 return False
             payload["segments"] = segments
+            if snapshot_kind is not None:
+                payload["snapshot_kind"] = snapshot_kind
             write = update(PushQueueItem).where(
                 PushQueueItem.id == item_id,
                 PushQueueItem.version == item.version,
