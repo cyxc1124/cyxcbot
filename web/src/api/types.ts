@@ -933,3 +933,188 @@ export interface RustRconCustomCommandUpdate {
   allowed_qq_ids?: string[]
   enabled?: boolean
 }
+
+// Unified Push Management
+export interface PushChannelStatus {
+  channel: string
+  available: boolean
+  unavailable_since: string | null
+  recovered_at: string | null
+  last_seen_available_at: string | null
+}
+
+export interface PushSummary {
+  pending_count: number
+  active_batches: number
+  by_platform: Record<string, number>
+  by_event_type: Record<string, number>
+  channels: Record<string, PushChannelStatus>
+}
+
+export interface PushQueueTarget {
+  owner_batch_id?: number | null
+  id: number
+  channel: string
+  target_type: string
+  target_id: string
+  status: string
+  part_progress: number
+  total_parts: number | null
+  last_error: string | null
+  sent_at: string | null
+}
+
+export interface PushTargetCounts {
+  sending?: number
+  uncertain?: number
+  total: number
+  pending: number
+  sent: number
+  failed: number
+  rejected: number
+  unsubscribed: number
+}
+
+export interface PushQueueItem {
+  id: number
+  platform: string
+  source_plugin: string
+  event_type: string
+  source_key: string
+  source_name: string
+  event_id: string
+  event_time: string | null
+  event_time_reliable: boolean
+  observed_at: string
+  enqueue_reason: string
+  status: string
+  status_reason: string | null
+  last_outcome: string | null
+  last_attempt_at: string | null
+  summary: string
+  source_url: string
+  media_status: string
+  media_note: string | null
+  at_all_configured: boolean
+  current_batch_id: number | null
+  version: number
+  created_at: string
+  updated_at: string
+  target_counts: PushTargetCounts
+  targets: PushQueueTarget[]
+}
+
+export interface PushQueueListResponse {
+  items: PushQueueItem[]
+  total: number
+  pending_total: number
+  page: number
+  page_size: number
+}
+
+export interface PushQueueDetailResponse extends PushQueueItem {
+  records: PushDeliveryRecord[]
+}
+
+export interface PushItemActionResult {
+  item_id: number
+  status: 'accepted' | 'ignored' | 'conflict' | 'not_found' | 'expired'
+  message: string
+  current_status: string | null
+}
+
+export interface PushBatch {
+  id: number
+  status: string
+  created_by: string
+  total_items: number
+  completed_items: number
+  failed_items: number
+  aborted_items: number
+  interval_seconds: number
+  at_all: boolean
+  abort_requested: boolean
+  error: string | null
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  updated_at: string
+}
+
+export interface PushBatchListResponse {
+  items: PushBatch[]
+}
+
+export interface PushReleaseResponse {
+  batch: PushBatch | null
+  accepted_ids: number[]
+  results: PushItemActionResult[]
+  interval_seconds: number
+  at_all: boolean
+}
+
+export interface PushIgnoreResponse {
+  ignored_ids: number[]
+  results: PushItemActionResult[]
+}
+
+export interface PushBatchAbortResponse {
+  batch: PushBatch
+  pending_count: number
+}
+
+export interface PushRecordTarget {
+  channel: string
+  target_type: string
+  target_id: string
+  status: string
+  part_progress: number
+  total_parts: number | null
+  error: string | null
+}
+
+export interface PushDeliveryRecord {
+  id: number
+  queue_item_id: number | null
+  batch_id: number | null
+  trigger_mode: string
+  action: string
+  outcome: string
+  platform: string
+  source_plugin: string
+  event_type: string
+  source_key: string
+  source_name: string
+  event_id: string
+  event_time: string | null
+  summary: string
+  source_url: string
+  actor: string
+  target_total: number
+  target_succeeded: number
+  target_failed: number
+  target_rejected: number
+  target_skipped: number
+  targets: PushRecordTarget[]
+  reason: string | null
+  created_at: string
+  queue_item_status: string | null
+  can_re_release: boolean
+}
+
+export interface PushRecordListResponse {
+  items: PushDeliveryRecord[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface PushSettings {
+  push_target_interval_seconds: number
+  push_auto_rate_limit_enabled: boolean
+  dynamic_online_push_timeout_minutes: number
+}
+
+export type PushSettingsUpdate = Partial<PushSettings>
+
+export type PushCategory = 'all' | 'bilibili_dynamic' | 'bilibili_live' | 'x_tweet'

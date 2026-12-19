@@ -53,6 +53,19 @@ import type {
   ProxyInput,
   ProxyTestRequest,
   ProxyTestResult,
+  PushBatch,
+  PushBatchAbortResponse,
+  PushBatchListResponse,
+  PushCategory,
+  PushIgnoreResponse,
+  PushQueueDetailResponse,
+  PushQueueItem,
+  PushQueueListResponse,
+  PushRecordListResponse,
+  PushReleaseResponse,
+  PushSettings,
+  PushSettingsUpdate,
+  PushSummary,
   VisionBalanceResult,
   VisionModelsResult,
   VisionProbeRequest,
@@ -148,10 +161,13 @@ function buildQuery(params: Record<string, string | number | undefined>): string
 
 /** 合并开发模式下 StrictMode 触发的并发相同 GET 请求 */
 const inflightGetRequests = new Map<string, Promise<unknown>>()
+// 推送写操作后即使已有同路径 GET 尚未完成，也要发起新读取。
+let pushReadGeneration = 0
 
 function getInflightKey(method: string, path: string, auth: boolean): string | null {
   if (method !== 'GET') return null
-  return `${path}:${auth ? getAuthVersion() : ''}`
+  const generation = path.startsWith('/push/') ? pushReadGeneration : ''
+  return `${path}:${generation}:${auth ? getAuthVersion() : ''}`
 }
 
 async function requestResponse(
@@ -235,6 +251,13 @@ async function request<T>(
   }
 
   if (!inflightKey) {
+    if (method !== 'GET' && path.startsWith('/push/')) {
+      try {
+        return await execute()
+      } finally {
+        pushReadGeneration++
+      }
+    }
     return execute()
   }
 
@@ -831,6 +854,90 @@ export const triggerLiveCheck = () =>
 
 export const triggerXCheck = () =>
   request<MonitorActionResult>('/monitors/x/check', { method: 'POST' })
+
+// Unified Push Management
+export const getPushSummary = (signal?: AbortSignal) =>
+  request<PushSummary>('/push/summary', { signal })
+
+export const getPushQueue = (params: {
+  status?: string
+  category?: PushCategory
+  platform?: string
+  event_type?: string
+  source_key?: string
+  q?: string
+  start_time?: string
+  end_time?: string
+  page?: number
+  page_size?: number
+} = {}) =>
+  request<PushQueueListResponse>(
+    `/push/queue${buildQuery(params as Record<string, string | number | undefined>)}`,
+  )
+
+export const getPushQueueItem = (itemId: number) =>
+  request<PushQueueDetailResponse>(`/push/queue/${itemId}`)
+
+type PushSelection = Pick<PushQueueItem, 'id' | 'version'>
+
+export const releasePushItems = (
+  selection: PushSelection[],
+  commandId: string,
+  allowUncertain: boolean,
+) =>
+  request<PushReleaseResponse>('/push/queue/release', {
+    method: 'POST',
+    body: JSON.stringify({
+      items: selection.map(({ id, version }) => ({ id, version })),
+      command_id: commandId,
+      at_all: false,
+      allow_uncertain: allowUncertain,
+    }),
+  })
+
+export const ignorePushItems = (selection: PushSelection[], reason = '') =>
+  request<PushIgnoreResponse>('/push/queue/ignore', {
+    method: 'POST',
+    body: JSON.stringify({ items: selection.map(({ id, version }) => ({ id, version })), reason }),
+  })
+
+export const getPushBatches = (params: { status?: string; limit?: number } = {}) =>
+  request<PushBatchListResponse>(
+    `/push/batches${buildQuery(params as Record<string, string | number | undefined>)}`,
+  )
+
+export const getPushBatch = (batchId: number) =>
+  request<PushBatch>(`/push/batches/${batchId}`)
+
+export const abortPushBatch = (batchId: number) =>
+  request<PushBatchAbortResponse>(`/push/batches/${batchId}/abort`, {
+    method: 'POST',
+  })
+
+export const getPushRecords = (params: {
+  trigger_mode?: string
+  outcome?: string
+  category?: PushCategory
+  platform?: string
+  event_type?: string
+  source_key?: string
+  q?: string
+  start_time?: string
+  end_time?: string
+  page?: number
+  page_size?: number
+} = {}) =>
+  request<PushRecordListResponse>(
+    `/push/records${buildQuery(params as Record<string, string | number | undefined>)}`,
+  )
+
+export const getPushSettings = () => request<PushSettings>('/push/settings')
+
+export const updatePushSettings = (data: PushSettingsUpdate) =>
+  request<PushSettings>('/push/settings', {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  })
 
 export const getRecentLogs = (
   params: { limit?: number; min_level?: string } = {},
