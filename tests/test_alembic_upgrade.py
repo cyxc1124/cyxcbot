@@ -81,6 +81,14 @@ def test_sqlite_upgrades_from_empty_to_head(tmp_path: Path) -> None:
     assert "at_all" in live_cols
     assert "shared_db_aiimagecache" in tables
     assert "AUTOINCREMENT" in cache_ddl
+    for push_table in (
+        "shared_db_pushchannelstate",
+        "shared_db_pushbatch",
+        "shared_db_pushqueueitem",
+        "shared_db_pushqueuetarget",
+        "shared_db_pushdeliveryrecord",
+    ):
+        assert push_table in tables
 
 
 def _settings_after_proxy_migration(tmp_path: Path, rows: dict[str, str]) -> dict:
@@ -154,3 +162,51 @@ def test_proxy_migration_without_legacy_proxy_or_with_new_settings(
     assert json.loads(settings["proxies"]) == []
     assert settings["x_proxy_id"] == "kept"
     assert settings["ai_image_openai_proxy_id"] == ""
+
+
+def test_push_queue_migration_preserves_existing_monitor_states(tmp_path: Path) -> None:
+    cfg, db_path = _config(tmp_path)
+    command.upgrade(cfg, "e1f2g3h4i5j6")
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO shared_db_dynamicmonitorstate "
+                    "(uid, last_dynamic_id, initialized, pinned_dynamic_id, pending_deliveries, updated_at) "
+                    "VALUES ('100', 555, 1, 550, '[{\"dynamic_id\": 556}]', CURRENT_TIMESTAMP)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO shared_db_livemonitorstate "
+                    "(room_id, previous_status, start_time, streamer_name, pending_notifications, updated_at) "
+                    "VALUES ('200', 'LIVE', 1700000000, '主播', '{\"pending_start\": true}', CURRENT_TIMESTAMP)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO shared_db_xmonitorstate "
+                    "(username, last_tweet_id, initialized, pending_tweet_id, pending_group_ids, pending_user_ids, updated_at) "
+                    "VALUES ('alice', '900', 1, '901#fp', '10001@done,10002@1', '', CURRENT_TIMESTAMP)"
+                )
+            )
+        command.upgrade(cfg, "head")
+        with engine.connect() as conn:
+            assert conn.execute(
+                text(
+                    "SELECT uid, last_dynamic_id, pending_deliveries FROM shared_db_dynamicmonitorstate"
+                )
+            ).one() == ("100", 555, '[{"dynamic_id": 556}]')
+            assert conn.execute(
+                text(
+                    "SELECT room_id, previous_status, pending_notifications FROM shared_db_livemonitorstate"
+                )
+            ).one() == ("200", "LIVE", '{"pending_start": true}')
+            assert conn.execute(
+                text(
+                    "SELECT username, pending_tweet_id, pending_group_ids FROM shared_db_xmonitorstate"
+                )
+            ).one() == ("alice", "901#fp", "10001@done,10002@1")
+    finally:
+        engine.dispose()

@@ -517,3 +517,44 @@ def test_ai_image_cache_prune_migration_and_revision_repair():
         new_index["downgrade"]()
         assert infer_alembic_revision(_InspectorProbe(inspect(conn))) == previous
     engine.dispose()
+
+
+def test_push_queue_migration_and_revision_repair() -> None:
+    import runpy
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    revisions = Path(__file__).resolve().parents[1] / "shared/db/migrations"
+    cache_table = runpy.run_path(str(revisions / "d0e1f2g3h4i5_add_ai_image_cache.py"))
+    cache_index = runpy.run_path(
+        str(revisions / "e1f2g3h4i5j6_index_ai_image_cache_prune.py")
+    )
+    push_tables = runpy.run_path(
+        str(revisions / "f2g3h4i5j6k7_add_push_queue_tables.py")
+    )
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        cache_table["upgrade"]()
+        cache_index["upgrade"]()
+        assert infer_alembic_revision(_InspectorProbe(inspect(conn))) == "e1f2g3h4i5j6"
+
+        push_tables["upgrade"]()
+        assert (
+            infer_alembic_revision(_InspectorProbe(inspect(conn)))
+            == push_tables["revision"]
+        )
+        tables = set(inspect(conn).get_table_names())
+        assert {
+            "shared_db_pushchannelstate",
+            "shared_db_pushbatch",
+            "shared_db_pushqueueitem",
+            "shared_db_pushqueuetarget",
+            "shared_db_pushdeliveryrecord",
+        }.issubset(tables)
+
+        push_tables["downgrade"]()
+        assert infer_alembic_revision(_InspectorProbe(inspect(conn))) == "e1f2g3h4i5j6"
+        remaining = set(inspect(conn).get_table_names())
+        assert "shared_db_pushqueueitem" not in remaining
+    engine.dispose()

@@ -17,3 +17,11 @@ repair 仅在**核心表已存在、但 `alembic_version` 空或缺失**时，�
 `alembic_repair.py` 是一次性过渡代码，只有确认所有历史部署都已迁移完毕、`alembic_version` 均已正常后，才可整体删除。
 
 AI 图片缓存的保留顺序索引随启动数据库迁移自动建立，已有结果和预览会保留。
+
+统一推送队列迁移（`f2g3h4i5j6k7`）在启动时自动新建以下 5 张表，不影响已有监控状态与旧快照：
+
+- `shared_db_pushchannelstate`：按推送通道（`onebot` / `official_qq`）记录可用状态与恢复边界时间。
+- `shared_db_pushbatch`：管理员人工放行批次的状态、进度与中止标记。
+- `shared_db_pushqueueitem`：跨监控插件的统一待发送消息记录与内容快照。同一动态再次置顶会保留上一轮终态记录并分配新的 ID。
+- `shared_db_pushqueuetarget`：每条待发送消息的原计划接收目标与分段投递进度。
+- `shared_db_pushdeliveryrecord`：自动推送、人工补发、忽略及失效的处理记录。
