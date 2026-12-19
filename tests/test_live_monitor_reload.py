@@ -739,8 +739,8 @@ async def test_check_room_status_does_not_mutate_after_target_removed_during_fet
             "plugins.live_monitor.live_monitor.api_manager.get_room_and_user_info",
             side_effect=fetch_after_disable,
         ),
-        patch.object(monitor._delivery, "_send_notification", AsyncMock()) as notify,
-        patch.object(monitor, "_persist_state", AsyncMock()) as persist,
+        patch.object(monitor._delivery, "stage", AsyncMock()) as notify,
+        patch.object(monitor._state_store, "persist", AsyncMock()) as persist,
     ):
         result = await monitor._check_room_status("111")
 
@@ -774,7 +774,7 @@ async def test_initialize_room_does_not_mutate_after_target_removed_during_fetch
             "plugins.live_monitor.live_monitor.api_manager.get_room_and_user_info",
             side_effect=fetch_after_disable,
         ),
-        patch.object(monitor, "_persist_state", AsyncMock()) as persist,
+        patch.object(monitor._state_store, "persist", AsyncMock()) as persist,
     ):
         result = await monitor._initialize_room("111")
 
@@ -919,7 +919,7 @@ async def _run_stale_handler_during_disable_reenable(
             "plugins.live_monitor.live_monitor.api_manager.get_room_and_user_info",
             side_effect=slow_fetch,
         ),
-        patch.object(monitor._delivery, "_send_notification", AsyncMock()) as notify,
+        patch.object(monitor._delivery, "stage", AsyncMock()) as notify,
     ):
         stale_task = asyncio.create_task(handler())
         await fetch_started.wait()
@@ -976,9 +976,7 @@ async def test_stale_check_skips_notification_when_all_targets_cleared_via_sync(
                 side_effect=slow_fetch,
             ),
             patch.object(monitor, "_delete_persisted_state", new_callable=AsyncMock),
-            patch.object(
-                monitor._delivery, "_send_notification", AsyncMock()
-            ) as notify,
+            patch.object(monitor._delivery, "stage", AsyncMock()) as notify,
             patch.object(monitor_mod, "stop_live_monitor", new_callable=AsyncMock),
         ):
             stale_task = asyncio.create_task(monitor._check_room_status("111"))

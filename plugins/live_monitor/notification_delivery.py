@@ -1,623 +1,243 @@
-"""直播监控通知投递编排与 pending 重试逻辑。"""
+"""直播场次与收件人决策。执行、重试和限速交给共享调度器。"""
+
+from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
-from typing import Callable, Optional
+from collections import defaultdict
+from datetime import datetime
+from typing import TYPE_CHECKING
 
-from nonebot.log import logger
-
-from shared.adapter.qq_errors import is_terminal_qq_error_text
-from shared.notify.delivery import (
-    DeliveryResult,
-    PendingDelivery,
-    empty_delivery_result,
+from shared.config.service import get_config_service
+from shared.push import (
+    CHANNEL_OFFICIAL_QQ,
+    EVENT_TYPE_LIVE_END,
+    EVENT_TYPE_LIVE_START,
+    PLATFORM_BILIBILI,
+    PLUGIN_LIVE_MONITOR,
+    REASON_LIVE_RECOVERY,
+    TARGET_STATUS_SENT,
+    PlannedTarget,
+    channel_for_target_id,
+    from_unix_timestamp,
 )
-from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo
+from shared.push.settings import DEFAULT_PUSH_TARGET_INTERVAL_SECONDS
+from shared.push.types import dedupe_key_for
+from utils.bilibili_api import LiveStatus
 
-from .card_generator import PrefetchImages
 from .models import LiveRoomState
-from .sender import LiveNotificationSender
+from .push_handler import build_live_enqueue_request
 
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
-def failed_target_ids(delivery: DeliveryResult) -> tuple[list[str], list[str]]:
-    groups = [
-        target.target_id
-        for target in delivery.targets
-        if target.target_type == "group"
-        and not target.success
-        and not is_terminal_qq_error_text(target.error)
-    ]
-    users = [
-        target.target_id
-        for target in delivery.targets
-        if target.target_type == "user"
-        and not target.success
-        and not is_terminal_qq_error_text(target.error)
-    ]
-    return groups, users
+    from shared.push.dispatcher import StagedEvent
+
+    from .live_monitor import LiveMonitor
 
 
 class LiveNotificationDelivery:
-    """封装开播/下播通知投递与 pending 重试编排。"""
-
-    def __init__(
-        self,
-        sender: LiveNotificationSender,
-        *,
-        get_group_mapping: Callable[[], dict[str, list[str]]],
-        get_user_mapping: Callable[[], dict[str, list[str]]],
-        get_at_all: Callable[[], dict[str, bool]],
-        persist_state: Callable[[str], Awaitable[None]] | None = None,
-        is_current_state: Callable[[str, LiveRoomState], bool] | None = None,
-    ):
-        self._sender = sender
-        self._get_group_mapping = get_group_mapping
-        self._get_user_mapping = get_user_mapping
-        self._get_at_all = get_at_all
-        self._persist_state = persist_state
-        self._is_current_state = is_current_state
-        # ponytail: per-room lock；短播时 end 须等 in-flight start 写完 pending
-        self._room_locks: dict[str, asyncio.Lock] = {}
-
-    async def _persist(self, room_id: str) -> None:
-        if self._persist_state is not None:
-            await self._persist_state(room_id)
-
-    async def _finish(self, room_id: str, state: LiveRoomState, status: str) -> None:
-        attributes = [
-            f"pending_{status}{suffix}"
-            for suffix in ("", "_groups", "_users", "_delivery")
-        ]
-        saved = {name: getattr(state, name) for name in attributes}
-        getattr(state, f"clear_pending_{status}")()
-        try:
-            await self._persist(room_id)
-        except BaseException:
-            for name, value in saved.items():
-                setattr(state, name, value)
-            raise
+    def __init__(self, monitor: LiveMonitor):
+        self.monitor = monitor
+        self._room_locks = defaultdict(asyncio.Lock)
 
     def _lock_for(self, room_id: str) -> asyncio.Lock:
-        lock = self._room_locks.get(room_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._room_locks[room_id] = lock
-        return lock
+        return self._room_locks[room_id]
 
-    def supersede_pending_end(self, room_id: str, state: LiveRoomState) -> None:
-        """新一轮开播时放弃已过期的待投递下播通知，避免 pending 标志永久滞留。"""
-        if not state.pending_end:
+    async def _recover_receipts(
+        self, state: LiveRoomState, session: AsyncSession
+    ) -> None:
+        """兼容旧台账，并从已提交回执补齐台账写入中断的窗口。"""
+        if not state.session_id:
             return
-        logger.warning(
-            "房间 {} 在新一轮开播前仍有未投递的下播通知，已放弃重试", room_id
-        )
-        state.clear_pending_end()
-
-    @staticmethod
-    def _mark_pending_start_retry(state: LiveRoomState) -> None:
-        """投递抛异常时标记待重试；空目标列表表示下次走完整 mapping。"""
-        state.pending_start = True
-        pending = state.pending_start_delivery
-        state.pending_start_groups = pending.groups if pending else []
-        state.pending_start_users = pending.users if pending else []
-
-    @staticmethod
-    def _mark_pending_end_retry(state: LiveRoomState) -> None:
-        state.pending_end = True
-        pending = state.pending_end_delivery
-        state.pending_end_groups = pending.groups if pending else []
-        state.pending_end_users = pending.users if pending else []
-
-    async def _await_send_despite_cancel(
-        self, coro, *, on_exception, on_cancel=None
-    ) -> None:
-        """Caller 被取消时仍等投递跑完，以便按 DeliveryResult 保留未成功目标。"""
-        task = asyncio.create_task(coro)
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            try:
-                await task
-            except asyncio.CancelledError:
-                (on_cancel or on_exception)()
-            except Exception:
-                on_exception()
-            raise
-
-    async def deliver_pending_start_before_end(
-        self,
-        room_id: str,
-        state: LiveRoomState,
-        *,
-        user_info: Optional[UserInfo],
-        room_info: Optional[RoomInfo] = None,
-        prefetched_images: Optional[PrefetchImages] = None,
-    ) -> None:
-        """关播前补发仍未投递成功的开播通知，避免短播时首播失败后标志被直接清除。"""
-        if not state.pending_start:
-            return
-
-        effective_room_info = (
-            room_info
-            if room_info is not None
-            else (state.last_live_room_info or state.room_info)
-        )
-        if effective_room_info is None and state.pending_start_delivery is None:
-            logger.warning(
-                "房间 {} 关播时仍有待投递开播通知，但缺少房间快照，已放弃", room_id
-            )
-            state.clear_pending_start()
-            return
-
-        logger.info("房间 {} 关播前补发待投递的开播通知", room_id)
-        await self.deliver_start(
-            room_id,
-            state,
-            room_info=effective_room_info,
-            user_info=user_info or state.last_live_user_info or state.user_info,
-            prefetched_images=prefetched_images,
-        )
-        if state.pending_start:
-            logger.warning(
-                "房间 {} 关播前补发开播通知仍未成功，已放弃待投递标志", room_id
-            )
-            state.clear_pending_start()
-
-    async def deliver_observed_live_start(
-        self,
-        room_id: str,
-        state: LiveRoomState,
-        *,
-        room_info: RoomInfo,
-        user_info: Optional[UserInfo],
-        prefetched,
-        observed_status,
-        start_time: int,
-        confirm_observed_status,
-        retry_pending,
-        log_label: str = "确认开播",
-    ) -> None:
-        """确认开播：先同步观测状态，再投递开播通知。
-
-        必须在任何 await 投递之前把 ``previous_status`` 设为 LIVE，否则
-        WebSocket 与 API 轮询会在卡片生成窗口内各自再发一次开播通知。
-        """
-        async with self._lock_for(room_id):
-            if state.previous_status == LiveStatus.LIVE:
-                return
-
-            streamer_name = (
-                (user_info or state.user_info).name
-                if (user_info or state.user_info)
-                else f"房间{room_id}"
-            )
-            logger.info("{}: {} (房间 {})", log_label, streamer_name, room_id)
-            self.supersede_pending_end(room_id, state)
-            self._mark_pending_start_retry(state)
-            await confirm_observed_status(
-                room_id,
-                state,
-                room_info,
-                user_info,
-                observed_status,
-                start_time=start_time,
-            )
-
-            def _mark_start_failure() -> None:
-                logger.opt(exception=True).error(
-                    "房间 {} 开播通知投递异常，已标记待重试", room_id
-                )
-                self._mark_pending_start_retry(state)
-
-            try:
-                await self._await_send_despite_cancel(
-                    self.deliver_start(
-                        room_id,
-                        state,
-                        room_info=room_info,
-                        user_info=user_info,
-                        prefetched_images=prefetched
-                        if self._sender.template_uses_card("start")
-                        else None,
-                    ),
-                    on_exception=_mark_start_failure,
-                    on_cancel=_mark_start_failure,
-                )
-            except Exception:
-                # confirm 已推进状态；无 pending 则后续轮询看不到变迁、永不重试
-                _mark_start_failure()
-            await self._persist(room_id)
-            await retry_pending(
-                room_id,
-                state,
-                room_info,
-                user_info,
-                prefetched_start=prefetched,
-                skip_start=True,
-            )
-
-    async def deliver_observed_live_end(
-        self,
-        room_id: str,
-        state: LiveRoomState,
-        *,
-        room_info,
-        user_info: Optional[UserInfo],
-        prefetched,
-        observed_status,
-        confirm_observed_status,
-        retry_pending,
-    ) -> None:
-        """确认关播：先同步观测状态，再补发 pending start 并投递关播。
-
-        必须在任何 await 投递之前把 ``previous_status`` 移出 LIVE，否则
-        WebSocket 与 API 轮询会在卡片生成窗口内各自再发一次下播通知。
-        与开播共用 per-room lock，避免短播时 end 抢在 in-flight start 写完
-        ``pending_start`` 之前跑完补发检查。
-        """
-        async with self._lock_for(room_id):
-            if state.previous_status != LiveStatus.LIVE:
-                return
-
-            resolved_room_info = room_info or state.room_info
-            streamer_name = (
-                (user_info or state.user_info).name
-                if (user_info or state.user_info)
-                else f"房间{room_id}"
-            )
-            logger.info("确认关播: {} (房间 {})", streamer_name, room_id)
-            if resolved_room_info is None:
-                if state.previous_status != observed_status:
-                    state.observation_epoch += 1
-                state.previous_status = observed_status
-                logger.warning(
-                    "房间 {} 关播时缺少房间快照，已更新状态并跳过投递", room_id
-                )
-                return
-
-            # 离线 API 快照常把 live_start_time 清零；补发 start 须用直播中快照
-            pending_start_room_info = state.room_info or state.last_live_room_info
-            pending_start_user_info = state.user_info or state.last_live_user_info
-
-            self._mark_pending_end_retry(state)
-            await confirm_observed_status(
-                room_id,
-                state,
-                resolved_room_info,
-                user_info,
-                observed_status,
-            )
-
-            def _abandon_pending_start() -> None:
-                logger.opt(exception=True).error(
-                    "房间 {} 关播前补发开播通知异常，已放弃待投递标志", room_id
-                )
-                state.clear_pending_start()
-
-            def _mark_start_after_cancel() -> None:
-                # 补发被取消且未留下 DeliveryResult 时，保留 start 供后续有序重试
-                if not state.pending_start:
-                    self._mark_pending_start_retry(state)
-
-            def _mark_end_failure() -> None:
-                logger.opt(exception=True).error(
-                    "房间 {} 下播通知投递异常，已标记待重试", room_id
-                )
-                self._mark_pending_end_retry(state)
-
-            try:
-                await self._await_send_despite_cancel(
-                    self.deliver_pending_start_before_end(
-                        room_id,
-                        state,
-                        user_info=user_info or pending_start_user_info,
-                        room_info=pending_start_room_info,
-                        prefetched_images=prefetched
-                        if self._sender.template_uses_card("start")
-                        else None,
-                    ),
-                    on_exception=_abandon_pending_start,
-                    on_cancel=_mark_start_after_cancel,
-                )
-            except asyncio.CancelledError:
-                # confirm 已离线且 end 未跑；start 若已由 shield 内 DeliveryResult 写好则勿整表重映射
-                self._mark_pending_end_retry(state)
-                raise
-            except Exception:
-                _abandon_pending_start()
-            try:
-                await self._await_send_despite_cancel(
-                    self.deliver_end(
-                        room_id,
-                        state,
-                        room_info=resolved_room_info,
-                        user_info=user_info,
-                        prefetched_images=prefetched
-                        if self._sender.template_uses_card("end")
-                        else None,
-                    ),
-                    on_exception=_mark_end_failure,
-                    on_cancel=_mark_end_failure,
-                )
-            except Exception:
-                _mark_end_failure()
-            await self._persist(room_id)
-            await retry_pending(
-                room_id,
-                state,
-                resolved_room_info,
-                user_info,
-                prefetched_end=prefetched,
-                skip_end=True,
-            )
-
-    async def deliver_start(
-        self,
-        room_id: str,
-        state: LiveRoomState,
-        *,
-        room_info: Optional[RoomInfo],
-        user_info: Optional[UserInfo],
-        prefetched_images: Optional[PrefetchImages] = None,
-    ) -> bool:
-        if state.pending_start and (
-            state.pending_start_groups or state.pending_start_users
+        store = self.monitor._get_dispatcher().store
+        for event, record in (
+            (EVENT_TYPE_LIVE_START, state.record_start_delivered),
+            (EVENT_TYPE_LIVE_END, state.record_end_delivered),
         ):
-            target_groups = state.pending_start_groups
-            target_users = state.pending_start_users
-        else:
-            target_groups = None
-            target_users = None
+            item = await store.get_by_dedupe_key(
+                dedupe_key_for(
+                    PLATFORM_BILIBILI, event, str(state.room_id), state.session_id
+                ),
+                session=session,
+            )
+            if item is None:
+                continue
+            for target in item.targets:
+                if target.status == TARGET_STATUS_SENT:
+                    record(target.target_type, target.target_id)
 
-        delivery = await self._send_notification(
-            room_id,
-            "start",
-            state,
-            prefetched_images=prefetched_images,
-            room_info=room_info,
-            user_info=user_info,
-            target_groups=target_groups,
-            target_users=target_users,
-        )
-        failed_groups, failed_users = failed_target_ids(delivery)
-        if not delivery.attempted or not failed_groups and not failed_users:
-            await self._finish(room_id, state, "start")
-            return True
-
-        state.pending_start = True
-        state.pending_start_groups = failed_groups
-        state.pending_start_users = failed_users
-        if state.pending_start_delivery is not None:
-            state.pending_start_delivery.groups = failed_groups
-            state.pending_start_delivery.users = failed_users
-        await self._persist(room_id)
-        return False
-
-    async def deliver_end(
+    async def reconcile(
         self,
-        room_id: str,
         state: LiveRoomState,
         *,
-        room_info: Optional[RoomInfo],
-        user_info: Optional[UserInfo],
-        prefetched_images: Optional[PrefetchImages] = None,
-    ) -> bool:
-        if state.pending_end and (state.pending_end_groups or state.pending_end_users):
-            target_groups = state.pending_end_groups
-            target_users = state.pending_end_users
-        else:
-            target_groups = None
-            target_users = None
-
-        delivery = await self._send_notification(
-            room_id,
-            "end",
-            state,
-            prefetched_images=prefetched_images,
-            room_info=room_info,
-            user_info=user_info,
-            target_groups=target_groups,
-            target_users=target_users,
-        )
-        failed_groups, failed_users = failed_target_ids(delivery)
-        if not delivery.attempted or not failed_groups and not failed_users:
-            await self._finish(room_id, state, "end")
-            return True
-
-        state.pending_end = True
-        state.pending_end_groups = failed_groups
-        state.pending_end_users = failed_users
-        if state.pending_end_delivery is not None:
-            state.pending_end_delivery.groups = failed_groups
-            state.pending_end_delivery.users = failed_users
-        await self._persist(room_id)
-        return False
-
-    async def retry_pending(
-        self,
-        room_id: str,
-        state: LiveRoomState,
-        room_info: Optional[RoomInfo],
-        user_info: Optional[UserInfo],
-        *,
-        prefetched_start: Optional[PrefetchImages] = None,
-        prefetched_end: Optional[PrefetchImages] = None,
-        skip_start: bool = False,
-        skip_end: bool = False,
-    ) -> None:
-        """重试 pending；与开播/关播投递共用 per-room lock，避免与 transition 交错重发。"""
-        async with self._lock_for(room_id):
-            await self.retry_pending_unlocked(
+        session: AsyncSession,
+        new_session: bool,
+        was_live: bool,
+        recovering: bool,
+        now: datetime,
+        epochs: dict[str, int],
+    ) -> StagedEvent | None:
+        """在场次事务中撤销失效事件，旧版挂起快照只迁移一次。"""
+        room_id = str(state.room_id)
+        store = self.monitor._get_dispatcher().store
+        live = state.previous_status == LiveStatus.LIVE
+        if not new_session:
+            await self._recover_receipts(state, session)
+        if live:
+            await store.expire_by_source(
+                PLUGIN_LIVE_MONITOR,
                 room_id,
-                state,
-                room_info,
-                user_info,
-                prefetched_start=prefetched_start,
-                prefetched_end=prefetched_end,
-                skip_start=skip_start,
-                skip_end=skip_end,
+                [EVENT_TYPE_LIVE_START, EVENT_TYPE_LIVE_END],
+                reason="直播间已进入新场次，旧场次提醒已失效",
+                exclude_event_id=state.session_id,
+                session=session,
             )
-
-    async def retry_prepared(self, room_id: str, state: LiveRoomState) -> None:
-        """采集不可用时只续传完整消息快照，不重新生成通知。"""
-        async with self._lock_for(room_id):
-            await self.retry_pending_unlocked(
+            if not new_session and not state.pending_start:
+                return None
+        else:
+            await store.expire_by_source(
+                PLUGIN_LIVE_MONITOR,
                 room_id,
-                state,
-                state.room_info or state.last_live_room_info,
-                state.user_info or state.last_live_user_info,
-                skip_start=state.pending_start_delivery is None,
-                skip_end=state.pending_end_delivery is None,
+                [EVENT_TYPE_LIVE_START],
+                reason="本场已下播，开播提醒已失效",
+                session=session,
             )
+            confirmed = state.start_delivery_recorded and (
+                state.start_delivered_groups or state.start_delivered_users
+            )
+            await store.expire_by_source(
+                PLUGIN_LIVE_MONITOR,
+                room_id,
+                [EVENT_TYPE_LIVE_END],
+                reason="旧场次已失效或缺少开播送达证据",
+                exclude_event_id=state.session_id if confirmed else None,
+                session=session,
+            )
+            if not (confirmed and state.session_id and (was_live or state.pending_end)):
+                return None
+        return await self.stage(
+            state,
+            session=session,
+            recovering=recovering,
+            now=now,
+            epochs=epochs,
+        )
 
-    async def retry_pending_unlocked(
+    async def stage(
         self,
-        room_id: str,
         state: LiveRoomState,
-        room_info: Optional[RoomInfo],
-        user_info: Optional[UserInfo],
         *,
-        prefetched_start: Optional[PrefetchImages] = None,
-        prefetched_end: Optional[PrefetchImages] = None,
-        skip_start: bool = False,
-        skip_end: bool = False,
-    ) -> None:
-        """已持有房间锁时调用（如 deliver_observed_* 内部）。"""
-        if not skip_start and state.pending_start:
-            if state.previous_status == LiveStatus.LIVE:
-                # 过期轮询可能传入离线快照；pending start 须用开播快照
-                start_room = state.last_live_room_info or room_info
-                start_user = state.last_live_user_info or user_info
-                logger.info("重试房间 {} 待投递的开播通知", room_id)
-                await self.deliver_start(
-                    room_id,
-                    state,
-                    room_info=start_room,
-                    user_info=start_user,
-                    prefetched_images=prefetched_start,
-                )
-            else:
-                # 离线后仍可能有未完成的 start（短播取消等），先于 end 补发
-                await self.deliver_pending_start_before_end(
-                    room_id,
-                    state,
-                    user_info=state.last_live_user_info or user_info,
-                    room_info=state.last_live_room_info,
-                    prefetched_images=prefetched_start,
-                )
-
-        effective_room_info = room_info or state.room_info
-        if (
-            not skip_end
-            and state.pending_end
-            and state.previous_status != LiveStatus.LIVE
-            and (
-                effective_room_info is not None
-                or state.pending_end_delivery is not None
-            )
+        session: AsyncSession,
+        recovering: bool,
+        now: datetime,
+        epochs: dict[str, int],
+    ) -> StagedEvent | None:
+        room_id = str(state.room_id)
+        live = state.previous_status == LiveStatus.LIVE
+        status = "start" if live else "end"
+        cfg = self.monitor.config
+        dispatcher = self.monitor._get_dispatcher()
+        legacy = state.pending_start_delivery if live else state.pending_end_delivery
+        event_time = from_unix_timestamp(
+            state.start_time if live else state.end_observed_at
+        )
+        if not live and not recovering and not event_time:
+            event_time = now
+        # 重启时首次获知的下播时间和历史挂起任务都不作为在线发送依据。
+        hold = (recovering and not live) or bool(getattr(state, f"pending_{status}"))
+        at_all = live and (
+            legacy.at_all if legacy else cfg.live_at_all.get(room_id, True)
+        )
+        groups = getattr(state, f"pending_{status}_groups")
+        users = getattr(state, f"pending_{status}_users")
+        if not (groups or users) and legacy:
+            groups, users = legacy.groups, legacy.users
+        if getattr(state, f"pending_{status}") and not (groups or users):
+            # 无法证明旧任务的原始收件范围，不把当前订阅者补进旧场次。
+            return None
+        targets = []
+        automatic = set()
+        reason = REASON_LIVE_RECOVERY if recovering else ""
+        for kind, mapping, pending in (
+            ("group", cfg.live_monitor_mapping, groups),
+            ("user", cfg.live_monitor_user_mapping, users),
         ):
-            logger.info("重试房间 {} 待投递的下播通知", room_id)
-            await self.deliver_end(
-                room_id,
-                state,
-                room_info=effective_room_info,
-                user_info=user_info,
-                prefetched_images=prefetched_end,
-            )
-
-    async def _send_notification(
-        self,
-        room_id: str,
-        status: str,
-        state: LiveRoomState,
-        prefetched_images: Optional[PrefetchImages] = None,
-        *,
-        room_info: Optional[RoomInfo] = None,
-        user_info: Optional[UserInfo] = None,
-        target_groups: Optional[list[str]] = None,
-        target_users: Optional[list[str]] = None,
-    ) -> DeliveryResult:
-        """发送直播通知，全部目标投递成功时返回 all_succeeded。"""
-        group_mapping = self._get_group_mapping()
-        user_mapping = self._get_user_mapping()
-        groups = (
-            target_groups
-            if target_groups is not None
-            else group_mapping.get(room_id, [])
+            sent = getattr(state, f"{status}_delivered_{kind}s")
+            starts = getattr(legacy, f"{kind}_starts") if legacy else {}
+            for target_id in dict.fromkeys(mapping.get(room_id, [])):
+                if target_id in sent or (
+                    (groups or users) and target_id not in pending
+                ):
+                    continue
+                if not live and target_id not in getattr(
+                    state, f"start_delivered_{kind}s"
+                ):
+                    continue
+                channel = channel_for_target_id(target_id)
+                offset = starts.get(target_id, 0)
+                targets.append(
+                    PlannedTarget(
+                        kind,
+                        target_id,
+                        channel,
+                        part_progress=offset,
+                        had_at_all_prefix=bool(
+                            offset
+                            and at_all
+                            and kind == "group"
+                            and channel == CHANNEL_OFFICIAL_QQ
+                        ),
+                    )
+                )
+                decision = dispatcher.channel_service.decide_for_channel(
+                    channel,
+                    event_time,
+                    event_time_reliable=event_time is not None,
+                )
+                if not hold and decision.action == "auto" and channel in epochs:
+                    automatic.add((kind, target_id))
+                elif not reason:
+                    reason = decision.reason or REASON_LIVE_RECOVERY
+        if not targets:
+            return None
+        user = state.user_info or state.last_live_user_info
+        duration = (
+            max(0, int((event_time or now).timestamp()) - state.start_time)
+            if not live and state.start_time
+            else 0
         )
-        users = (
-            target_users if target_users is not None else user_mapping.get(room_id, [])
-        )
-        groups = [gid for gid in groups if gid in group_mapping.get(room_id, [])]
-        users = [uid for uid in users if uid in user_mapping.get(room_id, [])]
-        if not groups and not users:
-            logger.debug("房间 {} 没有推送目标，跳过投递", room_id)
-            return empty_delivery_result()
-
-        effective_room_info = room_info if room_info is not None else state.room_info
-        effective_user_info = user_info if user_info is not None else state.user_info
-
-        streamer_name = (
-            effective_user_info.name if effective_user_info else f"房间{room_id}"
-        )
-
-        duration_seconds = state.get_duration_seconds() if status == "end" else 0
-
-        setattr(state, f"pending_{status}", True)
-        await self._persist(room_id)
-
-        def is_target_active(target_type: str, target_id: str) -> bool:
-            if self._is_current_state is not None and not self._is_current_state(
-                room_id, state
-            ):
-                return False
-            mapping = (
-                self._get_group_mapping()
-                if target_type == "group"
-                else self._get_user_mapping()
-            )
-            return target_id in mapping.get(room_id, [])
-
-        async def prepared(pending: PendingDelivery) -> None:
-            pending.groups = [
-                gid for gid in pending.groups if is_target_active("group", gid)
-            ]
-            pending.users = [
-                uid for uid in pending.users if is_target_active("user", uid)
-            ]
-            setattr(state, f"pending_{status}_delivery", pending)
-            await self._persist(room_id)
-
-        async def checkpoint(_kind: str, _target: str, _next_part: int) -> None:
-            await self._persist(room_id)
-
-        delivery = await self._sender.send_notification(
+        request = build_live_enqueue_request(
+            room_id=room_id,
             status=status,
-            streamer_name=streamer_name,
-            room_info=effective_room_info,
-            target_groups=groups,
-            target_users=users,
-            user_info=effective_user_info,
-            duration_seconds=duration_seconds,
-            at_all_enabled=self._get_at_all().get(room_id, True),
-            prefetched_images=prefetched_images,
-            pending=getattr(state, f"pending_{status}_delivery"),
-            on_prepared=prepared,
-            on_part_sent=checkpoint,
-            is_target_active=is_target_active,
+            session_id=state.session_id,
+            start_time=state.start_time,
+            streamer_name=user.name if user else f"房间{room_id}",
+            enqueue_reason=reason,
+            targets=targets,
+            event_time=event_time,
+            event_time_reliable=event_time is not None,
+            observed_at=now,
+            at_all_configured=at_all,
+            room_info=state.room_info,
+            user_info=user,
+            duration_seconds=duration,
+            start_delivery_recorded=state.start_delivery_recorded,
+            recovery_live=recovering and live,
+            rendered_message=legacy.message if legacy else None,
+            card_enabled=self.monitor._sender.template_uses_card(status),
         )
-        if delivery.all_succeeded:
-            return delivery
-
-        failed_targets = [
-            f"{target.target_type}:{target.target_id}"
-            for target in delivery.targets
-            if not target.success
-        ]
-        logger.warning(
-            "直播{}通知投递未全部成功: room_id={} failed={}",
-            status,
-            room_id,
-            failed_targets,
+        snap = get_config_service().get_snapshot()
+        return await dispatcher.stage_event(
+            request,
+            session=session,
+            auto_targets=automatic,
+            epochs=epochs,
+            interval_seconds=getattr(
+                snap,
+                "push_target_interval_seconds",
+                DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+            ),
+            auto_rate_limit_enabled=getattr(
+                snap, "push_auto_rate_limit_enabled", False
+            ),
         )
-        return delivery
