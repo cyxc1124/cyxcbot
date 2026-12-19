@@ -1897,6 +1897,9 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 starts[target_id] = next_part
                 await self._persist_state(uid, check_generation=check_generation)
 
+        # 发送器跳过被取消的目标，不会把它们列为失败。单独保留需要转入待发送的目标。
+        deferred: dict[tuple[str, str], str] = {}
+
         def is_target_active(target_type: str, target_id: str) -> bool:
             if pending_targets.get(pending_key) is not pending:
                 return False
@@ -1909,7 +1912,27 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 if target_type == "group"
                 else self.config.dynamic_monitor_user_mapping
             )
-            return target_id in mapping.get(uid, [])
+            if target_id not in mapping.get(uid, []):
+                return False
+            if queue_active:
+                decision = self._decide_for_channel_event(
+                    uid,
+                    channel_for_target_id(target_id),
+                    is_pinned=is_pinned,
+                    event_time=event_time,
+                    event_time_reliable=event_time_reliable,
+                    pinned_verified_snapshot=pinned_verified_snapshot,
+                )
+                if decision.action == "queue":
+                    deferred[target_type, target_id] = decision.reason
+                    return False
+                if (
+                    self._is_online_timed_out(timeout_anchor, timeout_anchor_reliable)
+                    or pending.expired()
+                ):
+                    deferred[target_type, target_id] = REASON_ONLINE_TIMEOUT
+                    return False
+            return True
 
         delivery = await self._call_sender_send_message(
             pending.message,
@@ -1925,6 +1948,28 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             uid, check_generation
         ):
             return "retry"
+
+        for (kind, target_id), reason in deferred.items():
+            channel = channel_for_target_id(target_id)
+            starts = pending.group_starts if kind == "group" else pending.user_starts
+            offset = starts.get(target_id, 0)
+            queued_pairs.append(
+                (
+                    PlannedTarget(
+                        target_type=kind,
+                        target_id=target_id,
+                        channel=channel,
+                        part_progress=offset,
+                        had_at_all_prefix=bool(
+                            offset
+                            and kind == "group"
+                            and pending.at_all
+                            and channel == CHANNEL_OFFICIAL_QQ
+                        ),
+                    ),
+                    reason,
+                )
+            )
 
         succeeded_groups: List[str] = []
         succeeded_users: List[str] = []
