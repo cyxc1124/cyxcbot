@@ -10,7 +10,7 @@
 
 数据流：Web Admin ↔ `admin/` ↔ `shared/db` ↔ 各 `plugins/` ↔ OneBot 协议端 / 官方 QQ Bot。官方凭证仅存数据库（`official_qq_*`），经 `shared/adapter/official_runtime.py` 热连接；数字 QQ 号走 OneBot，openid 走官方 Bot。`rust_player` / `rust_rcon` / `group_special_title` 仍仅 OneBot。
 
-官方 Bot 默认使用 Webhook（`/qq/webhook`，机器人端口默认 8080）。动态、直播和 X 监控支持官方目标投递；主动能力以 QQ 平台策略及回执为准。动态/直播保存消息快照，X 保存目标和分段进度（重试仍需重新获取推文及媒体）。命令回复走 `send_event_message()`，由 QQ 适配器维护事件回复序号；官方群被动回复最多五次、C2C 四次，解析插件须预先安排媒体和文案预算。
+官方 Bot 默认使用 Webhook（`/qq/webhook`，机器人端口默认 8080）。动态、直播和 X 监控支持官方目标投递；主动能力以 QQ 平台策略及回执为准。动态与直播保存消息快照，X 将正文、媒体清单、原始目标和游标一并持久化，下载成功的素材保存在 `data/push_media/`。旧版缺少正文的待重试推文仍需尝试补抓。命令回复走 `send_event_message()`，由 QQ 适配器维护事件回复序号；官方群被动回复最多五次、C2C 四次，解析插件须预先安排媒体和文案预算。
 
 `video_monitor` 仅负责最新视频命令查询，新投稿自动推送在 `dynamic_monitor`；`group_guard` / `private_guard` 控制入站消息，不影响监控主动推送。其余插件职责和用法按需查看对应 `plugins/*/README.md` 或 [插件文档](docs/docs/plugins/)。
 
