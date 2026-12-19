@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Optional
 
@@ -119,6 +120,7 @@ class ChannelAvailabilityService:
                     self._states[row.channel] = ChannelAvailability(
                         channel=row.channel,
                         available=bool(row.available),
+                        epoch=row.epoch,
                         unavailable_since=ensure_utc(row.unavailable_since),
                         recovered_at=ensure_utc(row.recovered_at),
                         last_seen_available_at=ensure_utc(row.last_seen_available_at),
@@ -158,7 +160,9 @@ class ChannelAvailabilityService:
                                 )
                             row.available = False
                             row.updated_at = now
+                        row.epoch = (row.epoch or 0) + 1
                         next_states[ch] = ChannelAvailability(
+                            epoch=row.epoch,
                             channel=ch,
                             available=False,
                             unavailable_since=ensure_utc(row.unavailable_since),
@@ -210,7 +214,10 @@ class ChannelAvailabilityService:
                         row.last_seen_available_at = now
                         row.updated_at = now
 
+                    # 未完成的断线持久化也不能让旧计划恢复发送资格。
+                    row.epoch = max(row.epoch or 0, self.get_state(channel).epoch, 1)
                     state = ChannelAvailability(
+                        epoch=row.epoch,
                         channel=channel,
                         available=True,
                         unavailable_since=ensure_utc(row.unavailable_since),
@@ -244,6 +251,14 @@ class ChannelAvailabilityService:
             if is_still_connected:
                 return self.get_state(channel)
             now = ensure_utc(at) or self._now()
+            previous = self.get_state(channel)
+            self._states[channel] = replace(
+                previous,
+                available=False,
+                epoch=previous.epoch + int(previous.available),
+                unavailable_since=now,
+            )
+            self._connected_in_process.discard(channel)
             async with get_session() as session:
                 async with session.begin():
                     row = await session.get(PushChannelState, channel)
@@ -263,7 +278,9 @@ class ChannelAvailabilityService:
                         row.available = False
                         row.updated_at = now
 
+                    row.epoch = max(row.epoch or 0, self.get_state(channel).epoch, 1)
                     state = ChannelAvailability(
+                        epoch=row.epoch,
                         channel=channel,
                         available=False,
                         unavailable_since=ensure_utc(row.unavailable_since),
