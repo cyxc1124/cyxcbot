@@ -9,6 +9,7 @@ from nonebot import get_driver
 from nonebot.log import logger
 
 driver = get_driver()
+_push_shutdown_registered = False
 
 
 @driver.on_startup
@@ -45,6 +46,7 @@ async def init_shared_services():
             _register_push_cleanup_job(store)
         except Exception as exc:
             logger.warning("推送队列启动恢复失败: {}", exc)
+        _register_push_shutdown_hook(driver)
         logger.info("共享服务初始化完成")
     except Exception as exc:
         logger.warning("共享服务初始化失败: {}", exc)
@@ -79,6 +81,30 @@ def _register_push_cleanup_job(store) -> None:
         )
     except Exception:
         logger.debug("注册推送队列定时清理任务失败（忽略）")
+
+
+def _register_push_shutdown_hook(target_driver) -> None:
+    """Abort/drain active push release batches before channel & plugin teardown."""
+    global _push_shutdown_registered
+    if _push_shutdown_registered:
+        return
+    _push_shutdown_registered = True
+
+    @target_driver.on_shutdown
+    async def _shutdown_push_dispatcher() -> None:
+        try:
+            from nonebot_plugin_apscheduler import scheduler
+
+            if scheduler.get_job("push_queue_terminal_cleanup") is not None:
+                scheduler.remove_job("push_queue_terminal_cleanup")
+        except Exception:
+            pass
+        try:
+            from shared.push import get_push_dispatcher
+
+            await get_push_dispatcher().shutdown(timeout=5.0)
+        except Exception:
+            logger.opt(exception=True).warning("停机前排空推送放行批次失败")
 
 
 @driver.on_startup

@@ -181,6 +181,16 @@ async def update_settings(body: SettingsUpdateRequest, _: AdminUser):
         if "\x00" in raw:
             raise HTTPException(status_code=400, detail="共享媒体目录路径无效")
         updates["link_parser_shared_media_dir"] = raw
+    if body.push_target_interval_seconds is not None:
+        updates["push_target_interval_seconds"] = str(body.push_target_interval_seconds)
+    if body.push_auto_rate_limit_enabled is not None:
+        updates["push_auto_rate_limit_enabled"] = str(
+            body.push_auto_rate_limit_enabled
+        ).lower()
+    if body.dynamic_online_push_timeout_minutes is not None:
+        updates["dynamic_online_push_timeout_minutes"] = str(
+            body.dynamic_online_push_timeout_minutes
+        )
 
     if updates:
         try:

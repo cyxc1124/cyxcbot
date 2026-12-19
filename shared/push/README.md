@@ -30,3 +30,17 @@
   - 每个目标等待限速结束后重新核对批次归属、提醒有效性、最新订阅关系和投递进度，只发给原计划中仍订阅且未成功的目标，绝不发给新增目标。
   - 中止批次、通道再次离线或进程重启时立即停止剩余投递、保存已确认目标与分段进度，未完成部分回到 `pending`。
   - 推送参数（`push_target_interval_seconds`、`push_auto_rate_limit_enabled`、`dynamic_online_push_timeout_minutes`）经 `ConfigService` 热重载生效，修改设置不会放行历史消息。
+
+## Web Admin 管理接口（`/api/v1/push`）
+
+所有接口均沿用管理员鉴权（`RequireSetup` + `AdminUser`），并经 `admin/services/monitor_bridge.py` 桥接调用，不在接口层直接导入 `plugins.*`；请求体严格禁止自定义接收人字段：
+
+- `GET /api/v1/push/summary`：轻量级待发送总数（`pending_count`）、按平台/类型计数、运行中批次计数及双通道可用状态，与未筛选待发送列表口径一致。
+- `GET /api/v1/push/queue` / `GET /api/v1/push/queue/{item_id}`：分页筛选（状态、分类、平台、事件类型、作者/房间、关键词、时间范围）及只读目标与分段进度详情。
+- `POST /api/v1/push/queue/release`：对显式选中的 `items` 发起单条或批量放行（默认 `at_all=false`），返回批次信息与逐条结果（含并发冲突、失效等原因）。
+- `POST /api/v1/push/queue/ignore`：对显式选中的 `items` 确认忽略并写入处理记录。
+- `GET /api/v1/push/batches` / `GET /api/v1/push/batches/{batch_id}` / `POST /api/v1/push/batches/{batch_id}/abort`：查看批次进度并支持立即中止。
+- `GET /api/v1/push/records`：分页查询自动推送、人工补发、忽略和失效记录，并标注哪些记录当前仍可再次放行（`can_re_release`）。
+- `GET /api/v1/push/settings` / `PATCH /api/v1/push/settings`：读写跨插件目标间隔、自动限速开关与 B 站动态在线推送时限，保存后热生效且不放行历史消息。
+
+放行和忽略均提交 `{"items":[{"id":12,"version":3}]}`，版本来自管理员看到的记录。缺少版本、重复 ID 或自定义接收人会被拒绝（HTTP 422）。批量操作逐条返回结果，版本变化的条目返回 `conflict`，请刷新后重新确认。

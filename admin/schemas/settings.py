@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from shared.config.ai_image import CACHE_MAX_ENTRIES_DEFAULT, CACHE_MAX_ENTRIES_LIMIT
 from shared.config.message_templates import (
@@ -16,6 +16,15 @@ from shared.config.message_templates import (
     X_TEMPLATE_KEYS,
 )
 from shared.logging.levels import LogLevel
+from shared.push.settings import (
+    DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED,
+    DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+    MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    MAX_PUSH_TARGET_INTERVAL_SECONDS,
+    MIN_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    MIN_PUSH_TARGET_INTERVAL_SECONDS,
+)
 
 
 class CookieStatusResponse(BaseModel):
@@ -135,6 +144,11 @@ class SettingsResponse(BaseModel):
     link_parser_shared_media_dir: str = ""
     link_parser_shared_media_dir_default: str = ""
     link_parser_shared_media_dir_resolved: str = ""
+    push_target_interval_seconds: int = DEFAULT_PUSH_TARGET_INTERVAL_SECONDS
+    push_auto_rate_limit_enabled: bool = DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED
+    dynamic_online_push_timeout_minutes: int = (
+        DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES
+    )
 
 
 class CookieTestResultResponse(BaseModel):
@@ -201,3 +215,14 @@ class SettingsUpdateRequest(BaseModel):
         default=None, description="兼容旧客户端，仅接受 false"
     )
     official_qq_use_websocket: Optional[bool] = None
+    push_target_interval_seconds: Optional[StrictInt] = Field(
+        default=None,
+        ge=MIN_PUSH_TARGET_INTERVAL_SECONDS,
+        le=MAX_PUSH_TARGET_INTERVAL_SECONDS,
+    )
+    push_auto_rate_limit_enabled: Optional[bool] = None
+    dynamic_online_push_timeout_minutes: Optional[StrictInt] = Field(
+        default=None,
+        ge=MIN_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+        le=MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    )
