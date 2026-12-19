@@ -3,43 +3,20 @@
 from __future__ import annotations
 
 import importlib.util
-import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_module(qualified_name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(qualified_name, path)
+def _load_check_logic():
+    # 纯函数无包内依赖，直接加载，避免替换后续命令测试要导入的插件包。
+    path = ROOT / "plugins" / "dynamic_monitor" / "check_logic.py"
+    spec = importlib.util.spec_from_file_location("check_logic", path)
+    assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[qualified_name] = module
     spec.loader.exec_module(module)
     return module
-
-
-def _ensure_package(name: str, path: Path) -> types.ModuleType:
-    if name in sys.modules:
-        module = sys.modules[name]
-        if not getattr(module, "__path__", None):
-            module.__path__ = [str(path)]
-        return module
-    module = types.ModuleType(name)
-    module.__path__ = [str(path)]
-    sys.modules[name] = module
-    return module
-
-
-def _load_check_logic():
-    plugin_root = ROOT / "plugins" / "dynamic_monitor"
-    _ensure_package("plugins", ROOT / "plugins")
-    _ensure_package("plugins.dynamic_monitor", plugin_root)
-    return _load_module(
-        "plugins.dynamic_monitor.check_logic",
-        plugin_root / "check_logic.py",
-    )
 
 
 def _dynamic(dynamic_id: int, timestamp: int = 0):

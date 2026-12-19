@@ -23,15 +23,15 @@ DYNAMIC_MONITOR_ROOT = PLUGINS_ROOT / "dynamic_monitor"
 LIVE_MONITOR_ROOT = PLUGINS_ROOT / "live_monitor"
 
 
-def _ensure_package(name: str, path: Path) -> types.ModuleType:
+def _ensure_package(monkeypatch, name: str, path: Path) -> types.ModuleType:
     if name in sys.modules:
         module = sys.modules[name]
         if not getattr(module, "__path__", None):
-            module.__path__ = [str(path)]
+            monkeypatch.setattr(module, "__path__", [str(path)], raising=False)
         return module
     module = types.ModuleType(name)
     module.__path__ = [str(path)]
-    sys.modules[name] = module
+    monkeypatch.setitem(sys.modules, name, module)
     return module
 
 
@@ -52,8 +52,8 @@ def _load_module(monkeypatch, qualified_name: str, plugin_root: Path, filename: 
 
 @pytest.fixture
 def dynamic_sender_module(monkeypatch):
-    _ensure_package("plugins", PLUGINS_ROOT)
-    _ensure_package("plugins.dynamic_monitor", DYNAMIC_MONITOR_ROOT)
+    _ensure_package(monkeypatch, "plugins", PLUGINS_ROOT)
+    _ensure_package(monkeypatch, "plugins.dynamic_monitor", DYNAMIC_MONITOR_ROOT)
     return _load_module(
         monkeypatch,
         "plugins.dynamic_monitor.sender",
@@ -64,8 +64,8 @@ def dynamic_sender_module(monkeypatch):
 
 @pytest.fixture
 def live_models_module(monkeypatch):
-    _ensure_package("plugins", PLUGINS_ROOT)
-    _ensure_package("plugins.live_monitor", LIVE_MONITOR_ROOT)
+    _ensure_package(monkeypatch, "plugins", PLUGINS_ROOT)
+    _ensure_package(monkeypatch, "plugins.live_monitor", LIVE_MONITOR_ROOT)
     return _load_module(
         monkeypatch,
         "plugins.live_monitor.models",
@@ -76,24 +76,19 @@ def live_models_module(monkeypatch):
 
 @pytest.fixture
 def dynamic_monitor_module(monkeypatch):
-    _ensure_package("plugins", PLUGINS_ROOT)
-    _ensure_package("plugins.dynamic_monitor", DYNAMIC_MONITOR_ROOT)
-    sys.modules.setdefault(
-        "nonebot_plugin_apscheduler",
-        MagicMock(scheduler=MagicMock()),
-    )
-    sys.modules.setdefault(
-        "nonebot_plugin_orm",
-        MagicMock(get_session=MagicMock()),
-    )
-    sys.modules.setdefault(
-        "utils.screenshot",
-        MagicMock(
+    _ensure_package(monkeypatch, "plugins", PLUGINS_ROOT)
+    _ensure_package(monkeypatch, "plugins.dynamic_monitor", DYNAMIC_MONITOR_ROOT)
+    for name, stub in {
+        "nonebot_plugin_apscheduler": MagicMock(scheduler=MagicMock()),
+        "nonebot_plugin_orm": MagicMock(get_session=MagicMock()),
+        "utils.screenshot": MagicMock(
             init_screenshot_service=AsyncMock(),
             close_screenshot_service=AsyncMock(),
             get_dynamic_screenshot=AsyncMock(),
         ),
-    )
+    }.items():
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, stub)
     _load_module(
         monkeypatch,
         "plugins.dynamic_monitor.config",
@@ -119,7 +114,7 @@ def dynamic_monitor_module(monkeypatch):
 @pytest.fixture
 def x_monitor_module(dynamic_monitor_module, monkeypatch):
     root = PLUGINS_ROOT / "x_monitor"
-    _ensure_package("plugins.x_monitor", root)
+    _ensure_package(monkeypatch, "plugins.x_monitor", root)
     return _load_module(
         monkeypatch, "plugins.x_monitor.x_monitor", root, "x_monitor.py"
     )
