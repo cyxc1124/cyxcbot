@@ -22,6 +22,6 @@ AI 图片缓存的保留顺序索引随启动数据库迁移自动建立，已�
 
 - `shared_db_pushchannelstate`：按推送通道（`onebot` / `official_qq`）记录可用状态与恢复边界时间。
 - `shared_db_pushbatch`：管理员人工放行批次的状态、进度与中止标记。
-- `shared_db_pushqueueitem`：跨监控插件的统一待发送消息记录与内容快照。
+- `shared_db_pushqueueitem`：跨监控插件的统一待发送消息记录与内容快照。同一动态再次置顶会保留上一轮终态记录并分配新的 ID。
 - `shared_db_pushqueuetarget`：每条待发送消息的原计划接收目标与分段投递进度。
 - `shared_db_pushdeliveryrecord`：自动推送、人工补发、忽略及失效的处理记录。

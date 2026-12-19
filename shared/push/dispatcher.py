@@ -228,6 +228,7 @@ class PushDispatcher:
         at_all: bool = False,
         interval_seconds: Optional[int] = None,
         wait_for_completion: bool = False,
+        expected_versions: dict[int, int] | None = None,
     ) -> ReleaseBatchResult:
         """Claim selected pending items and start a rate-limited release batch."""
         interval = self._resolve_interval(interval_seconds)
@@ -262,7 +263,10 @@ class PushDispatcher:
                     batch_id = batch.id
 
                     accepted_ids, results = await self.store.claim_for_release(
-                        unique_ids, batch_id=batch_id, session=session
+                        unique_ids,
+                        batch_id=batch_id,
+                        session=session,
+                        expected_versions=expected_versions,
                     )
                     if not accepted_ids:
                         await session.delete(batch)
@@ -442,6 +446,54 @@ class PushDispatcher:
                         updated_at=now,
                     )
                 )
+
+    async def _recheck_target(
+        self,
+        item: PushQueueItem,
+        target: PushQueueTarget,
+        batch_id: int,
+        handler: PushPluginHandler,
+    ) -> tuple[PushQueueTarget | None, str]:
+        """Preparation is shared, but each recipient can wait a different amount of time."""
+        try:
+            validation = await handler.validate_before_release(item)
+        except Exception:
+            logger.opt(exception=True).warning("补发前无法复核消息 {}", item.id)
+            validation = ReleaseValidationResult(
+                status="unverifiable", reason="状态复核失败"
+            )
+        if validation.status == "expired":
+            reason = validation.reason or "提醒已失效"
+            await self.store.expire_item(item.id, reason=reason, batch_id=batch_id)
+            return None, reason
+
+        current = await self.store.get_claimed_target(item.id, batch_id, target.id)
+        if current is None:
+            return None, "批次或目标状态已变化"
+
+        error = validation.reason or "状态无法核实，暂不发送"
+        status = TARGET_STATUS_FAILED
+        if validation.status == "valid":
+            try:
+                groups, users = await handler.get_active_targets(item.source_key)
+            except Exception:
+                logger.opt(exception=True).warning("补发前读取订阅失败 {}", item.id)
+                error = "无法核实当前订阅"
+            else:
+                if target.target_id in (
+                    groups if target.target_type == "group" else users
+                ):
+                    return current, ""
+                status, error = TARGET_STATUS_UNSUBSCRIBED, "目标已取消订阅或停用"
+        await self.store.mark_target_outcome(
+            item.id,
+            target.target_type,
+            target.target_id,
+            status=status,
+            error=error,
+            batch_id=batch_id,
+        )
+        return None, error
 
     async def _run_batch(
         self,
@@ -923,6 +975,26 @@ class PushDispatcher:
                                     )
                                     continue
 
+                                item = items_by_id[item_id]
+                                current_handler = self.get_handler(item.source_plugin)
+                                if current_handler is None:
+                                    item_aborted[item_id] = True
+                                    item_reasons[item_id].append("插件已停止")
+                                    continue
+                                handler = current_handler
+                                checked, reason = await self._recheck_target(
+                                    item, target, batch_id, handler
+                                )
+                                if checked is None:
+                                    item_reasons[item_id].append(reason)
+                                    continue
+                                target = checked
+                                if any(
+                                    ev.is_set() for ev in abort_events
+                                ) or not self.channel_service.is_available(channel):
+                                    item_aborted[item_id] = True
+                                    continue
+
                                 effective_start, dropped_prefix_shift = (
                                     resolve_effective_start(target, at_all=at_all)
                                 )
@@ -938,7 +1010,6 @@ class PushDispatcher:
                                     and target_type == "group"
                                     and channel in prepared.at_all_prefix_channels
                                 )
-                                item = items_by_id[item_id]
                                 total_parts_hint = prepared.total_parts_by_channel.get(
                                     channel, target.total_parts
                                 )
