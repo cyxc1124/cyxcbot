@@ -31,6 +31,19 @@
   - 中止批次、通道再次离线或进程重启时立即停止剩余投递、保存已确认目标与分段进度，未完成部分回到 `pending`。
   - 推送参数（`push_target_interval_seconds`、`push_auto_rate_limit_enabled`、`dynamic_online_push_timeout_minutes`）经 `ConfigService` 热重载生效，修改设置不会放行历史消息。
 
+## Web Admin 管理接口（`/api/v1/push`）
+
+所有接口均沿用管理员鉴权（`RequireSetup` + `AdminUser`），并经 `admin/services/monitor_bridge.py` 桥接调用，不在接口层直接导入 `plugins.*`；请求体严格禁止自定义接收人字段：
+
+- `GET /api/v1/push/summary`：轻量级待发送总数（`pending_count`）、按平台/类型计数、运行中批次计数及双通道可用状态，与未筛选待发送列表口径一致。
+- `GET /api/v1/push/queue` / `GET /api/v1/push/queue/{item_id}`：分页筛选（状态、分类、平台、事件类型、作者/房间、关键词、时间范围）及只读目标与分段进度详情。
+- `POST /api/v1/push/queue/release`：对显式选中的 `items` 发起单条或批量放行（默认 `at_all=false`），返回批次信息与逐条结果（含并发冲突、失效等原因）。
+- `POST /api/v1/push/queue/ignore`：对显式选中的 `items` 确认忽略并写入处理记录。
+- `GET /api/v1/push/batches` / `GET /api/v1/push/batches/{batch_id}` / `POST /api/v1/push/batches/{batch_id}/abort`：查看批次进度并支持立即中止。
+- `GET /api/v1/push/records`：分页查询自动推送、人工补发、忽略和失效记录，并标注哪些记录当前仍可再次放行（`can_re_release`）。
+- `GET /api/v1/push/settings` / `PATCH /api/v1/push/settings`：读写跨插件目标间隔、自动限速开关与 B 站动态在线推送时限，保存后热生效且不放行历史消息。
+
+放行和忽略均提交 `{"items":[{"id":12,"version":3}]}`，版本来自管理员看到的记录。缺少版本、重复 ID 或自定义接收人会被拒绝（HTTP 422）。批量操作逐条返回结果，版本变化的条目返回 `conflict`，请刷新后重新确认。
 
 ## 逐目标投递计划
 
@@ -43,3 +56,9 @@
 每个真实 QQ 调用前校验执行权、订阅与代次。不同接收人共享重叠的状态核实请求，新的等待阶段重新核实。成功回执才推进分段进度。管理员可带 `command_id` 重试同一批次，变更参数后需使用新的标识。
 
 `PreparedPushMessage.total_parts_by_channel` 只统计正文。执行器按实际目标计入单独的群提醒前缀。处理器提供与前缀无关的 `fingerprint` 和可安全映射的 `compatible_fingerprints`，缺少旧指纹时只有保存了原有完整分段的处理器可声明 `frozen_segments=True`。实际申请发包前冻结指纹，无法验证的偏移不会重放。
+
+管理端按目标展示投递中、送达待核实和未发送数量。已被批次领取的目标不能重复放行。只有离线目标时返回逐条冲突，不创建批次。放行请求可携带 `command_id`，同一管理员重试相同请求返回原批次，改用不同参数返回 HTTP 409。结果不确定的目标须显式传入 `allow_uncertain: true` 才可重发，重发有重复送达风险。
+
+删除或停用订阅时，同一事务内撤销对应的未发送目标。重新添加相同群或好友不会使旧投递计划恢复有效。
+
+使用操作标识时，即使所有目标离线导致本次未受理，重试仍返回同一冲突结果。恢复连接后需重新确认。已撤销订阅的在途请求即使回执未知，也不会恢复为可放行目标。

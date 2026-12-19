@@ -45,6 +45,7 @@ from shared.db.models import (
     XTargetUser,
 )
 from shared.monitor.background_task import spawn_background_task
+from shared.push.queue_store import get_push_queue_store
 
 router = APIRouter(
     tags=["targets"],
@@ -225,6 +226,18 @@ async def _sync_users_x(session, target: XTarget, user_ids: list[str]) -> None:
     target.users = [XTargetUser(user_id=uid) for uid in normalized]
 
 
+async def _retire_recipients(session, plugin, old_key, target=None, new_key=None):
+    keep = None
+    if target is not None and target.enabled and old_key == new_key:
+        keep = {("group", g.group_id) for g in target.groups} | {
+            ("user", u.user_id) for u in target.users
+        }
+    try:
+        await get_push_queue_store().revoke_removed(session, plugin, old_key, keep)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 # --- Dynamic targets ---
 
 
@@ -386,6 +399,7 @@ async def update_dynamic_target(
                     status_code=status.HTTP_404_NOT_FOUND, detail="Target not found"
                 )
 
+            original_key = target.uid
             if body.uid is not None:
                 new_uid = body.uid.strip()
                 if new_uid != target.uid:
@@ -419,6 +433,13 @@ async def update_dynamic_target(
                 )
             await session.flush()
             await session.refresh(target, ["groups", "users"])
+            if any(
+                value is not None
+                for value in (body.uid, body.enabled, body.group_ids, body.user_ids)
+            ):
+                await _retire_recipients(
+                    session, "dynamic_monitor", original_key, target, target.uid
+                )
             response = _dynamic_to_response(target)
 
     await get_config_service().reload()
@@ -435,6 +456,7 @@ async def delete_dynamic_target(target_id: int, _: AdminUser):
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail="Target not found"
                 )
+            await _retire_recipients(session, "dynamic_monitor", target.uid)
             await session.delete(target)
 
     await get_config_service().reload()
@@ -599,6 +621,7 @@ async def update_live_target(target_id: int, body: LiveTargetUpdate, _: AdminUse
                     status_code=status.HTTP_404_NOT_FOUND, detail="Target not found"
                 )
 
+            original_key = target.room_id
             if body.room_id is not None:
                 new_room_id = body.room_id.strip()
                 if new_room_id != target.room_id:
@@ -632,6 +655,13 @@ async def update_live_target(target_id: int, body: LiveTargetUpdate, _: AdminUse
                 )
             await session.flush()
             await session.refresh(target, ["groups", "users"])
+            if any(
+                value is not None
+                for value in (body.room_id, body.enabled, body.group_ids, body.user_ids)
+            ):
+                await _retire_recipients(
+                    session, "live_monitor", original_key, target, target.room_id
+                )
             response = _live_to_response(target)
 
     await get_config_service().reload()
@@ -648,6 +678,7 @@ async def delete_live_target(target_id: int, _: AdminUser):
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail="Target not found"
                 )
+            await _retire_recipients(session, "live_monitor", target.room_id)
             await session.delete(target)
 
     await get_config_service().reload()
@@ -821,6 +852,7 @@ async def update_x_target(target_id: int, body: XTargetUpdate, _: AdminUser):
                     status_code=status.HTTP_404_NOT_FOUND, detail="Target not found"
                 )
 
+            original_key = _normalize_x_username(target.username)
             if body.username is not None:
                 new_username = _parse_x_username(body.username)
                 if new_username != target.username:
@@ -866,6 +898,22 @@ async def update_x_target(target_id: int, body: XTargetUpdate, _: AdminUser):
                 )
             await session.flush()
             await session.refresh(target, ["groups", "users"])
+            if any(
+                value is not None
+                for value in (
+                    body.username,
+                    body.enabled,
+                    body.group_ids,
+                    body.user_ids,
+                )
+            ):
+                await _retire_recipients(
+                    session,
+                    "x_monitor",
+                    original_key,
+                    target,
+                    _normalize_x_username(target.username),
+                )
             response = _x_to_response(target)
 
     await get_config_service().reload()
@@ -936,6 +984,9 @@ async def delete_x_target(target_id: int, _: AdminUser):
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail="Target not found"
                 )
+            await _retire_recipients(
+                session, "x_monitor", _normalize_x_username(target.username)
+            )
             await session.delete(target)
 
     await get_config_service().reload()

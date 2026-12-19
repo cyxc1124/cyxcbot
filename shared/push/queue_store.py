@@ -977,7 +977,11 @@ class PushQueueStore:
                 T.item_id == item_id,
                 T.target_type == target_type,
                 T.target_id == target_id,
-                T.status.in_(SENDABLE_TARGET_STATUSES),
+                or_(
+                    T.status.in_(SENDABLE_TARGET_STATUSES),
+                    (T.status == TARGET_STATUS_UNSUBSCRIBED)
+                    & T.in_flight_part.is_not(None),
+                ),
                 T.part_progress <= part_progress,
             ]
             if batch_id is not None:
@@ -1029,7 +1033,11 @@ class PushQueueStore:
                 T.item_id == item_id,
                 T.target_type == target_type,
                 T.target_id == target_id,
-                T.status.in_(SENDABLE_TARGET_STATUSES),
+                T.status.in_(
+                    SENDABLE_TARGET_STATUSES | {TARGET_STATUS_UNSUBSCRIBED}
+                    if batch_id is not None and status == TARGET_STATUS_SENT
+                    else SENDABLE_TARGET_STATUSES
+                ),
             ]
             if batch_id is not None:
                 filters.append(T.owner_batch_id == batch_id)
@@ -1131,6 +1139,17 @@ class PushQueueStore:
             )
             return res.rowcount == 1
 
+    @staticmethod
+    def _settle_interrupted(target: PushQueueTarget) -> None:
+        if target.in_flight_part is None:
+            return
+        target.in_flight_part = None
+        if target.status in SENDABLE_TARGET_STATUSES:
+            target.status = TARGET_STATUS_UNCERTAIN
+            target.last_error = "送达待核实，请确认后再放行"
+        elif target.status == TARGET_STATUS_UNSUBSCRIBED:
+            target.last_error = "原订阅已取消，在途请求送达情况未知，不能重发"
+
     async def finalize_item_after_attempt(
         self,
         item_id: int,
@@ -1200,10 +1219,7 @@ class PushQueueStore:
                     continue
                 for target in members:
                     target.owner_batch_id = None
-                    if target.in_flight_part is not None:
-                        target.status = TARGET_STATUS_UNCERTAIN
-                        target.last_error = "送达待核实，请确认后再放行"
-                        target.in_flight_part = None
+                    self._settle_interrupted(target)
                 owners = {
                     t.owner_batch_id
                     for t in item.targets
@@ -1510,6 +1526,61 @@ class PushQueueStore:
                     return bool(result)
             return False
 
+    async def revoke_removed(
+        self,
+        session: AsyncSession,
+        plugin: str,
+        source: str,
+        keep: set[tuple[str, str]] | None = None,
+    ) -> None:
+        """Retire a removed subscription in the same transaction as the mapping edit."""
+        items = (
+            await session.scalars(
+                select(PushQueueItem)
+                .options(selectinload(PushQueueItem.targets))
+                .where(
+                    PushQueueItem.source_plugin == plugin,
+                    PushQueueItem.source_key == source,
+                    PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
+                )
+                .order_by(PushQueueItem.id)
+            )
+        ).all()
+        for item in items:
+            removed = [
+                t.id
+                for t in item.targets
+                if t.status in SENDABLE_TARGET_STATUSES
+                and (keep is None or (t.target_type, t.target_id) not in keep)
+            ]
+            if not removed:
+                continue
+            change = await session.execute(
+                update(PushQueueItem)
+                .where(
+                    PushQueueItem.id == item.id,
+                    PushQueueItem.version == item.version,
+                    PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
+                )
+                .values(version=PushQueueItem.version + 1)
+            )
+            if not change.rowcount:
+                raise ValueError("推送记录已变化，请刷新后重新保存订阅")
+            await session.execute(
+                update(PushQueueTarget)
+                .where(
+                    PushQueueTarget.id.in_(removed),
+                    PushQueueTarget.status.in_(SENDABLE_TARGET_STATUSES),
+                )
+                .values(status=TARGET_STATUS_UNSUBSCRIBED, last_error="原订阅已取消")
+            )
+            await session.refresh(item, ["targets"])
+            status = active_status(item.targets)
+            if status is None:
+                await self.expire_item(item.id, reason="原订阅已取消", session=session)
+            else:
+                item.status = status
+
     async def expire_by_source(
         self,
         source_plugin: str,
@@ -1632,10 +1703,7 @@ class PushQueueStore:
             for row in in_flight_rows:
                 for target in row.targets:
                     target.owner_batch_id = None
-                    if target.in_flight_part is not None:
-                        target.status = TARGET_STATUS_UNCERTAIN
-                        target.in_flight_part = None
-                        target.last_error = "重启前的投递没有确认回执，请核实后再放行"
+                    self._settle_interrupted(target)
                 has_sendable = any(
                     t.status in SENDABLE_TARGET_STATUSES for t in row.targets
                 )
