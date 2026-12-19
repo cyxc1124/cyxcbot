@@ -807,6 +807,26 @@ class PushQueueStore:
             )
             return bool(res.rowcount == 1)
 
+    async def get_claimed_target(
+        self, item_id: int, batch_id: int, target_id: int
+    ) -> PushQueueTarget | None:
+        """Read current ownership and progress without holding a transaction during send."""
+        async with _use_session(None) as db:
+            target = await db.scalar(
+                select(PushQueueTarget)
+                .join(PushQueueItem, PushQueueItem.id == PushQueueTarget.item_id)
+                .where(
+                    PushQueueTarget.id == target_id,
+                    PushQueueItem.id == item_id,
+                    PushQueueItem.current_batch_id == batch_id,
+                    PushQueueItem.status == QUEUE_STATUS_SENDING,
+                    PushQueueTarget.status.in_(SENDABLE_TARGET_STATUSES),
+                )
+            )
+            if target is not None:
+                db.expunge(target)
+            return target
+
     async def update_target_progress(
         self,
         item_id: int,
