@@ -20,6 +20,7 @@ async def init_shared_services():
     from shared.logging.levels import on_config_reload as reload_log_levels
     from shared.push import (
         get_channel_availability_service,
+        get_push_dispatcher,
         get_push_queue_store,
         install_channel_lifecycle_hooks,
     )
@@ -28,6 +29,9 @@ async def init_shared_services():
         svc = get_config_service()
         svc.register_reload_callback(reload_log_levels)
         install_channel_lifecycle_hooks(driver)
+        channel_svc = get_channel_availability_service()
+        dispatcher = get_push_dispatcher()
+        channel_svc.register_disconnect_callback(dispatcher.on_channel_disconnected)
         snapshot = await svc.load()
         await reload_log_levels(snapshot)
         svc.register_reload_callback(on_config_reload)
@@ -35,7 +39,7 @@ async def init_shared_services():
         await apply_official_runtime(snapshot, start_websocket=False)
         try:
             store = get_push_queue_store()
-            await get_channel_availability_service().record_process_startup()
+            await channel_svc.record_process_startup()
             await store.recover_interrupted_items()
             await store.cleanup_terminal_items()
             _register_push_cleanup_job(store)

@@ -170,6 +170,9 @@ class AppConfigSnapshot:
     official_qq_app_secret_set: bool = False
     official_qq_is_sandbox: bool = False
     official_qq_use_websocket: bool = False
+    push_target_interval_seconds: int = 15
+    push_auto_rate_limit_enabled: bool = False
+    dynamic_online_push_timeout_minutes: int = 0
 
     def proxy(self, proxy_id: str) -> ProxyConfig:
         """Resolve a proxy id chosen by a feature; empty or unknown ids connect directly."""
