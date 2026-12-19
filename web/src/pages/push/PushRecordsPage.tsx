@@ -173,7 +173,14 @@ export function PushRecordsPage() {
         </button>
       </div>
 
-      <ActiveBatchBanner batches={runningBatches} onUpdated={load} />
+      <ActiveBatchBanner
+        batches={runningBatches}
+        onUpdated={(batch) => {
+          setRunningBatches((prev) => prev.filter((b) => b.id !== batch.id))
+          setBatches((prev) => prev.map((b) => b.id === batch.id ? batch : b))
+          return load()
+        }}
+      />
 
       {batches.length > 0 && (
         <section className="card space-y-3">

@@ -332,7 +332,13 @@ export function PushQueuePage() {
         </div>
       )}
 
-      <ActiveBatchBanner batches={batches} onUpdated={loadQueue} />
+      <ActiveBatchBanner
+        batches={batches}
+        onUpdated={(batch) => {
+          setBatches((prev) => prev.filter((b) => b.id !== batch.id))
+          return loadQueue()
+        }}
+      />
 
       {error && <LoadErrorBanner message={error} onRetry={() => void loadQueue()} />}
 

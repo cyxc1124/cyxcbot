@@ -8,7 +8,7 @@ import { batchStatusMeta } from './pushHelpers'
 
 interface ActiveBatchBannerProps {
   batches: PushBatch[]
-  onUpdated: () => Promise<void> | void
+  onUpdated: (batch: PushBatch) => Promise<void> | void
 }
 
 export function ActiveBatchBanner({ batches, onUpdated }: ActiveBatchBannerProps) {
@@ -37,7 +37,7 @@ export function ActiveBatchBanner({ batches, onUpdated }: ActiveBatchBannerProps
           `批次 #${batchId} 已结束（当前状态：${meta.label}，待处理 ${res.pending_count} 条）`,
         )
       }
-      await onUpdated()
+      await onUpdated(res.batch)
     } catch (err) {
       showToast('error', formatApiError(err, '中止批次失败'))
     } finally {

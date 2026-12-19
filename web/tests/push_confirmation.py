@@ -73,7 +73,11 @@ def check_actions(page: Page) -> None:
             "push/queue": dict(items=visible, total=len(visible), page=1, page_size=20),
             "push/queue/2": dict(
                 message(2, 5),
-                targets=[dict(message(2)["targets"][0], status="uncertain")],
+                targets=[
+                    dict(
+                        message(2)["targets"][0], target_id="222222", status="uncertain"
+                    )
+                ],
             ),
             "push/records": dict(
                 items=[
@@ -133,6 +137,8 @@ def check_actions(page: Page) -> None:
     page.get_by_text("再次放行", exact=True).click()
     expect(dialog).to_contain_text("消息 2")
     expect(dialog).to_contain_text("消息可能已送达")
+    expect(dialog).to_contain_text("222222")
+    expect(dialog).not_to_contain_text("10001")
     expect(page.get_by_text("确认放行", exact=True)).to_be_disabled()
     page.get_by_label("我已核实，确认重发这些消息").check()
     expect(page.get_by_text("确认放行", exact=True)).to_be_enabled()

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { PushQueueItem } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
-import { summarizeSelection } from './pushHelpers'
+import { channelLabel, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
 
 type ReleaseDialogProps = {
   selection: PushQueueItem[]
@@ -21,9 +21,12 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, retry, o
   const [commandId] = useState(createCommandId)
   const [confirmed, setConfirmed] = useState(false)
   const { itemCount, uniqueTargetCount } = summarizeSelection(selection)
-  const uncertain = selection.flatMap((item) =>
-    item.targets.filter((target) => !target.owner_batch_id && target.status === 'uncertain'),
+  const recipients = selection.flatMap((item) =>
+    item.targets
+      .filter((t) => !t.owner_batch_id && ['pending', 'failed', 'uncertain'].includes(t.status))
+      .map((target) => ({ item, target })),
   )
+  const uncertain = recipients.filter(({ target }) => target.status === 'uncertain')
   const disabled = uniqueTargetCount === 0 || (uncertain.length > 0 && !confirmed)
 
   return (
@@ -38,6 +41,20 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, retry, o
             涉及 <strong className="text-foreground">{uniqueTargetCount}</strong> 个待投递目标。
           </p>
           <p>同一目标跨插件发送间隔为 {intervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。</p>
+          {(retry || uncertain.length > 0) && (
+            <div className="space-y-1">
+              <p className="font-medium text-foreground">本次按当前待决范围放行</p>
+              <ul className="max-h-32 divide-y divide-border overflow-auto rounded-lg border border-border px-3">
+                {recipients.map(({ item, target }) => (
+                  <li key={`${item.id}-${target.id}`} className="break-all py-2">
+                    {itemCount > 1 && <span>消息 #{item.id} · </span>}
+                    {channelLabel(target.channel)} · {targetTypeLabel(target.target_type)} {target.target_id}
+                    <span className="ml-2 font-medium">{targetStatusMeta(target.status).label}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {uncertain.length > 0 && (
             <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
               <p>有 {uncertain.length} 次投递未获得完整回执，消息可能已送达。请先核实，避免重复发送。</p>
