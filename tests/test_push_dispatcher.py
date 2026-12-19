@@ -1568,3 +1568,156 @@ async def test_recheck_at_send(dispatcher_env, change):
     assert item.status == (
         QUEUE_STATUS_PENDING if change == "unverifiable" else QUEUE_STATUS_EXPIRED
     )
+
+
+@pytest.mark.parametrize("change", ["late", "reconnect", "unchanged"])
+async def test_committed_scope_precedes_first_worker_read(
+    dispatcher_env, monkeypatch, change
+):
+    store, d, _, channels, clock = dispatcher_env
+
+    def plan(gid):
+        return PushEnqueueRequest(
+            platform="bilibili",
+            source_plugin="dynamic_monitor",
+            event_type="dynamic",
+            source_key="100",
+            event_id="400",
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget("group", gid)],
+        )
+
+    out = await store.enqueue(plan("10001"))
+    h = _FakeHandler(active_groups={"100": {"10001", "OPENID_B"}}, clock=clock)
+    d.register_handler("dynamic_monitor", h)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    read = store.get_item
+
+    async def delayed(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(store, "get_item", delayed)
+    result = await d.release_items(
+        [out.item_id], command_id="click", expected_versions={out.item_id: 1}
+    )
+    await asyncio.wait_for(entered.wait(), 2)
+    try:
+        again = await d.release_items(
+            [out.item_id], command_id="click", expected_versions={out.item_id: 1}
+        )
+        assert again.batch_id == result.batch_id
+        with pytest.raises(ValueError):
+            await d.release_items(
+                [out.item_id], command_id="click", expected_versions={out.item_id: 2}
+            )
+        if change == "late":
+            await store.enqueue(plan("OPENID_B"))
+        elif change == "reconnect":
+            await channels.record_channel_disconnected(
+                CHANNEL_ONEBOT, still_connected=False
+            )
+            await channels.record_channel_connected(CHANNEL_ONEBOT)
+    finally:
+        resume.set()
+    await clock.drive_until(d.wait_for_batch(result.batch_id))
+    assert [r["target_id"] for r in h.sent_log] == (
+        [] if change == "reconnect" else ["10001"]
+    )
+    assert (await read(out.item_id)).status == (
+        "completed" if change == "unchanged" else "pending"
+    )
+
+
+@pytest.mark.parametrize("change", ["normal", "unsubscribe", "expire", "timeout"])
+async def test_protocol_part_reservations(dispatcher_env, monkeypatch, change):
+    from types import SimpleNamespace
+
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+
+    from shared.adapter import outbound
+    from shared.notify.delivery import DeliveryCancelledError
+
+    store, d, _, _, clock = dispatcher_env
+    sent = []
+
+    async def bot_send(**kwargs):
+        sent.append(kwargs["message"][0].type)
+        if change == "unsubscribe":
+            h.active_groups["100"].clear()
+        elif change == "expire":
+            await store.expire_item(out.item_id, reason="superseded")
+        elif change == "timeout":
+            raise TimeoutError()
+
+    monkeypatch.setattr(
+        outbound,
+        "iter_official_bots",
+        lambda: [SimpleNamespace(send_to_group=bot_send)],
+    )
+    monkeypatch.setattr(outbound, "_OFFICIAL_MIN_INTERVAL", 0)
+
+    async def send(item, prepared, target, *, can_send, on_part_sent, **kwargs):
+        try:
+            await outbound.send_group(
+                target.target_id,
+                Message("hello") + MessageSegment.image(b"image"),
+                can_send=can_send,
+                on_part_sent=on_part_sent,
+            )
+        except DeliveryCancelledError:
+            return TargetSendResult(success=False, error="cancel")
+        return TargetSendResult(success=True, part_progress=2, total_parts=2)
+
+    h = _FakeHandler(active_groups={"100": {"OPENID_B"}}, clock=clock, on_send=send)
+    d.register_handler("dynamic_monitor", h)
+    out = await store.enqueue(
+        PushEnqueueRequest(
+            platform="bilibili",
+            source_plugin="dynamic_monitor",
+            event_type="dynamic",
+            source_key="100",
+            event_id="400",
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget("group", "OPENID_B")],
+        )
+    )
+    await d.release_items([out.item_id], wait_for_completion=True)
+    assert sent == (["text", "file_image"] if change == "normal" else ["text"])
+    if change == "timeout":
+        row = await store.get_item(out.item_id)
+        assert row.targets[0].status == "uncertain"
+        assert not (await d.release_items([out.item_id])).accepted_ids
+
+
+async def test_auto_plan_in_cursor_transaction(dispatcher_env):
+    store, d, _, _, clock = dispatcher_env
+    h = _FakeHandler(active_groups={"100": {"10001", "OPENID_B"}}, clock=clock)
+    d.register_handler("dynamic_monitor", h)
+    req = PushEnqueueRequest(
+        platform="bilibili",
+        source_plugin="dynamic_monitor",
+        event_type="dynamic",
+        source_key="100",
+        event_id="401",
+        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        targets=[PlannedTarget("group", "10001"), PlannedTarget("group", "OPENID_B")],
+    )
+    with pytest.raises(RuntimeError):
+        async with dispatcher_mod.get_session() as session, session.begin():
+            await d.stage_event(req, session=session, auto_targets={("group", "10001")})
+            raise RuntimeError("cursor rollback")
+    assert await store.count_pending() == 0
+    async with dispatcher_mod.get_session() as session, session.begin():
+        staged = await d.stage_event(
+            req, session=session, auto_targets={("group", "10001")}
+        )
+    assert await store.count_pending() == 1
+    assert not h.sent_log
+    await d.start_auto(staged)
+    assert [r["target_id"] for r in h.sent_log] == ["10001"]
+    row = await store.get_item(staged.item_id)
+    assert [t.status for t in row.targets] == ["sent", "pending"]
+    assert await d.list_batches() == []
+    assert (await d.list_records(trigger_mode="auto"))[1] == 1

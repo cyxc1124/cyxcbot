@@ -180,6 +180,14 @@ async def _to_official_segment(kind: str, value: Any):
     return MessageSegment.file_image(data, file_name=name)
 
 
+async def _before_part(can_send: Callable[[], bool] | None) -> None:
+    if can_send is None:
+        return
+    reserve = getattr(can_send, "before_part", None)
+    if not can_send() or (reserve is not None and not await reserve()):
+        raise DeliveryCancelledError("推送目标已取消")
+
+
 async def _send_official_once(
     bot: Any,
     *,
@@ -195,8 +203,7 @@ async def _send_official_once(
 
     segment = await _to_official_segment(kind, value)
     payload = Message(segment)
-    if can_send is not None and not can_send():
-        raise DeliveryCancelledError("推送目标已取消")
+    await _before_part(can_send)
     if event is not None:
         # QQ 适配器在事件上递增 _reply_seq，跨批次和 Matcher 共用回复序号。
         await bot.send(event, payload)
@@ -271,6 +278,11 @@ async def _send_official_parts(
                         )
                     break
                 except Exception as exc:
+                    # Only a definite platform rejection allows another attempt on this part.
+                    if (_is_url_forbidden(exc) or _is_rate_limited(exc)) and hasattr(
+                        can_send, "not_sent"
+                    ):
+                        await can_send.not_sent()
                     if limited and (_is_url_forbidden(exc) or _is_rate_limited(exc)):
                         _remember_official_reply(
                             event, remaining, sequence, accepted=False
@@ -383,8 +395,7 @@ async def send_group(
                         fallback=at_all_fallback,
                     )
                     payload = prefix + message
-                if can_send is not None and not can_send():
-                    raise DeliveryCancelledError("推送目标已取消")
+                await _before_part(can_send)
                 await bot.send_group_msg(group_id=int(gid), message=payload)
             except DeliveryCancelledError:
                 raise
@@ -437,8 +448,7 @@ async def send_user(
         last_exc: Exception | None = None
         for bot in bots:
             try:
-                if can_send is not None and not can_send():
-                    raise DeliveryCancelledError("推送目标已取消")
+                await _before_part(can_send)
                 await bot.send_private_msg(user_id=int(uid), message=message)
             except DeliveryCancelledError:
                 raise

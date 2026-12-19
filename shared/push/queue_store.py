@@ -557,7 +557,10 @@ class PushQueueStore:
             active_batches = await db.scalar(
                 select(func.count())
                 .select_from(PushBatch)
-                .where(PushBatch.status == BATCH_STATUS_RUNNING)
+                .where(
+                    PushBatch.status == BATCH_STATUS_RUNNING,
+                    PushBatch.trigger_mode == TRIGGER_MODE_MANUAL,
+                )
             )
 
         total = 0
