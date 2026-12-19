@@ -2,13 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   getPushBatches,
   getPushRecords,
+  getPushQueueItem,
   getPushSettings,
   releasePushItems,
 } from '../../api/client'
 import type {
   PushBatch,
   PushCategory,
-  PushDeliveryRecord,
+  PushQueueItem,
   PushRecordListResponse,
   PushSettings,
 } from '../../api/types'
@@ -30,6 +31,7 @@ import {
   outcomeMeta,
   platformLabel,
   targetStatusMeta,
+  summarizeSelection,
   targetTypeLabel,
 } from './pushHelpers'
 
@@ -52,7 +54,7 @@ export function PushRecordsPage() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
 
-  const [reReleaseRecord, setReReleaseRecord] = useState<PushDeliveryRecord | null>(null)
+  const [reReleaseRecord, setReReleaseRecord] = useState<PushQueueItem | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
   const requestIdRef = useRef(0)
@@ -113,11 +115,29 @@ export function PushRecordsPage() {
     setPage(1)
   }
 
-  const handleConfirmReRelease = async () => {
-    if (!reReleaseRecord?.queue_item_id) return
+  const openReRelease = async (id: number | null) => {
+    if (!id || submitting) return
     setSubmitting(true)
     try {
-      const res = await releasePushItems([reReleaseRecord.queue_item_id], false)
+      const item = await getPushQueueItem(id)
+      if (item.status !== 'pending') {
+        showToast('error', '消息状态已变化，请刷新后重新确认')
+        await load()
+        return
+      }
+      setReReleaseRecord(item)
+    } catch (err) {
+      showToast('error', formatApiError(err, '读取待发送消息失败'))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleConfirmReRelease = async () => {
+    if (submitting || !reReleaseRecord) return
+    setSubmitting(true)
+    try {
+      const res = await releasePushItems([reReleaseRecord], false)
       setReReleaseRecord(null)
       if (res.accepted_ids.length > 0) {
         showToast('success', `已重新提交放行（间隔 ${res.interval_seconds} 秒，关闭 @全体）`)
@@ -324,7 +344,7 @@ export function PushRecordsPage() {
                         type="button"
                         className="btn-primary min-h-9 px-3 py-1.5 text-xs"
                         disabled={submitting}
-                        onClick={() => setReReleaseRecord(rec)}
+                        onClick={() => void openReRelease(rec.queue_item_id)}
                       >
                         再次放行
                       </button>
@@ -378,7 +398,7 @@ export function PushRecordsPage() {
       <ConfirmDialog
         open={reReleaseRecord !== null}
         title="确认再次放行该消息"
-        message={`将仅向尚未送达且仍订阅的原计划目标重新补发（同一目标间隔 ${settings?.push_target_interval_seconds ?? 15} 秒，关闭 @全体）。`}
+        message={`确认补发「${reReleaseRecord?.summary || reReleaseRecord?.event_id}」给 ${reReleaseRecord ? summarizeSelection([reReleaseRecord]).uniqueTargetCount : 0} 个仍待投递的原计划目标（同一目标间隔 ${settings?.push_target_interval_seconds ?? 15} 秒，关闭 @全体）。`}
         confirmLabel="确认放行"
         cancelLabel="取消"
         loading={submitting}

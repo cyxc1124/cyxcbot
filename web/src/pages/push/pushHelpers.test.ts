@@ -135,7 +135,7 @@ describe('Selection and settings validation helpers', () => {
 
     let selected = selectAllVisible([item1, item2, item3])
     selected = toggleSelectedId(selected, 3)
-    const summary = summarizeSelection([item1, item2, item3], selected)
+    const summary = summarizeSelection([item1, item2, item3].filter((item) => selected.has(item.id)))
     expect(summary).toEqual({ itemCount: 2, uniqueTargetCount: 2 })
   })
 

@@ -59,6 +59,7 @@ import type {
   PushCategory,
   PushIgnoreResponse,
   PushQueueDetailResponse,
+  PushQueueItem,
   PushQueueListResponse,
   PushRecordListResponse,
   PushReleaseResponse,
@@ -867,16 +868,18 @@ export const getPushQueue = (params: {
 export const getPushQueueItem = (itemId: number) =>
   request<PushQueueDetailResponse>(`/push/queue/${itemId}`)
 
-export const releasePushItems = (itemIds: number[], atAll = false) =>
+type PushSelection = Pick<PushQueueItem, 'id' | 'version'>
+
+export const releasePushItems = (selection: PushSelection[], atAll = false) =>
   request<PushReleaseResponse>('/push/queue/release', {
     method: 'POST',
-    body: JSON.stringify({ item_ids: itemIds, at_all: atAll }),
+    body: JSON.stringify({ items: selection.map(({ id, version }) => ({ id, version })), at_all: atAll }),
   })
 
-export const ignorePushItems = (itemIds: number[], reason = '') =>
+export const ignorePushItems = (selection: PushSelection[], reason = '') =>
   request<PushIgnoreResponse>('/push/queue/ignore', {
     method: 'POST',
-    body: JSON.stringify({ item_ids: itemIds, reason }),
+    body: JSON.stringify({ items: selection.map(({ id, version }) => ({ id, version })), reason }),
   })
 
 export const getPushBatches = (params: { status?: string; limit?: number } = {}) =>

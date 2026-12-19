@@ -73,8 +73,9 @@ export function PushQueuePage() {
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
   const [detailsById, setDetailsById] = useState<Record<number, PushQueueDetailResponse>>({})
 
-  const [releaseTargetIds, setReleaseTargetIds] = useState<number[] | null>(null)
-  const [ignoreTargetIds, setIgnoreTargetIds] = useState<number[] | null>(null)
+  // 后台轮询可能改变分页，展示与提交都使用打开确认框时的选择和版本。
+  const [releaseSelection, setReleaseSelection] = useState<PushQueueItem[] | null>(null)
+  const [ignoreSelection, setIgnoreSelection] = useState<PushQueueItem[] | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
   const requestIdRef = useRef(0)
@@ -230,16 +231,16 @@ export function PushQueuePage() {
   }
 
   const releaseSummary = useMemo(() => {
-    if (!releaseTargetIds) return { itemCount: 0, uniqueTargetCount: 0 }
-    return summarizeSelection(items, new Set(releaseTargetIds))
-  }, [items, releaseTargetIds])
+    if (!releaseSelection) return { itemCount: 0, uniqueTargetCount: 0 }
+    return summarizeSelection(releaseSelection)
+  }, [releaseSelection])
 
   const confirmRelease = async () => {
-    if (!releaseTargetIds || releaseTargetIds.length === 0) return
+    if (submitting || !releaseSelection?.length) return
     setSubmitting(true)
     try {
-      const res = await releasePushItems(releaseTargetIds, false)
-      setReleaseTargetIds(null)
+      const res = await releasePushItems(releaseSelection, false)
+      setReleaseSelection(null)
       setSelectedIds(new Set())
       const conflicts = res.results.filter((r) => r.status !== 'accepted')
       if (res.accepted_ids.length > 0 && conflicts.length === 0) {
@@ -261,11 +262,11 @@ export function PushQueuePage() {
   }
 
   const confirmIgnore = async () => {
-    if (!ignoreTargetIds || ignoreTargetIds.length === 0) return
+    if (submitting || !ignoreSelection?.length) return
     setSubmitting(true)
     try {
-      const res = await ignorePushItems(ignoreTargetIds)
-      setIgnoreTargetIds(null)
+      const res = await ignorePushItems(ignoreSelection)
+      setIgnoreSelection(null)
       setSelectedIds(new Set())
       const conflicts = res.results.filter((r) => r.status !== 'ignored')
       if (res.ignored_ids.length > 0 && conflicts.length === 0) {
@@ -438,7 +439,7 @@ export function PushQueuePage() {
               type="button"
               className="btn-primary px-3.5 py-1.5 text-xs"
               disabled={selectedIds.size === 0 || submitting}
-              onClick={() => setReleaseTargetIds([...selectedIds])}
+              onClick={() => setReleaseSelection(items.filter((item) => selectedIds.has(item.id)))}
             >
               批量放行 ({selectedIds.size})
             </button>
@@ -446,7 +447,7 @@ export function PushQueuePage() {
               type="button"
               className="btn-danger px-3.5 py-1.5 text-xs"
               disabled={selectedIds.size === 0 || submitting}
-              onClick={() => setIgnoreTargetIds([...selectedIds])}
+              onClick={() => setIgnoreSelection(items.filter((item) => selectedIds.has(item.id)))}
             >
               忽略选中 ({selectedIds.size})
             </button>
@@ -522,7 +523,7 @@ export function PushQueuePage() {
                       type="button"
                       className="btn-primary min-h-9 px-3 py-1.5 text-xs"
                       disabled={submitting}
-                      onClick={() => setReleaseTargetIds([item.id])}
+                      onClick={() => setReleaseSelection([item])}
                     >
                       放行
                     </button>
@@ -537,7 +538,7 @@ export function PushQueuePage() {
                       type="button"
                       className="btn-danger min-h-9 px-3 py-1.5 text-xs"
                       disabled={submitting}
-                      onClick={() => setIgnoreTargetIds([item.id])}
+                      onClick={() => setIgnoreSelection([item])}
                     >
                       忽略
                     </button>
@@ -649,7 +650,7 @@ export function PushQueuePage() {
       )}
 
       <ConfirmDialog
-        open={releaseTargetIds !== null}
+        open={!!releaseSelection?.length}
         title="确认放行待发送消息"
         message={
           <div className="space-y-2">
@@ -668,20 +669,20 @@ export function PushQueuePage() {
         cancelLabel="取消"
         loading={submitting}
         onCancel={() => {
-          if (!submitting) setReleaseTargetIds(null)
+          if (!submitting) setReleaseSelection(null)
         }}
         onConfirm={() => void confirmRelease()}
       />
 
       <ConfirmDialog
-        open={ignoreTargetIds !== null}
+        open={!!ignoreSelection?.length}
         title="确认忽略所选消息"
-        message={`确定忽略这 ${ignoreTargetIds?.length ?? 0} 条消息？忽略后不会自动补发，也不会因后续轮询重新回到待发送列表。`}
+        message={`确定忽略这 ${ignoreSelection?.length ?? 0} 条消息？忽略后不会自动补发，也不会因后续轮询重新回到待发送列表。`}
         confirmLabel="确认忽略"
         cancelLabel="取消"
         loading={submitting}
         onCancel={() => {
-          if (!submitting) setIgnoreTargetIds(null)
+          if (!submitting) setIgnoreSelection(null)
         }}
         onConfirm={() => void confirmIgnore()}
       />

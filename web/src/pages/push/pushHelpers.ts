@@ -61,8 +61,7 @@ export function selectAllVisible(items: PushQueueItem[]): Set<number> {
   return new Set(items.filter((item) => item.status === 'pending').map((item) => item.id))
 }
 
-export function summarizeSelection(items: PushQueueItem[], selectedIds: Set<number>) {
-  const chosen = items.filter((item) => selectedIds.has(item.id))
+export function summarizeSelection(chosen: PushQueueItem[]) {
   const uniqueTargets = new Set<string>()
   for (const item of chosen) {
     for (const target of item.targets) {
