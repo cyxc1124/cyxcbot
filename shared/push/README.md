@@ -41,3 +41,5 @@
 采集插件先生成包含原始收件范围和内容的 `PushEnqueueRequest`，在保存监控进度的同一数据库事务中调用 `dispatcher.stage_event(request, session=db, auto_targets={...})`。事务提交后调用 `dispatcher.start_auto(staged)`。未获自动资格的目标直接待决，重放采集不会再次批准。自动任务与人工放行共用执行器和每目标时钟，明确的临时失败至多额外自动重试一次，手动放行失败回到待决。通道失效、结果未知时不自动重发。
 
 每个真实 QQ 调用前校验执行权、订阅与代次。不同接收人共享重叠的状态核实请求，新的等待阶段重新核实。成功回执才推进分段进度。管理员可带 `command_id` 重试同一批次，变更参数后需使用新的标识。
+
+`PreparedPushMessage.total_parts_by_channel` 只统计正文。执行器按实际目标计入单独的群提醒前缀。处理器提供与前缀无关的 `fingerprint` 和可安全映射的 `compatible_fingerprints`，缺少旧指纹时只有保存了原有完整分段的处理器可声明 `frozen_segments=True`。实际申请发包前冻结指纹，无法验证的偏移不会重放。

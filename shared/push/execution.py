@@ -377,12 +377,18 @@ class BatchExecution:
 
     async def _send(self, item, target, handler, prepared, guard, lease):
         start, dropped = resolve_effective_start(target, at_all=self.at_all)
-        if (
-            start
-            and target.plan_fingerprint
-            and target.plan_fingerprint not in prepared.compatible_fingerprints
+        fingerprint = prepared.body_fingerprint()
+        if start and not (
+            (
+                target.plan_fingerprint
+                and (
+                    target.plan_fingerprint == fingerprint
+                    or target.plan_fingerprint in prepared.compatible_fingerprints
+                )
+            )
+            or (not target.plan_fingerprint and prepared.frozen_segments)
         ):
-            self.reasons[item.id].append("分段计划变化，不能安全续发")
+            self.reasons[item.id].append("缺少匹配的分段计划，不能安全续发")
             return False
         at_all = bool(
             self.at_all
@@ -390,7 +396,12 @@ class BatchExecution:
             and (target.part_progress == 0 or target.had_at_all_prefix)
         )
         prefix = at_all and target.channel in prepared.at_all_prefix_channels
-        total = prepared.total_parts_by_channel.get(target.channel, target.total_parts)
+        body_parts = prepared.total_parts_by_channel.get(target.channel)
+        total = body_parts + int(prefix) if body_parts is not None else None
+        if not await self.store.freeze_render(
+            target.id, self.batch_id, target.part_progress, fingerprint
+        ):
+            return False
 
         async def checkpoint(next_part: int):
             await self.store.update_target_progress(
@@ -398,6 +409,7 @@ class BatchExecution:
                 target.target_type,
                 target.target_id,
                 part_progress=next_part,
+                plan_fingerprint=fingerprint,
                 total_parts=total,
                 had_at_all_prefix=prefix,
                 batch_id=self.batch_id,
@@ -457,7 +469,7 @@ class BatchExecution:
             if progressed or not dropped
             else None,
             had_at_all_prefix=prefix if progressed else None,
-            plan_fingerprint=result.plan_fingerprint,
+            plan_fingerprint=fingerprint,
             error=error,
             batch_id=self.batch_id,
         )

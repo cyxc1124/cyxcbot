@@ -30,12 +30,28 @@ class PreparedPushMessage:
     payload: Any
     media_status: Optional[str] = None
     media_note: Optional[str] = None
+    # Body only. Prefix presence depends on recipient, not just on the channel.
     total_parts_by_channel: dict[str, int] = field(default_factory=dict)
     # Only fingerprints the renderer can map to this exact ordering may resume.
+    fingerprint: str = ""
+    frozen_segments: bool = False
     compatible_fingerprints: frozenset[str] = frozenset()
     at_all_prefix_channels: frozenset[str] = field(
         default_factory=lambda: frozenset({CHANNEL_OFFICIAL_QQ})
     )
+
+    def body_fingerprint(self) -> str:
+        import hashlib
+        import json
+
+        if self.fingerprint:
+            return self.fingerprint
+        if len(self.compatible_fingerprints) == 1:
+            return next(iter(self.compatible_fingerprints))
+        serialized = json.dumps(
+            self.payload, default=str, sort_keys=True, ensure_ascii=False
+        )
+        return hashlib.sha256(serialized.encode()).hexdigest()
 
 
 @dataclass(frozen=True)

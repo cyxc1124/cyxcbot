@@ -887,6 +887,36 @@ class PushQueueStore:
             )
             return bool(res.rowcount == 1)
 
+    async def freeze_render(
+        self, target_pk: int, batch_id: int, offset: int, fingerprint: str
+    ) -> bool:
+        """Bind the prepared body before the first packet, even if the process dies mid-send."""
+        async with _use_session(None) as db:
+            t = PushQueueTarget
+            res = await db.execute(
+                update(t)
+                .where(
+                    t.id == target_pk,
+                    t.owner_batch_id == batch_id,
+                    t.part_progress == offset,
+                    t.in_flight_part.is_(None),
+                    t.status.in_(SENDABLE_TARGET_STATUSES),
+                )
+                .values(plan_fingerprint=fingerprint)
+            )
+            if res.rowcount != 1:
+                return False
+            await db.execute(
+                update(PushPlanTarget)
+                .where(
+                    PushPlanTarget.batch_id == batch_id,
+                    PushPlanTarget.target_pk == target_pk,
+                    PushPlanTarget.plan_fingerprint == "",
+                )
+                .values(plan_fingerprint=fingerprint)
+            )
+            return True
+
     async def get_claimed_target(
         self, item_id: int, batch_id: int, target_id: int
     ) -> PushQueueTarget | None:

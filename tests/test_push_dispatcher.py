@@ -152,6 +152,8 @@ class _FakeHandler:
             return await self.prepare_fn(item, at_all=at_all)
         return PreparedPushMessage(
             payload={"event_id": item.event_id, "at_all": at_all},
+            frozen_segments=True,
+            fingerprint=f"body:{item.event_id}",
             total_parts_by_channel={CHANNEL_ONEBOT: 1, CHANNEL_OFFICIAL_QQ: 3},
         )
 
@@ -295,6 +297,8 @@ async def test_cross_plugin_rate_limit_and_independent_groups(dispatcher_env) ->
     assert release.batch_id is not None
     assert release.accepted_ids == [bili_out.item_id, x_out.item_id]
 
+    # 等两个接收人都完成首条再推进模拟时钟，SQLite 写入耗时不代表经过了 15 秒。
+    await vclock.wait_for_sleepers(2)
     await vclock.drive_until(dispatcher.wait_for_batch(release.batch_id))
 
     all_logs = sorted(

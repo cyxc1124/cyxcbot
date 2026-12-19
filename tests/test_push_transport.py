@@ -17,6 +17,7 @@ from test_push_dispatcher import (
 
 from shared.adapter import outbound
 from shared.notify.delivery import DeliveryCancelledError
+from shared.push import PreparedPushMessage
 
 dispatcher_env = _fixture
 
@@ -252,3 +253,153 @@ async def test_unknown_retry(dispatcher_env, monkeypatch):
     item = await store.get_item(out.item_id)
     t = item.targets[0]
     assert len(sent) == 1 and t.status == "uncertain"
+
+
+@pytest.mark.parametrize("mode", ["prefix", "missing_fingerprint", "actual_reject"])
+async def test_actual_transport_prefix_and_unmapped_parts(
+    dispatcher_env, monkeypatch, mode
+):
+    store, d, _, _, clock = dispatcher_env
+    sent = []
+
+    async def bot_send(**kwargs):
+        sent.append(str(kwargs["message"]))
+        if mode == "actual_reject" and len(sent) == 1:
+            e = Exception("40054010")
+            e.code = 40054010
+            raise e
+
+    monkeypatch.setattr(
+        outbound,
+        "iter_official_bots",
+        lambda: [SimpleNamespace(send_to_group=bot_send)],
+    )
+    monkeypatch.setattr(outbound, "_OFFICIAL_MIN_INTERVAL", 0)
+
+    async def prepare(item, *, at_all):
+        m = Message("hello https://example.invalid/")
+        if mode == "missing_fingerprint":
+            m = Message(MessageSegment.image(b"image")) + MessageSegment.text("tail")
+        return PreparedPushMessage(
+            payload=m,
+            total_parts_by_channel={
+                CHANNEL_OFFICIAL_QQ: len(outbound.convert_onebot_message(m))
+            },
+            compatible_fingerprints=frozenset({"new"}),
+        )
+
+    async def validate(item):
+        return ReleaseValidationResult(
+            "expired" if mode == "actual_reject" and sent else "valid"
+        )
+
+    async def send(
+        item, prepared, target, *, can_send, on_part_sent, effective_start, at_all
+    ):
+        try:
+            await outbound.send_group(
+                target.target_id,
+                prepared.payload,
+                can_send=can_send,
+                on_part_sent=on_part_sent,
+                start=effective_start,
+                at_all=at_all,
+            )
+        except DeliveryCancelledError:
+            return TargetSendResult(False, error="cancel")
+        return TargetSendResult(True, plan_fingerprint="new")
+
+    h = _FakeHandler(
+        active_groups={"100": {"OPENID_B"}},
+        clock=clock,
+        on_send=send,
+        prepare_fn=prepare,
+        validation_fn=validate,
+    )
+    d.register_handler("dynamic_monitor", h)
+    out = await store.enqueue(
+        req(
+            **(
+                {"part_progress": 1, "total_parts": 3}
+                if mode == "missing_fingerprint"
+                else {}
+            )
+        )
+    )
+    await d.release_items(
+        [out.item_id], wait_for_completion=True, at_all=mode == "prefix"
+    )
+    item = await store.get_item(out.item_id)
+    if mode == "prefix":
+        assert len(sent) == 2
+    if mode == "actual_reject":
+        assert len(sent) == 1 and item.status == "expired"
+    if mode == "missing_fingerprint":
+        assert not sent
+
+
+async def test_partial_fresh(dispatcher_env, monkeypatch):
+    store, d, _, _, clock = dispatcher_env
+    sent = []
+    round_number = 1
+
+    async def bot_send(**kwargs):
+        sent.append((round_number, str(kwargs["message"])))
+
+    monkeypatch.setattr(
+        outbound,
+        "iter_official_bots",
+        lambda: [SimpleNamespace(send_to_group=bot_send)],
+    )
+    monkeypatch.setattr(outbound, "_OFFICIAL_MIN_INTERVAL", 0)
+    original = outbound._materialize_media
+
+    async def materialize(value):
+        if round_number == 1:
+            raise OSError("file unavailable")
+        return await original(value)
+
+    monkeypatch.setattr(outbound, "_materialize_media", materialize)
+
+    async def prepare(item, *, at_all):
+        m = Message(MessageSegment.image(b"img")) + MessageSegment.text("tail")
+        if round_number == 1:
+            m = Message("lead") + m
+        return PreparedPushMessage(
+            payload=m,
+            total_parts_by_channel={
+                CHANNEL_OFFICIAL_QQ: len(outbound.convert_onebot_message(m))
+            },
+            compatible_fingerprints=frozenset({"old" if round_number == 1 else "new"}),
+        )
+
+    async def send(
+        item, prepared, target, *, can_send, on_part_sent, effective_start, at_all
+    ):
+        await outbound.send_group(
+            target.target_id,
+            prepared.payload,
+            can_send=can_send,
+            on_part_sent=on_part_sent,
+            start=effective_start,
+            at_all=at_all,
+        )
+        return TargetSendResult(
+            True, plan_fingerprint="old" if round_number == 1 else "new"
+        )
+
+    h = _FakeHandler(
+        active_groups={"100": {"OPENID_B"}},
+        clock=clock,
+        on_send=send,
+        prepare_fn=prepare,
+    )
+    d.register_handler("dynamic_monitor", h)
+    out = await store.enqueue(req())
+    for round_number in [1, 2]:
+        await clock.drive_until(
+            d.release_items([out.item_id], wait_for_completion=True)
+        )
+        item = await store.get_item(out.item_id)
+        assert item is not None
+    assert len(sent) == 1
