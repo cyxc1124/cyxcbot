@@ -877,8 +877,12 @@ async def test_enqueue_reopens_completed_for_unseen_channel_and_supports_reopen_
         ),
         reopen_terminal=True,
     )
-    assert repin.action == "merged"
-    fresh = await store.get_item(first.item_id)
+    assert repin.action == "created"
+    assert repin.item_id != first.item_id
+    old = await store.get_item(first.item_id)
+    assert old.status == QUEUE_STATUS_EXPIRED
+    assert len(old.targets) == 2
+    fresh = await store.get_item(repin.item_id)
     assert fresh is not None and fresh.status == QUEUE_STATUS_PENDING
     assert [(tg.target_id, tg.status) for tg in fresh.targets] == [
         ("10001", TARGET_STATUS_PENDING)
@@ -1326,7 +1330,7 @@ async def test_round5_progress_media_guards_dedupe_merge_and_sqlite_cleanup(
     await store.claim_for_release([e1.item_id], batch_id=b1_id)
     assert await store.mark_sending(e1.item_id, batch_id=b1_id) is True
     assert await store.expire_item(e1.item_id, reason="superseded") is True
-    await store.enqueue(
+    new_cycle = await store.enqueue(
         PushEnqueueRequest(
             platform="bilibili",
             source_plugin="dynamic_monitor",
@@ -1362,7 +1366,8 @@ async def test_round5_progress_media_guards_dedupe_merge_and_sqlite_cleanup(
         )
         is False
     )
-    fresh = await store.get_item(e1.item_id)
+    assert new_cycle.item_id != e1.item_id
+    fresh = await store.get_item(new_cycle.item_id)
     assert fresh is not None
     assert fresh.media_status == "available"
     assert fresh.targets[0].part_progress == 0
@@ -1464,3 +1469,36 @@ async def test_round5_progress_media_guards_dedupe_merge_and_sqlite_cleanup(
                 session=s_clean,
             )
             assert deleted >= 1
+
+
+async def test_stale_queue_selection_cannot_affect_new_recipients(isolated_push_db):
+    store = PushQueueStore()
+
+    def plan(group):
+        return PushEnqueueRequest(
+            platform="bilibili",
+            source_plugin="dynamic_monitor",
+            event_type=EVENT_TYPE_PINNED,
+            source_key="42",
+            event_id="123",
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget("group", group)],
+        )
+
+    out = await store.enqueue(plan("10001"))
+    first = await store.get_item(out.item_id)
+    await store.enqueue(plan("10002"))
+    ids, versions = [first.id], {first.id: first.version}
+    accepted, results = await store.claim_for_release(
+        ids, batch_id=10, expected_versions=versions
+    )
+    assert not accepted and results[0].status == "conflict"
+    ignored, results = await store.ignore_items(ids, expected_versions=versions)
+    assert not ignored and results[0].status == "conflict"
+    await store.expire_item(first.id, reason="已取消置顶")
+    fresh = await store.enqueue(plan("10003"), reopen_terminal=True)
+    assert fresh.item_id != first.id
+    assert not (await store.claim_for_release(ids, batch_id=11))[0]
+    assert not (await store.ignore_items(ids))[0]
+    assert (await store.get_item(fresh.item_id)).status == QUEUE_STATUS_PENDING
+    assert (await store.get_by_dedupe_key(out.dedupe_key)).id == fresh.item_id

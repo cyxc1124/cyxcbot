@@ -1439,7 +1439,7 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
     )
     await asyncio.wait_for(entered_stale.wait(), timeout=2.0)
     assert await store.expire_item(o_stale.item_id, reason="superseded") is True
-    await store.enqueue(
+    next_cycle = await store.enqueue(
         PushEnqueueRequest(
             platform="bilibili",
             source_plugin="dynamic_monitor",
@@ -1454,7 +1454,8 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
     )
     proceed_stale.set()
     await dispatcher.wait_for_batch(res_s.batch_id)
-    reopened = await store.get_item(o_stale.item_id)
+    assert next_cycle.item_id != o_stale.item_id
+    reopened = await store.get_item(next_cycle.item_id)
     assert reopened is not None and reopened.status == QUEUE_STATUS_PENDING
     assert reopened.targets[0].part_progress == 0
 
@@ -1512,3 +1513,58 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
     b_l = await dispatcher.get_batch(res_l.batch_id)
     assert b_l is not None and b_l.status == BATCH_STATUS_ABORTED
     assert b_l.completed_items + b_l.failed_items + b_l.aborted_items == 2
+
+
+@pytest.mark.parametrize(
+    "change", ["unsubscribe", "expire", "replaced", "unverifiable"]
+)
+async def test_recheck_at_send(dispatcher_env, change):
+    store, d, limiter, _, v = dispatcher_env
+    out = await store.enqueue(
+        PushEnqueueRequest(
+            platform="bilibili",
+            source_plugin="dynamic_monitor",
+            event_type=EVENT_TYPE_DYNAMIC,
+            source_key="100",
+            event_id="dyn1",
+            event_time=datetime(2026, 12, 18, 6, tzinfo=timezone.utc),
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget(target_type="group", target_id="10001")],
+        )
+    )
+    async with limiter.acquire_slot(
+        CHANNEL_ONEBOT, "group", "10001", mode="manual"
+    ) as lease:
+        lease.mark_sent()
+    sent = []
+
+    async def send(item, prepared, target, *, can_send, **kwargs):
+        if can_send():
+            sent.append((item.event_id, target.target_id))
+        return TargetSendResult(success=True, part_progress=1)
+
+    h = _FakeHandler(active_groups={"100": {"10001"}}, clock=v, on_send=send)
+    d.register_handler("dynamic_monitor", h)
+    r = await d.release_items([out.item_id], interval_seconds=15)
+    await v.wait_for_sleepers()
+    if change == "unsubscribe":
+        h.active_groups["100"].clear()
+    elif change in {"replaced", "unverifiable"}:
+
+        async def changed(_item):
+            return ReleaseValidationResult(
+                status="expired" if change == "replaced" else "unverifiable"
+            )
+
+        h.validation_fn = changed
+    else:
+        assert await store.expire_item(out.item_id, reason="已下播")
+    await v.drive_until(d.wait_for_batch(r.batch_id))
+    assert sent == []
+
+    item = await store.get_item(out.item_id)
+    if change == "unsubscribe":
+        assert item.targets[0].status == TARGET_STATUS_UNSUBSCRIBED
+    assert item.status == (
+        QUEUE_STATUS_PENDING if change == "unverifiable" else QUEUE_STATUS_EXPIRED
+    )
