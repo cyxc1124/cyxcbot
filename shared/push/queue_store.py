@@ -17,11 +17,20 @@ from sqlalchemy.orm import selectinload
 from shared.db.defaults import utcnow
 from shared.db.models import (
     PushBatch,
+    PushChannelState,
     PushDeliveryRecord,
+    PushPlanTarget,
     PushQueueItem,
     PushQueueTarget,
 )
 from shared.push.media import collect_referenced_media_names, prune_unreferenced_media
+from shared.push.plan_store import (
+    active_status,
+    freeze_members,
+    owns_item,
+    pending_for_admin,
+    reserve_part,
+)
 from shared.push.types import (
     ACTION_EXPIRE,
     ACTION_IGNORE,
@@ -48,6 +57,7 @@ from shared.push.types import (
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
     TARGET_STATUS_SKIPPED,
+    TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
     TERMINAL_QUEUE_STATUSES,
     TRIGGER_MODE_MANUAL,
@@ -254,6 +264,12 @@ class PushQueueStore:
                     new_targets.append(planned)
                     projected_status[key] = planned.status
                 else:
+                    if current.owner_batch_id is not None or (
+                        current.plan_fingerprint
+                        and planned.plan_fingerprint
+                        and current.plan_fingerprint != planned.plan_fingerprint
+                    ):
+                        continue
                     if (
                         was_expired
                         and current.status
@@ -289,6 +305,18 @@ class PushQueueStore:
                 )
 
             updates = _compute_snapshot_updates(existing)
+            if (
+                not was_expired
+                and not will_have_sendable
+                and not any(t.owner_batch_id is not None for t in existing.targets)
+            ):
+                updates.update(status=QUEUE_STATUS_COMPLETED, resolved_at=now)
+            if any(t.status in SENDABLE_TARGET_STATUSES for t in new_targets):
+                updates["status"] = QUEUE_STATUS_PENDING
+            if any(t.owner_batch_id is not None for t in existing.targets):
+                # Do not replace a payload already being rendered by a worker.
+                for key in ("payload_json", "media_status", "media_note"):
+                    updates.pop(key, None)
             if was_expired:
                 updates.update(
                     {
@@ -358,6 +386,12 @@ class PushQueueStore:
                 current = existing_by_key.get(key)
                 if current is None:
                     continue
+                if current.owner_batch_id is not None or (
+                    current.plan_fingerprint
+                    and planned.plan_fingerprint
+                    and current.plan_fingerprint != planned.plan_fingerprint
+                ):
+                    continue
                 prev_status = current.status
                 mutated = False
                 if (
@@ -407,6 +441,9 @@ class PushQueueStore:
             )
 
         async def _insert_new(db: AsyncSession) -> EnqueueOutcome:
+            has_pending = any(
+                t.status in SENDABLE_TARGET_STATUSES for t in request.targets
+            )
             item = PushQueueItem(
                 dedupe_key=dedupe_key,
                 platform=request.platform,
@@ -419,7 +456,8 @@ class PushQueueStore:
                 event_time_reliable=bool(request.event_time_reliable),
                 observed_at=observed_at,
                 enqueue_reason=request.enqueue_reason,
-                status=QUEUE_STATUS_PENDING,
+                status=QUEUE_STATUS_PENDING if has_pending else QUEUE_STATUS_COMPLETED,
+                resolved_at=None if has_pending else now,
                 summary=request.summary or "",
                 source_url=request.source_url or "",
                 media_status=request.media_status,
@@ -542,7 +580,10 @@ class PushQueueStore:
             active_batches = await db.scalar(
                 select(func.count())
                 .select_from(PushBatch)
-                .where(PushBatch.status == BATCH_STATUS_RUNNING)
+                .where(
+                    PushBatch.status == BATCH_STATUS_RUNNING,
+                    PushBatch.trigger_mode == TRIGGER_MODE_MANUAL,
+                )
             )
 
         total = 0
@@ -683,6 +724,9 @@ class PushQueueStore:
         item_ids: list[int],
         *,
         batch_id: int,
+        epochs: dict[str, int] | None = None,
+        recipients: set[tuple[str, str]] | None = None,
+        allow_uncertain: bool = False,
         expected_versions: dict[int, int] | None = None,
         session: Optional[AsyncSession] = None,
     ) -> tuple[list[int], list[ItemActionResult]]:
@@ -702,12 +746,21 @@ class PushQueueStore:
         async with _use_session(session) as db:
             rows = (
                 await db.scalars(
-                    select(PushQueueItem).where(PushQueueItem.id.in_(unique_ids))
+                    select(PushQueueItem)
+                    .options(selectinload(PushQueueItem.targets))
+                    .where(PushQueueItem.id.in_(unique_ids))
+                    .execution_options(populate_existing=True)
                 )
             ).all()
             by_id = {row.id: row for row in rows}
 
-            for item_id in unique_ids:
+            if epochs is None:
+                epochs = {
+                    c.channel: c.epoch
+                    for c in (await db.scalars(select(PushChannelState))).all()
+                    if c.available
+                }
+            for item_id in sorted(unique_ids):
                 row = by_id.get(item_id)
                 if row is None:
                     results_by_id[item_id] = ItemActionResult(
@@ -733,6 +786,21 @@ class PushQueueStore:
                     )
                     continue
 
+                if not any(
+                    pending_for_admin(t)
+                    and t.channel in epochs
+                    and (
+                        recipients is None or (t.target_type, t.target_id) in recipients
+                    )
+                    and (allow_uncertain or t.status != TARGET_STATUS_UNCERTAIN)
+                    for t in row.targets
+                ):
+                    results_by_id[item_id] = ItemActionResult(
+                        item_id=item_id,
+                        status="conflict",
+                        message="没有在线的可放行目标，或送达结果待核实",
+                    )
+                    continue
                 # Snapshot sort keys BEFORE bulk UPDATE / session commit so
                 # expire_on_commit=True never triggers DetachedInstanceError.
                 sort_key = (
@@ -753,8 +821,6 @@ class PushQueueStore:
                         ),
                     )
                     .values(
-                        status=QUEUE_STATUS_QUEUED,
-                        current_batch_id=batch_id,
                         status_reason=None,
                         version=row.version + 1,
                         updated_at=now,
@@ -767,6 +833,15 @@ class PushQueueStore:
                         message="记录已变更，请刷新后重新确认",
                     )
                     continue
+                await freeze_members(
+                    db,
+                    row,
+                    batch_id,
+                    epochs,
+                    recipients,
+                    allow_uncertain=allow_uncertain,
+                )
+                await db.flush()
                 accepted_entries.append(sort_key)
                 results_by_id[item_id] = ItemActionResult(
                     item_id=item_id,
@@ -795,17 +870,52 @@ class PushQueueStore:
                 update(PushQueueItem)
                 .where(
                     PushQueueItem.id == item_id,
-                    PushQueueItem.status == QUEUE_STATUS_QUEUED,
-                    PushQueueItem.current_batch_id == batch_id,
+                    PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
+                    owns_item(batch_id),
                 )
                 .values(
-                    status=QUEUE_STATUS_SENDING,
+                    status=case(
+                        (
+                            PushQueueItem.status == QUEUE_STATUS_PENDING,
+                            QUEUE_STATUS_PENDING,
+                        ),
+                        else_=QUEUE_STATUS_SENDING,
+                    ),
                     last_attempt_at=now,
-                    version=PushQueueItem.version + 1,
                     updated_at=now,
                 )
             )
             return bool(res.rowcount == 1)
+
+    async def freeze_render(
+        self, target_pk: int, batch_id: int, offset: int, fingerprint: str
+    ) -> bool:
+        """Bind the prepared body before the first packet, even if the process dies mid-send."""
+        async with _use_session(None) as db:
+            t = PushQueueTarget
+            res = await db.execute(
+                update(t)
+                .where(
+                    t.id == target_pk,
+                    t.owner_batch_id == batch_id,
+                    t.part_progress == offset,
+                    t.in_flight_part.is_(None),
+                    t.status.in_(SENDABLE_TARGET_STATUSES),
+                )
+                .values(plan_fingerprint=fingerprint)
+            )
+            if res.rowcount != 1:
+                return False
+            await db.execute(
+                update(PushPlanTarget)
+                .where(
+                    PushPlanTarget.batch_id == batch_id,
+                    PushPlanTarget.target_pk == target_pk,
+                    PushPlanTarget.plan_fingerprint == "",
+                )
+                .values(plan_fingerprint=fingerprint)
+            )
+            return True
 
     async def get_claimed_target(
         self, item_id: int, batch_id: int, target_id: int
@@ -818,14 +928,33 @@ class PushQueueStore:
                 .where(
                     PushQueueTarget.id == target_id,
                     PushQueueItem.id == item_id,
-                    PushQueueItem.current_batch_id == batch_id,
-                    PushQueueItem.status == QUEUE_STATUS_SENDING,
+                    PushQueueTarget.owner_batch_id == batch_id,
+                    PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
                     PushQueueTarget.status.in_(SENDABLE_TARGET_STATUSES),
                 )
             )
             if target is not None:
                 db.expunge(target)
             return target
+
+    async def plan_epochs(self, batch_id: int) -> dict[int, int]:
+        """Only these recipient rows belong to this plan, regardless of later merges."""
+        async with _use_session(None) as db:
+            return dict(
+                (
+                    await db.execute(
+                        select(PushPlanTarget.target_pk, PushPlanTarget.epoch).where(
+                            PushPlanTarget.batch_id == batch_id
+                        )
+                    )
+                ).all()
+            )
+
+    async def reserve_part(
+        self, batch_id: int, target_pk: int, part: int, epoch: int
+    ) -> bool:
+        async with _use_session(None) as db:
+            return await reserve_part(db, batch_id, target_pk, part, epoch)
 
     async def update_target_progress(
         self,
@@ -843,32 +972,38 @@ class PushQueueStore:
         """Persist confirmed segment/batch checkpoint for a single target."""
         now = utcnow()
         async with _use_session(session) as db:
-            stmt = select(PushQueueTarget).where(
-                PushQueueTarget.item_id == item_id,
-                PushQueueTarget.target_type == target_type,
-                PushQueueTarget.target_id == target_id,
-            )
+            T = PushQueueTarget
+            filters = [
+                T.item_id == item_id,
+                T.target_type == target_type,
+                T.target_id == target_id,
+                T.status.in_(SENDABLE_TARGET_STATUSES),
+                T.part_progress <= part_progress,
+            ]
             if batch_id is not None:
-                stmt = stmt.join(
-                    PushQueueItem, PushQueueItem.id == PushQueueTarget.item_id
-                ).where(
-                    PushQueueItem.current_batch_id == batch_id,
-                    PushQueueItem.status.in_(
-                        [QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING]
-                    ),
-                )
-            target = await db.scalar(stmt)
-            if target is None or target.status == TARGET_STATUS_SENT:
-                return
-            if part_progress > target.part_progress:
-                target.part_progress = part_progress
-            if total_parts is not None:
-                target.total_parts = total_parts
-            if plan_fingerprint is not None:
-                target.plan_fingerprint = plan_fingerprint
-            if had_at_all_prefix is not None:
-                target.had_at_all_prefix = had_at_all_prefix
-            target.updated_at = now
+                filters.append(T.owner_batch_id == batch_id)
+            values = dict(
+                in_flight_part=None, part_progress=part_progress, updated_at=now
+            )
+            for key, value in (
+                ("total_parts", total_parts),
+                ("plan_fingerprint", plan_fingerprint),
+                ("had_at_all_prefix", had_at_all_prefix),
+            ):
+                if value is not None:
+                    values[key] = value
+            if (
+                total_parts is not None
+                and total_parts > 0
+                and part_progress == total_parts
+            ):
+                values.update(status=TARGET_STATUS_SENT, sent_at=now, last_error=None)
+            await db.execute(
+                update(T)
+                .where(*filters)
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
 
     async def mark_target_outcome(
         self,
@@ -889,40 +1024,36 @@ class PushQueueStore:
         """Update final or intermediate outcome for one target."""
         now = utcnow()
         async with _use_session(session) as db:
-            stmt = select(PushQueueTarget).where(
-                PushQueueTarget.item_id == item_id,
-                PushQueueTarget.target_type == target_type,
-                PushQueueTarget.target_id == target_id,
-            )
+            T = PushQueueTarget
+            filters = [
+                T.item_id == item_id,
+                T.target_type == target_type,
+                T.target_id == target_id,
+                T.status.in_(SENDABLE_TARGET_STATUSES),
+            ]
             if batch_id is not None:
-                stmt = stmt.join(
-                    PushQueueItem, PushQueueItem.id == PushQueueTarget.item_id
-                ).where(
-                    PushQueueItem.current_batch_id == batch_id,
-                    PushQueueItem.status.in_(
-                        [QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING]
-                    ),
-                )
-            target = await db.scalar(stmt)
-            if target is None:
-                return
-            # Never regress a confirmed sent target.
-            if target.status == TARGET_STATUS_SENT and status != TARGET_STATUS_SENT:
-                return
-            target.status = status
-            if part_progress is not None and part_progress >= target.part_progress:
-                target.part_progress = part_progress
-            if total_parts is not None:
-                target.total_parts = total_parts
-            if plan_fingerprint is not None:
-                target.plan_fingerprint = plan_fingerprint
-            if had_at_all_prefix is not None:
-                target.had_at_all_prefix = had_at_all_prefix
-            target.last_error = error
+                filters.append(T.owner_batch_id == batch_id)
+            values = dict(
+                status=status, last_error=error, updated_at=now, in_flight_part=None
+            )
+            if part_progress is not None:
+                filters.append(T.part_progress <= part_progress)
+                values["part_progress"] = part_progress
+            for key, value in (
+                ("total_parts", total_parts),
+                ("plan_fingerprint", plan_fingerprint),
+                ("had_at_all_prefix", had_at_all_prefix),
+            ):
+                if value is not None:
+                    values[key] = value
             if status == TARGET_STATUS_SENT:
-                target.sent_at = ensure_utc(sent_at) or now
-                target.last_error = None
-            target.updated_at = now
+                values.update(sent_at=ensure_utc(sent_at) or now, last_error=None)
+            await db.execute(
+                update(T)
+                .where(*filters)
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
 
     async def update_item_media(
         self,
@@ -939,15 +1070,14 @@ class PushQueueStore:
             stmt = update(PushQueueItem).where(PushQueueItem.id == item_id)
             if batch_id is not None:
                 stmt = stmt.where(
-                    PushQueueItem.current_batch_id == batch_id,
-                    PushQueueItem.status.in_(
-                        [QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING]
-                    ),
+                    owns_item(batch_id),
+                    PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
                 )
             await db.execute(
                 stmt.values(
                     media_status=media_status,
                     media_note=media_note,
+                    version=PushQueueItem.version + 1,
                     updated_at=now,
                 ).execution_options(synchronize_session=False)
             )
@@ -968,10 +1098,8 @@ class PushQueueStore:
             stmt = select(PushQueueItem).where(PushQueueItem.id == item_id)
             if batch_id is not None:
                 stmt = stmt.where(
-                    PushQueueItem.current_batch_id == batch_id,
-                    PushQueueItem.status.in_(
-                        [QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING]
-                    ),
+                    owns_item(batch_id),
+                    PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
                 )
             item = await db.scalar(stmt)
             if item is None:
@@ -987,9 +1115,21 @@ class PushQueueStore:
             if isinstance(payload.get("segments"), list) and payload["segments"]:
                 return False
             payload["segments"] = segments
-            item.payload_json = json.dumps(payload, ensure_ascii=False)
-            item.updated_at = now
-            return True
+            write = update(PushQueueItem).where(
+                PushQueueItem.id == item_id,
+                PushQueueItem.version == item.version,
+                PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
+            )
+            if batch_id is not None:
+                write = write.where(owns_item(batch_id))
+            res = await db.execute(
+                write.values(
+                    payload_json=json.dumps(payload, ensure_ascii=False),
+                    updated_at=now,
+                    version=PushQueueItem.version + 1,
+                )
+            )
+            return res.rowcount == 1
 
     async def finalize_item_after_attempt(
         self,
@@ -1007,150 +1147,84 @@ class PushQueueStore:
         Unfinished items return to ``pending`` so the admin retains full control.
         """
         now = utcnow()
-        _retry = object()
-
-        async def _attempt_finalize(
-            db: AsyncSession,
-        ) -> Any:
-            item = await db.scalar(
-                select(PushQueueItem)
-                .options(selectinload(PushQueueItem.targets))
-                .where(PushQueueItem.id == item_id)
-                .execution_options(populate_existing=True)
-            )
-            if item is None:
-                return (
-                    None
-                    if batch_id is not None
-                    else (QUEUE_STATUS_COMPLETED, OUTCOME_FAILED)
-                )
-            if batch_id is not None and (
-                item.current_batch_id != batch_id
-                or item.status not in (QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING)
-            ):
-                return None
-            if item.status in TERMINAL_QUEUE_STATUSES:
-                return item.status, item.last_outcome or OUTCOME_EXPIRED
-
-            old_version = int(item.version)
-            remaining = [
-                t for t in item.targets if t.status in SENDABLE_TARGET_STATUSES
-            ]
-            sent_count = sum(1 for t in item.targets if t.status == TARGET_STATUS_SENT)
-            rejected_count = sum(
-                1 for t in item.targets if t.status == TARGET_STATUS_REJECTED
-            )
-            failed_count = sum(
-                1 for t in item.targets if t.status == TARGET_STATUS_FAILED
-            )
-
-            if not remaining:
-                new_status = QUEUE_STATUS_COMPLETED
-                resolved_at: Optional[datetime] = now
-                if sent_count > 0 and rejected_count == 0:
-                    outcome = OUTCOME_SUCCESS
-                elif sent_count > 0:
-                    outcome = OUTCOME_PARTIAL
-                elif rejected_count > 0:
-                    outcome = OUTCOME_FAILED
-                else:
-                    outcome = OUTCOME_EXPIRED
-                    new_status = QUEUE_STATUS_EXPIRED
-            else:
-                # Still has unfinished targets -> return to pending for admin decision.
-                new_status = QUEUE_STATUS_PENDING
-                resolved_at = None
-                if aborted:
-                    outcome = OUTCOME_PARTIAL if sent_count > 0 else OUTCOME_ABORTED
-                elif sent_count > 0:
-                    outcome = OUTCOME_PARTIAL
-                elif failed_count > 0:
-                    outcome = OUTCOME_FAILED
-                else:
-                    outcome = OUTCOME_ABORTED
-
-            where_clauses = [
-                PushQueueItem.id == item_id,
-                PushQueueItem.version == old_version,
-            ]
-            if batch_id is not None:
-                where_clauses.append(PushQueueItem.current_batch_id == batch_id)
-                where_clauses.append(
-                    PushQueueItem.status.in_(
-                        [QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING]
-                    )
-                )
-            else:
-                where_clauses.append(
-                    PushQueueItem.status.notin_(list(TERMINAL_QUEUE_STATUSES))
-                )
-
-            res = await db.execute(
-                update(PushQueueItem)
-                .where(*where_clauses)
-                .values(
-                    status=new_status,
-                    current_batch_id=None,
-                    resolved_at=resolved_at,
-                    last_outcome=outcome,
-                    status_reason=reason,
-                    version=old_version + 1,
-                    updated_at=now,
-                )
-                .execution_options(synchronize_session=False)
-            )
-            if res.rowcount != 1:
-                return _retry
-            db.expire(item)
-            return new_status, outcome
-
-        if session is None:
-            for _ in range(5):
-                async with _use_session(None) as db:
-                    result = await _attempt_finalize(db)
-                    if result is not _retry:
-                        return result
-            async with _use_session(None) as db:
-                current = await db.scalar(
+        for _ in range(5):
+            async with _use_session(session) as db:
+                item = await db.scalar(
                     select(PushQueueItem)
+                    .options(selectinload(PushQueueItem.targets))
                     .where(PushQueueItem.id == item_id)
                     .execution_options(populate_existing=True)
                 )
-                if current is None:
+                if item is None:
                     return (
                         None
                         if batch_id is not None
                         else (QUEUE_STATUS_COMPLETED, OUTCOME_FAILED)
                     )
-                if batch_id is not None and (
-                    current.current_batch_id != batch_id
-                    or current.status not in (QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING)
-                ):
+                if item.status in TERMINAL_QUEUE_STATUSES:
+                    return (
+                        None
+                        if batch_id is not None
+                        else (item.status, item.last_outcome or OUTCOME_EXPIRED)
+                    )
+                members = [t for t in item.targets if t.owner_batch_id == batch_id]
+                if batch_id is not None and not members:
                     return None
-                return current.status, current.last_outcome or OUTCOME_EXPIRED
+                handled = [t.status for t in members]
+                sent = TARGET_STATUS_SENT in handled
+                rejected = TARGET_STATUS_REJECTED in handled
+                remaining = any(s in SENDABLE_TARGET_STATUSES for s in handled)
+                if remaining:
+                    outcome = (
+                        OUTCOME_PARTIAL
+                        if sent
+                        else (OUTCOME_ABORTED if aborted else OUTCOME_FAILED)
+                    )
+                elif sent:
+                    outcome = OUTCOME_PARTIAL if rejected else OUTCOME_SUCCESS
+                else:
+                    outcome = OUTCOME_FAILED if rejected else OUTCOME_EXPIRED
 
-        async with _use_session(session) as db:
-            for _ in range(5):
-                result = await _attempt_finalize(db)
-                if result is not _retry:
-                    return result
-            current = await db.scalar(
-                select(PushQueueItem)
-                .where(PushQueueItem.id == item_id)
-                .execution_options(populate_existing=True)
-            )
-            if current is None:
-                return (
-                    None
-                    if batch_id is not None
-                    else (QUEUE_STATUS_COMPLETED, OUTCOME_FAILED)
+                # Only release this batch's recipients. Another plan or an unapproved target
+                # may now share the event. Serialize this projection with enqueue/ignore.
+                changed = await db.execute(
+                    update(PushQueueItem)
+                    .where(
+                        PushQueueItem.id == item_id,
+                        PushQueueItem.version == item.version,
+                        PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
+                    )
+                    .values(version=PushQueueItem.version + 1, updated_at=now)
                 )
-            if batch_id is not None and (
-                current.current_batch_id != batch_id
-                or current.status not in (QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING)
-            ):
-                return None
-            return current.status, current.last_outcome or OUTCOME_EXPIRED
+                if not changed.rowcount:
+                    continue
+                for target in members:
+                    target.owner_batch_id = None
+                    if target.in_flight_part is not None:
+                        target.status = TARGET_STATUS_UNCERTAIN
+                        target.last_error = "送达待核实，请确认后再放行"
+                        target.in_flight_part = None
+                owners = {
+                    t.owner_batch_id
+                    for t in item.targets
+                    if t.owner_batch_id is not None
+                }
+                item.current_batch_id = next(iter(owners)) if len(owners) == 1 else None
+                item.status = active_status(item.targets) or (
+                    QUEUE_STATUS_COMPLETED
+                    if any(
+                        t.status in (TARGET_STATUS_SENT, TARGET_STATUS_REJECTED)
+                        for t in item.targets
+                    )
+                    else QUEUE_STATUS_EXPIRED
+                )
+                item.resolved_at = (
+                    now if item.status in TERMINAL_QUEUE_STATUSES else None
+                )
+                item.last_outcome = outcome
+                item.status_reason = reason
+                return item.status, outcome
+        raise RuntimeError(f"消息 {item_id} 并发更新，未能结束投递")
 
     async def ignore_items(
         self,
@@ -1202,6 +1276,14 @@ class PushQueueStore:
                     )
                     continue
 
+                other_owner = next(
+                    (
+                        t.owner_batch_id
+                        for t in row.targets
+                        if t.owner_batch_id is not None
+                    ),
+                    None,
+                )
                 row_snapshot = (
                     row.platform,
                     row.source_plugin,
@@ -1224,6 +1306,7 @@ class PushQueueStore:
                             error=t.last_error,
                         )
                         for t in row.targets
+                        if pending_for_admin(t)
                     ),
                 )
                 res = await db.execute(
@@ -1239,11 +1322,13 @@ class PushQueueStore:
                         ),
                     )
                     .values(
-                        status=QUEUE_STATUS_IGNORED,
-                        current_batch_id=None,
+                        status=QUEUE_STATUS_IGNORED
+                        if other_owner is None
+                        else QUEUE_STATUS_SENDING,
+                        current_batch_id=other_owner,
                         status_reason=reason or "管理员已忽略",
                         last_outcome=OUTCOME_IGNORED,
-                        resolved_at=now,
+                        resolved_at=now if other_owner is None else None,
                         version=row.version + 1,
                         updated_at=now,
                     )
@@ -1258,6 +1343,15 @@ class PushQueueStore:
                     )
                     continue
 
+                await db.execute(
+                    update(PushQueueTarget)
+                    .where(
+                        PushQueueTarget.item_id == item_id,
+                        PushQueueTarget.owner_batch_id.is_(None),
+                        PushQueueTarget.status.in_(SENDABLE_TARGET_STATUSES),
+                    )
+                    .values(status=TARGET_STATUS_SKIPPED)
+                )
                 ignored_ids.append(item_id)
                 results.append(
                     ItemActionResult(
@@ -1313,7 +1407,9 @@ class PushQueueStore:
             )
             if row is None or row.status in TERMINAL_QUEUE_STATUSES:
                 return False
-            if batch_id is not None and row.current_batch_id != batch_id:
+            if batch_id is not None and not any(
+                t.owner_batch_id == batch_id for t in row.targets
+            ):
                 return False
 
             row_version = int(row.version)
@@ -1347,7 +1443,7 @@ class PushQueueStore:
                 PushQueueItem.status.notin_(list(TERMINAL_QUEUE_STATUSES)),
             ]
             if batch_id is not None:
-                where_clauses.append(PushQueueItem.current_batch_id == batch_id)
+                where_clauses.append(owns_item(batch_id))
 
             res = await db.execute(
                 update(PushQueueItem)
@@ -1365,6 +1461,14 @@ class PushQueueStore:
             )
             if res.rowcount != 1:
                 return _retry
+            await db.execute(
+                update(PushQueueTarget)
+                .where(
+                    PushQueueTarget.item_id == item_id,
+                    PushQueueTarget.in_flight_part.is_(None),
+                )
+                .values(owner_batch_id=None)
+            )
             db.expire(row)
 
             await self.record_delivery(
@@ -1511,8 +1615,14 @@ class PushQueueStore:
                     select(PushQueueItem)
                     .options(selectinload(PushQueueItem.targets))
                     .where(
-                        PushQueueItem.status.in_(
-                            [QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING]
+                        or_(
+                            PushQueueItem.status.in_(
+                                [QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING]
+                            ),
+                            (PushQueueItem.status == QUEUE_STATUS_PENDING)
+                            & PushQueueItem.targets.any(
+                                PushQueueTarget.owner_batch_id.is_not(None)
+                            ),
                         )
                     )
                 )
@@ -1520,6 +1630,12 @@ class PushQueueStore:
             reverted = 0
             completed = 0
             for row in in_flight_rows:
+                for target in row.targets:
+                    target.owner_batch_id = None
+                    if target.in_flight_part is not None:
+                        target.status = TARGET_STATUS_UNCERTAIN
+                        target.in_flight_part = None
+                        target.last_error = "重启前的投递没有确认回执，请核实后再放行"
                 has_sendable = any(
                     t.status in SENDABLE_TARGET_STATUSES for t in row.targets
                 )
@@ -1598,6 +1714,17 @@ class PushQueueStore:
                 deleted += int(del_res.rowcount or 0)
                 parent_exists = exists(
                     select(1).where(PushQueueItem.id == PushQueueTarget.item_id)
+                )
+                await db.execute(
+                    delete(PushPlanTarget)
+                    .where(
+                        PushPlanTarget.target_pk.in_(
+                            select(PushQueueTarget.id).where(
+                                PushQueueTarget.item_id.in_(chunk), ~parent_exists
+                            )
+                        )
+                    )
+                    .execution_options(synchronize_session=False)
                 )
                 await db.execute(
                     delete(PushQueueTarget)
