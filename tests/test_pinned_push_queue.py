@@ -22,7 +22,6 @@ _ensure_real_db_modules()
 
 from plugins.dynamic_monitor import dynamic_monitor as dm_mod  # noqa: E402
 from plugins.dynamic_monitor import push_handler as dm_push_handler_mod  # noqa: E402
-from plugins.dynamic_monitor import sender as dm_sender_mod  # noqa: E402
 from plugins.dynamic_monitor import state_store as dm_state_mod  # noqa: E402
 from plugins.dynamic_monitor.config import Config  # noqa: E402
 from plugins.dynamic_monitor.dynamic_monitor import DynamicMonitor  # noqa: E402
@@ -174,7 +173,7 @@ async def test_offline_pinned_a_to_b_to_c_keeps_only_c_and_no_duplicates(
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_c], 300))
 
     auto_send = AsyncMock()
-    with patch.object(dm_sender_mod, "send_group", auto_send):
+    with patch.object(dm_push_handler_mod, "send_group", auto_send):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
 
@@ -193,7 +192,7 @@ async def test_offline_pinned_a_to_b_to_c_keeps_only_c_and_no_duplicates(
     assert payload["previous_pinned_id"] == 100
 
     # 重复轮询不反复创建同一次置顶提醒
-    with patch.object(dm_sender_mod, "send_group", auto_send):
+    with patch.object(dm_push_handler_mod, "send_group", auto_send):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
     auto_send.assert_not_awaited()
@@ -253,7 +252,7 @@ async def test_pre_release_recheck_handles_unpinned_replaced_unverifiable_and_va
 
     # 3. 另一条置顶 D 被替换为 E -> 标记失效不发送
     dyn_d = _dyn(301, ts=_utc(2026, 5, 2, 12, 0), is_pinned=True, body="置顶D")
-    monitor._pinned_verified_at.clear()
+    monitor._pin_baselines.clear()
     monitor.pinned_dynamic_ids["1001"] = 300
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_d], 301))
     await monitor._check_user_dynamic("1001")
@@ -270,7 +269,7 @@ async def test_pre_release_recheck_handles_unpinned_replaced_unverifiable_and_va
 
     # 4. 置顶 E 仍为当前置顶 -> 放行成功，关闭 @全体
     dyn_e = _dyn(302, ts=_utc(2026, 5, 3, 12, 0), is_pinned=True, body="置顶E")
-    monitor._pinned_verified_at.clear()
+    monitor._pin_baselines.clear()
     monitor.pinned_dynamic_ids["1001"] = 301
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_e], 302))
     await monitor._check_user_dynamic("1001")
@@ -316,7 +315,7 @@ async def test_revert_to_original_pin_expires_pending_without_new_reminder(
     dyn_a = _dyn(100, ts=_utc(2026, 3, 1, 12, 0), is_pinned=True, body="原置顶A")
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_a], 100))
     auto_send = AsyncMock()
-    with patch.object(dm_sender_mod, "send_group", auto_send):
+    with patch.object(dm_push_handler_mod, "send_group", auto_send):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
 
@@ -356,7 +355,7 @@ async def test_online_pin_of_old_dynamic_pushes_immediately(pinned_env) -> None:
     old_dyn = _dyn(350, ts=_utc(2026, 4, 1, 10, 0), is_pinned=True, body="两月前动态")
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([old_dyn], 350))
     auto_send = AsyncMock()
-    with patch.object(dm_sender_mod, "send_group", auto_send):
+    with patch.object(dm_push_handler_mod, "send_group", auto_send):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
 
@@ -393,7 +392,7 @@ async def test_same_dynamic_normal_and_pinned_records_stay_independent(
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_500], 500))
 
     auto_send = AsyncMock()
-    with patch.object(dm_sender_mod, "send_group", auto_send):
+    with patch.object(dm_push_handler_mod, "send_group", auto_send):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
 
@@ -457,7 +456,7 @@ async def test_failed_first_post_recovery_pinned_enqueue_still_queues_on_retry(
     failing_enqueue = AsyncMock(side_effect=RuntimeError("transient db failure"))
     with (
         patch.object(store, "enqueue", failing_enqueue),
-        patch.object(dm_sender_mod, "send_group", auto_send),
+        patch.object(dm_push_handler_mod, "send_group", auto_send),
     ):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
@@ -465,18 +464,18 @@ async def test_failed_first_post_recovery_pinned_enqueue_still_queues_on_retry(
     # 首轮入队失败：游标未推进，核实时间也未推进，且未自动发送。
     auto_send.assert_not_awaited()
     assert monitor.pinned_dynamic_ids["1001"] == 100
-    assert ("1001", CHANNEL_ONEBOT) not in monitor._pinned_verified_at
+    assert ("1001", CHANNEL_ONEBOT) not in monitor._pin_baselines
     assert await store.count_pending() == 0
 
     # 下一轮 DB 恢复正常：仍必须走离线积压入队，自动发送数量为 0！
     now_box[0] = _utc(2026, 6, 1, 18, 2)
-    with patch.object(dm_sender_mod, "send_group", auto_send):
+    with patch.object(dm_push_handler_mod, "send_group", auto_send):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
 
     auto_send.assert_not_awaited()
     assert monitor.pinned_dynamic_ids["1001"] == 200
-    assert ("1001", CHANNEL_ONEBOT) in monitor._pinned_verified_at
+    assert ("1001", CHANNEL_ONEBOT) in monitor._pin_baselines
     items, total = await store.list_items(status=QUEUE_STATUS_PENDING)
     assert total == 1
     assert items[0].event_type == EVENT_TYPE_PINNED
@@ -580,16 +579,27 @@ async def test_online_pinned_retry_respects_online_push_timeout_across_retries(
     now_box[0] = _utc(2026, 6, 1, 18, 1)
     dyn_b = _dyn(200, ts=_utc(2026, 4, 1, 12, 0), is_pinned=True, body="在线置顶重试")
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_b], 200))
-    failing_send = AsyncMock(side_effect=RuntimeError("transient network error"))
-    with patch.object(dm_sender_mod, "send_group", failing_send):
+
+    async def delayed_failure(*args, **kwargs):
+        # 在统一执行器的重试前跨过在线期限。
+        now_box[0] = _utc(2026, 6, 1, 18, 15)
+        raise RuntimeError("transient network error")
+
+    failing_send = AsyncMock(side_effect=delayed_failure)
+    with patch.object(dm_push_handler_mod, "send_group", failing_send):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
     assert failing_send.await_count == 1
-    assert await store.count_pending() == 0
+    assert await store.count_pending() == 1
+    from shared.push.types import ensure_utc
+
+    assert ensure_utc((await store.list_items())[0][0].observed_at) == _utc(
+        2026, 6, 1, 18, 1
+    )
 
     # 18:15（已超过 10 分钟在线时限）再次轮询 -> 不再重试发送，直接按 online_timeout 入队！
     now_box[0] = _utc(2026, 6, 1, 18, 15)
-    with patch.object(dm_sender_mod, "send_group", failing_send):
+    with patch.object(dm_push_handler_mod, "send_group", failing_send):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
     assert failing_send.await_count == 1
@@ -633,33 +643,37 @@ async def test_pinned_transient_failure_does_not_lose_original_prev_id_or_leak_a
     # 下一轮 B(200) -> C(300) 在线发送/入队失败 -> B 仍应保留 active 与 previous_pinned_id=100
     now_box[0] = _utc(2026, 6, 1, 18, 2)
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_c], 300))
-    with patch.object(
-        dm_sender_mod, "send_group", AsyncMock(side_effect=RuntimeError("net err"))
+    with (
+        patch.object(store, "enqueue", AsyncMock(side_effect=RuntimeError("db down"))),
+        patch.object(dm_push_handler_mod, "send_group", AsyncMock()) as send,
     ):
-        await monitor._check_user_dynamic("1001")
+        assert not await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
+        send.assert_not_awaited()
     item_b = await store.get_by_dedupe_key("bilibili:pinned:1001:200")
     assert item_b is not None and item_b.status == QUEUE_STATUS_PENDING
-    assert ("1001", 300, True) in monitor._pending_pin_observed_at
+    assert monitor.pinned_dynamic_ids["1001"] == 200
+    assert await store.get_by_dedupe_key("bilibili:pinned:1001:300") is None
+    assert json.loads(item_b.payload_json)["previous_pinned_id"] == 100
 
     # 随后 UP 主直接恢复为 A(100) -> 应识别为回到原置顶 A，失效 B、不发 A、并清掉 300 的超时锚点！
     now_box[0] = _utc(2026, 6, 1, 18, 3)
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_a], 100))
     send_mock = AsyncMock()
-    with patch.object(dm_sender_mod, "send_group", send_mock):
+    with patch.object(dm_push_handler_mod, "send_group", send_mock):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
     assert send_mock.await_count == 0
     assert await store.count_pending() == 0
-    assert ("1001", 300, True) not in monitor._pending_pin_observed_at
+    assert await store.get_by_dedupe_key("bilibili:pinned:1001:300") is None
     assert monitor.pinned_dynamic_ids["1001"] == 100
 
 
 @pytest.mark.asyncio
-async def test_pinned_mixed_channel_zero_sent_retry_preserves_prior_pending_pin(
+async def test_pinned_mixed_channel_zero_sent_repin_preserves_original_anchor(
     pinned_env,
 ) -> None:
-    """混合通道下新置顶首轮无一目标送达成功时，不得提前失效旧置顶，避免 C->B 退回时双双失效丢失提醒。"""
+    """混合通道下 C 入库后送达失败，重新置顶 B 应有新一轮且不丢失原始锚点。"""
     now_box, channel_svc, store, limiter, dispatcher = pinned_env
     # 离线状态：OneBot 18:00 恢复，Official QQ 始终离线
     await channel_svc.record_channel_connected(
@@ -688,26 +702,39 @@ async def test_pinned_mixed_channel_zero_sent_retry_preserves_prior_pending_pin(
     item_b = await store.get_by_dedupe_key("bilibili:pinned:1001:200")
     assert item_b is not None and item_b.status == QUEUE_STATUS_PENDING
 
-    # Poll 2: B(200) -> C(300)，OneBot 在线尝试失败（0 目标送达），Official QQ 离线 -> 不得提前失效 B！
+    # Poll 2: B(200) -> C(300)，OneBot 在线尝试失败（0 目标送达），Official QQ 离线，原 B 和本轮 C 应整体切换。
     now_box[0] = _utc(2026, 6, 1, 18, 2)
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_c], 300))
     with patch.object(
-        dm_sender_mod, "send_group", AsyncMock(side_effect=RuntimeError("temp err"))
+        dm_push_handler_mod,
+        "send_group",
+        AsyncMock(side_effect=RuntimeError("temp err")),
     ):
         await monitor._check_user_dynamic("1001")
         await monitor._drain_pending_deliveries()
-    assert monitor.pinned_dynamic_ids["1001"] == 200
-    still_b = await store.get_by_dedupe_key("bilibili:pinned:1001:200")
-    assert still_b is not None and still_b.status == QUEUE_STATUS_PENDING
-    assert await store.get_by_dedupe_key("bilibili:pinned:1001:300") is None
+    assert monitor.pinned_dynamic_ids["1001"] == 300
+    assert (await store.get_item(item_b.id)).status == QUEUE_STATUS_EXPIRED
+    item_c = await store.get_by_dedupe_key("bilibili:pinned:1001:300")
+    assert item_c.status == QUEUE_STATUS_PENDING
+    assert json.loads(item_c.payload_json)["previous_pinned_id"] == 100
+    assert {t.target_id: t.status for t in item_c.targets} == {
+        "20001": "failed",
+        "OPENID_OFF": "pending",
+    }
 
     # Poll 3: UP 主切回 B(200) -> B 必须仍在待发送队列中！
     now_box[0] = _utc(2026, 6, 1, 18, 3)
     monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn_b], 200))
-    await monitor._check_user_dynamic("1001")
-    await monitor._drain_pending_deliveries()
+    with patch.object(dm_push_handler_mod, "send_group", AsyncMock()) as send:
+        await monitor._check_user_dynamic("1001")
+        await monitor._drain_pending_deliveries()
+        send.assert_awaited_once()
     final_b = await store.get_by_dedupe_key("bilibili:pinned:1001:200")
     assert final_b is not None and final_b.status == QUEUE_STATUS_PENDING
+    assert final_b.id != item_b.id
+    assert json.loads(final_b.payload_json)["previous_pinned_id"] == 100
+    assert (await store.get_item(item_c.id)).status == QUEUE_STATUS_EXPIRED
+    assert await store.count_pending() == 1
 
 
 @pytest.mark.asyncio
@@ -718,7 +745,7 @@ async def test_round5_pinned_migration_verified_at_partial_progress_and_reload(
     1) _migrate_legacy_pending_deliveries preserves IGNORED/EXPIRED pinned items when enqueued_in_cycle=True.
     2) _mark_pinned_verified stamps poll_started_at, not post-delivery wall clock.
     3) Official QQ part_progress > 0 counts as delivered and prevents silent revert suppression.
-    4) readded_uids clears _pinned_enqueued_in_cycle and _pinned_partially_sent.
+    4) readded_uids clears verified channel baselines.
     """
     from nonebot.adapters.onebot.v11 import Message
 
@@ -766,11 +793,28 @@ async def test_round5_pinned_migration_verified_at_partial_progress_and_reload(
         )
     )
     await store.ignore_items([enq.item_id], actor="admin")
-    monitor._pending_targets[("1001", 200, True)] = PendingDelivery(
-        message=Message("pin 200"), groups=["20001"], users=[]
-    )
-    monitor._pinned_enqueued_in_cycle.add(("1001", 200))
-    await monitor._persist_state("1001")
+    from shared.db.models import DynamicMonitorState
+
+    legacy = PendingDelivery(message=Message("pin 200"), groups=["20001"], users=[])
+    async with dm_mod.get_session() as db, db.begin():
+        db.add(
+            DynamicMonitorState(
+                uid="1001",
+                initialized=True,
+                last_dynamic_id=500,
+                pinned_dynamic_id=100,
+                pending_deliveries=json.dumps(
+                    [
+                        {
+                            **legacy.to_data(),
+                            "dynamic_id": 200,
+                            "is_pinned": True,
+                            "enqueued_in_cycle": True,
+                        }
+                    ]
+                ),
+            )
+        )
 
     # Simulate process restart loading persisted state and migrating legacy pending_deliveries.
     restarted = _make_monitor(
@@ -784,7 +828,7 @@ async def test_round5_pinned_migration_verified_at_partial_progress_and_reload(
     )
     restarted.config.dynamic_monitor_mapping["1001"] = ["20001", "OPENID_OFF"]
     await restarted._load_persisted_states()
-    assert ("1001", 200) in restarted._pinned_enqueued_in_cycle
+    assert restarted._legacy_entries[("1001", 200, True)]["enqueued_in_cycle"]
     await restarted._migrate_legacy_pending_deliveries()
     still_ignored = await store.get_item(enq.item_id)
     assert still_ignored is not None and still_ignored.status == QUEUE_STATUS_IGNORED
@@ -802,7 +846,7 @@ async def test_round5_pinned_migration_verified_at_partial_progress_and_reload(
         last_id=500,
     )
     m2.config.dynamic_monitor_mapping["1001"] = ["20001", "OPENID_OFF"]
-    m2._mark_pinned_verified("1001", _utc(2026, 6, 1, 18, 0))
+    m2._mark_pinned_verified("1001", _utc(2026, 6, 1, 18, 0), m2._online_epochs())
     d250 = _dyn(250, ts=_utc(2026, 5, 2, 10, 0), is_pinned=True, body="置顶250")
 
     async def slow_send(*_args, **_kwargs):
@@ -812,12 +856,12 @@ async def test_round5_pinned_migration_verified_at_partial_progress_and_reload(
         now_box[0] = _utc(2026, 6, 1, 18, 2)
 
     m2.fetcher.fetch_user_dynamics = AsyncMock(return_value=([d250], 250))
-    with patch.object(dm_sender_mod, "send_group", side_effect=slow_send):
+    with patch.object(dm_push_handler_mod, "send_group", side_effect=slow_send):
         await m2._check_user_dynamic("1001")
         await m2._drain_pending_deliveries()
     # Verified timestamp for Official QQ must NOT exceed poll_started_at (18:00 < recovered_at 18:01).
-    off_verified = m2._pinned_verified_at.get(("1001", CHANNEL_OFFICIAL_QQ))
-    assert off_verified is None or off_verified < _utc(2026, 6, 1, 18, 1)
+    off_verified = m2._pin_baselines.get(("1001", CHANNEL_OFFICIAL_QQ))
+    assert off_verified is None or off_verified[1] < _utc(2026, 6, 1, 18, 1)
 
     # 3. Official QQ target with part_progress > 0 prevents revert-to-original from suppressing notification.
     enq_part = await store.enqueue(
@@ -847,14 +891,18 @@ async def test_round5_pinned_migration_verified_at_partial_progress_and_reload(
         )
     )
     assert enq_part.accepted
-    reverted, _ = await m2._reconcile_pinned_queue_on_poll(
-        "1001", new_pinned_id=250, current_pinned_id=260, expire_superseded=False
-    )
-    assert reverted is False
+    m2.pinned_dynamic_ids["1001"] = 260
+    m2._pin_baselines.clear()
+    assert await m2._check_user_dynamic("1001")
+    await m2._drain_pending_deliveries()
+    resumed = await store.get_by_dedupe_key("bilibili:pinned:1001:250")
+    assert resumed.status == QUEUE_STATUS_PENDING
+    assert json.loads(resumed.payload_json)["previous_pinned_id"] == 260
+    assert (await store.get_item(enq_part.item_id)).status == QUEUE_STATUS_EXPIRED
 
-    # 4. readded_uids clears stale _pinned_enqueued_in_cycle and _pinned_partially_sent.
-    m2._pinned_enqueued_in_cycle.add(("1001", 260))
-    m2._pinned_partially_sent.add(("1001", 260))
+    # 4. 重新启用 UP 主后清理旧轮次在线基准。
+    assert m2._pin_baselines
+    m2.is_running = False
     m2.config.dynamic_monitor_mapping.clear()
     with patch.object(
         dm_mod.Config,
@@ -862,8 +910,9 @@ async def test_round5_pinned_migration_verified_at_partial_progress_and_reload(
         return_value=dm_mod.Config(dynamic_monitor_mapping={"1001": ["20001"]}),
     ):
         await m2.reload_config()
-    assert ("1001", 260) not in m2._pinned_enqueued_in_cycle
-    assert ("1001", 260) not in m2._pinned_partially_sent
+    assert not m2._pin_baselines
+    assert not m2.initialized_uids["1001"]
+    assert m2.pinned_dynamic_ids["1001"] is None
 
 
 async def test_manual_pin_cancelled_while_waiting_for_rate_limit(pinned_env):
@@ -900,3 +949,158 @@ async def test_manual_pin_cancelled_while_waiting_for_rate_limit(pinned_env):
         await clock.drive_until(dispatcher.wait_for_batch(batch.batch_id))
         send.assert_not_awaited()
     assert (await store.get_item(queued.id)).status == QUEUE_STATUS_EXPIRED
+    assert clock.now == 15
+    assert m.fetcher.fetch_user_dynamics.await_count == 3
+
+
+async def test_pinned_revalidation_load(pinned_env, monkeypatch):
+    """十群同时复核，准备阶段与获取发送槽之后各一次请求。"""
+    import asyncio
+
+    from shared.push.execution import BatchExecution
+
+    now, svc, store, limiter, dispatcher = pinned_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=now[0])
+    m = _make_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        last_id=500,
+    )
+    groups = [str(10001 + i) for i in range(10)]
+    m.config.dynamic_monitor_mapping["1001"] = groups
+    dyn = _dyn(300, ts=_utc(2026, 5, 1, 12), is_pinned=True)
+    m.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn], 300))
+    assert await m._check_user_dynamic("1001")
+    await m._drain_pending_deliveries()
+    items, total = await store.list_items()
+    assert total == 1 and len(items[0].targets) == len(groups)
+    all_arrived = asyncio.Event()
+    active = peak = arrivals = 0
+    validate = BatchExecution._validate
+
+    async def observe(self, item, handler):
+        nonlocal arrivals
+        arrivals += 1
+        if arrivals == 1 + len(groups):
+            all_arrived.set()
+        return await validate(self, item, handler)
+
+    async def lookup(*args, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            if arrivals > 1:
+                await all_arrived.wait()
+            return [dyn], 300
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(BatchExecution, "_validate", observe)
+    m.fetcher.fetch_user_dynamics = AsyncMock(side_effect=lookup)
+    with patch.object(dm_push_handler_mod, "send_group", AsyncMock()) as send:
+        async with asyncio.timeout(10):
+            await dispatcher.release_items([items[0].id], wait_for_completion=True)
+        assert send.await_count == 10
+        assert {call.args[0] for call in send.await_args_list} == set(groups)
+        assert m.fetcher.fetch_user_dynamics.await_count == 2
+        assert (arrivals, peak) == (11, 1)
+    assert (await store.get_item(items[0].id)).status == QUEUE_STATUS_COMPLETED
+
+
+@pytest.mark.parametrize("change", ["none", "replace", "expire"])
+async def test_pin_revalidate_each_actual_official_part(
+    pinned_env, monkeypatch, change
+):
+    from types import SimpleNamespace
+
+    from shared.adapter import outbound
+    from shared.push import CHANNEL_OFFICIAL_QQ
+
+    now, svc, store, limiter, dispatcher = pinned_env
+    await svc.record_channel_connected(CHANNEL_OFFICIAL_QQ, at=now[0])
+    m = _make_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        last_id=500,
+    )
+    m.config.dynamic_monitor_mapping["1001"] = ["OPENID_B"]
+    m.config.enable_screenshot = True
+    m._fetch_dynamic_screenshot = AsyncMock(return_value=b"picture")
+    dyn = _dyn(300, ts=_utc(2026, 5, 1, 12), is_pinned=True)
+    m.fetcher.fetch_user_dynamics = AsyncMock(return_value=([dyn], 300))
+    assert await m._check_user_dynamic("1001")
+    item = (await store.list_items())[0][0]
+    sent = []
+
+    async def send(**kwargs):
+        sent.append(kwargs["message"][0].type)
+        if len(sent) == 1:
+            if change == "replace":
+                m.fetcher.fetch_user_dynamics.return_value = ([], 301)
+            if change == "expire":
+                await store.expire_item(item.id, reason="superseded")
+
+    monkeypatch.setattr(
+        outbound, "iter_official_bots", lambda: [SimpleNamespace(send_to_group=send)]
+    )
+    monkeypatch.setattr(outbound, "_OFFICIAL_MIN_INTERVAL", 0)
+    await dispatcher.release_items([item.id], wait_for_completion=True)
+    saved = await store.get_item(item.id)
+    if change == "none":
+        assert sent[:2] == ["text", "file_image"]
+        assert saved.status == QUEUE_STATUS_COMPLETED
+    else:
+        assert sent == ["text"]
+        assert saved.status == QUEUE_STATUS_EXPIRED
+        assert saved.targets[0].part_progress == 1
+        assert saved.targets[0].in_flight_part is None
+
+
+async def test_pin_changed_during_overlapping_poll_rejects_late_old_check(pinned_env):
+    import asyncio
+
+    now, svc, store, limiter, dispatcher = pinned_env
+    await svc.record_channel_connected(CHANNEL_ONEBOT, at=now[0])
+    m = _make_monitor(
+        now_box=now,
+        channel_svc=svc,
+        store=store,
+        limiter=limiter,
+        dispatcher=dispatcher,
+        last_id=500,
+    )
+    b = _dyn(200, ts=_utc(2026, 5, 1, 12), is_pinned=True)
+    c = _dyn(300, ts=_utc(2026, 5, 2, 12), is_pinned=True)
+    m.fetcher.fetch_user_dynamics = AsyncMock(return_value=([b], 200))
+    assert await m._check_user_dynamic("1001")
+    old = (await store.list_items())[0][0]
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def stale_lookup(*args, **kwargs):
+        started.set()
+        await finish.wait()
+        return [b], 200
+
+    m.fetcher.fetch_user_dynamics = AsyncMock(side_effect=stale_lookup)
+    with patch.object(dm_push_handler_mod, "send_group", AsyncMock()) as send:
+        async with asyncio.timeout(10):
+            batch = await dispatcher.release_items([old.id])
+            await started.wait()
+            await svc.record_channel_disconnected(CHANNEL_ONEBOT, still_connected=False)
+            await svc.record_channel_connected(CHANNEL_ONEBOT, at=now[0])
+            m.fetcher.fetch_user_dynamics = AsyncMock(return_value=([c], 300))
+            assert await m._check_user_dynamic("1001")
+            assert (await store.get_item(old.id)).status == QUEUE_STATUS_EXPIRED
+            finish.set()
+            await dispatcher.wait_for_batch(batch.batch_id)
+            await m._drain_pending_deliveries()
+        send.assert_not_awaited()
+    assert [x.event_id for x in (await store.list_items())[0]] == ["300"]

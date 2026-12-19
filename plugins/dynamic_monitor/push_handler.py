@@ -261,7 +261,13 @@ class DynamicPushHandler:
         return Config.from_service()
 
     def can_auto_send(self, item: "PushQueueItem", target: "PushQueueTarget") -> bool:
-        return self._monitor is not None and not self._monitor._hold_reason(
+        if self._monitor is None:
+            return False
+        if item.event_type == EVENT_TYPE_PINNED:
+            return not self._monitor._hold_reason(
+                target.channel, item.observed_at, True
+            )
+        return not self._monitor._hold_reason(
             target.channel, item.event_time, item.event_time_reliable
         )
 
@@ -290,21 +296,20 @@ class DynamicPushHandler:
                 reason="动态抓取器未就绪，暂无法核实 UP 主当前置顶状态",
             )
 
-        cookie = self._active_config().bilibili_cookie or None
+        config = self._active_config()
+        cookie = config.bilibili_cookie or None
         try:
             result = await fetcher.fetch_user_dynamics(
                 item.source_key, cookie=cookie, after_id=None
             )
-        except Exception as exc:
-            logger.opt(exception=True).warning(
-                "放行前复核 UP主 {} 置顶状态异常", item.source_key
-            )
+        except Exception:
+            logger.warning("复核 UP主 {} 置顶状态异常", item.source_key)
             return ReleaseValidationResult(
                 status="unverifiable",
-                reason=f"无法核实 UP 主当前置顶状态（{exc}），已保留待发送",
+                reason="无法核实 UP 主当前置顶状态，已保留待发送",
             )
 
-        if not result:
+        if config is not self._active_config() or not result:
             return ReleaseValidationResult(
                 status="unverifiable",
                 reason="获取 UP 主当前置顶状态失败，暂不发送并保留待决",
