@@ -1721,3 +1721,52 @@ async def test_auto_plan_in_cursor_transaction(dispatcher_env):
     assert [t.status for t in row.targets] == ["sent", "pending"]
     assert await d.list_batches() == []
     assert (await d.list_records(trigger_mode="auto"))[1] == 1
+
+
+async def test_old_attempt_cannot_reset_new_owner_or_rewind_progress(dispatcher_env):
+    store, d, _, channels, _ = dispatcher_env
+    item = await store.enqueue(
+        PushEnqueueRequest(
+            platform="x",
+            source_plugin="x_monitor",
+            event_type="tweet",
+            source_key="100",
+            event_id="31",
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget("group", "10001")],
+        )
+    )
+
+    async def claim():
+        from shared.db.models import PushBatch
+
+        async with d.session() as db, db.begin():
+            batch = PushBatch(total_items=1)
+            db.add(batch)
+            await db.flush()
+            assert (
+                await store.claim_for_release(
+                    [item.item_id], batch_id=batch.id, session=db, allow_uncertain=True
+                )
+            )[0]
+            return batch.id
+
+    first = await claim()
+    await store.update_target_progress(
+        item.item_id, "group", "10001", batch_id=first, part_progress=3
+    )
+    await store.update_target_progress(
+        item.item_id, "group", "10001", batch_id=first, part_progress=1
+    )
+    t = (await store.get_item(item.item_id)).targets[0]
+    assert t.part_progress == 3
+    epoch = channels.get_state(CHANNEL_ONEBOT).epoch
+    assert await store.reserve_part(first, t.id, 3, epoch)
+    await store.finalize_item_after_attempt(item.item_id, batch_id=first)
+    second = await claim()
+    assert await store.reserve_part(second, t.id, 3, epoch)
+    await store.mark_target_outcome(
+        item.item_id, "group", "10001", batch_id=first, status="failed"
+    )
+    fresh = (await store.get_item(item.item_id)).targets[0]
+    assert fresh.owner_batch_id == second and fresh.in_flight_part == 3

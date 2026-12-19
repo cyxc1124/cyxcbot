@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 import httpx
+from nonebot.adapters.onebot.v11.exception import ActionFailed as OneBotActionFailed
 from nonebot.adapters.onebot.v11.message import Message
 from nonebot.log import logger
 
@@ -27,7 +28,7 @@ from shared.adapter.inbound import (
     is_group_event,
     user_id_of,
 )
-from shared.adapter.qq_errors import note_qq_api_error
+from shared.adapter.qq_errors import note_qq_api_error, qq_api_code
 from shared.notify.at_all import DYNAMIC_AT_ALL_FALLBACK, resolve_at_all_prefix
 from shared.notify.delivery import DeliveryCancelledError
 from shared.notify.pending_media import MISSING_PENDING_MEDIA
@@ -278,10 +279,11 @@ async def _send_official_parts(
                         )
                     break
                 except Exception as exc:
-                    # Only a definite platform rejection allows another attempt on this part.
-                    if (_is_url_forbidden(exc) or _is_rate_limited(exc)) and hasattr(
-                        can_send, "not_sent"
-                    ):
+                    if hasattr(can_send, "not_sent"):
+                        if qq_api_code(exc) is None:
+                            # A timeout may include an error-code-looking ID in the URL.
+                            # Its outcome is unknown, so never resend or try another bot.
+                            raise
                         await can_send.not_sent()
                     if limited and (_is_url_forbidden(exc) or _is_rate_limited(exc)):
                         _remember_official_reply(
@@ -351,7 +353,7 @@ async def _send_official_to_target(
         except DeliveryCancelledError:
             raise
         except Exception as exc:
-            if checkpoint_failed:
+            if checkpoint_failed or getattr(can_send, "in_flight", False):
                 raise
             last_exc = exc
     raise last_exc or RuntimeError("发送官方消息失败")
@@ -400,6 +402,10 @@ async def send_group(
             except DeliveryCancelledError:
                 raise
             except Exception as exc:
+                if getattr(can_send, "in_flight", False):
+                    if not isinstance(exc, OneBotActionFailed):
+                        raise
+                    await can_send.not_sent()
                 last_exc = exc
                 continue
             if on_part_sent is not None:
@@ -453,6 +459,10 @@ async def send_user(
             except DeliveryCancelledError:
                 raise
             except Exception as exc:
+                if getattr(can_send, "in_flight", False):
+                    if not isinstance(exc, OneBotActionFailed):
+                        raise
+                    await can_send.not_sent()
                 last_exc = exc
                 continue
             if on_part_sent is not None:

@@ -31,6 +31,8 @@ class PreparedPushMessage:
     media_status: Optional[str] = None
     media_note: Optional[str] = None
     total_parts_by_channel: dict[str, int] = field(default_factory=dict)
+    # Only fingerprints the renderer can map to this exact ordering may resume.
+    compatible_fingerprints: frozenset[str] = frozenset()
     at_all_prefix_channels: frozenset[str] = field(
         default_factory=lambda: frozenset({CHANNEL_OFFICIAL_QQ})
     )

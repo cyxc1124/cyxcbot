@@ -160,9 +160,22 @@ class BatchExecution:
                     reason=reason,
                     session=db,
                 )
+                item = await self.store.get_item(item_id, session=db)
+                # Expiration revokes new sends, but cannot retract a call already on the wire.
+                if res is None and item is not None and item.status == "expired":
+                    late = [
+                        t for t in item.targets if t.owner_batch_id == self.batch_id
+                    ]
+                    for target in late:
+                        target.owner_batch_id = None
+                    if any(
+                        t.status == TARGET_STATUS_SENT or t.part_progress > 0
+                        for t in late
+                    ):
+                        res = (item.status, "partial")
+                        reason = "事件失效前已发出的请求收到回执"
                 if res is not None:
                     _, outcome = res
-                    item = await self.store.get_item(item_id, session=db)
                     auto = self.active.automatic
                     await self.store.record_delivery(
                         DeliveryRecordInput(
@@ -213,6 +226,7 @@ class BatchExecution:
         state = self.dispatcher.channel_service.get_state(target.channel)
         return (
             state.available
+            and self.dispatcher.channel_service.connection_unchanged(target.channel)
             and state.epoch == self.epochs[target.id]
             and not self.active.abort_event.is_set()
             and not self.active.channel_abort_events[target.channel].is_set()
@@ -363,6 +377,13 @@ class BatchExecution:
 
     async def _send(self, item, target, handler, prepared, guard, lease):
         start, dropped = resolve_effective_start(target, at_all=self.at_all)
+        if (
+            start
+            and target.plan_fingerprint
+            and target.plan_fingerprint not in prepared.compatible_fingerprints
+        ):
+            self.reasons[item.id].append("分段计划变化，不能安全续发")
+            return False
         at_all = bool(
             self.at_all
             and target.target_type == "group"
@@ -415,11 +436,11 @@ class BatchExecution:
         error = result.error
         if result.success:
             status = TARGET_STATUS_SENT
-        elif result.terminal_rejected:
-            status = TARGET_STATUS_REJECTED
         elif guard.in_flight:
             status = TARGET_STATUS_UNCERTAIN
             error = "送达待核实，重发可能重复"
+        elif result.terminal_rejected:
+            status = TARGET_STATUS_REJECTED
         elif guard.unsubscribed:
             status = TARGET_STATUS_UNSUBSCRIBED
         else:
@@ -475,7 +496,7 @@ class _PartGuard:
         if not self() or self.in_flight:
             return False
         run = self.execution
-        if self.progressed and not await run._valid(self.item, self.handler):
+        if not await run._valid(self.item, self.handler):
             return False
         if not await run._subscribed(self.handler, self.item, self.target):
             self.unsubscribed = True
@@ -485,12 +506,16 @@ class _PartGuard:
         ):
             return False
         self.in_flight = True
-        if not self() or not await run._subscribed(
+        self.unsubscribed = not await run._subscribed(
             self.handler, self.item, self.target
-        ):
+        )
+        current = await run.store.get_claimed_target(
+            self.item.id, run.batch_id, self.target.id
+        )
+        if self.unsubscribed or current is None or not self():
             await self.not_sent()
             return False
-        return self()
+        return True
 
     async def not_sent(self):
         if self.in_flight:
