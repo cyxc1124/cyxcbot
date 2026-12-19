@@ -25,6 +25,7 @@ import { useToast } from '../../contexts/ToastContext'
 import { useMountAsync } from '../../hooks/useMountAsync'
 import { formatApiError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
+import { ReleaseDialog } from './ReleaseDialog'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
 import {
   CATEGORY_OPTIONS,
@@ -35,7 +36,6 @@ import {
   outcomeMeta,
   platformLabel,
   selectAllVisible,
-  summarizeSelection,
   targetStatusMeta,
   targetTypeLabel,
   toggleSelectedId,
@@ -230,16 +230,15 @@ export function PushQueuePage() {
     }
   }
 
-  const releaseSummary = useMemo(() => {
-    if (!releaseSelection) return { itemCount: 0, uniqueTargetCount: 0 }
-    return summarizeSelection(releaseSelection)
-  }, [releaseSelection])
-
-  const confirmRelease = async () => {
+  const confirmRelease = async (commandId: string, allowUncertain: boolean) => {
     if (submitting || !releaseSelection?.length) return
     setSubmitting(true)
     try {
-      const res = await releasePushItems(releaseSelection, false)
+      const res = await releasePushItems(releaseSelection, commandId, allowUncertain)
+      const batch = res.batch
+      if (batch?.status === 'running') {
+        setBatches((prev) => [batch, ...prev.filter((b) => b.id !== batch.id)])
+      }
       setReleaseSelection(null)
       setSelectedIds(new Set())
       const conflicts = res.results.filter((r) => r.status !== 'accepted')
@@ -567,6 +566,8 @@ export function PushQueuePage() {
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                     <span>
                       投递进度（只读）：已送达 {item.target_counts.sent} / {item.target_counts.total}
+                      {(item.target_counts.sending ?? 0) > 0 && ` · 投递中 ${item.target_counts.sending}`}
+                      {(item.target_counts.uncertain ?? 0) > 0 && ` · 送达待核实 ${item.target_counts.uncertain}`}
                       {item.target_counts.pending > 0 ? ` · 待发 ${item.target_counts.pending}` : ''}
                       {item.target_counts.failed > 0 ? ` · 失败待续 ${item.target_counts.failed}` : ''}
                       {item.target_counts.rejected > 0 ? ` · 平台拒绝 ${item.target_counts.rejected}` : ''}
@@ -649,30 +650,15 @@ export function PushQueuePage() {
         <Pagination page={page} pageSize={PAGE_SIZE} total={queue.total} onPageChange={setPage} />
       )}
 
-      <ConfirmDialog
-        open={!!releaseSelection?.length}
-        title="确认放行待发送消息"
-        message={
-          <div className="space-y-2">
-            <p>
-              即将按原始时间从早到晚补发 <strong className="text-foreground">{releaseSummary.itemCount}</strong> 条消息，
-              涉及 <strong className="text-foreground">{releaseSummary.uniqueTargetCount}</strong> 个待投递目标。
-            </p>
-            <ul className="list-disc pl-5 space-y-1 text-xs">
-              <li>同一目标跨插件发送间隔：{intervalSeconds} 秒</li>
-              <li>@全体状态：关闭（历史补发默认不 @全体）</li>
-              <li>接收范围只读，仅发给原计划中仍订阅且尚未送达的目标与分段</li>
-            </ul>
-          </div>
-        }
-        confirmLabel="确认放行"
-        cancelLabel="取消"
-        loading={submitting}
-        onCancel={() => {
-          if (!submitting) setReleaseSelection(null)
-        }}
-        onConfirm={() => void confirmRelease()}
-      />
+      {releaseSelection && (
+        <ReleaseDialog
+          selection={releaseSelection}
+          intervalSeconds={intervalSeconds}
+          submitting={submitting}
+          onCancel={() => setReleaseSelection(null)}
+          onConfirm={confirmRelease}
+        />
+      )}
 
       <ConfirmDialog
         open={!!ignoreSelection?.length}

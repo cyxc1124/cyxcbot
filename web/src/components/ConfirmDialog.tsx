@@ -7,6 +7,7 @@ type ConfirmDialogProps = {
   confirmLabel?: string
   cancelLabel?: string
   loading?: boolean
+  confirmDisabled?: boolean
   onConfirm: () => void
   onCancel: () => void
 }
@@ -18,6 +19,7 @@ export function ConfirmDialog({
   confirmLabel = '确认',
   cancelLabel = '取消',
   loading = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -66,7 +68,7 @@ export function ConfirmDialog({
           <button type="button" className="btn-secondary" disabled={loading} onClick={onCancel}>
             {cancelLabel}
           </button>
-          <button type="button" className="btn-danger" disabled={loading} onClick={onConfirm}>
+          <button type="button" className="btn-danger" disabled={loading || confirmDisabled} onClick={onConfirm}>
             {loading ? '处理中…' : confirmLabel}
           </button>
         </div>

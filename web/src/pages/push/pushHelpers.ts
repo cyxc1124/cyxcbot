@@ -65,7 +65,7 @@ export function summarizeSelection(chosen: PushQueueItem[]) {
   const uniqueTargets = new Set<string>()
   for (const item of chosen) {
     for (const target of item.targets) {
-      if (target.status === 'pending' || target.status === 'failed') {
+      if (!target.owner_batch_id && ['pending', 'failed', 'uncertain'].includes(target.status)) {
         uniqueTargets.add(`${target.channel}:${target.target_type}:${target.target_id}`)
       }
     }
@@ -148,6 +148,10 @@ export function mediaStatusMeta(status: string): { label: string; className: str
 
 export function targetStatusMeta(status: string): { label: string; className: string } {
   switch (status) {
+    case 'sending':
+      return { label: '投递中', className: 'badge-info' }
+    case 'uncertain':
+      return { label: '送达待核实', className: 'badge-warning' }
     case 'sent':
       return { label: '已送达', className: 'badge-success' }
     case 'pending':

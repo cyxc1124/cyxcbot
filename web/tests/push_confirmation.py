@@ -71,7 +71,10 @@ def check_actions(page: Page) -> None:
                 qq=dict(connected=True), official_qq=dict(connected=False)
             ),
             "push/queue": dict(items=visible, total=len(visible), page=1, page_size=20),
-            "push/queue/2": message(2, 5),
+            "push/queue/2": dict(
+                message(2, 5),
+                targets=[dict(message(2)["targets"][0], status="uncertain")],
+            ),
             "push/records": dict(
                 items=[
                     dict(
@@ -102,10 +105,17 @@ def check_actions(page: Page) -> None:
     expect(dialog).to_contain_text("补发 2 条")
     page.get_by_text("确认放行", exact=True).click()
     expect(dialog).not_to_be_visible()
+    first_id = writes[0][1]["command_id"]
+    assert first_id
     assert writes == [
         (
             "push/queue/release",
-            dict(items=[dict(id=1, version=1), dict(id=2, version=3)], at_all=False),
+            dict(
+                items=[dict(id=1, version=1), dict(id=2, version=3)],
+                at_all=False,
+                allow_uncertain=False,
+                command_id=first_id,
+            ),
         )
     ]
     page.get_by_label("选择消息 作者 3").check()
@@ -122,11 +132,22 @@ def check_actions(page: Page) -> None:
     page.goto("http://push.test/push/records")
     page.get_by_text("再次放行", exact=True).click()
     expect(dialog).to_contain_text("消息 2")
+    expect(dialog).to_contain_text("消息可能已送达")
+    expect(page.get_by_text("确认放行", exact=True)).to_be_disabled()
+    page.get_by_label("我已核实，确认重发这些消息").check()
+    expect(page.get_by_text("确认放行", exact=True)).to_be_enabled()
     page.get_by_text("确认放行", exact=True).click()
     expect(dialog).not_to_be_visible()
+    second_id = writes[-1][1]["command_id"]
+    assert second_id and second_id != first_id
     assert writes[-1] == (
         "push/queue/release",
-        dict(items=[dict(id=2, version=5)], at_all=False),
+        dict(
+            items=[dict(id=2, version=5)],
+            at_all=False,
+            allow_uncertain=True,
+            command_id=second_id,
+        ),
     )
     assert len(writes) == 4
     assert not errors, errors

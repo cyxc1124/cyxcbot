@@ -161,10 +161,13 @@ function buildQuery(params: Record<string, string | number | undefined>): string
 
 /** 合并开发模式下 StrictMode 触发的并发相同 GET 请求 */
 const inflightGetRequests = new Map<string, Promise<unknown>>()
+// 推送写操作后即使已有同路径 GET 尚未完成，也要发起新读取。
+let pushReadGeneration = 0
 
 function getInflightKey(method: string, path: string, auth: boolean): string | null {
   if (method !== 'GET') return null
-  return `${path}:${auth ? getAuthVersion() : ''}`
+  const generation = path.startsWith('/push/') ? pushReadGeneration : ''
+  return `${path}:${generation}:${auth ? getAuthVersion() : ''}`
 }
 
 async function requestResponse(
@@ -248,6 +251,13 @@ async function request<T>(
   }
 
   if (!inflightKey) {
+    if (method !== 'GET' && path.startsWith('/push/')) {
+      try {
+        return await execute()
+      } finally {
+        pushReadGeneration++
+      }
+    }
     return execute()
   }
 
@@ -870,10 +880,19 @@ export const getPushQueueItem = (itemId: number) =>
 
 type PushSelection = Pick<PushQueueItem, 'id' | 'version'>
 
-export const releasePushItems = (selection: PushSelection[], atAll = false) =>
+export const releasePushItems = (
+  selection: PushSelection[],
+  commandId: string,
+  allowUncertain: boolean,
+) =>
   request<PushReleaseResponse>('/push/queue/release', {
     method: 'POST',
-    body: JSON.stringify({ items: selection.map(({ id, version }) => ({ id, version })), at_all: atAll }),
+    body: JSON.stringify({
+      items: selection.map(({ id, version }) => ({ id, version })),
+      command_id: commandId,
+      at_all: false,
+      allow_uncertain: allowUncertain,
+    }),
   })
 
 export const ignorePushItems = (selection: PushSelection[], reason = '') =>

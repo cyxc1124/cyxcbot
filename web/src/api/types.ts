@@ -952,6 +952,7 @@ export interface PushSummary {
 }
 
 export interface PushQueueTarget {
+  owner_batch_id?: number | null
   id: number
   channel: string
   target_type: string
@@ -964,6 +965,8 @@ export interface PushQueueTarget {
 }
 
 export interface PushTargetCounts {
+  sending?: number
+  uncertain?: number
   total: number
   pending: number
   sent: number

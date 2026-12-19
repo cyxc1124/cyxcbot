@@ -13,7 +13,7 @@ import type {
   PushRecordListResponse,
   PushSettings,
 } from '../../api/types'
-import { ConfirmDialog } from '../../components/ConfirmDialog'
+import { ReleaseDialog } from './ReleaseDialog'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { Pagination } from '../../components/Pagination'
@@ -31,7 +31,6 @@ import {
   outcomeMeta,
   platformLabel,
   targetStatusMeta,
-  summarizeSelection,
   targetTypeLabel,
 } from './pushHelpers'
 
@@ -133,11 +132,15 @@ export function PushRecordsPage() {
     }
   }
 
-  const handleConfirmReRelease = async () => {
+  const handleConfirmReRelease = async (commandId: string, allowUncertain: boolean) => {
     if (submitting || !reReleaseRecord) return
     setSubmitting(true)
     try {
-      const res = await releasePushItems([reReleaseRecord], false)
+      const res = await releasePushItems([reReleaseRecord], commandId, allowUncertain)
+      const batch = res.batch
+      if (batch?.status === 'running') {
+        setRunningBatches((prev) => [batch, ...prev.filter((b) => b.id !== batch.id)])
+      }
       setReReleaseRecord(null)
       if (res.accepted_ids.length > 0) {
         showToast('success', `已重新提交放行（间隔 ${res.interval_seconds} 秒，关闭 @全体）`)
@@ -395,18 +398,16 @@ export function PushRecordsPage() {
         <Pagination page={page} pageSize={PAGE_SIZE} total={data.total} onPageChange={setPage} />
       )}
 
-      <ConfirmDialog
-        open={reReleaseRecord !== null}
-        title="确认再次放行该消息"
-        message={`确认补发「${reReleaseRecord?.summary || reReleaseRecord?.event_id}」给 ${reReleaseRecord ? summarizeSelection([reReleaseRecord]).uniqueTargetCount : 0} 个仍待投递的原计划目标（同一目标间隔 ${settings?.push_target_interval_seconds ?? 15} 秒，关闭 @全体）。`}
-        confirmLabel="确认放行"
-        cancelLabel="取消"
-        loading={submitting}
-        onCancel={() => {
-          if (!submitting) setReReleaseRecord(null)
-        }}
-        onConfirm={() => void handleConfirmReRelease()}
-      />
+      {reReleaseRecord && (
+        <ReleaseDialog
+          selection={[reReleaseRecord]}
+          intervalSeconds={settings?.push_target_interval_seconds ?? 15}
+          submitting={submitting}
+          retry
+          onCancel={() => setReReleaseRecord(null)}
+          onConfirm={handleConfirmReRelease}
+        />
+      )}
     </div>
   )
 }

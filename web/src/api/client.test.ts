@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ApiClientError, getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken, getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin, pollDouyinQrcodeLogin, putPassword, streamLogs } from './client'
+import { getPushBatches, releasePushItems, ApiClientError, getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken, getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin, pollDouyinQrcodeLogin, putPassword, streamLogs } from './client'
 
 let replies: ((value: unknown) => void)[]
 const fetchMock = vi.fn()
@@ -259,4 +259,17 @@ describe('authenticated log SSE requests', () => {
     await rejected
     expect(fetchMock.mock.calls[0][1].signal).toBe(controller.signal)
   })
+})
+
+it('does not reuse a running-batch query started before release', async () => {
+  const before = getPushBatches({ status: 'running' })
+  const post = releasePushItems([{ id: 12, version: 2 }], 'command-1', false)
+  replies[1]({ accepted_ids: [12], batch: { id: 8 } })
+  await post
+  const after = getPushBatches({ status: 'running' })
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  replies[0]({ items: [] })
+  replies[2]({ items: [{ id: 8 }] })
+  expect((await before).items).toEqual([])
+  expect((await after).items).toEqual([{ id: 8 }])
 })
