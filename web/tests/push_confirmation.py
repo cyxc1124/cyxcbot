@@ -64,6 +64,10 @@ def check_actions(page: Page) -> None:
                     )
                 )
             return
+        if endpoint == "push/queue" and batch["status"] == "aborted":
+            # A failed list refresh cannot resurrect the aborted batch.
+            route.fulfill(status=503, json={})
+            return
         data = {
             "setup/status": dict(initialized=True),
             "auth/me": dict(username="review"),
@@ -130,9 +134,13 @@ def check_actions(page: Page) -> None:
         "push/queue/ignore",
         dict(items=[dict(id=3, version=1)], reason=""),
     )
-    page.get_by_text("中止批次", exact=True).click()
+    with page.expect_response("**/push/batches/7/abort"):
+        page.get_by_text("中止批次", exact=True).click()
+    expect(page.get_by_text("补发批次 #7", exact=True)).not_to_be_visible()
     expect(page.get_by_text("中止批次", exact=True)).not_to_be_visible()
     assert writes[-1][0] == "push/batches/7/abort"
+    expect(page.get_by_text("后端服务暂不可用", exact=False).first).to_be_visible()
+    expect(page.get_by_text("补发批次 #7", exact=True)).not_to_be_visible()
     page.goto("http://push.test/push/records")
     page.get_by_text("再次放行", exact=True).click()
     expect(dialog).to_contain_text("消息 2")
