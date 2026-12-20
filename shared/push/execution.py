@@ -22,6 +22,7 @@ from shared.push.live_sources import route_live_item
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
 from shared.push.receipts import interrupt_attempts
 from shared.push.recovery import _audit_result
+from shared.push.settings import is_dynamic_post, online_timeout_reached
 from shared.push.settlement import (
     counted_outcome,
     interrupt_target,
@@ -39,6 +40,8 @@ from shared.push.types import (
     OUTCOME_SUCCESS,
     PLUGIN_LIVE_MONITOR,
     QUEUE_STATUS_EXPIRED,
+    QUEUE_STATUS_PENDING,
+    REASON_ONLINE_TIMEOUT,
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_FAILED,
     TARGET_STATUS_REJECTED,
@@ -57,6 +60,7 @@ from .contracts import (
 from .tasks import finish_handoff
 
 if TYPE_CHECKING:
+    from .contracts import PushPluginHandler
     from .dispatcher import PushDispatcher, _ActiveBatchState
 
 
@@ -116,10 +120,14 @@ class BatchExecution:
         self.at_all = at_all
         self.interval = interval
         self.epochs: dict[int, int] = {}
-        self.prepared: dict[int, asyncio.Task[PreparedPushMessage | None]] = {}
+        self.prepared: dict[
+            int,
+            tuple[PushPluginHandler | None, asyncio.Task[PreparedPushMessage | None]],
+        ] = {}
         self.remaining: dict[int, int] = defaultdict(int)
         self.reasons: dict[int, list[str]] = defaultdict(list)
         self.aborted: set[int] = set()
+        self.timed_out: set[int] = set()
         self.finished: dict[int, str] = {}
         self.deferred: set[int] = set()
         self.budgets: dict[int, _PartBudget] = defaultdict(_PartBudget)
@@ -171,8 +179,9 @@ class BatchExecution:
             await self.finish()
 
     async def _release_prepared(self, item_id):
-        task = self.prepared.pop(item_id, None)
-        if task is not None:
+        entry = self.prepared.pop(item_id, None)
+        if entry is not None:
+            _, task = entry
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
@@ -285,6 +294,12 @@ class BatchExecution:
                 counted = outcome == OUTCOME_ABORTED or (
                     aborted and outcome == OUTCOME_PARTIAL
                 )
+                if (
+                    item_id in self.timed_out
+                    and item.status == QUEUE_STATUS_PENDING
+                    and not item.enqueue_reason
+                ):
+                    item.enqueue_reason = REASON_ONLINE_TIMEOUT
                 if aborted and not reason and outcome != OUTCOME_SUCCESS:
                     reason = item.status_reason = "批次已中止"
             await self.store.record_delivery(
@@ -357,8 +372,24 @@ class BatchExecution:
             or self.dispatcher.get_handler(item.source_plugin) is not handler
         ):
             return False
+        if not self.active.automatic:
+            return True
+        if item.id in self.timed_out:
+            return False
+        if is_dynamic_post(item):
+            from shared.config.service import get_config_service
+
+            minutes = (
+                get_config_service().get_snapshot().dynamic_online_push_timeout_minutes
+            )
+            if online_timeout_reached(item, minutes, utcnow()):
+                self.timed_out.add(item.id)
+                self.reasons[item.id].append(
+                    "已达到在线自动推送时限，剩余目标等待管理员处理"
+                )
+                return False
         check = getattr(handler, "can_auto_send", None)
-        return not self.active.automatic or check is None or check(item, target)
+        return check is None or check(item, target)
 
     def _stop_events(self, target):
         return self.active.abort_event, self.active.channel_abort_events[target.channel]
@@ -433,7 +464,7 @@ class BatchExecution:
         await wait_with_abort(lambda: stack.enter_async_context(network), events)
         return False
 
-    async def _prepare(self, item):
+    async def _prepare(self, item, handler):
 
         # Last-waiter cancellation must let a local SQLite write finish before
         # the same batch tries to take the writer lock for settlement.
@@ -441,11 +472,7 @@ class BatchExecution:
             self.store.mark_sending(item.id, batch_id=self.batch_id)
         ):
             return None
-        handler = self.dispatcher.get_handler(item.source_plugin)
-        if handler is None:
-            self.reasons[item.id].append("未注册推送处理器")
-            return None
-        if not await self._valid(item, handler):
+        if handler is None or not await self._valid(item, handler):
             return None
         async with self.dispatcher._preparation_slots:
             groups, users = await handler.get_active_targets(item.source_key)
@@ -519,10 +546,31 @@ class BatchExecution:
             self.reasons[item.id].append("通道离线或连接已变化")
             return
         if item.id not in self.prepared:
-            self.prepared[item.id] = asyncio.create_task(self._prepare(item))
-        prepared = await self._await_shared(self.prepared[item.id], target)
-        handler = self.dispatcher.get_handler(item.source_plugin)
-        if handler is None:
+            handler = self.dispatcher.get_handler(item.source_plugin)
+            self.prepared[item.id] = (
+                handler,
+                asyncio.create_task(self._prepare(item, handler)),
+            )
+        handler, task = self.prepared[item.id]
+        prepared = await self._await_shared(task, target)
+        if (
+            handler is None
+            or self.dispatcher.get_handler(item.source_plugin) is not handler
+        ):
+            reason = (
+                "未注册推送处理器"
+                if handler is None
+                else "准备期间推送处理器已注销或更换"
+            )
+            self.reasons[item.id].append(reason)
+            await self.store.mark_target_outcome(
+                item.id,
+                target.target_type,
+                target.target_id,
+                batch_id=self.batch_id,
+                status=TARGET_STATUS_FAILED,
+                error=reason,
+            )
             return
         if prepared is None:
             if not await self._subscribed(handler, item, target):

@@ -1,10 +1,10 @@
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from test_push_dispatcher import (
     CHANNEL_OFFICIAL_QQ,
-    REASON_OFFLINE_BACKLOG,
     PlannedTarget,
     PushEnqueueRequest,
     ReleaseValidationResult,
@@ -29,7 +29,8 @@ def req(**kw):
         event_type="dynamic",
         source_key="100",
         event_id="400",
-        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        event_time=datetime.now(timezone.utc),
+        enqueue_reason="",
         targets=[PlannedTarget("group", "OPENID_B", **kw)],
     )
 

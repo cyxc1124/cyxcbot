@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
+from shared.push.types import (
+    EVENT_TYPE_DYNAMIC,
+    EVENT_TYPE_VIDEO,
+    PLATFORM_BILIBILI,
+    ensure_utc,
+)
+
 DEFAULT_PUSH_TARGET_INTERVAL_SECONDS = 15
 MIN_PUSH_TARGET_INTERVAL_SECONDS = 1
 MAX_PUSH_TARGET_INTERVAL_SECONDS = 3600
@@ -41,3 +50,18 @@ def validate_dynamic_online_push_timeout(value: int) -> int:
             f"{MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES} 分钟之间"
         )
     return value
+
+
+def is_dynamic_post(event) -> bool:
+    return event.platform == PLATFORM_BILIBILI and event.event_type in (
+        EVENT_TYPE_DYNAMIC,
+        EVENT_TYPE_VIDEO,
+    )
+
+
+def online_timeout_reached(event, minutes: int, now: datetime) -> bool:
+    """Only ordinary Bilibili posts and videos have an online delivery deadline."""
+    if not minutes or not is_dynamic_post(event):
+        return False
+    published = ensure_utc(event.event_time)
+    return published is None or now - published >= timedelta(minutes=minutes)

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy import event, func, or_, select, update
+from sqlalchemy import and_, event, func, or_, select, update
 from sqlalchemy.util import await_only
 
 from shared.db.defaults import utcnow
@@ -24,18 +24,28 @@ from shared.push.channel_state import (
     ChannelAvailabilityService,
     get_channel_availability_service,
 )
-from shared.push.queue_store import PushQueueStore, get_push_queue_store
+from shared.push.queue_store import (
+    PushQueueStore,
+    get_push_queue_store,
+    select_counted_page,
+)
 from shared.push.rate_limiter import (
     TargetRateLimiter,
     get_target_rate_limiter,
 )
 from shared.push.settings import (
     DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+    is_dynamic_post,
+    online_timeout_reached,
     validate_push_target_interval,
 )
 from shared.push.types import (
+    ACTION_EXPIRE,
+    ACTION_IGNORE,
     BATCH_STATUS_RUNNING,
+    EVENT_TYPE_PINNED,
     KNOWN_CHANNELS,
+    REASON_ONLINE_TIMEOUT,
     TRIGGER_MODE_AUTO,
     TRIGGER_MODE_MANUAL,
     PushEnqueueRequest,
@@ -157,6 +167,14 @@ class PushDispatcher:
                 logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
             await asyncio.sleep(3)
 
+    def awaiting_predecessor(self, now: datetime):
+        """Read-only SQL predicate for the current run's ordered handoffs."""
+        return (
+            outbox.predecessor_query(PushBatch.id, now, run_id=self._run_id)
+            .correlate(PushBatch)
+            .exists()
+        )
+
     async def reconcile(self, *, shutdown=False) -> None:
         # A missed handoff is not permission to send history. A ready job
         # whose ticket was never presented is returned to manual review.
@@ -211,10 +229,42 @@ class PushDispatcher:
         session,
         auto_targets,
         interval_seconds=None,
-        auto_rate_limit_enabled=False,
+        auto_rate_limit_enabled: bool | None = None,
         reopen_terminal=False,
         epochs=None,
     ) -> StagedEvent:
+        from shared.config.service import get_config_service
+
+        snapshot = get_config_service().get_snapshot()
+        if auto_rate_limit_enabled is None:
+            auto_rate_limit_enabled = snapshot.push_auto_rate_limit_enabled
+
+        # Source eligibility is an upper bound. A reconnect after polling or a
+        # late render must never promote historical posts to automatic delivery.
+        if auto_targets and is_dynamic_post(request):
+            approved = set()
+            reason = request.enqueue_reason
+            for target in request.targets:
+                key = (target.target_type, target.target_id)
+                if key not in auto_targets:
+                    continue
+                decision = self.channel_service.decide_for_channel(
+                    target.resolved_channel(),
+                    request.event_time,
+                    event_time_reliable=request.event_time_reliable,
+                )
+                if decision.action == "auto":
+                    approved.add(key)
+                elif not reason:
+                    reason = decision.reason
+            if approved and online_timeout_reached(
+                request, snapshot.dynamic_online_push_timeout_minutes, utcnow()
+            ):
+                approved.clear()
+                reason = reason or REASON_ONLINE_TIMEOUT
+            auto_targets = approved
+            if reason != request.enqueue_reason:
+                request = replace(request, enqueue_reason=reason)
         staged = await approvals.stage_event(
             self.store,
             request,
@@ -449,6 +499,7 @@ class PushDispatcher:
                         .where(
                             PushBatch.id == batch_id,
                             PushBatch.status == BATCH_STATUS_RUNNING,
+                            PushBatch.abort_requested.is_(False),
                         )
                         .values(
                             abort_requested=True,
@@ -456,7 +507,13 @@ class PushDispatcher:
                             updated_at=utcnow(),
                         )
                     )
-                    if not changed.rowcount:
+                    # Repeated requests still drain the same outstanding receipts.
+                    if not changed.rowcount and not await db.scalar(
+                        select(PushBatch.abort_requested).where(
+                            PushBatch.id == batch_id,
+                            PushBatch.status == BATCH_STATUS_RUNNING,
+                        )
+                    ):
                         return False
                     if await db.get(PushDispatchJob, batch_id) is None:
                         # Legacy empty plans have no worker or receipts to drain.
@@ -560,10 +617,34 @@ class PushDispatcher:
         if source_key:
             conditions.append(PushDeliveryRecord.source_key == source_key.strip())
         if queue_item_id is not None and event_id:
+            # A legacy event-only record cannot identify one of several snapshots.
+            # Terminal cleanup also nulls queue_item_id on approvals and decisions.
+            record = PushDeliveryRecord
+            item = PushQueueItem
+            sole_snapshot = (
+                select(func.min(item.id))
+                .where(
+                    item.source_plugin == record.source_plugin,
+                    item.source_key == record.source_key,
+                    item.platform == record.platform,
+                    item.event_type == record.event_type,
+                    item.event_id == record.event_id,
+                )
+                .having(func.count() == 1)
+                .correlate(record)
+                .scalar_subquery()
+            )
             conditions.append(
                 or_(
-                    PushDeliveryRecord.queue_item_id == queue_item_id,
-                    PushDeliveryRecord.event_id == event_id.strip(),
+                    record.queue_item_id == queue_item_id,
+                    and_(
+                        record.queue_item_id.is_(None),
+                        record.event_id == event_id.strip(),
+                        record.event_type != EVENT_TYPE_PINNED,
+                        record.batch_id.is_(None),
+                        record.action.not_in((ACTION_IGNORE, ACTION_EXPIRE)),
+                        sole_snapshot == queue_item_id,
+                    ),
                 )
             )
         elif queue_item_id is not None:
@@ -571,11 +652,13 @@ class PushDispatcher:
         elif event_id:
             conditions.append(PushDeliveryRecord.event_id == event_id.strip())
         if search:
-            pattern = f"%{search.strip()}%"
+            keyword = search.strip()
             conditions.append(
-                PushDeliveryRecord.source_name.ilike(pattern)
-                | PushDeliveryRecord.source_key.ilike(pattern)
-                | PushDeliveryRecord.summary.ilike(pattern)
+                or_(
+                    PushDeliveryRecord.source_name.icontains(keyword, autoescape=True),
+                    PushDeliveryRecord.source_key.icontains(keyword, autoescape=True),
+                    PushDeliveryRecord.summary.icontains(keyword, autoescape=True),
+                )
             )
         if start_time is not None:
             conditions.append(PushDeliveryRecord.created_at >= ensure_utc(start_time))
@@ -583,31 +666,24 @@ class PushDispatcher:
             conditions.append(PushDeliveryRecord.created_at <= ensure_utc(end_time))
 
         async with get_session() as session:
-            count_stmt = select(func.count()).select_from(PushDeliveryRecord)
-            if conditions:
-                count_stmt = count_stmt.where(*conditions)
-            total = int((await session.scalar(count_stmt)) or 0)
-
+            order = (PushDeliveryRecord.created_at.desc(), PushDeliveryRecord.id.desc())
             stmt = (
-                select(PushDeliveryRecord, PushQueueItem.status)
+                select_counted_page(
+                    PushDeliveryRecord, conditions, order, page, page_size
+                )
+                .add_columns(PushQueueItem.status)
                 .outerjoin(
                     PushQueueItem,
                     PushDeliveryRecord.queue_item_id == PushQueueItem.id,
                 )
-                .order_by(
-                    PushDeliveryRecord.created_at.desc(),
-                    PushDeliveryRecord.id.desc(),
-                )
-                .offset((max(1, page) - 1) * page_size)
-                .limit(page_size)
             )
-            if conditions:
-                stmt = stmt.where(*conditions)
-            rows = list((await session.execute(stmt)).all())
+            rows = (await session.execute(stmt)).all()
+            total = rows[0].total
             result: list[tuple[PushDeliveryRecord, Optional[str]]] = []
-            for rec, item_status in rows:
-                session.expunge(rec)
-                result.append((rec, item_status))
+            for rec, _, item_status in rows:
+                if rec is not None:
+                    session.expunge(rec)
+                    result.append((rec, item_status))
             return result, total
 
 

@@ -54,6 +54,8 @@ export function PushRecordsPage() {
 
   const [reReleaseRecord, setReReleaseRecord] = useState<PushQueueItem | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState('')
+  const [loadingRecordId, setLoadingRecordId] = useState<number | null>(null)
 
   const readPage = useCallback(async (signal: AbortSignal) => {
     const [recRes, batchRes, settingsRes] = await Promise.all([
@@ -83,10 +85,12 @@ export function PushRecordsPage() {
     usePushPolling(readPage, '加载发送记录失败')
   const data = hasPage ? snapshot : null
   const detailRequest = useRef<AbortController | null>(null)
-  useEffect(() => () => {
+  const cancelDetail = useCallback(() => {
     detailRequest.current?.abort()
     detailRequest.current = null
-  }, [readPage])
+    setLoadingRecordId(null)
+  }, [])
+  useEffect(() => cancelDetail, [readPage, cancelDetail])
 
   const handleSearch = (event: React.FormEvent) => {
     event.preventDefault()
@@ -94,10 +98,11 @@ export function PushRecordsPage() {
     setPage(1)
   }
 
-  const openReRelease = async (id: number | null) => {
+  const openReRelease = async (recordId: number, id: number | null) => {
     if (!id || submitting || detailRequest.current) return
     const request = new AbortController()
     detailRequest.current = request
+    setLoadingRecordId(recordId)
     try {
       const item = await getPushQueueItem(id, request.signal)
       if (request.signal.aborted) return
@@ -105,19 +110,23 @@ export function PushRecordsPage() {
         showToast('error', item.handler_available === false
           ? '来源处理器未就绪，暂不能再次放行'
           : '消息状态已变化，请刷新后重新确认')
-        await refresh()
+        void refresh()
         return
       }
       setReReleaseRecord(item)
     } catch (err) {
       if (!request.signal.aborted) showToast('error', formatApiError(err, '读取待发送消息失败'))
     } finally {
-      if (detailRequest.current === request) detailRequest.current = null
+      if (detailRequest.current === request) {
+        detailRequest.current = null
+        setLoadingRecordId(null)
+      }
     }
   }
 
   const handleConfirmReRelease = async (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => {
     if (submitting || !reReleaseRecord) return
+    setSubmitError('')
     setSubmitting(true)
     beginWrite()
     let batch: PushBatch | null = null
@@ -131,13 +140,16 @@ export function PushRecordsPage() {
         showToast('error', res.results[0]?.message || '该消息当前不可再次放行')
       }
     } catch (err) {
-      showToast('error', formatApiError(err, '重新放行失败'))
+      const message = formatApiError(err, '重新放行失败')
       if (err instanceof ApiClientError && err.status === 409) {
+        showToast('error', message)
         setReReleaseRecord(null)
+      } else {
+        setSubmitError(message)
       }
     } finally {
-      await finishWrite(batch)
       setSubmitting(false)
+      void finishWrite(batch)
     }
   }
 
@@ -160,8 +172,7 @@ export function PushRecordsPage() {
       <ActiveBatchBanner
         batches={runningBatches}
         onUpdating={() => {
-          detailRequest.current?.abort()
-          detailRequest.current = null
+          cancelDetail()
           beginWrite()
         }}
         onUpdated={(batch) => {
@@ -348,11 +359,14 @@ export function PushRecordsPage() {
                       <button
                         type="button"
                         className="btn-primary min-h-9 px-3 py-1.5 text-xs"
-                        disabled={submitting}
-                        onClick={() => void openReRelease(rec.queue_item_id)}
+                        disabled={submitting || loadingRecordId !== null}
+                        aria-busy={loadingRecordId === rec.id}
+                        onClick={() => void openReRelease(rec.id, rec.queue_item_id)}
                       >
-                        再次放行
+                        {loadingRecordId === rec.id ? '读取中…' : '再次放行'}
                       </button>
+                    ) : rec.re_release_blocked_reason ? (
+                      <span className="badge-neutral">{rec.re_release_blocked_reason}</span>
                     ) : isExpired ? (
                       <span className="badge-neutral">已失效，不可放行</span>
                     ) : null}
@@ -409,7 +423,11 @@ export function PushRecordsPage() {
           intervalSeconds={settings?.push_target_interval_seconds ?? 15}
           submitting={submitting}
           retry
-          onCancel={() => setReReleaseRecord(null)}
+          error={submitError}
+          onCancel={() => {
+            setReReleaseRecord(null)
+            setSubmitError('')
+          }}
           onConfirm={handleConfirmReRelease}
         />
       )}

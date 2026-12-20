@@ -13,36 +13,67 @@ export function usePushPolling(readPage: ReadPage, fallback: string) {
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
-    let request: AbortController | null = null
+    let request: { batches: AbortController; page: AbortController } | null = null
     const stop = () => {
       clearTimeout(timer)
-      request?.abort()
+      request?.batches.abort()
+      request?.page.abort()
       request = null
     }
-    const refresh = async () => {
-      if (request || writes.current) return
-      clearTimeout(timer)
-      request = new AbortController()
-      const { signal } = request
-      const [batches, page] = await Promise.allSettled([
-        getRunningPushBatches(signal),
-        readPage(signal),
-      ])
-      if (signal.aborted) return
-      request = null
-      if (batches.status === 'fulfilled') setRunningBatches(batches.value)
-      const error = page.status === 'rejected'
-        ? formatApiError(page.reason, fallback)
-        : batches.status === 'rejected' ? formatApiError(batches.reason, '加载运行批次失败') : ''
+    const showError = (error: string) => {
       setResult((prev) => ({
         query: readPage,
-        hasPage: page.status === 'fulfilled' || (prev?.query === readPage && prev.hasPage),
+        hasPage: prev?.query === readPage && prev.hasPage,
         error,
       }))
+    }
+    const loadPage = async (page: AbortController) => {
+      try {
+        await readPage(page.signal)
+        if (!page.signal.aborted) setResult({ query: readPage, hasPage: true, error: '' })
+        return true
+      } catch (err) {
+        if (!page.signal.aborted) {
+          // 页面内的 Promise.all 首次失败时，取消尚未返回的其他读取。
+          page.abort()
+          showError(formatApiError(err, fallback))
+        }
+        return false
+      }
+    }
+    const refresh = async (canRetry = true) => {
+      if (request || writes.current) return
+      clearTimeout(timer)
+      const current = { batches: new AbortController(), page: new AbortController() }
+      request = current
+      // 通常只需在批次查询后读一次页面。分页较慢时让列表先显示。
+      let earlyPage: Promise<boolean> | undefined
+      timer = setTimeout(() => { earlyPage = loadPage(current.page) }, 150)
+      let batches: PushBatch[] | undefined
+      let batchError = ''
+      try {
+        batches = await getRunningPushBatches(current.batches.signal)
+      } catch (err) {
+        batchError = formatApiError(err, '加载运行批次失败')
+      }
+      if (request !== current) return
+      clearTimeout(timer)
+      if (batches) setRunningBatches(batches)
+      if (batches?.length === 0 && earlyPage) {
+        // 首次打开或写入后也可能恰逢末批结束，提前发出的请求即使晚返回也可能是旧快照。
+        current.page.abort()
+        current.page = new AbortController()
+        earlyPage = undefined
+      }
+      const loaded = await (earlyPage ?? loadPage(current.page))
+      if (request !== current) return
+      request = null
+      if (loaded && batchError) showError(batchError)
 
-      // 取完所有批次分页后再计时，避免慢请求反复被下一轮作废。
-      if (batches.status === 'rejected' || batches.value.length) {
+      if (batches?.length) {
         timer = setTimeout(refresh, 2000)
+      } else if (canRetry && (!loaded || !batches)) {
+        timer = setTimeout(() => void refresh(false), 2000)
       }
     }
     active.current = { refresh, stop }

@@ -1,0 +1,141 @@
+"""Exercise selection, failed writes and slow detail reads on the built React pages."""
+
+from urllib.parse import urlsplit
+
+from playwright.sync_api import Page, Route, expect, sync_playwright
+from push_confirmation import DIST, message
+
+
+def check_page(page: Page, action: str, *, opened: bool = False, fail: bool = False):
+    records = action == "retry"
+    ignore = action == "ignore"
+    confirm = "确认忽略" if ignore else "确认放行"
+    bulk = "忽略选中" if ignore else "批量放行"
+    items = [message(201, 2), message(202)]
+    # A is in an older batch for 201, and pending for 202. Only B is pending for 201.
+    first = items[0]
+    owned = first["targets"][0]
+    first["targets"].append(dict(owned, target_id="10002", id=2))
+    owned.update(id=1, owner_batch_id=7, status="sending")
+    first["target_counts"].update(total=2, sending=1)
+    batch = dict(
+        id=7, status="running", completed_items=0, failed_items=0, aborted_items=0
+    )
+    writes = []
+    details = []
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+
+    def serve(route: Route) -> None:
+        path = urlsplit(route.request.url).path
+        if not path.startswith("/api/v1/"):
+            route.fulfill(
+                path=DIST / (path[1:] if path.startswith("/assets/") else "index.html")
+            )
+            return
+        endpoint = path.removeprefix("/api/v1/")
+        if route.request.method == "POST":
+            writes.append((endpoint, route.request.post_data_json))
+            if fail:
+                route.fulfill(status=503, json={})
+            else:
+                route.fulfill(json=dict(results=[], accepted_ids=[], ignored_ids=[]))
+            return
+        if endpoint == "push/settings" and fail and writes:
+            # Keep the post-write refresh pending until the page closes.
+            return
+        if endpoint.startswith("push/queue/"):
+            details.append(route)
+            return
+        data = {
+            "setup/status": dict(initialized=True),
+            "auth/me": dict(username="review", is_admin=True),
+            "connections/bots": dict(
+                qq=dict(connected=True), official_qq=dict(connected=False)
+            ),
+            "push/queue": dict(items=items, total=2, pending_total=2),
+            "push/records": dict(
+                items=[
+                    dict(
+                        i, queue_item_id=i["id"], can_re_release=True, outcome="failed"
+                    )
+                    for i in items
+                ],
+                total=2,
+            ),
+            "push/summary": dict(pending_count=2),
+            "push/settings": dict(push_target_interval_seconds=15),
+            "push/batches": dict(items=[] if fail else [batch]),
+        }
+        route.fulfill(json=data.get(endpoint, {}))
+
+    page.route("**/*", serve)
+    page.clock.install()
+    page.goto("http://push.test/push/" + ("records" if records else "queue"))
+    dialog = page.get_by_role("dialog")
+    if records:
+        retry = page.get_by_role("button", name="再次放行", exact=True)
+        with page.expect_request("**/push/queue/201"):
+            retry.first.click()
+        expect(page.get_by_role("button", name="读取中…")).to_be_disabled()
+        expect(retry.last).to_be_disabled()
+        assert len(details) == 1
+        details[0].fulfill(json=first)
+        expect(dialog).to_contain_text("消息 201")
+    else:
+        page.get_by_label("全选本页").check()
+        if opened or fail:
+            page.get_by_text(f"{bulk} (2)", exact=True).click()
+        if not fail:
+            first.update(version=3)
+            first["target_counts"].update(sending=0, pending=2)
+            owned.update(owner_batch_id=None, status="pending")
+            page.clock.fast_forward(2200)
+            expect(
+                page.get_by_text("请核对目标后重新勾选", exact=False)
+            ).to_be_attached()
+            if not opened:
+                changed = page.get_by_label("选择消息 作者 201")
+                expect(changed).not_to_be_checked()
+                expect(page.get_by_label("选择消息 作者 202")).to_be_checked()
+                page.get_by_text(f"{bulk} (1)", exact=True).click()
+        count = 2 if opened or fail else 1
+        expect(dialog).to_contain_text(f"{count} 个群或好友，共 {count} 次待投递")
+
+    dialog.get_by_text(confirm, exact=True).click()
+    if fail:
+        for attempt in range(2):
+            if attempt:
+                dialog.get_by_text(confirm, exact=True).click()
+            expect(dialog.get_by_role("alert")).to_contain_text("后端服务暂不可用")
+            expect(dialog.get_by_text("取消", exact=True)).to_be_enabled()
+        assert len(writes) == 2 and writes[0] == writes[1]
+        if ignore:
+            dialog.get_by_text("取消", exact=True).click()
+        else:
+            page.keyboard.press("Escape")
+    expect(dialog).not_to_be_visible()
+    expected = [dict(id=201, version=2), dict(id=202, version=1)]
+    if records:
+        expected = expected[:1]
+    elif not opened and not fail:
+        expected = expected[1:]
+    assert writes[0][0] == "push/queue/" + ("ignore" if ignore else "release")
+    assert writes[0][1]["items"] == expected
+    if not opened and not fail:
+        page.get_by_label("全选本页").check()
+        page.get_by_text(f"{bulk} (2)", exact=True).click()
+        expect(dialog).to_contain_text("2 个群或好友，共 3 次待投递")
+    assert not errors, errors
+    page.close()
+
+
+if __name__ == "__main__":
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel="chromium")
+        for action in ["release", "ignore"]:
+            for opened in [False, True]:
+                check_page(browser.new_page(), action, opened=opened)
+        for action in ["release", "ignore", "retry"]:
+            check_page(browser.new_page(), action, fail=True)
+        browser.close()

@@ -38,11 +38,13 @@ import {
   outcomeMeta,
   partLabel,
   platformLabel,
+  type QueueSelection,
+  reconcileSelection,
   selectAllVisible,
   summarizeSelection,
   targetStatusMeta,
   targetTypeLabel,
-  toggleSelectedId,
+  toggleSelectedItem,
 } from './pushHelpers'
 
 const PAGE_SIZE = 20
@@ -123,13 +125,15 @@ export function PushQueuePage() {
   const [summary, setSummary] = useState<PushSummary | null>(null)
   const [settings, setSettings] = useState<PushSettings | null>(null)
 
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set())
+  const [selection, setSelection] = useState<QueueSelection>(() => new Map())
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
 
   // 后台轮询可能改变分页，展示与提交都使用打开确认框时的选择和版本。
   const [releaseSelection, setReleaseSelection] = useState<PushQueueItem[] | null>(null)
   const [ignoreSelection, setIgnoreSelection] = useState<PushQueueItem[] | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState('')
+  const ignoreSummary = summarizeSelection(ignoreSelection ?? [])
 
   const readPage = useCallback(async (signal: AbortSignal) => {
     const [queueRes, summaryRes, settingsRes] = await Promise.all([
@@ -148,31 +152,26 @@ export function PushQueuePage() {
     if (signal.aborted) return
     const lastPage = Math.max(1, Math.ceil(queueRes.total / PAGE_SIZE))
     if (queueRes.items.length === 0 && page > lastPage) {
-      setSelectedIds(new Set())
+      setSelection(new Map())
       setPage(lastPage)
       return
     }
     setQueue(queueRes)
     setSummary(summaryRes)
     setSettings(settingsRes)
-    // 剔除已不在当前可见列表中的勾选项，避免误操作或展示过期记录。
-    const visibleIds = new Set(queueRes.items.map((item) => item.id))
-    setSelectedIds((prev) => {
-      const next = new Set([...prev].filter((id) => visibleIds.has(id)))
-      return next.size === prev.size ? prev : next
-    })
+    setSelection((prev) => reconcileSelection(prev, queueRes.items))
   }, [appliedEndTime, appliedSearch, appliedStartTime, category, page])
 
   const { runningBatches, loading, hasPage, error, refresh, beginWrite, finishWrite } =
     usePushPolling(readPage, '加载待发送队列失败')
   const queue = hasPage ? snapshot : null
   const items = queue?.items ?? []
-  const selectedItems = items.filter((item) => selectedIds.has(item.id))
+  const selectedItems = items.filter((item) => selection.get(item.id) === item.version)
 
   const handleCategoryChange = (next: PushCategory) => {
     setCategory(next)
     setPage(1)
-    setSelectedIds(new Set())
+    setSelection(new Map())
   }
 
   const handleApplyFilters = (event: React.FormEvent) => {
@@ -187,7 +186,7 @@ export function PushQueuePage() {
     setAppliedStartTime(startTimeInput)
     setAppliedEndTime(endTimeInput)
     setPage(1)
-    setSelectedIds(new Set())
+    setSelection(new Map())
   }
 
   const handleResetFilters = () => {
@@ -199,7 +198,7 @@ export function PushQueuePage() {
     setAppliedStartTime('')
     setAppliedEndTime('')
     setPage(1)
-    setSelectedIds(new Set())
+    setSelection(new Map())
   }
 
   const toggleExpand = (id: number) => {
@@ -213,6 +212,7 @@ export function PushQueuePage() {
 
   const confirmRelease = async (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => {
     if (submitting || !releaseSelection?.length) return
+    setSubmitError('')
     setSubmitting(true)
     beginWrite()
     let batch: PushBatch | null = null
@@ -220,7 +220,7 @@ export function PushQueuePage() {
       const res = await releasePushItems(releaseSelection, commandId, allowUncertain, expectedIntervalSeconds)
       batch = res.batch
       setReleaseSelection(null)
-      setSelectedIds(new Set())
+      setSelection(new Map())
       const conflicts = res.results.filter((r) => r.status !== 'accepted')
       if (res.accepted_ids.length > 0 && conflicts.length === 0) {
         showToast('success', `已提交放行 ${res.accepted_ids.length} 条消息（间隔 ${res.interval_seconds} 秒，关闭 @全体）${actionStatusSummary(res.results)}`)
@@ -233,25 +233,29 @@ export function PushQueuePage() {
         showToast('error', conflicts[0]?.message || '所选消息当前无法放行，请刷新后重试')
       }
     } catch (err) {
-      showToast('error', formatApiError(err, '提交放行失败'))
+      const message = formatApiError(err, '提交放行失败')
       if (err instanceof ApiClientError && err.status === 409) {
+        showToast('error', message)
         setReleaseSelection(null)
-        setSelectedIds(new Set())
+        setSelection(new Map())
+      } else {
+        setSubmitError(message)
       }
     } finally {
-      await finishWrite(batch)
       setSubmitting(false)
+      void finishWrite(batch)
     }
   }
 
   const confirmIgnore = async () => {
     if (submitting || !ignoreSelection?.length) return
+    setSubmitError('')
     setSubmitting(true)
     beginWrite()
     try {
       const res = await ignorePushItems(ignoreSelection)
       setIgnoreSelection(null)
-      setSelectedIds(new Set())
+      setSelection(new Map())
       const conflicts = res.results.filter((r) => r.status !== 'ignored')
       if (res.ignored_ids.length > 0 && conflicts.length === 0) {
         showToast('success', `已忽略 ${res.ignored_ids.length} 条消息的待处理目标${actionStatusSummary(res.results)}`)
@@ -264,21 +268,24 @@ export function PushQueuePage() {
         showToast('error', conflicts[0]?.message || '所选消息已被其他管理员处理')
       }
     } catch (err) {
-      showToast('error', formatApiError(err, '忽略操作失败'))
+      const message = formatApiError(err, '忽略操作失败')
       if (err instanceof ApiClientError && err.status === 409) {
+        showToast('error', message)
         setIgnoreSelection(null)
-        setSelectedIds(new Set())
+        setSelection(new Map())
+      } else {
+        setSubmitError(message)
       }
     } finally {
-      await finishWrite()
       setSubmitting(false)
+      void finishWrite()
     }
   }
 
   const handleKeepItem = (item: PushQueueItem) => {
-    setSelectedIds((prev) => {
+    setSelection((prev) => {
       if (!prev.has(item.id)) return prev
-      const next = new Set(prev)
+      const next = new Map(prev)
       next.delete(item.id)
       return next
     })
@@ -287,7 +294,7 @@ export function PushQueuePage() {
 
   const offlineChannels = Object.values(summary?.channels ?? {}).filter((ch) => !ch.available)
   const pendingTotal = queue?.pending_total ?? summary?.pending_count
-  const allVisibleSelected = items.length > 0 && items.every((item) => selectedIds.has(item.id))
+  const allVisibleSelected = items.length > 0 && selectedItems.length === items.length
   const intervalSeconds = settings?.push_target_interval_seconds ?? 15
 
   return (
@@ -403,14 +410,14 @@ export function PushQueuePage() {
                 className="size-4 rounded border-input accent-primary"
                 checked={allVisibleSelected}
                 onChange={(e) =>
-                  setSelectedIds(e.target.checked ? selectAllVisible(items) : new Set())
+                  setSelection(e.target.checked ? selectAllVisible(items) : new Map())
                 }
               />
               全选本页
             </label>
             <span className="text-muted-foreground">
-              已选 <strong className="text-foreground">{selectedIds.size}</strong> 条，
-              未选 <strong className="text-foreground">{Math.max(0, items.length - selectedIds.size)}</strong> 条
+              已选 <strong className="text-foreground">{selectedItems.length}</strong> 条，
+              未选 <strong className="text-foreground">{Math.max(0, items.length - selectedItems.length)}</strong> 条
             </span>
           </div>
 
@@ -418,8 +425,8 @@ export function PushQueuePage() {
             <button
               type="button"
               className="btn-ghost px-3 py-1.5 text-xs"
-              disabled={selectedIds.size === 0}
-              onClick={() => setSelectedIds(new Set())}
+              disabled={selectedItems.length === 0}
+              onClick={() => setSelection(new Map())}
             >
               清空选择
             </button>
@@ -429,15 +436,15 @@ export function PushQueuePage() {
               disabled={!selectedItems.length || submitting || selectedItems.some((item) => item.handler_available === false)}
               onClick={() => setReleaseSelection(selectedItems)}
             >
-              批量放行 ({selectedIds.size})
+              批量放行 ({selectedItems.length})
             </button>
             <button
               type="button"
               className="btn-danger px-3.5 py-1.5 text-xs"
-              disabled={selectedIds.size === 0 || submitting}
+              disabled={selectedItems.length === 0 || submitting}
               onClick={() => setIgnoreSelection(selectedItems)}
             >
-              忽略选中 ({selectedIds.size})
+              忽略选中 ({selectedItems.length})
             </button>
           </div>
         </div>
@@ -455,7 +462,7 @@ export function PushQueuePage() {
       ) : (
         <div className="space-y-3">
           {items.map((item) => {
-            const selected = selectedIds.has(item.id)
+            const selected = selection.get(item.id) === item.version
             const expanded = expandedIds.has(item.id)
             const mediaMeta = mediaStatusMeta(item.media_status)
             return (
@@ -472,7 +479,7 @@ export function PushQueuePage() {
                       aria-label={`选择消息 ${item.source_name || item.source_key}`}
                       className="mt-1 size-4 shrink-0 rounded border-input accent-primary"
                       checked={selected}
-                      onChange={() => setSelectedIds((prev) => toggleSelectedId(prev, item.id))}
+                      onChange={() => setSelection((prev) => toggleSelectedItem(prev, item))}
                     />
                     <div className="min-w-0 space-y-1.5">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -532,6 +539,12 @@ export function PushQueuePage() {
                     </button>
                   </div>
                 </div>
+
+                {selection.get(item.id) === 'changed' && (
+                  <p role="alert" className="ml-7 text-sm text-amber-700 dark:text-amber-300">
+                    消息状态已变化，已取消勾选。请核对目标后重新勾选。
+                  </p>
+                )}
 
                 {item.summary && (
                   <p className="pl-7 text-sm leading-6 text-foreground break-words whitespace-pre-wrap">
@@ -630,7 +643,7 @@ export function PushQueuePage() {
           pageSize={PAGE_SIZE}
           total={queue.total}
           onPageChange={(next) => {
-            setSelectedIds(new Set())
+            setSelection(new Map())
             setPage(next)
           }}
         />
@@ -641,7 +654,11 @@ export function PushQueuePage() {
           selection={releaseSelection}
           intervalSeconds={intervalSeconds}
           submitting={submitting}
-          onCancel={() => setReleaseSelection(null)}
+          error={submitError}
+          onCancel={() => {
+            setReleaseSelection(null)
+            setSubmitError('')
+          }}
           onConfirm={confirmRelease}
         />
       )}
@@ -651,15 +668,20 @@ export function PushQueuePage() {
         title="确认忽略剩余待处理目标"
         message={
           <div className="space-y-2">
-            <p>仅忽略所选 {ignoreSelection?.length} 条消息中尚未放行的目标，共涉及 {summarizeSelection(ignoreSelection ?? []).uniqueTargetCount} 个群或好友。</p>
+            <p>
+              仅忽略所选 {ignoreSummary.itemCount} 条消息中尚未放行的目标，
+              涉及 {ignoreSummary.uniqueTargetCount} 个群或好友，共 {ignoreSummary.recipients.length} 次待投递。
+            </p>
             <p>已放行的目标会继续投递。如需停止人工补发，请使用「中止批次」。</p>
           </div>
         }
         confirmLabel="确认忽略"
         cancelLabel="取消"
         loading={submitting}
+        error={submitError}
         onCancel={() => {
-          if (!submitting) setIgnoreSelection(null)
+          setIgnoreSelection(null)
+          setSubmitError('')
         }}
         onConfirm={() => void confirmIgnore()}
       />

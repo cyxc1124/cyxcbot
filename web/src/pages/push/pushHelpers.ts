@@ -50,29 +50,42 @@ export function handleBacklogQueryError(state: BacklogModalState): BacklogModalS
   return state
 }
 
-export function toggleSelectedId(selected: Set<number>, id: number): Set<number> {
-  const next = new Set(selected)
-  if (next.has(id)) next.delete(id)
-  else next.add(id)
+// 版本变化后只保留复核提示，直到管理员重新勾选或离开本页。
+export type QueueSelection = Map<number, number | 'changed'>
+
+export function toggleSelectedItem(selected: QueueSelection, item: PushQueueItem): QueueSelection {
+  const next = new Map(selected)
+  if (next.get(item.id) === item.version) next.delete(item.id)
+  else next.set(item.id, item.version)
   return next
 }
 
-export function selectAllVisible(items: PushQueueItem[]): Set<number> {
-  return new Set(items.filter((item) => item.status === 'pending').map((item) => item.id))
+export function selectAllVisible(items: PushQueueItem[]): QueueSelection {
+  return new Map(items.filter((item) => item.status === 'pending').map(({ id, version }) => [id, version]))
+}
+
+export function reconcileSelection(selected: QueueSelection, items: PushQueueItem[]): QueueSelection {
+  const next: QueueSelection = new Map()
+  for (const { id, version, status } of items) {
+    if (status !== 'pending' || !selected.has(id)) continue
+    next.set(id, selected.get(id) === version ? version : 'changed')
+  }
+  return next
 }
 
 export function summarizeSelection(chosen: PushQueueItem[]) {
-  const uniqueTargets = new Set<string>()
-  for (const item of chosen) {
-    for (const target of item.targets) {
-      if (!target.owner_batch_id && ['pending', 'failed', 'uncertain'].includes(target.status)) {
-        uniqueTargets.add(`${target.channel}:${target.target_type}:${target.target_id}`)
-      }
-    }
-  }
+  const recipients = chosen.flatMap((item) =>
+    item.targets
+      .filter((t) => !t.owner_batch_id && ['pending', 'failed', 'uncertain'].includes(t.status))
+      .map((target) => ({ item, target })),
+  )
+  const uniqueTargets = new Set(recipients.map(({ target }) =>
+    `${target.channel}:${target.target_type}:${target.target_id}`,
+  ))
   return {
     itemCount: chosen.length,
     uniqueTargetCount: uniqueTargets.size,
+    recipients,
   }
 }
 

@@ -8,9 +8,10 @@ import {
   handleBacklogQueryError,
   isRecordExpired,
   outcomeMeta,
+  reconcileSelection,
   selectAllVisible,
   summarizeSelection,
-  toggleSelectedId,
+  toggleSelectedItem,
   validatePushSettingsInput,
 } from './pushHelpers'
 
@@ -136,9 +137,22 @@ describe('Selection and settings validation helpers', () => {
     ])
 
     let selected = selectAllVisible([item1, item2, item3])
-    selected = toggleSelectedId(selected, 3)
-    const summary = summarizeSelection([item1, item2, item3].filter((item) => selected.has(item.id)))
-    expect(summary).toEqual({ itemCount: 2, uniqueTargetCount: 2 })
+    selected = toggleSelectedItem(selected, item3)
+    const summary = summarizeSelection([item1, item2, item3].filter((item) => selected.get(item.id) === item.version))
+    expect(summary).toMatchObject({ itemCount: 2, uniqueTargetCount: 2 })
+    expect(summary.recipients.map(({ target }) => target.id)).toEqual([1, 3, 4])
+  })
+
+  it('requires a new selection after version changes and drops rows that left the page', () => {
+    const first = makeItem(1, [])
+    const other = makeItem(2, [])
+    const newer = { ...first, version: 2 }
+    const initial = selectAllVisible([first, other, makeItem(3, [])])
+    const changed = reconcileSelection(initial, [newer, other])
+    expect([...changed]).toEqual([[1, 'changed'], [2, 1]])
+    expect([...reconcileSelection(changed, [newer, other])]).toEqual([...changed])
+    expect(toggleSelectedItem(changed, newer).get(1)).toBe(2)
+    expect(initial.get(1)).toBe(1)
   })
 
   it('rejects non-positive interval, empty/non-decimal input, and negative dynamic online timeout', () => {

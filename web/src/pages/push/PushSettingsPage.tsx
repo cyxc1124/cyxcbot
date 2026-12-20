@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
 import { getPushSettings, updatePushSettings } from '../../api/client'
-import type { PushSettings } from '../../api/types'
+import type { PushSettings, PushSettingsUpdate } from '../../api/types'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
@@ -46,17 +46,29 @@ export function PushSettingsPage() {
       return
     }
     setValidationError('')
+    const interval = Number(intervalRaw.trim())
+    const timeout = Number(timeoutRaw.trim())
+    const changes: PushSettingsUpdate = {}
+    if (interval !== initial.push_target_interval_seconds) {
+      changes.push_target_interval_seconds = interval
+    }
+    if (autoRateLimit !== initial.push_auto_rate_limit_enabled) {
+      changes.push_auto_rate_limit_enabled = autoRateLimit
+    }
+    if (timeout !== initial.dynamic_online_push_timeout_minutes) {
+      changes.dynamic_online_push_timeout_minutes = timeout
+    }
+    if (!Object.keys(changes).length) {
+      showToast('info', '推送设置没有变化')
+      return
+    }
     setSaving(true)
     try {
-      const updated = await updatePushSettings({
-        push_target_interval_seconds: Number(intervalRaw.trim()),
-        push_auto_rate_limit_enabled: autoRateLimit,
-        dynamic_online_push_timeout_minutes: Number(timeoutRaw.trim()),
-      })
+      const updated = await updatePushSettings(changes)
       setInitial(updated)
-      setIntervalRaw(String(updated.push_target_interval_seconds))
-      setAutoRateLimit(updated.push_auto_rate_limit_enabled)
-      setTimeoutRaw(String(updated.dynamic_online_push_timeout_minutes))
+      setIntervalRaw(value => value === intervalRaw ? String(updated.push_target_interval_seconds) : value)
+      setAutoRateLimit(value => value === autoRateLimit ? updated.push_auto_rate_limit_enabled : value)
+      setTimeoutRaw(value => value === timeoutRaw ? String(updated.dynamic_online_push_timeout_minutes) : value)
       setError('')
       showToast('success', '推送设置已保存并热生效（不会自动放行待发送消息）')
     } catch (err) {

@@ -6,6 +6,7 @@ type ConfirmDialogProps = {
   message: ReactNode
   confirmLabel?: string
   cancelLabel?: string
+  error?: string
   loading?: boolean
   confirmDisabled?: boolean
   onConfirm: () => void
@@ -18,6 +19,7 @@ export function ConfirmDialog({
   message,
   confirmLabel = '确认',
   cancelLabel = '取消',
+  error,
   loading = false,
   confirmDisabled = false,
   onConfirm,
@@ -61,6 +63,7 @@ export function ConfirmDialog({
           </h3>
           <div className="text-sm text-muted-foreground">{message}</div>
         </div>
+        {error && <p role="alert" className="break-words text-sm text-red-600 dark:text-red-400">{error}</p>}
         <div className="flex justify-end gap-3">
           <button type="button" className="btn-secondary" disabled={loading} onClick={onCancel}>
             {cancelLabel}

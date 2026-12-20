@@ -9,6 +9,7 @@ only pruned after terminal records are cleaned up.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import time
@@ -25,6 +26,7 @@ from shared.notify import pending_media
 from shared.notify.pending_media import MISSING_PENDING_MEDIA
 from shared.push.types import (
     MEDIA_STATUS_AVAILABLE,
+    MEDIA_STATUS_DEGRADED,
     MEDIA_STATUS_MISSING,
     MEDIA_STATUS_NONE,
     MEDIA_STATUS_PARTIAL_MISSING,
@@ -277,11 +279,25 @@ def onebot_body_fingerprint(payload: Any, fingerprint: str) -> str:
     return "ob:" + hashlib.sha256(f"{fingerprint}:{missing}".encode()).hexdigest()
 
 
-def inspect_media_refs(refs: list[str]) -> tuple[str, str | None]:
-    """Check whether all referenced push-media assets exist on disk."""
+def inspect_media_refs(
+    refs: list[str], *, verified: dict[str, bool] | None = None
+) -> tuple[str, str | None]:
+    """Verify local media, optionally sharing results within one page read."""
     if not refs:
         return MEDIA_STATUS_NONE, None
-    missing = [ref for ref in refs if resolve_media_path(ref) is None]
+    if verified is None:
+        verified = {}
+    for ref in refs:
+        if ref in verified:
+            continue
+        if ref.startswith(_PENDING_REF_PREFIX):
+            digest = ref.removeprefix(_PENDING_REF_PREFIX)
+            verified[ref] = bool(pending_media._REF_RE.fullmatch(digest)) and (
+                _matches_digest(pending_media._path_for(digest))
+            )
+        else:
+            verified[ref] = resolve_media_path(ref) is not None
+    missing = [ref for ref in refs if not verified[ref]]
     if not missing:
         return MEDIA_STATUS_AVAILABLE, None
     if len(missing) == len(refs):
@@ -293,6 +309,54 @@ def inspect_media_refs(refs: list[str]) -> tuple[str, str | None]:
         MEDIA_STATUS_PARTIAL_MISSING,
         f"部分本地暂存媒体缺失（缺失 {len(missing)}/{len(refs)} 项），放行时将跳过缺失项",
     )
+
+
+def inspect_snapshot_media(
+    payload_json: str,
+    status: str,
+    note: str | None,
+    verified: dict[str, bool],
+) -> tuple[str, str | None]:
+    """Recheck local snapshot assets without treating message text as a file."""
+    try:
+        payload = json.loads(payload_json)
+    except ValueError, RecursionError:
+        return status, note
+    if not isinstance(payload, dict):
+        return status, note
+
+    refs = set()
+
+    def add_ref(value):
+        if isinstance(value, str) and value.startswith(
+            (PUSH_MEDIA_PREFIX, _PENDING_REF_PREFIX)
+        ):
+            refs.add(value)
+
+    if isinstance(stored := payload.get("media_refs"), list):
+        for ref in stored:
+            add_ref(ref)
+    # 首次渲染写入的分段可能没有 media_refs。
+    if isinstance(segments := payload.get("segments"), list):
+        for segment in segments:
+            if isinstance(segment, dict) and isinstance(
+                data := segment.get("data"), dict
+            ):
+                add_ref(data.get("file"))
+    if isinstance(attachments := payload.get("media_items"), list):
+        for attachment in attachments:
+            if isinstance(attachment, dict):
+                for value in attachment.values():
+                    add_ref(value)
+            else:
+                add_ref(attachment)
+    if not refs:
+        return status, note
+    current = inspect_media_refs(list(refs), verified=verified)
+    # 历史快照已丢失的占位段不会因剩余文件校验成功而恢复。
+    if current[0] == MEDIA_STATUS_AVAILABLE and status == MEDIA_STATUS_DEGRADED:
+        return status, note
+    return current
 
 
 def collect_referenced_media_names(payload_jsons: Iterable[str]) -> set[str]:

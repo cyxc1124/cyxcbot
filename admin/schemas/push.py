@@ -255,6 +255,7 @@ class PushDeliveryRecordResponse(BaseModel):
     created_at: datetime
     queue_item_status: Optional[str] = None
     can_re_release: bool = False
+    re_release_blocked_reason: str | None = None
 
 
 class PushRecordListResponse(BaseModel):

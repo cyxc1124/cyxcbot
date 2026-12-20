@@ -89,6 +89,7 @@ export function Layout() {
 
   if (location.pathname !== prevPathname) {
     setPrevPathname(location.pathname)
+    setSidebarOpen(false)
     setNavHoverExpanded(false)
     setNavCollapsed(false)
     // 当前路由所在分组保持展开，避免折叠后找不到当前位置

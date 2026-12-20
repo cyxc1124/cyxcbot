@@ -840,8 +840,8 @@ def _claim_request(*targets):
         event_type=EVENT_TYPE_DYNAMIC,
         source_key="100",
         event_id="201",
-        event_time=datetime(2026, 12, 18, 6, tzinfo=timezone.utc),
-        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        event_time=datetime.now(timezone.utc),
+        enqueue_reason="",
         targets=[PlannedTarget("group", gid) for gid in targets],
     )
 

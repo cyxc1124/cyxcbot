@@ -21,11 +21,12 @@ from sqlalchemy import (
     insert,
     or_,
     select,
+    true,
     tuple_,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer, selectinload
+from sqlalchemy.orm import defer, joinedload, selectinload
 
 from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
@@ -114,6 +115,32 @@ async def _use_session(
     async with get_session() as own_session:
         async with own_session.begin():
             yield own_session
+
+
+def select_counted_page(model, conditions, order_by, page: int, page_size: int):
+    """Read count and page in one statement, keeping a count row even past the end."""
+    totals = (
+        select(func.count().label("total"))
+        .select_from(model)
+        .where(*conditions)
+        .subquery()
+    )
+    # Page IDs before joining targets so fan-out never splits a message across pages.
+    ids = (
+        select(model.id)
+        .where(*conditions)
+        .order_by(*order_by)
+        .offset((max(1, page) - 1) * page_size)
+        .limit(page_size)
+        .subquery()
+    )
+    return (
+        select(model, totals.c.total)
+        .select_from(totals)
+        .outerjoin(ids, true())
+        .outerjoin(model, model.id == ids.c.id)
+        .order_by(*order_by)
+    )
 
 
 def _subscription_join():
@@ -264,12 +291,12 @@ class PushQueueStore:
         if source_key:
             conditions.append(PushQueueItem.source_key == source_key.strip())
         if search:
-            pattern = f"%{search.strip()}%"
+            keyword = search.strip()
             conditions.append(
                 or_(
-                    PushQueueItem.source_name.ilike(pattern),
-                    PushQueueItem.source_key.ilike(pattern),
-                    PushQueueItem.summary.ilike(pattern),
+                    PushQueueItem.source_name.icontains(keyword, autoescape=True),
+                    PushQueueItem.source_key.icontains(keyword, autoescape=True),
+                    PushQueueItem.summary.icontains(keyword, autoescape=True),
                 )
             )
         if start_time is not None:
@@ -307,21 +334,12 @@ class PushQueueStore:
         )
 
         async with _use_session(session) as db:
-            count_stmt = select(func.count()).select_from(PushQueueItem)
-            if conditions:
-                count_stmt = count_stmt.where(*conditions)
-            total = int((await db.scalar(count_stmt)) or 0)
-
-            stmt = (
-                select(PushQueueItem)
-                .options(selectinload(PushQueueItem.targets))
-                .order_by(*order_clauses)
-                .offset((max(1, page) - 1) * page_size)
-                .limit(page_size)
-            )
-            if conditions:
-                stmt = stmt.where(*conditions)
-            items = list((await db.scalars(stmt)).all())
+            stmt = select_counted_page(
+                PushQueueItem, conditions, order_clauses, page, page_size
+            ).options(joinedload(PushQueueItem.targets))
+            rows = (await db.execute(stmt)).unique().all()
+            total = rows[0].total
+            items = [item for item, _ in rows if item is not None]
             if session is None:
                 db.expunge_all()
             return items, total

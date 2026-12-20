@@ -91,11 +91,153 @@ it('keeps previous progress during slow cursor pagination, without overlapping o
   expect(render().runningBatches).toEqual([])
 })
 
+it('reads idle pages just once after the running query, including empty lists', async () => {
+  getBatches.mockResolvedValue([])
+  mount()
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(getBatches).toHaveBeenCalledOnce()
+  expect(read).toHaveBeenCalledOnce()
+  expect(render()).toMatchObject({ hasPage: true, loading: false, error: '' })
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each(['initial', 'poll', 'write'])('re-reads the page after a slow empty running query on %s', async (phase) => {
+  if (phase !== 'initial') {
+    mount()
+    await vi.advanceTimersByTimeAsync(0)
+    read.mockClear()
+  }
+  const finish = deferredBatches()
+  let pending = 0
+  let visible = -1
+  read.mockImplementation(async () => { visible = pending })
+  if (phase === 'initial') mount()
+  if (phase === 'write') {
+    render().beginWrite()
+    void render().finishWrite(batch)
+  }
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(read).toHaveBeenCalledOnce()
+  expect(visible).toBe(0)
+  expect(render().hasPage).toBe(true)
+  pending = 1
+  finish([])
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(visible).toBe(1)
+  expect(render().runningBatches).toEqual([])
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('cancels an older page that is still in flight when the last batch ends', async () => {
+  const finish = deferredBatches()
+  let finishOld!: () => void
+  read.mockImplementationOnce(() => new Promise<void>((resolve) => { finishOld = resolve }))
+  mount()
+  await vi.advanceTimersByTimeAsync(500)
+  expect(read.mock.calls[0][0].aborted).toBe(false)
+  finish([])
+  await vi.advanceTimersByTimeAsync(0)
+  expect(read.mock.calls[0][0].aborted).toBe(true)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(render().hasPage).toBe(true)
+  finishOld()
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(render().error).toBe('')
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('aborts sibling fetches on the first page failure without cancelling running pagination', async () => {
+  const finish = deferredBatches()
+  const cancelled = vi.fn()
+  read.mockImplementation(async (signal) => {
+    await Promise.all([
+      new Promise<void>((resolve) => signal.addEventListener('abort', () => {
+        cancelled()
+        resolve()
+      })),
+      Promise.reject(new Error('设置读取失败')),
+    ])
+  })
+  mount()
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(cancelled).toHaveBeenCalledOnce()
+  expect(getBatches.mock.calls[0][0]?.aborted).toBe(false)
+  expect(render().error).toBe('设置读取失败')
+  finish([batch])
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(render().runningBatches).toEqual([batch])
+  expect(cancelled).toHaveBeenCalledTimes(2)
+  unmount?.()
+  const filtered = vi.fn<typeof read>().mockResolvedValue(undefined)
+  getBatches.mockResolvedValue([])
+  mount(filtered)
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(filtered).toHaveBeenCalledOnce()
+  expect(render(filtered).error).toBe('')
+})
+
+it('keeps visible data on a failed final read and bounds retries until manual refresh', async () => {
+  const finish = deferredBatches()
+  getBatches.mockResolvedValue([])
+  mount()
+  await vi.advanceTimersByTimeAsync(500)
+  read.mockRejectedValue(new Error('刷新中断'))
+  finish([])
+  await vi.advanceTimersByTimeAsync(1999)
+  expect(render()).toMatchObject({ hasPage: true, error: '刷新中断' })
+  expect(read).toHaveBeenCalledTimes(2)
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(read).toHaveBeenCalledTimes(3)
+  expect(vi.getTimerCount()).toBe(0)
+  read.mockResolvedValue(undefined)
+  await render().refresh()
+  expect(render().error).toBe('')
+})
+
+it('recovers on the next attempt when the running list fails but the page loads', async () => {
+  getBatches.mockRejectedValueOnce(new Error('批次读取失败')).mockResolvedValue([])
+  mount()
+  await vi.advanceTimersByTimeAsync(1999)
+  expect(render()).toMatchObject({ hasPage: true, error: '批次读取失败' })
+  expect(getBatches).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(getBatches).toHaveBeenCalledTimes(2)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(render().error).toBe('')
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('ignores late errors from the final read after switching filters', async () => {
+  const finish = deferredBatches()
+  mount()
+  await vi.advanceTimersByTimeAsync(500)
+  let failOld!: () => void
+  read.mockImplementationOnce(() => new Promise<void>((_, reject) => {
+    failOld = () => reject(new Error('旧筛选刷新失败'))
+  }))
+  finish([])
+  await vi.advanceTimersByTimeAsync(0)
+  expect(read).toHaveBeenCalledTimes(2)
+  unmount?.()
+  expect(read.mock.calls[1][0].aborted).toBe(true)
+  getBatches.mockResolvedValue([])
+  const filtered = vi.fn<typeof read>().mockResolvedValue(undefined)
+  mount(filtered)
+  await vi.advanceTimersByTimeAsync(0)
+  failOld()
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(filtered).toHaveBeenCalledOnce()
+  expect(render(filtered)).toMatchObject({ hasPage: true, error: '' })
+  expect(vi.getTimerCount()).toBe(0)
+})
+
 it('invalidates pre-write responses and preserves a confirmed abort on refresh failure', async () => {
   mount()
   await vi.advanceTimersByTimeAsync(0)
   const finish = deferredBatches()
-  await vi.advanceTimersByTimeAsync(2000)
+  await vi.advanceTimersByTimeAsync(2200)
   render().beginWrite()
   expect(read.mock.calls[1][0].aborted).toBe(true)
   getBatches.mockRejectedValueOnce(new Error('暂不可用'))
@@ -117,6 +259,7 @@ it('uses the current filter after a write and discards reads completed after unm
   expect(render(filtered).hasPage).toBe(false)
   const finish = deferredBatches()
   const post = before.finishWrite({ ...batch, id: 9 })
+  await vi.advanceTimersByTimeAsync(200)
   expect(filtered).toHaveBeenCalledOnce()
   expect(render(filtered).runningBatches.map((b) => b.id)).toEqual([9, 5])
   unmount?.()
