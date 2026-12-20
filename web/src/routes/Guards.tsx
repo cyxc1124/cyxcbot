@@ -46,6 +46,10 @@ export function PublicGuard() {
   return <Outlet />
 }
 
+export function AdminGuard() {
+  return useAuth().user?.is_admin ? <Outlet /> : <Navigate to="/" replace />
+}
+
 export function AuthGuard() {
   const { initialized, initError, isAuthenticated, loading } = useAuth()
   const state = { initialized, initError, loading }

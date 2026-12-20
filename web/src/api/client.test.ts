@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getPushBatches, releasePushItems, ApiClientError, getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken, getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin, pollDouyinQrcodeLogin, putPassword, streamLogs } from './client'
+import {
+  getRunningPushBatches, getPushBatches, releasePushItems, ApiClientError,
+  getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken,
+  getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin,
+  pollDouyinQrcodeLogin, putPassword, streamLogs,
+  updateDynamicTarget, updateLiveTarget, updateXTarget,
+  deleteDynamicTarget, deleteLiveTarget, deleteXTarget, refreshXTargetProfile,
+} from './client'
 
 let replies: ((value: unknown) => void)[]
 const fetchMock = vi.fn()
@@ -263,7 +270,8 @@ describe('authenticated log SSE requests', () => {
 
 it('does not reuse a running-batch query started before release', async () => {
   const before = getPushBatches({ status: 'running' })
-  const post = releasePushItems([{ id: 12, version: 2 }], 'command-1', false)
+  const post = releasePushItems([{ id: 12, version: 2 }], 'command-1', false, 27)
+  expect(JSON.parse(fetchMock.mock.calls[1][1].body).expected_interval_seconds).toBe(27)
   replies[1]({ accepted_ids: [12], batch: { id: 8 } })
   await post
   const after = getPushBatches({ status: 'running' })
@@ -272,4 +280,50 @@ it('does not reuse a running-batch query started before release', async () => {
   replies[2]({ items: [{ id: 8 }] })
   expect((await before).items).toEqual([])
   expect((await after).items).toEqual([{ id: 8 }])
+})
+
+it('uses the displayed subscription timestamps without losing microseconds on every write', async () => {
+  const target = { id: 7, created_at: '2026-12-18T09:00:00.123456Z', updated_at: '2026-12-18T10:00:00.654321+00:00' }
+  fetchMock.mockImplementation(async () => new Response('{}'))
+  await updateDynamicTarget(target, { enabled: false })
+  await updateLiveTarget(target, { at_all: true })
+  await updateXTarget(target, { group_ids: ['10001'] })
+  await deleteDynamicTarget(target)
+  await deleteLiveTarget(target)
+  await deleteXTarget(target)
+  await refreshXTargetProfile(target)
+  expect(fetchMock).toHaveBeenCalledTimes(7)
+  for (const [path] of fetchMock.mock.calls) {
+    const url = new URL(path, 'https://admin.test')
+    expect(url.searchParams.get('created_at')).toBe(target.created_at)
+    expect(url.searchParams.get('updated_at')).toBe(target.updated_at)
+  }
+})
+
+it('follows running batch cursors until the oldest abort control is reachable', async () => {
+  fetchMock.mockResolvedValueOnce(Response.json({ items: [{ id: 8 }], next_before_id: 8 }))
+    .mockResolvedValueOnce(Response.json({ items: [{ id: 2 }], next_before_id: null }))
+  expect((await getRunningPushBatches()).map(batch => batch.id)).toEqual([8, 2])
+  expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
+    '/api/v1/push/batches?status=running&limit=100',
+    '/api/v1/push/batches?status=running&limit=100&before_id=8',
+  ])
+})
+
+it('cancels a slow read of the next batch page on navigation', async () => {
+  const controller = new AbortController()
+  const reading = getRunningPushBatches(controller.signal)
+  const finished = expect(reading).rejects.toBeInstanceOf(ApiClientError)
+  replies[0]({ items: [{ id: 8 }], next_before_id: 8 })
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+  controller.abort()
+  await finished
+  expect(fetchMock.mock.calls.every(([, options]) => options.signal === controller.signal)).toBe(true)
+})
+
+it('rejects a repeating batch cursor without requesting the same page indefinitely', async () => {
+  fetchMock.mockResolvedValueOnce(Response.json({ items: [{ id: 8 }], next_before_id: 8 }))
+    .mockResolvedValueOnce(Response.json({ items: [{ id: 8 }], next_before_id: 8 }))
+  await expect(getRunningPushBatches()).rejects.toThrow('批次分页位置无效')
+  expect(fetchMock).toHaveBeenCalledTimes(2)
 })

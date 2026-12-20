@@ -10,6 +10,7 @@ export interface NavigationItem {
 
 export interface NavigationSection {
   section: string
+  adminOnly?: boolean
   icon: IconName
   branch?: string
   groups: { label?: string; items: NavigationItem[] }[]
@@ -19,6 +20,7 @@ export const navigationSections: NavigationSection[] = [
   { section: '概览', icon: 'home', groups: [{ items: [{ to: '/', label: '仪表盘', icon: 'home' }] }] },
   {
     section: '推送管理',
+    adminOnly: true,
     icon: 'messages',
     groups: [{ items: [
       { to: '/push/queue', label: '待发送', icon: 'messages', description: '处理离线积压与待人工放行的推送消息' },

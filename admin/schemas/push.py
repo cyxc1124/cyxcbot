@@ -53,6 +53,7 @@ class PushQueueTargetResponse(BaseModel):
     target_id: str
     status: str
     owner_batch_id: int | None = None
+    channel_available: bool
     part_progress: int = 0
     total_parts: Optional[int] = None
     last_error: Optional[str] = None
@@ -68,9 +69,11 @@ class PushTargetCountsResponse(BaseModel):
     failed: int = 0
     rejected: int = 0
     unsubscribed: int = 0
+    skipped: int = 0
 
 
 class PushQueueItemResponse(BaseModel):
+    handler_available: bool
     id: int
     platform: str
     source_plugin: str
@@ -107,7 +110,18 @@ class PushQueueListResponse(BaseModel):
     page_size: int
 
 
+class PushAttemptResponse(BaseModel):
+    batch_id: int
+    channel: str
+    target_type: str
+    target_id: str
+    part_key: str
+    status: str
+    updated_at: datetime
+
+
 class PushQueueDetailResponse(PushQueueItemResponse):
+    delivery_attempts: list[PushAttemptResponse] = Field(default_factory=list)
     records: list["PushDeliveryRecordResponse"] = Field(default_factory=list)
 
 
@@ -139,6 +153,11 @@ class PushActionRequest(BaseModel):
 
 
 class PushReleaseRequest(PushActionRequest):
+    expected_interval_seconds: StrictInt | None = Field(
+        default=None,
+        ge=MIN_PUSH_TARGET_INTERVAL_SECONDS,
+        le=MAX_PUSH_TARGET_INTERVAL_SECONDS,
+    )
     command_id: str | None = Field(
         default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$"
     )
@@ -158,6 +177,7 @@ class PushItemActionResultResponse(BaseModel):
 
 
 class PushBatchResponse(BaseModel):
+    execution_phase: Literal["queued", "running", "recovering", "stopping", "finished"]
     id: int
     status: str
     created_by: str
@@ -177,6 +197,7 @@ class PushBatchResponse(BaseModel):
 
 class PushBatchListResponse(BaseModel):
     items: list[PushBatchResponse] = Field(default_factory=list)
+    next_before_id: int | None = None
 
 
 class PushReleaseResponse(BaseModel):
@@ -259,7 +280,7 @@ class PushSettingsUpdateRequest(BaseModel):
         ge=MIN_PUSH_TARGET_INTERVAL_SECONDS,
         le=MAX_PUSH_TARGET_INTERVAL_SECONDS,
     )
-    push_auto_rate_limit_enabled: Optional[bool] = None
+    push_auto_rate_limit_enabled: Optional[StrictBool] = None
     dynamic_online_push_timeout_minutes: Optional[StrictInt] = Field(
         default=None,
         ge=MIN_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,

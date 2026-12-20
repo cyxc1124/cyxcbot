@@ -34,6 +34,7 @@ describe('targetMapping types', () => {
           group_ids: [],
           user_ids: [],
           created_at: '',
+          updated_at: '',
         },
         'dynamic',
       ),
@@ -49,6 +50,7 @@ describe('targetMapping types', () => {
           group_ids: [],
           user_ids: [],
           created_at: '',
+          updated_at: '',
         },
         'live',
       ),
@@ -65,6 +67,7 @@ describe('targetMapping types', () => {
           group_ids: [],
           user_ids: [],
           created_at: '',
+          updated_at: '',
         },
         'x',
       ),
@@ -81,6 +84,7 @@ describe('targetMapping types', () => {
       group_ids: [],
       user_ids: [],
       created_at: '',
+      updated_at: '',
     }
     expect(getTargetDisplayName(target, 'dynamic', 'UP 主')).toBe('UP 主 99')
     expect(getTargetDisplayName({ ...target, name: 'Alice' }, 'dynamic', 'UP 主')).toBe(
@@ -98,6 +102,7 @@ describe('targetMapping types', () => {
       group_ids: ['1'],
       user_ids: ['2'],
       created_at: '',
+      updated_at: '',
     }
     expect(formFromTarget(target, 'live')).toEqual({
       id: '100',

@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from itertools import batched
 from typing import Any, Dict, List, Optional
 
 from nonebot.log import logger
+from sqlalchemy import select
 
 from shared.config.service import get_config_service
+from shared.db.defaults import utcnow
+from shared.db.models import PushAttempt, PushBatch, PushDispatchJob, PushQueueTarget
 from shared.monitor.poll_schedule import (
     compute_dynamic_poll_schedule,
     compute_live_poll_schedule,
 )
 from shared.push import (
+    ACTION_IGNORE,
     ACTIVE_QUEUE_STATUSES,
     EVENT_TYPE_DYNAMIC,
     EVENT_TYPE_LIVE_END,
@@ -41,6 +46,8 @@ from shared.push import (
     validate_dynamic_online_push_timeout,
     validate_push_target_interval,
 )
+from shared.push.outbox import CLAIMED, READY
+from shared.push.types import TARGET_STATUS_SKIPPED, ensure_utc
 
 
 def get_dynamic_monitor_instance():
@@ -440,19 +447,65 @@ def get_x_monitor_details() -> List[Dict[str, Any]]:
     return details
 
 
-def _target_status(target) -> str:
-    if target.owner_batch_id is not None and target.status in SENDABLE_TARGET_STATUSES:
-        return "sending"
-    return target.status
+async def _execution_phases(ids: set[int]) -> dict[int, str]:
+    """Expose only the dispatch phase, never a ticket or worker credential."""
+    phases = {}
+    if not ids:
+        return phases
+    async with get_push_dispatcher().session() as session:
+        for chunk in batched(ids, 400):
+            rows = await session.execute(
+                select(
+                    PushBatch.id,
+                    PushBatch.abort_requested,
+                    PushDispatchJob.phase,
+                    PushDispatchJob.expires_at,
+                )
+                .outerjoin(PushDispatchJob, PushDispatchJob.batch_id == PushBatch.id)
+                .where(PushBatch.id.in_(chunk), PushBatch.status == "running")
+            )
+            now = utcnow()
+            for bid, aborting, phase, deadline in rows:
+                if aborting:
+                    phases[bid] = "stopping"
+                elif (
+                    phase not in (READY, CLAIMED)
+                    or not deadline
+                    or ensure_utc(deadline) <= now
+                ):
+                    phases[bid] = "recovering"
+                else:
+                    phases[bid] = "queued" if phase == READY else "running"
+    return phases
 
 
-def _serialize_queue_target(target) -> Dict[str, Any]:
+async def _serialize_queue_items(items):
+    phases = await _execution_phases(
+        {
+            t.owner_batch_id
+            for item in items
+            for t in item.targets
+            if t.owner_batch_id is not None
+        }
+    )
+    dispatcher = get_push_dispatcher()
+    channels = get_channel_availability_service().snapshot_all()
+    return [_serialize_queue_item(item, phases, dispatcher, channels) for item in items]
+
+
+def _serialize_queue_target(target, phases, channels) -> Dict[str, Any]:
+    status = target.status
+    if target.owner_batch_id is not None and status in SENDABLE_TARGET_STATUSES:
+        phase = phases.get(target.owner_batch_id, "recovering")
+        status = "sending" if phase == "running" else phase
+    state = channels.get(target.channel)
     return {
         "id": target.id,
         "channel": target.channel,
+        "channel_available": bool(state and state.available),
         "target_type": target.target_type,
         "target_id": target.target_id,
-        "status": _target_status(target),
+        "status": status,
         "owner_batch_id": target.owner_batch_id,
         "part_progress": target.part_progress,
         "total_parts": target.total_parts,
@@ -461,25 +514,30 @@ def _serialize_queue_target(target) -> Dict[str, Any]:
     }
 
 
-def _serialize_queue_item(item) -> Dict[str, Any]:
-    targets = list(item.targets or [])
-    counts = {
-        "total": len(targets),
-        "pending": sum(
-            1 for t in targets if _target_status(t) == TARGET_STATUS_PENDING
+def _serialize_queue_item(item, phases, dispatcher, channels) -> Dict[str, Any]:
+    targets = [_serialize_queue_target(t, phases, channels) for t in item.targets]
+    counts = dict.fromkeys(
+        (
+            TARGET_STATUS_PENDING,
+            TARGET_STATUS_UNCERTAIN,
+            "sending",
+            TARGET_STATUS_SENT,
+            TARGET_STATUS_FAILED,
+            TARGET_STATUS_REJECTED,
+            TARGET_STATUS_UNSUBSCRIBED,
+            TARGET_STATUS_SKIPPED,
         ),
-        "sending": sum(1 for t in targets if _target_status(t) == "sending"),
-        "uncertain": sum(
-            1 for t in targets if _target_status(t) == TARGET_STATUS_UNCERTAIN
-        ),
-        "sent": sum(1 for t in targets if t.status == TARGET_STATUS_SENT),
-        "failed": sum(1 for t in targets if _target_status(t) == TARGET_STATUS_FAILED),
-        "rejected": sum(1 for t in targets if t.status == TARGET_STATUS_REJECTED),
-        "unsubscribed": sum(
-            1 for t in targets if t.status == TARGET_STATUS_UNSUBSCRIBED
-        ),
-    }
+        0,
+    )
+    for target in targets:
+        status = target["status"]
+        if status in ("queued", "recovering", "stopping"):
+            status = "sending"
+        if status in counts:
+            counts[status] += 1
+    counts["total"] = len(targets)
     return {
+        "handler_available": dispatcher.get_handler(item.source_plugin) is not None,
         "id": item.id,
         "platform": item.platform,
         "source_plugin": item.source_plugin,
@@ -505,13 +563,21 @@ def _serialize_queue_item(item) -> Dict[str, Any]:
         "created_at": item.created_at,
         "updated_at": item.updated_at,
         "target_counts": counts,
-        "targets": [_serialize_queue_target(t) for t in targets],
+        "targets": targets,
     }
 
 
-def _serialize_batch(batch) -> Dict[str, Any]:
+async def _serialize_batches(batches):
+    phases = await _execution_phases({b.id for b in batches if b.status == "running"})
+    return [_serialize_batch(b, phases) for b in batches]
+
+
+def _serialize_batch(batch, phases) -> Dict[str, Any]:
     return {
         "id": batch.id,
+        "execution_phase": phases.get(batch.id, "recovering")
+        if batch.status == "running"
+        else "finished",
         "status": batch.status,
         "created_by": batch.created_by,
         "total_items": batch.total_items,
@@ -567,6 +633,7 @@ def _serialize_delivery_record(
         "can_re_release": bool(
             record.queue_item_id is not None
             and queue_item_status == QUEUE_STATUS_PENDING
+            and record.action != ACTION_IGNORE
             and record.outcome in (OUTCOME_PARTIAL, OUTCOME_FAILED, OUTCOME_ABORTED)
         ),
     }
@@ -667,9 +734,12 @@ async def list_push_queue(
         page=page,
         page_size=page_size,
     )
-    pending_total = await store.count_pending()
+    unfiltered = status == QUEUE_STATUS_PENDING and not any(
+        (resolved_platform, resolved_types, source_key, search, start_time, end_time)
+    )
+    pending_total = total if unfiltered else await store.count_pending()
     return {
-        "items": [_serialize_queue_item(item) for item in items],
+        "items": await _serialize_queue_items(items),
         "total": total,
         "pending_total": pending_total,
         "page": page,
@@ -681,7 +751,26 @@ async def get_push_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
     item = await get_push_queue_store().get_item(item_id)
     if item is None:
         return None
-    detail = _serialize_queue_item(item)
+    (detail,) = await _serialize_queue_items([item])
+    # A cursor can pass a missing placeholder without an actual QQ confirmation.
+    # Keep the attempt history scoped to this snapshot, including repeated pin cycles.
+    async with get_push_dispatcher().session() as session:
+        attempts = await session.execute(
+            select(
+                PushAttempt.batch_id,
+                PushQueueTarget.channel,
+                PushQueueTarget.target_type,
+                PushQueueTarget.target_id,
+                PushAttempt.part_key,
+                PushAttempt.status,
+                PushAttempt.updated_at,
+            )
+            .join(PushQueueTarget, PushQueueTarget.id == PushAttempt.target_pk)
+            .where(PushQueueTarget.item_id == item_id)
+            .order_by(PushAttempt.id.desc())
+            .limit(50)
+        )
+        detail["delivery_attempts"] = [dict(row) for row in attempts.mappings()]
     records_rows, _ = await get_push_dispatcher().list_records(
         source_key=item.source_key,
         platform=item.platform,
@@ -703,6 +792,7 @@ async def release_push_items(
     expected_versions: dict[int, int],
     *,
     actor: str,
+    expected_interval_seconds: int | None = None,
     at_all: bool = False,
     command_id: str | None = None,
     allow_uncertain: bool = False,
@@ -711,16 +801,18 @@ async def release_push_items(
     result = await dispatcher.release_items(
         list(expected_versions),
         expected_versions=expected_versions,
+        expected_interval_seconds=expected_interval_seconds,
         actor=actor,
         at_all=at_all,
         command_id=command_id,
         allow_uncertain=allow_uncertain,
+        require_handler=True,
     )
     batch_dict = None
     if result.batch_id is not None:
         batch = await dispatcher.get_batch(result.batch_id)
         if batch is not None:
-            batch_dict = _serialize_batch(batch)
+            (batch_dict,) = await _serialize_batches([batch])
     return {
         "batch": batch_dict,
         "accepted_ids": result.accepted_ids,
@@ -765,19 +857,22 @@ async def ignore_push_items(
 
 
 async def list_push_batches(
-    *, status: Optional[str] = None, limit: int = 20
+    *, status: Optional[str] = None, limit: int = 20, before_id: int | None = None
 ) -> Dict[str, Any]:
-    batches = await get_push_dispatcher().list_batches(status=status, limit=limit)
-    return {"items": [_serialize_batch(b) for b in batches]}
+    batches = await get_push_dispatcher().list_batches(
+        status=status, limit=limit, before_id=before_id
+    )
+    return {
+        "items": await _serialize_batches(batches),
+        "next_before_id": batches[-1].id if len(batches) == limit else None,
+    }
 
 
 async def get_push_batch(batch_id: int) -> Optional[Dict[str, Any]]:
     batch = await get_push_dispatcher().get_batch(batch_id)
-    return (
-        _serialize_batch(batch)
-        if batch is not None and batch.trigger_mode == TRIGGER_MODE_MANUAL
-        else None
-    )
+    if batch is None or batch.trigger_mode != TRIGGER_MODE_MANUAL:
+        return None
+    return (await _serialize_batches([batch]))[0]
 
 
 async def abort_push_batch(batch_id: int, *, actor: str) -> Optional[Dict[str, Any]]:
@@ -788,7 +883,7 @@ async def abort_push_batch(batch_id: int, *, actor: str) -> Optional[Dict[str, A
         return None
     pending_count = await get_push_queue_store().count_pending()
     return {
-        "batch": _serialize_batch(batch),
+        "batch": (await _serialize_batches([batch]))[0],
         "pending_count": pending_count,
     }
 

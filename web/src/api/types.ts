@@ -311,6 +311,7 @@ export interface DynamicTarget {
   group_ids: string[]
   user_ids: string[]
   created_at: string
+  updated_at: string
 }
 
 export interface LiveTarget {
@@ -322,6 +323,7 @@ export interface LiveTarget {
   group_ids: string[]
   user_ids: string[]
   created_at: string
+  updated_at: string
 }
 
 export interface XTarget {
@@ -335,7 +337,7 @@ export interface XTarget {
   group_ids: string[]
   user_ids: string[]
   created_at: string
-  updated_at?: string
+  updated_at: string
 }
 
 export interface DynamicTargetCreate {
@@ -366,9 +368,9 @@ export interface XTargetCreate {
 }
 
 export type DynamicTargetUpdate = Partial<
-  Omit<DynamicTarget, 'id' | 'created_at'>
+  Omit<DynamicTarget, 'id' | 'created_at' | 'updated_at'>
 >
-export type LiveTargetUpdate = Partial<Omit<LiveTarget, 'id' | 'created_at'>>
+export type LiveTargetUpdate = Partial<Omit<LiveTarget, 'id' | 'created_at' | 'updated_at'>>
 export type XTargetUpdate = Partial<
   Omit<XTarget, 'id' | 'created_at' | 'updated_at' | 'x_user_id'>
 >
@@ -952,6 +954,7 @@ export interface PushSummary {
 }
 
 export interface PushQueueTarget {
+  channel_available?: boolean
   owner_batch_id?: number | null
   id: number
   channel: string
@@ -965,6 +968,7 @@ export interface PushQueueTarget {
 }
 
 export interface PushTargetCounts {
+  skipped?: number
   sending?: number
   uncertain?: number
   total: number
@@ -976,6 +980,7 @@ export interface PushTargetCounts {
 }
 
 export interface PushQueueItem {
+  handler_available?: boolean
   id: number
   platform: string
   source_plugin: string
@@ -1012,7 +1017,18 @@ export interface PushQueueListResponse {
   page_size: number
 }
 
+export interface PushAttempt {
+  batch_id: number
+  channel: string
+  target_type: string
+  target_id: string
+  part_key: string
+  status: string
+  updated_at: string
+}
+
 export interface PushQueueDetailResponse extends PushQueueItem {
+  delivery_attempts?: PushAttempt[]
   records: PushDeliveryRecord[]
 }
 
@@ -1023,7 +1039,10 @@ export interface PushItemActionResult {
   current_status: string | null
 }
 
+export type PushExecutionPhase = 'queued' | 'running' | 'recovering' | 'stopping' | 'finished'
+
 export interface PushBatch {
+  execution_phase?: PushExecutionPhase
   id: number
   status: string
   created_by: string
@@ -1043,6 +1062,7 @@ export interface PushBatch {
 
 export interface PushBatchListResponse {
   items: PushBatch[]
+  next_before_id: number | null
 }
 
 export interface PushReleaseResponse {

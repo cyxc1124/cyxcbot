@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { abortPushBatch } from '../../api/client'
 import type { PushBatch } from '../../api/types'
 import { useToast } from '../../contexts/ToastContext'
@@ -8,13 +8,20 @@ import { batchStatusMeta } from './pushHelpers'
 
 interface ActiveBatchBannerProps {
   batches: PushBatch[]
-  onUpdated: (batch: PushBatch) => Promise<void> | void
+  onUpdating?: () => void
+  onUpdated: (batch?: PushBatch) => Promise<void> | void
 }
 
-export function ActiveBatchBanner({ batches, onUpdated }: ActiveBatchBannerProps) {
+export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatchBannerProps) {
   const { showToast } = useToast()
   const [abortingIds, setAbortingIds] = useState<Set<number>>(() => new Set())
   const abortingRef = useRef<Set<number>>(new Set())
+
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   const running = batches.filter((b) => b.status === 'running')
   if (running.length === 0) return null
@@ -23,27 +30,37 @@ export function ActiveBatchBanner({ batches, onUpdated }: ActiveBatchBannerProps
     if (abortingRef.current.has(batchId)) return
     abortingRef.current.add(batchId)
     setAbortingIds((prev) => new Set(prev).add(batchId))
+    onUpdating?.()
+    let batch: PushBatch | undefined
     try {
       const res = await abortPushBatch(batchId)
-      if (res.batch.status === 'aborted') {
+      batch = res.batch
+      if (!mounted.current) return
+      if (batch.status === 'running') {
+        showToast('info', batch.abort_requested
+          ? `批次 #${batchId} 正在中止，等待在途投递结束`
+          : `批次 #${batchId} 仍在运行，请刷新后核实中止结果`)
+      } else if (batch.status === 'aborted') {
         showToast(
           'success',
-          `批次 #${batchId} 已中止，未完成消息已回到待发送（当前待处理 ${res.pending_count} 条）`,
+          `批次 #${batchId} 已中止，请在待发送中核对剩余目标及送达待核实的消息（全局待处理 ${res.pending_count} 条）`,
         )
-      } else {
-        const meta = batchStatusMeta(res.batch.status)
+      } else if (['completed', 'partial', 'failed'].includes(batch.status)) {
+        const meta = batchStatusMeta(batch.status)
         showToast(
           'info',
           `批次 #${batchId} 已结束（当前状态：${meta.label}，待处理 ${res.pending_count} 条）`,
         )
+      } else {
+        showToast('error', `批次 #${batchId} 状态未知，请刷新后核实中止结果`)
+        batch = undefined
       }
-      await onUpdated(res.batch)
     } catch (err) {
-      showToast('error', formatApiError(err, '中止批次失败'))
+      if (mounted.current) showToast('error', formatApiError(err, '中止结果未知，请刷新后核实'))
     } finally {
+      await onUpdated(batch)
       abortingRef.current.delete(batchId)
-      setAbortingIds((prev) => {
-        if (!prev.has(batchId)) return prev
+      if (mounted.current) setAbortingIds((prev) => {
         const next = new Set(prev)
         next.delete(batchId)
         return next
@@ -56,8 +73,8 @@ export function ActiveBatchBanner({ batches, onUpdated }: ActiveBatchBannerProps
       {running.map((batch) => {
         const done = batch.completed_items + batch.failed_items + batch.aborted_items
         const percent = batch.total_items > 0 ? Math.min(100, Math.round((done / batch.total_items) * 100)) : 0
-        const status = batchStatusMeta(batch.status)
-        const isAborting = abortingIds.has(batch.id) || batch.abort_requested
+        const status = batchStatusMeta(batch.status, batch.execution_phase)
+        const isAborting = abortingIds.has(batch.id) || batch.abort_requested || batch.execution_phase === 'stopping'
         return (
           <div key={batch.id} className="card border-primary/30 bg-brand-50/40 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">

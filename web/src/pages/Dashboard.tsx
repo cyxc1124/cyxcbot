@@ -34,6 +34,7 @@ import {
   dismissBacklogModal,
   handleBacklogQueryError,
 } from './push/pushHelpers'
+import { useAuth } from '../contexts/AuthContext'
 import { formatApiError } from '../utils/apiError'
 import { formatDateTime, formatMemoryMb, formatMemoryUsage, formatStorageSize, formatUptime } from '../utils/format'
 
@@ -115,13 +116,57 @@ function officialQqSubtitle(q: OfficialQqConnectionStatus | undefined) {
 }
 
 export function DashboardPage() {
+  const canManagePush = useAuth().user?.is_admin === true
   const navigate = useNavigate()
+  const [backlogModal, setBacklogModal] = useState(createBacklogModalState)
+
+  useEffect(() => {
+    if (!canManagePush) return
+    let request: AbortController | undefined
+    const refresh = async () => {
+      // 上次查询若仍未完成，取消后再查，以免迟到的结果覆盖最新数量。
+      request?.abort()
+      request = new AbortController()
+      const { signal } = request
+      try {
+        const { pending_count: count } = await getPushSummary(signal)
+        if (signal.aborted || !Number.isSafeInteger(count) || count < 0) return
+        setBacklogModal((prev) => applyBacklogCount(prev, count))
+      } catch {
+        if (!signal.aborted) setBacklogModal(handleBacklogQueryError)
+      }
+    }
+    void refresh()
+    const timer = setInterval(refresh, 30000)
+    return () => {
+      clearInterval(timer)
+      request?.abort()
+    }
+  }, [canManagePush])
+
+  const dismiss = () => setBacklogModal(dismissBacklogModal)
+
+  return (
+    <>
+      <DashboardOverview />
+      <PushBacklogModal
+        open={canManagePush && backlogModal.open}
+        count={backlogModal.pendingCount ?? 0}
+        onDismiss={dismiss}
+        onGoToQueue={() => {
+          dismiss()
+          navigate('/push/queue')
+        }}
+      />
+    </>
+  )
+}
+
+function DashboardOverview() {
   const [loading, setLoading] = useLoadingOnKeyChange('dashboard')
   const [error, setError] = useState('')
   const [connectionError, setConnectionError] = useState('')
   const loadingConnections = useRef(false)
-  const loadingPushSummary = useRef(false)
-  const [backlogModal, setBacklogModal] = useState(createBacklogModalState)
   const [running, setRunning] = useState(false)
   const [uptime, setUptime] = useState(0)
   const [system, setSystem] = useState<SystemMonitorStatus | null>(null)
@@ -166,43 +211,18 @@ export function DashboardPage() {
     }
   }, [])
 
-  const loadPushSummary = useCallback(async () => {
-    if (loadingPushSummary.current) return
-    loadingPushSummary.current = true
-    try {
-      const summary = await getPushSummary()
-      setBacklogModal((prev) => applyBacklogCount(prev, summary.pending_count))
-    } catch {
-      // 查询失败绝不当作 0 条，也不阻塞概览页其他数据加载。
-      setBacklogModal((prev) => handleBacklogQueryError(prev))
-    } finally {
-      loadingPushSummary.current = false
-    }
-  }, [])
-
   const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load, setLoading])
 
   useMountAsync(load)
   useMountAsync(loadConnections)
-  useMountAsync(loadPushSummary)
 
   useEffect(() => {
     const timer = setInterval(() => {
       void load()
       void loadConnections()
-      void loadPushSummary()
     }, 30000)
     return () => clearInterval(timer)
-  }, [load, loadConnections, loadPushSummary])
-
-  const handleDismissBacklog = useCallback(() => {
-    setBacklogModal((prev) => dismissBacklogModal(prev))
-  }, [])
-
-  const handleGoToPushQueue = useCallback(() => {
-    setBacklogModal((prev) => dismissBacklogModal(prev))
-    navigate('/push/queue')
-  }, [navigate])
+  }, [load, loadConnections])
 
   const liveUptime = useLiveUptime(uptime, running)
 
@@ -395,13 +415,6 @@ export function DashboardPage() {
           <ResourceUsageCard label="磁盘" percent={system?.disk_percent} detail="根分区占用" />
         </div>
       </section>
-
-      <PushBacklogModal
-        open={backlogModal.open}
-        count={backlogModal.pendingCount ?? 0}
-        onGoToQueue={handleGoToPushQueue}
-        onDismiss={handleDismissBacklog}
-      />
     </div>
   )
 }

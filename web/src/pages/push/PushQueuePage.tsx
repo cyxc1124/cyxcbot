@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
-  getPushBatches,
+  ApiClientError,
   getPushQueue,
   getPushQueueItem,
   getPushSettings,
@@ -22,20 +22,24 @@ import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { Pagination } from '../../components/Pagination'
 import { useToast } from '../../contexts/ToastContext'
-import { useMountAsync } from '../../hooks/useMountAsync'
+import { usePushPolling } from './usePushPolling'
 import { formatApiError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
 import { ReleaseDialog } from './ReleaseDialog'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
 import {
   CATEGORY_OPTIONS,
+  actionStatusSummary,
+  attemptStatusLabel,
   channelLabel,
   enqueueReasonLabel,
   eventTypeLabel,
   mediaStatusMeta,
   outcomeMeta,
+  partLabel,
   platformLabel,
   selectAllVisible,
+  summarizeSelection,
   targetStatusMeta,
   targetTypeLabel,
   toggleSelectedId,
@@ -50,6 +54,59 @@ function toIsoParam(localDatetime: string): string | undefined {
   return date.toISOString()
 }
 
+function DeliveryHistory({ item }: { item: PushQueueItem }) {
+  const [detail, setDetail] = useState<PushQueueDetailResponse | null>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    const request = new AbortController()
+    void getPushQueueItem(item.id, request.signal)
+      .then((response) => {
+        if (request.signal.aborted) return
+        if (response.version === item.version) setDetail(response)
+        else setError('消息状态已变化，请刷新列表以查看最新记录')
+      })
+      .catch((err) => {
+        if (!request.signal.aborted) setError(formatApiError(err, '读取历史记录失败'))
+      })
+    return () => request.abort()
+  }, [item.id, item.version])
+
+  if (error) return <p className="text-xs text-muted-foreground" role="alert">{error}</p>
+  if (!detail) return <p className="text-xs text-muted-foreground">正在读取投递记录…</p>
+  const { records, delivery_attempts: attempts = [] } = detail
+  if (!records.length && !attempts.length) return null
+  return (
+    <div className="rounded-xl border border-border bg-background/40 px-3 py-2 text-xs space-y-1">
+      <div className="font-medium text-foreground">历史尝试记录</div>
+      {attempts.length > 0 && (
+        <div className="max-h-48 divide-y divide-border overflow-auto" aria-label="最近分段投递记录">
+          {attempts.map((attempt, index) => (
+            <div key={index} className="flex flex-wrap items-center gap-2 py-1.5">
+              <span>{formatDateTime(attempt.updated_at)} · 批次 #{attempt.batch_id}</span>
+              <span className="break-all">
+                [{channelLabel(attempt.channel)}] {targetTypeLabel(attempt.target_type)} {attempt.target_id}
+              </span>
+              <span>{partLabel(attempt.part_key)}</span>
+              <span className="font-medium">{attemptStatusLabel(attempt.status)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {records.slice(0, 5).map((rec) => {
+        const meta = outcomeMeta(rec.outcome, rec.action)
+        return (
+          <div key={rec.id} className="flex flex-wrap items-center gap-2 text-muted-foreground">
+            <span className={meta.className}>{meta.label}</span>
+            <span>{formatDateTime(rec.created_at)}</span>
+            <span>操作人：{rec.actor || '系统'}</span>
+            {rec.reason && <span className="break-words">· {rec.reason}</span>}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 export function PushQueuePage() {
   const { showToast } = useToast()
 
@@ -62,126 +119,55 @@ export function PushQueuePage() {
   const [appliedEndTime, setAppliedEndTime] = useState('')
   const [page, setPage] = useState(1)
 
-  const [queue, setQueue] = useState<PushQueueListResponse | null>(null)
+  const [snapshot, setQueue] = useState<PushQueueListResponse | null>(null)
   const [summary, setSummary] = useState<PushSummary | null>(null)
-  const [batches, setBatches] = useState<PushBatch[]>([])
   const [settings, setSettings] = useState<PushSettings | null>(null)
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(true)
 
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set())
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
-  const [detailsById, setDetailsById] = useState<Record<number, PushQueueDetailResponse>>({})
 
   // 后台轮询可能改变分页，展示与提交都使用打开确认框时的选择和版本。
   const [releaseSelection, setReleaseSelection] = useState<PushQueueItem[] | null>(null)
   const [ignoreSelection, setIgnoreSelection] = useState<PushQueueItem[] | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
-  const requestIdRef = useRef(0)
-  const mountedRef = useRef(true)
-  const detailSeqRef = useRef<Record<number, number>>({})
-  const expandedIdsRef = useRef<Set<number>>(new Set())
-  const detailVersionRef = useRef<Record<number, number>>({})
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      requestIdRef.current += 1
+  const readPage = useCallback(async (signal: AbortSignal) => {
+    const [queueRes, summaryRes, settingsRes] = await Promise.all([
+      getPushQueue({
+        status: 'pending',
+        category,
+        q: appliedSearch || undefined,
+        start_time: toIsoParam(appliedStartTime),
+        end_time: toIsoParam(appliedEndTime),
+        page,
+        page_size: PAGE_SIZE,
+      }, signal),
+      getPushSummary(signal),
+      getPushSettings(signal),
+    ])
+    if (signal.aborted) return
+    const lastPage = Math.max(1, Math.ceil(queueRes.total / PAGE_SIZE))
+    if (queueRes.items.length === 0 && page > lastPage) {
+      setSelectedIds(new Set())
+      setPage(lastPage)
+      return
     }
-  }, [])
+    setQueue(queueRes)
+    setSummary(summaryRes)
+    setSettings(settingsRes)
+    // 剔除已不在当前可见列表中的勾选项，避免误操作或展示过期记录。
+    const visibleIds = new Set(queueRes.items.map((item) => item.id))
+    setSelectedIds((prev) => {
+      const next = new Set([...prev].filter((id) => visibleIds.has(id)))
+      return next.size === prev.size ? prev : next
+    })
+  }, [appliedEndTime, appliedSearch, appliedStartTime, category, page])
 
-  const fetchItemDetail = useCallback((id: number) => {
-    const seq = (detailSeqRef.current[id] ?? 0) + 1
-    detailSeqRef.current[id] = seq
-    void getPushQueueItem(id)
-      .then((detail) => {
-        if (!mountedRef.current || detailSeqRef.current[id] !== seq) return
-        detailVersionRef.current[id] = detail.version
-        setDetailsById((prev) => ({ ...prev, [id]: detail }))
-      })
-      .catch(() => {
-        // Keep list snapshot visible if detail refresh fails transiently.
-      })
-  }, [])
-
-  const loadQueue = useCallback(async () => {
-    const reqId = ++requestIdRef.current
-    try {
-      const [queueRes, summaryRes, batchRes, settingsRes] = await Promise.all([
-        getPushQueue({
-          status: 'pending',
-          category,
-          q: appliedSearch || undefined,
-          start_time: toIsoParam(appliedStartTime),
-          end_time: toIsoParam(appliedEndTime),
-          page,
-          page_size: PAGE_SIZE,
-        }),
-        getPushSummary(),
-        getPushBatches({ status: 'running', limit: 20 }),
-        getPushSettings(),
-      ])
-      if (reqId !== requestIdRef.current) return
-      const lastPage = Math.max(1, Math.ceil(queueRes.total / PAGE_SIZE))
-      if (queueRes.items.length === 0 && page > lastPage) {
-        setPage(lastPage)
-        return
-      }
-      setQueue(queueRes)
-      setSummary(summaryRes)
-      setBatches(batchRes.items)
-      setSettings(settingsRes)
-      // 剔除已不在当前可见列表中的勾选项与缓存详情，避免误操作或展示过期记录。
-      const visibleIds = new Set(queueRes.items.map((item) => item.id))
-      setSelectedIds((prev) => {
-        const next = new Set([...prev].filter((id) => visibleIds.has(id)))
-        return next.size === prev.size ? prev : next
-      })
-      setDetailsById((prev) => {
-        const keys = Object.keys(prev)
-        if (keys.every((k) => visibleIds.has(Number(k)))) return prev
-        const next: Record<number, PushQueueDetailResponse> = {}
-        for (const k of keys) {
-          const numId = Number(k)
-          if (visibleIds.has(numId)) next[numId] = prev[numId]
-          else delete detailVersionRef.current[numId]
-        }
-        return next
-      })
-      for (const item of queueRes.items) {
-        if (
-          expandedIdsRef.current.has(item.id) &&
-          detailVersionRef.current[item.id] !== item.version
-        ) {
-          fetchItemDetail(item.id)
-        }
-      }
-      setError('')
-    } catch (err) {
-      if (reqId !== requestIdRef.current) return
-      setError(formatApiError(err, '加载待发送队列失败'))
-    } finally {
-      if (reqId === requestIdRef.current) {
-        setLoading(false)
-      }
-    }
-  }, [appliedEndTime, appliedSearch, appliedStartTime, category, fetchItemDetail, page])
-
-  useMountAsync(loadQueue)
-
-  // 有运行中批次时自动每 2 秒刷新进度，刷新页面后仍可持续查看。
-  const hasRunningBatch = batches.some((b) => b.status === 'running')
-  useEffect(() => {
-    if (!hasRunningBatch) return
-    const timer = setInterval(() => {
-      void loadQueue()
-    }, 2000)
-    return () => clearInterval(timer)
-  }, [hasRunningBatch, loadQueue])
-
-  const items = useMemo(() => queue?.items ?? [], [queue?.items])
+  const { runningBatches, loading, hasPage, error, refresh, beginWrite, finishWrite } =
+    usePushPolling(readPage, '加载待发送队列失败')
+  const queue = hasPage ? snapshot : null
+  const items = queue?.items ?? []
+  const selectedItems = items.filter((item) => selectedIds.has(item.id))
 
   const handleCategoryChange = (next: PushCategory) => {
     setCategory(next)
@@ -217,45 +203,43 @@ export function PushQueuePage() {
   }
 
   const toggleExpand = (id: number) => {
-    const willExpand = !expandedIds.has(id)
     setExpandedIds((prev) => {
       const next = new Set(prev)
       if (next.has(id)) next.delete(id)
       else next.add(id)
-      expandedIdsRef.current = next
       return next
     })
-    if (willExpand) {
-      fetchItemDetail(id)
-    }
   }
 
-  const confirmRelease = async (commandId: string, allowUncertain: boolean) => {
+  const confirmRelease = async (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => {
     if (submitting || !releaseSelection?.length) return
     setSubmitting(true)
+    beginWrite()
+    let batch: PushBatch | null = null
     try {
-      const res = await releasePushItems(releaseSelection, commandId, allowUncertain)
-      const batch = res.batch
-      if (batch?.status === 'running') {
-        setBatches((prev) => [batch, ...prev.filter((b) => b.id !== batch.id)])
-      }
+      const res = await releasePushItems(releaseSelection, commandId, allowUncertain, expectedIntervalSeconds)
+      batch = res.batch
       setReleaseSelection(null)
       setSelectedIds(new Set())
       const conflicts = res.results.filter((r) => r.status !== 'accepted')
       if (res.accepted_ids.length > 0 && conflicts.length === 0) {
-        showToast('success', `已提交放行 ${res.accepted_ids.length} 条消息（间隔 ${res.interval_seconds} 秒，关闭 @全体）`)
+        showToast('success', `已提交放行 ${res.accepted_ids.length} 条消息（间隔 ${res.interval_seconds} 秒，关闭 @全体）${actionStatusSummary(res.results)}`)
       } else if (res.accepted_ids.length > 0 && conflicts.length > 0) {
         showToast(
           'info',
-          `已放行 ${res.accepted_ids.length} 条；${conflicts.length} 条未执行（${conflicts[0].message}）`,
+          `已提交放行 ${res.accepted_ids.length} 条${actionStatusSummary(res.results)}。${conflicts.length} 条未执行（${conflicts[0].message}）`,
         )
       } else {
         showToast('error', conflicts[0]?.message || '所选消息当前无法放行，请刷新后重试')
       }
-      await loadQueue()
     } catch (err) {
       showToast('error', formatApiError(err, '提交放行失败'))
+      if (err instanceof ApiClientError && err.status === 409) {
+        setReleaseSelection(null)
+        setSelectedIds(new Set())
+      }
     } finally {
+      await finishWrite(batch)
       setSubmitting(false)
     }
   }
@@ -263,25 +247,30 @@ export function PushQueuePage() {
   const confirmIgnore = async () => {
     if (submitting || !ignoreSelection?.length) return
     setSubmitting(true)
+    beginWrite()
     try {
       const res = await ignorePushItems(ignoreSelection)
       setIgnoreSelection(null)
       setSelectedIds(new Set())
       const conflicts = res.results.filter((r) => r.status !== 'ignored')
       if (res.ignored_ids.length > 0 && conflicts.length === 0) {
-        showToast('success', `已忽略 ${res.ignored_ids.length} 条消息，后续不会自动补发`)
+        showToast('success', `已忽略 ${res.ignored_ids.length} 条消息的待处理目标${actionStatusSummary(res.results)}`)
       } else if (res.ignored_ids.length > 0) {
         showToast(
           'info',
-          `已忽略 ${res.ignored_ids.length} 条；${conflicts.length} 条状态已变化（${conflicts[0].message}）`,
+          `已忽略 ${res.ignored_ids.length} 条消息的待处理目标${actionStatusSummary(res.results)}。${conflicts.length} 条状态已变化（${conflicts[0].message}）`,
         )
       } else {
         showToast('error', conflicts[0]?.message || '所选消息已被其他管理员处理')
       }
-      await loadQueue()
     } catch (err) {
       showToast('error', formatApiError(err, '忽略操作失败'))
+      if (err instanceof ApiClientError && err.status === 409) {
+        setIgnoreSelection(null)
+        setSelectedIds(new Set())
+      }
     } finally {
+      await finishWrite()
       setSubmitting(false)
     }
   }
@@ -296,10 +285,8 @@ export function PushQueuePage() {
     showToast('info', '该消息已继续保留在待发送队列中')
   }
 
-  if (loading && !queue && !error) return <PageLoading />
-
   const offlineChannels = Object.values(summary?.channels ?? {}).filter((ch) => !ch.available)
-  const pendingTotal = queue?.pending_total ?? summary?.pending_count ?? 0
+  const pendingTotal = queue?.pending_total ?? summary?.pending_count
   const allVisibleSelected = items.length > 0 && items.every((item) => selectedIds.has(item.id))
   const intervalSeconds = settings?.push_target_interval_seconds ?? 15
 
@@ -309,15 +296,15 @@ export function PushQueuePage() {
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="text-2xl font-bold text-foreground">待发送</h2>
-            <span className={pendingTotal > 0 ? 'badge-warning' : 'badge-neutral'}>
+            {pendingTotal != null && <span className={pendingTotal > 0 ? 'badge-warning' : 'badge-neutral'}>
               待处理 {pendingTotal} 条
-            </span>
+            </span>}
           </div>
           <p className="mt-1 text-sm text-muted-foreground">
             离线积压与超时的历史消息在此等待管理员决定。接收范围由原订阅关系确定且只读，已送达的目标和分段不会重发。
           </p>
         </div>
-        <button type="button" className="btn-secondary" onClick={() => void loadQueue()}>
+        <button type="button" className="btn-secondary" onClick={() => void refresh()}>
           刷新列表
         </button>
       </div>
@@ -332,15 +319,9 @@ export function PushQueuePage() {
         </div>
       )}
 
-      <ActiveBatchBanner
-        batches={batches}
-        onUpdated={(batch) => {
-          setBatches((prev) => prev.filter((b) => b.id !== batch.id))
-          return loadQueue()
-        }}
-      />
+      <ActiveBatchBanner batches={runningBatches} onUpdating={beginWrite} onUpdated={finishWrite} />
 
-      {error && <LoadErrorBanner message={error} onRetry={() => void loadQueue()} />}
+      {error && <LoadErrorBanner message={error} onRetry={() => void refresh()} />}
 
       <div className="card space-y-4">
         <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="消息分类">
@@ -411,6 +392,8 @@ export function PushQueuePage() {
         </form>
       </div>
 
+      {loading && <PageLoading />}
+
       {items.length > 0 && (
         <div className="card flex flex-wrap items-center justify-between gap-3 py-4">
           <div className="flex flex-wrap items-center gap-3 text-sm">
@@ -443,8 +426,8 @@ export function PushQueuePage() {
             <button
               type="button"
               className="btn-primary px-3.5 py-1.5 text-xs"
-              disabled={selectedIds.size === 0 || submitting}
-              onClick={() => setReleaseSelection(items.filter((item) => selectedIds.has(item.id)))}
+              disabled={!selectedItems.length || submitting || selectedItems.some((item) => item.handler_available === false)}
+              onClick={() => setReleaseSelection(selectedItems)}
             >
               批量放行 ({selectedIds.size})
             </button>
@@ -452,7 +435,7 @@ export function PushQueuePage() {
               type="button"
               className="btn-danger px-3.5 py-1.5 text-xs"
               disabled={selectedIds.size === 0 || submitting}
-              onClick={() => setIgnoreSelection(items.filter((item) => selectedIds.has(item.id)))}
+              onClick={() => setIgnoreSelection(selectedItems)}
             >
               忽略选中 ({selectedIds.size})
             </button>
@@ -464,7 +447,7 @@ export function PushQueuePage() {
         <div className="card space-y-2 text-center py-10">
           <p className="text-base font-medium text-foreground">当前没有待发送的消息</p>
           <p className="text-sm text-muted-foreground">
-            {pendingTotal > 0
+            {(pendingTotal ?? 0) > 0
               ? `当前筛选条件下无匹配结果（全部待处理共 ${pendingTotal} 条），可尝试重置筛选条件。`
               : '机器草离线积压或超时的历史消息会自动暂存在这里，等待你处理。'}
           </p>
@@ -527,7 +510,7 @@ export function PushQueuePage() {
                     <button
                       type="button"
                       className="btn-primary min-h-9 px-3 py-1.5 text-xs"
-                      disabled={submitting}
+                      disabled={submitting || item.handler_available === false}
                       onClick={() => setReleaseSelection([item])}
                     >
                       放行
@@ -556,6 +539,12 @@ export function PushQueuePage() {
                   </p>
                 )}
 
+                {item.handler_available === false && (
+                  <p className="ml-7 text-sm text-amber-700 dark:text-amber-300">
+                    来源处理器未就绪，暂不能放行。可继续保留或忽略。
+                  </p>
+                )}
+
                 {item.media_note && (
                   <div className="ml-7 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
                     媒体提示：{item.media_note}
@@ -572,10 +561,12 @@ export function PushQueuePage() {
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                     <span>
                       投递进度（只读）：已送达 {item.target_counts.sent} / {item.target_counts.total}
-                      {(item.target_counts.sending ?? 0) > 0 && ` · 投递中 ${item.target_counts.sending}`}
+                      {(item.target_counts.sending ?? 0) > 0 && ` · 已放行未完成 ${item.target_counts.sending}`}
                       {(item.target_counts.uncertain ?? 0) > 0 && ` · 送达待核实 ${item.target_counts.uncertain}`}
                       {item.target_counts.pending > 0 ? ` · 待发 ${item.target_counts.pending}` : ''}
                       {item.target_counts.failed > 0 ? ` · 失败待续 ${item.target_counts.failed}` : ''}
+                      {(item.target_counts.skipped ?? 0) > 0 && ` · 已跳过 ${item.target_counts.skipped}`}
+                      {item.target_counts.unsubscribed > 0 && ` · 已取消订阅 ${item.target_counts.unsubscribed}`}
                       {item.target_counts.rejected > 0 ? ` · 平台拒绝 ${item.target_counts.rejected}` : ''}
                     </span>
                     <button
@@ -587,64 +578,45 @@ export function PushQueuePage() {
                     </button>
                   </div>
 
-                  {expanded && (() => {
-                    const detail = detailsById[item.id]
-                    const displayTargets = item.targets
-                    const recentRecords = detail?.records ?? []
-                    return (
-                      <div className="space-y-2.5">
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          {displayTargets.map((target) => {
-                            const tMeta = targetStatusMeta(target.status)
-                            return (
-                              <div
-                                key={target.id}
-                                className="flex flex-col gap-1 rounded-xl border border-border bg-background/60 px-3 py-2 text-xs"
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                  <span className="font-mono text-foreground break-all">
-                                    [{channelLabel(target.channel)}] {targetTypeLabel(target.target_type)} {target.target_id}
-                                  </span>
-                                  <span className={tMeta.className}>{tMeta.label}</span>
-                                </div>
-                                <div className="flex flex-wrap gap-2 text-muted-foreground">
-                                  {target.total_parts ? (
-                                    <span>
-                                      分段进度：{target.part_progress} / {target.total_parts}
-                                    </span>
-                                  ) : target.part_progress > 0 ? (
-                                    <span>已确认分段：{target.part_progress}</span>
-                                  ) : null}
-                                  {target.sent_at && <span>送达：{formatDateTime(target.sent_at)}</span>}
-                                </div>
-                                {target.last_error && (
-                                  <span className="text-red-600 dark:text-red-400 break-words">
-                                    原因：{target.last_error}
-                                  </span>
-                                )}
+                  {expanded && (
+                    <div className="space-y-2.5">
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {item.targets.map((target) => {
+                          const tMeta = targetStatusMeta(target.status)
+                          return (
+                            <div
+                              key={target.id}
+                              className="flex flex-col gap-1 rounded-xl border border-border bg-background/60 px-3 py-2 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="font-mono text-foreground break-all">
+                                  [{channelLabel(target.channel)}] {targetTypeLabel(target.target_type)} {target.target_id}
+                                </span>
+                                {target.channel_available === false && <span className="badge-warning">通道离线</span>}
+                                <span className={tMeta.className}>{tMeta.label}</span>
                               </div>
-                            )
-                          })}
-                        </div>
-                        {recentRecords.length > 0 && (
-                          <div className="rounded-xl border border-border bg-background/40 px-3 py-2 text-xs space-y-1">
-                            <div className="font-medium text-foreground">历史尝试记录</div>
-                            {recentRecords.slice(0, 5).map((rec) => {
-                              const oMeta = outcomeMeta(rec.outcome)
-                              return (
-                                <div key={rec.id} className="flex flex-wrap items-center gap-2 text-muted-foreground">
-                                  <span className={oMeta.className}>{oMeta.label}</span>
-                                  <span>{formatDateTime(rec.created_at)}</span>
-                                  <span>操作人：{rec.actor || '系统'}</span>
-                                  {rec.reason && <span className="break-words">· {rec.reason}</span>}
-                                </div>
-                              )
-                            })}
-                          </div>
-                        )}
+                              <div className="flex flex-wrap gap-2 text-muted-foreground">
+                                {target.total_parts ? (
+                                  <span>
+                                    分段进度：{target.part_progress} / {target.total_parts}
+                                  </span>
+                                ) : target.part_progress > 0 ? (
+                                  <span>分段进度：{target.part_progress}</span>
+                                ) : null}
+                                {target.sent_at && <span>送达：{formatDateTime(target.sent_at)}</span>}
+                              </div>
+                              {target.last_error && (
+                                <span className="text-red-600 dark:text-red-400 break-words">
+                                  原因：{target.last_error}
+                                </span>
+                              )}
+                            </div>
+                          )
+                        })}
                       </div>
-                    )
-                  })()}
+                      <DeliveryHistory key={item.version} item={item} />
+                    </div>
+                  )}
                 </div>
               </article>
             )
@@ -653,7 +625,15 @@ export function PushQueuePage() {
       )}
 
       {queue && queue.total > 0 && (
-        <Pagination page={page} pageSize={PAGE_SIZE} total={queue.total} onPageChange={setPage} />
+        <Pagination
+          page={page}
+          pageSize={PAGE_SIZE}
+          total={queue.total}
+          onPageChange={(next) => {
+            setSelectedIds(new Set())
+            setPage(next)
+          }}
+        />
       )}
 
       {releaseSelection && (
@@ -668,8 +648,13 @@ export function PushQueuePage() {
 
       <ConfirmDialog
         open={!!ignoreSelection?.length}
-        title="确认忽略所选消息"
-        message={`确定忽略这 ${ignoreSelection?.length ?? 0} 条消息？忽略后不会自动补发，也不会因后续轮询重新回到待发送列表。`}
+        title="确认忽略剩余待处理目标"
+        message={
+          <div className="space-y-2">
+            <p>仅忽略所选 {ignoreSelection?.length} 条消息中尚未放行的目标，共涉及 {summarizeSelection(ignoreSelection ?? []).uniqueTargetCount} 个群或好友。</p>
+            <p>已放行的目标会继续投递。如需停止人工补发，请使用「中止批次」。</p>
+          </div>
+        }
         confirmLabel="确认忽略"
         cancelLabel="取消"
         loading={submitting}

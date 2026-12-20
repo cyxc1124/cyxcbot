@@ -9,7 +9,7 @@ type ReleaseDialogProps = {
   submitting: boolean
   retry?: boolean
   onCancel: () => void
-  onConfirm: (commandId: string, allowUncertain: boolean) => Promise<void>
+  onConfirm: (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => Promise<void>
 }
 
 // 在同一个确认框内重试网络请求时沿用操作 ID。
@@ -17,8 +17,15 @@ function createCommandId() {
   return Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16).padStart(8, '0')).join('')
 }
 
-export function ReleaseDialog({ selection, intervalSeconds, submitting, retry, onCancel, onConfirm }: ReleaseDialogProps) {
+export function ReleaseDialog(props: ReleaseDialogProps) {
+  const key = props.selection.map(({ id, version }) => `${id}:${version}`).join(',')
+  return <ReleaseConfirmation key={key} {...props} />
+}
+
+function ReleaseConfirmation({ selection, intervalSeconds, submitting, retry, onCancel, onConfirm }: ReleaseDialogProps) {
   const [commandId] = useState(createCommandId)
+  // 后台轮询不能改变本次确认和网络重试使用的间隔。
+  const [expectedIntervalSeconds] = useState(intervalSeconds)
   const [confirmed, setConfirmed] = useState(false)
   const { itemCount, uniqueTargetCount } = summarizeSelection(selection)
   const recipients = selection.flatMap((item) =>
@@ -27,7 +34,9 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, retry, o
       .map((target) => ({ item, target })),
   )
   const uncertain = recipients.filter(({ target }) => target.status === 'uncertain')
-  const disabled = uniqueTargetCount === 0 || (uncertain.length > 0 && !confirmed)
+  const offline = recipients.filter(({ target }) => target.channel_available === false)
+  const disabled = uniqueTargetCount === 0 || offline.length === recipients.length ||
+    selection.some((item) => item.handler_available === false) || (uncertain.length > 0 && !confirmed)
 
   return (
     <ConfirmDialog
@@ -40,8 +49,15 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, retry, o
             即将按原始时间从早到晚补发 <strong className="text-foreground">{itemCount}</strong> 条消息，
             涉及 <strong className="text-foreground">{uniqueTargetCount}</strong> 个待投递目标。
           </p>
-          <p>同一目标跨插件发送间隔为 {intervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。</p>
-          {(retry || uncertain.length > 0) && (
+          <p>同一目标跨插件发送间隔为 {expectedIntervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。</p>
+          {offline.length > 0 && (
+            <p className="text-amber-700 dark:text-amber-300">
+              {offline.length === recipients.length
+                ? '当前目标均离线，请在通道恢复后刷新列表，再决定是否放行。'
+                : `其中 ${offline.length} 个投递目标当前离线，提交时仍离线的目标将继续等待。`}
+            </p>
+          )}
+          {(retry || uncertain.length > 0 || offline.length > 0) && (
             <div className="space-y-1">
               <p className="font-medium text-foreground">本次按当前待决范围放行</p>
               <ul className="max-h-32 divide-y divide-border overflow-auto rounded-lg border border-border px-3">
@@ -50,6 +66,7 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, retry, o
                     {itemCount > 1 && <span>消息 #{item.id} · </span>}
                     {channelLabel(target.channel)} · {targetTypeLabel(target.target_type)} {target.target_id}
                     <span className="ml-2 font-medium">{targetStatusMeta(target.status).label}</span>
+                    {target.channel_available === false && <span> · 离线</span>}
                   </li>
                 ))}
               </ul>
@@ -73,7 +90,7 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, retry, o
       confirmDisabled={disabled}
       onCancel={onCancel}
       onConfirm={() => {
-        if (!disabled && !submitting) void onConfirm(commandId, confirmed)
+        if (!disabled && !submitting) void onConfirm(commandId, confirmed, expectedIntervalSeconds)
       }}
     />
   )

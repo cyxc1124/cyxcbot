@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  ApiClientError,
   getPushBatches,
   getPushRecords,
   getPushQueueItem,
@@ -20,10 +21,11 @@ import { Pagination } from '../../components/Pagination'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
-import { useMountAsync } from '../../hooks/useMountAsync'
+import { usePushPolling } from './usePushPolling'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
 import {
   CATEGORY_OPTIONS,
+  actionStatusSummary,
   batchStatusMeta,
   channelLabel,
   eventTypeLabel,
@@ -46,67 +48,45 @@ export function PushRecordsPage() {
   const [appliedSearch, setAppliedSearch] = useState('')
   const [page, setPage] = useState(1)
 
-  const [data, setData] = useState<PushRecordListResponse | null>(null)
+  const [snapshot, setData] = useState<PushRecordListResponse | null>(null)
   const [batches, setBatches] = useState<PushBatch[]>([])
-  const [runningBatches, setRunningBatches] = useState<PushBatch[]>([])
   const [settings, setSettings] = useState<PushSettings | null>(null)
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(true)
 
   const [reReleaseRecord, setReReleaseRecord] = useState<PushQueueItem | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
-  const requestIdRef = useRef(0)
-
-  useEffect(
-    () => () => {
-      requestIdRef.current += 1
-    },
-    [],
-  )
-
-  const load = useCallback(async () => {
-    const reqId = ++requestIdRef.current
-    try {
-      const [recRes, batchRes, runningRes, settingsRes] = await Promise.all([
-        getPushRecords({
-          trigger_mode: triggerMode || undefined,
-          outcome: outcome || undefined,
-          category,
-          q: appliedSearch || undefined,
-          page,
-          page_size: PAGE_SIZE,
-        }),
-        getPushBatches({ limit: 10 }),
-        getPushBatches({ status: 'running', limit: 20 }),
-        getPushSettings(),
-      ])
-      if (reqId !== requestIdRef.current) return
-      setData(recRes)
-      setBatches(batchRes.items)
-      setRunningBatches(runningRes.items)
-      setSettings(settingsRes)
-      setError('')
-    } catch (err) {
-      if (reqId !== requestIdRef.current) return
-      setError(formatApiError(err, '加载发送记录失败'))
-    } finally {
-      if (reqId === requestIdRef.current) {
-        setLoading(false)
-      }
+  const readPage = useCallback(async (signal: AbortSignal) => {
+    const [recRes, batchRes, settingsRes] = await Promise.all([
+      getPushRecords({
+        trigger_mode: triggerMode || undefined,
+        outcome: outcome || undefined,
+        category,
+        q: appliedSearch || undefined,
+        page,
+        page_size: PAGE_SIZE,
+      }, signal),
+      getPushBatches({ limit: 10 }, signal),
+      getPushSettings(signal),
+    ])
+    if (signal.aborted) return
+    const lastPage = Math.max(1, Math.ceil(recRes.total / PAGE_SIZE))
+    if (!recRes.items.length && page > lastPage) {
+      setPage(lastPage)
+      return
     }
+    setData(recRes)
+    setBatches(batchRes.items)
+    setSettings(settingsRes)
   }, [appliedSearch, category, outcome, page, triggerMode])
 
-  useMountAsync(load)
-
-  const hasRunningBatch = runningBatches.length > 0
-  useEffect(() => {
-    if (!hasRunningBatch) return
-    const timer = setInterval(() => {
-      void load()
-    }, 2000)
-    return () => clearInterval(timer)
-  }, [hasRunningBatch, load])
+  const { runningBatches, loading, hasPage, error, refresh, beginWrite, finishWrite } =
+    usePushPolling(readPage, '加载发送记录失败')
+  const data = hasPage ? snapshot : null
+  const detailRequest = useRef<AbortController | null>(null)
+  useEffect(() => () => {
+    detailRequest.current?.abort()
+    detailRequest.current = null
+  }, [readPage])
 
   const handleSearch = (event: React.FormEvent) => {
     event.preventDefault()
@@ -115,47 +95,51 @@ export function PushRecordsPage() {
   }
 
   const openReRelease = async (id: number | null) => {
-    if (!id || submitting) return
-    setSubmitting(true)
+    if (!id || submitting || detailRequest.current) return
+    const request = new AbortController()
+    detailRequest.current = request
     try {
-      const item = await getPushQueueItem(id)
-      if (item.status !== 'pending') {
-        showToast('error', '消息状态已变化，请刷新后重新确认')
-        await load()
+      const item = await getPushQueueItem(id, request.signal)
+      if (request.signal.aborted) return
+      if (item.status !== 'pending' || item.handler_available === false) {
+        showToast('error', item.handler_available === false
+          ? '来源处理器未就绪，暂不能再次放行'
+          : '消息状态已变化，请刷新后重新确认')
+        await refresh()
         return
       }
       setReReleaseRecord(item)
     } catch (err) {
-      showToast('error', formatApiError(err, '读取待发送消息失败'))
+      if (!request.signal.aborted) showToast('error', formatApiError(err, '读取待发送消息失败'))
     } finally {
-      setSubmitting(false)
+      if (detailRequest.current === request) detailRequest.current = null
     }
   }
 
-  const handleConfirmReRelease = async (commandId: string, allowUncertain: boolean) => {
+  const handleConfirmReRelease = async (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => {
     if (submitting || !reReleaseRecord) return
     setSubmitting(true)
+    beginWrite()
+    let batch: PushBatch | null = null
     try {
-      const res = await releasePushItems([reReleaseRecord], commandId, allowUncertain)
-      const batch = res.batch
-      if (batch?.status === 'running') {
-        setRunningBatches((prev) => [batch, ...prev.filter((b) => b.id !== batch.id)])
-      }
+      const res = await releasePushItems([reReleaseRecord], commandId, allowUncertain, expectedIntervalSeconds)
+      batch = res.batch
       setReReleaseRecord(null)
       if (res.accepted_ids.length > 0) {
-        showToast('success', `已重新提交放行（间隔 ${res.interval_seconds} 秒，关闭 @全体）`)
+        showToast('success', `已重新提交放行（间隔 ${res.interval_seconds} 秒，关闭 @全体）${actionStatusSummary(res.results)}`)
       } else {
         showToast('error', res.results[0]?.message || '该消息当前不可再次放行')
       }
-      await load()
     } catch (err) {
       showToast('error', formatApiError(err, '重新放行失败'))
+      if (err instanceof ApiClientError && err.status === 409) {
+        setReReleaseRecord(null)
+      }
     } finally {
+      await finishWrite(batch)
       setSubmitting(false)
     }
   }
-
-  if (loading && !data && !error) return <PageLoading />
 
   const records = data?.items ?? []
 
@@ -168,17 +152,21 @@ export function PushRecordsPage() {
             区分自动推送与人工补发，追踪每条消息的送达、部分完成、失败、中止、忽略及失效原因。
           </p>
         </div>
-        <button type="button" className="btn-secondary" onClick={() => void load()}>
+        <button type="button" className="btn-secondary" onClick={() => void refresh()}>
           刷新记录
         </button>
       </div>
 
       <ActiveBatchBanner
         batches={runningBatches}
+        onUpdating={() => {
+          detailRequest.current?.abort()
+          detailRequest.current = null
+          beginWrite()
+        }}
         onUpdated={(batch) => {
-          setRunningBatches((prev) => prev.filter((b) => b.id !== batch.id))
-          setBatches((prev) => prev.map((b) => b.id === batch.id ? batch : b))
-          return load()
+          if (batch) setBatches((prev) => prev.map((b) => b.id === batch.id ? batch : b))
+          return finishWrite(batch)
         }}
       />
 
@@ -187,7 +175,7 @@ export function PushRecordsPage() {
           <h3 className="text-sm font-semibold text-foreground">最近人工补发批次</h3>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {batches.slice(0, 6).map((batch) => {
-              const meta = batchStatusMeta(batch.status)
+              const meta = batchStatusMeta(batch.status, batch.execution_phase)
               return (
                 <div
                   key={batch.id}
@@ -213,7 +201,7 @@ export function PushRecordsPage() {
         </section>
       )}
 
-      {error && <LoadErrorBanner message={error} onRetry={() => void load()} />}
+      {error && <LoadErrorBanner message={error} onRetry={() => void refresh()} />}
 
       <form onSubmit={handleSearch} className="card grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <div>
@@ -250,10 +238,10 @@ export function PushRecordsPage() {
           >
             <option value="">全部</option>
             <option value="success">成功</option>
-            <option value="partial">部分完成</option>
+            <option value="partial">部分完成 / 部分忽略</option>
             <option value="failed">失败</option>
             <option value="aborted">已中止</option>
-            <option value="ignored">已忽略</option>
+            <option value="ignored">已忽略整条消息</option>
             <option value="expired">已失效</option>
           </select>
         </div>
@@ -300,6 +288,8 @@ export function PushRecordsPage() {
         </div>
       </form>
 
+      {loading && <PageLoading />}
+
       {data && records.length === 0 ? (
         <div className="card py-10 text-center text-sm text-muted-foreground">
           暂无匹配的发送记录。
@@ -307,8 +297,9 @@ export function PushRecordsPage() {
       ) : (
         <div className="space-y-3">
           {records.map((rec) => {
-            const outMeta = outcomeMeta(rec.outcome)
-            const isExpired = isRecordExpired(rec.outcome, rec.queue_item_status)
+            const outMeta = outcomeMeta(rec.outcome, rec.action)
+            const ignored = rec.action === 'ignore'
+            const isExpired = !ignored && isRecordExpired(rec.outcome, rec.queue_item_status)
             return (
               <article key={rec.id} className="card space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -330,11 +321,15 @@ export function PushRecordsPage() {
                       </span>
                       <span>时间：{formatDateTime(rec.created_at)}</span>
                       <span>操作者：{rec.actor || 'system'}</span>
-                      <span>
-                        目标：成功 {rec.target_succeeded} / 共 {rec.target_total}
-                        {rec.target_failed > 0 ? ` · 失败 ${rec.target_failed}` : ''}
-                        {rec.target_rejected > 0 ? ` · 平台拒绝 ${rec.target_rejected}` : ''}
-                      </span>
+                      {ignored ? (
+                        <span>本次忽略 {rec.target_total} 个目标</span>
+                      ) : (
+                        <span>
+                          目标：成功 {rec.target_succeeded} / 共 {rec.target_total}
+                          {rec.target_failed > 0 ? ` · 失败 ${rec.target_failed}` : ''}
+                          {rec.target_rejected > 0 ? ` · 平台拒绝 ${rec.target_rejected}` : ''}
+                        </span>
+                      )}
                       {rec.source_url && (
                         <a
                           href={rec.source_url}
@@ -349,7 +344,7 @@ export function PushRecordsPage() {
                   </div>
 
                   <div className="shrink-0">
-                    {rec.can_re_release ? (
+                    {rec.can_re_release && !isExpired ? (
                       <button
                         type="button"
                         className="btn-primary min-h-9 px-3 py-1.5 text-xs"
@@ -386,7 +381,10 @@ export function PushRecordsPage() {
                           <span className="font-mono text-foreground break-all">
                             [{channelLabel(target.channel)}] {targetTypeLabel(target.target_type)} {target.target_id}
                           </span>
-                          <span className={tMeta.className}>{tMeta.label}</span>
+                          <span className={tMeta.className}>{ignored && '忽略前'}{tMeta.label}</span>
+                          {(target.total_parts || target.part_progress > 0) && (
+                            <span>分段进度：{target.part_progress}{target.total_parts ? ` / ${target.total_parts}` : ''}</span>
+                          )}
                           {target.error && (
                             <span className="text-red-600 dark:text-red-400 break-words">({target.error})</span>
                           )}

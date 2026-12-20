@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import type { KeyboardEvent } from 'react'
 import { Icon } from './Icon'
 
 interface PushBacklogModalProps {
@@ -8,60 +8,57 @@ interface PushBacklogModalProps {
   onDismiss: () => void
 }
 
+// 在移除元素之前关闭原生对话框，让浏览器恢复打开前的焦点。
+function showBacklogModal(dialog: HTMLDialogElement | null) {
+  if (!dialog) return
+  const previousOverflow = document.body.style.overflow
+  dialog.showModal()
+  document.body.style.overflow = 'hidden'
+  return () => {
+    dialog.close()
+    document.body.style.overflow = previousOverflow
+  }
+}
+
+function keepFocusInside(event: KeyboardEvent<HTMLDialogElement>) {
+  if (event.key === 'Escape') event.stopPropagation()
+  if (event.key !== 'Tab') return
+  const buttons = event.currentTarget.querySelectorAll('button')
+  const first = buttons[0]
+  const last = buttons[buttons.length - 1]
+  if (event.target === (event.shiftKey ? first : last) || event.target === event.currentTarget) {
+    event.preventDefault()
+    const next = event.shiftKey ? last : first
+    next.focus()
+  }
+}
+
 export function PushBacklogModal({
   open,
   count,
   onGoToQueue,
   onDismiss,
 }: PushBacklogModalProps) {
-  const visible = open && count > 0
-  const dialogRef = useRef<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    if (!visible) return
-
-    const previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null
-    dialogRef.current?.focus()
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        onDismiss()
-      }
-    }
-
-    document.addEventListener('keydown', onKeyDown)
-    const previousOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-
-    return () => {
-      document.removeEventListener('keydown', onKeyDown)
-      document.body.style.overflow = previousOverflow
-      if (previouslyFocused && document.contains(previouslyFocused)) {
-        previouslyFocused.focus()
-      }
-    }
-  }, [onDismiss, visible])
-
-  if (!visible) return null
+  if (!open || count <= 0) return null
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="presentation"
-      onClick={onDismiss}
+    <dialog
+      ref={showBacklogModal}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="push-backlog-modal-title"
+      aria-describedby="push-backlog-modal-body"
+      className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-md overflow-visible bg-transparent backdrop:bg-background/80 backdrop:backdrop-blur-xs"
+      onKeyDown={keepFocusInside}
+      onCancel={(event) => {
+        event.preventDefault()
+        onDismiss()
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onDismiss()
+      }}
     >
-      <div className="absolute inset-0 bg-background/80 backdrop-blur-xs" />
-      <div
-        ref={dialogRef}
-        tabIndex={-1}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="push-backlog-modal-title"
-        aria-describedby="push-backlog-modal-body"
-        className="card relative z-10 w-full max-w-md space-y-5 shadow-xl outline-none"
-        onClick={(event) => event.stopPropagation()}
-      >
+      <div className="card max-h-[90dvh] space-y-5 overflow-y-auto shadow-xl">
         <div className="flex items-start justify-between gap-3">
           <h3 id="push-backlog-modal-title" className="text-lg font-semibold text-foreground">
             有积压消息尚未发送
@@ -76,7 +73,7 @@ export function PushBacklogModal({
           </button>
         </div>
 
-        <p id="push-backlog-modal-body" className="text-sm leading-6 text-muted-foreground">
+        <p id="push-backlog-modal-body" aria-live="polite" className="text-sm leading-6 text-muted-foreground">
           还有 {count} 条消息等待你处理。你可以前往「待发送」选择补发、保留或忽略。
         </p>
 
@@ -89,6 +86,6 @@ export function PushBacklogModal({
           </button>
         </div>
       </div>
-    </div>
+    </dialog>
   )
 }

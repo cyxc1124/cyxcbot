@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 
 type ConfirmDialogProps = {
   open: boolean
@@ -23,43 +23,40 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
-  useEffect(() => {
-    if (!open) return
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current
+    if (!open || !dialog) return
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !loading) {
-        onCancel()
-      }
-    }
-
-    document.addEventListener('keydown', onKeyDown)
+    // showModal 让浏览器隔离背景控件，关闭时恢复触发按钮的焦点。
     const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
-
+    dialog.showModal()
     return () => {
-      document.removeEventListener('keydown', onKeyDown)
+      dialog.close()
       document.body.style.overflow = previousOverflow
     }
-  }, [loading, onCancel, open])
+  }, [open])
 
   if (!open) return null
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="presentation"
-      onClick={loading ? undefined : onCancel}
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-md overflow-visible bg-transparent backdrop:bg-background/80 backdrop:backdrop-blur-xs"
+      onCancel={(event) => {
+        event.preventDefault()
+        if (!loading) onCancel()
+      }}
+      onClick={(event) => {
+        if (!loading && event.target === event.currentTarget) onCancel()
+      }}
     >
-      <div className="absolute inset-0 bg-background/80 backdrop-blur-xs" />
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="confirm-dialog-title"
-        className="card relative z-10 max-h-[90dvh] w-full max-w-md space-y-5 overflow-y-auto shadow-xl"
-        onClick={(event) => event.stopPropagation()}
-      >
+      <div className="card max-h-[90dvh] space-y-5 overflow-y-auto shadow-xl">
         <div className="space-y-2">
-          <h3 id="confirm-dialog-title" className="text-lg font-semibold text-foreground">
+          <h3 id={titleId} className="text-lg font-semibold text-foreground">
             {title}
           </h3>
           <div className="text-sm text-muted-foreground">{message}</div>
@@ -73,6 +70,6 @@ export function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </dialog>
   )
 }

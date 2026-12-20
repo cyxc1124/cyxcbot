@@ -1,4 +1,4 @@
-import type { PushCategory, PushQueueItem } from '../../api/types'
+import type { PushCategory, PushExecutionPhase, PushItemActionResult, PushQueueItem } from '../../api/types'
 
 export interface BacklogModalState {
   pendingCount: number | null
@@ -76,6 +76,23 @@ export function summarizeSelection(chosen: PushQueueItem[]) {
   }
 }
 
+export function actionStatusSummary(results: PushItemActionResult[]): string {
+  const labels: Record<string, string> = {
+    queued: '已排队',
+    sending: '投递中',
+    pending: '仍有待处理目标',
+    ignored: '已结束处理',
+    completed: '已完成',
+    expired: '已失效',
+  }
+  const counts = new Map<string, number>()
+  for (const { status, current_status } of results) {
+    if (!current_status || (status !== 'accepted' && status !== 'ignored')) continue
+    counts.set(current_status, (counts.get(current_status) ?? 0) + 1)
+  }
+  return [...counts].map(([key, count]) => `，${count} 条${labels[key] ?? key}`).join('')
+}
+
 export const CATEGORY_OPTIONS: { value: PushCategory; label: string }[] = [
   { value: 'all', label: '全部' },
   { value: 'bilibili_dynamic', label: 'B 站动态' },
@@ -146,8 +163,33 @@ export function mediaStatusMeta(status: string): { label: string; className: str
   }
 }
 
+export function partLabel(key: string): string {
+  if (key === 'prefix') return '@全体提示'
+  const match = /^body:(\d+)$/.exec(key)
+  return match ? `正文第 ${Number(match[1]) + 1} 段` : key
+}
+
+export function attemptStatusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    reserved: '等待回执',
+    confirmed: '已确认送达',
+    unknown: '送达待核实',
+    legacy_unknown: '历史回执待核实',
+    rejected: '请求被拒绝',
+    not_sent: '未提交',
+    missing: '素材缺失',
+  }
+  return labels[status] ?? status
+}
+
 export function targetStatusMeta(status: string): { label: string; className: string } {
   switch (status) {
+    case 'queued':
+      return { label: '已排队', className: 'badge-info' }
+    case 'recovering':
+      return { label: '等待回收', className: 'badge-warning' }
+    case 'stopping':
+      return { label: '正在中止', className: 'badge-warning' }
     case 'sending':
       return { label: '投递中', className: 'badge-info' }
     case 'uncertain':
@@ -169,7 +211,12 @@ export function targetStatusMeta(status: string): { label: string; className: st
   }
 }
 
-export function outcomeMeta(outcome: string): { label: string; className: string } {
+export function outcomeMeta(outcome: string, action?: string): { label: string; className: string } {
+  if (action === 'ignore') {
+    return outcome === 'partial'
+      ? { label: '已忽略剩余待处理目标', className: 'badge-warning' }
+      : { label: '已忽略整条消息', className: 'badge-neutral' }
+  }
   switch (outcome) {
     case 'success':
       return { label: '成功', className: 'badge-success' }
@@ -188,7 +235,10 @@ export function outcomeMeta(outcome: string): { label: string; className: string
   }
 }
 
-export function batchStatusMeta(status: string): { label: string; className: string } {
+export function batchStatusMeta(status: string, phase?: PushExecutionPhase): { label: string; className: string } {
+  if (status === 'running' && (phase === 'queued' || phase === 'recovering' || phase === 'stopping')) {
+    return targetStatusMeta(phase)
+  }
   switch (status) {
     case 'running':
       return { label: '执行中', className: 'badge-info' }

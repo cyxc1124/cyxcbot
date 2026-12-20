@@ -7,7 +7,7 @@ import { SidebarProvider } from './contexts/SidebarContext'
 import { ToastProvider } from './contexts/ToastContext'
 import { LoginPage } from './pages/Login'
 import { SetupPage } from './pages/Setup'
-import { AuthGuard, PublicGuard, SetupGuard } from './routes/Guards'
+import { AdminGuard, AuthGuard, PublicGuard, SetupGuard } from './routes/Guards'
 
 const AboutPage = lazy(() => import('./pages/About').then((module) => ({ default: module.AboutPage })))
 const DashboardPage = lazy(() => import('./pages/Dashboard').then((module) => ({ default: module.DashboardPage })))
@@ -56,10 +56,12 @@ export default function App() {
             <Route element={<AuthGuard />}>
               <Route element={<SidebarProvider><Layout /></SidebarProvider>}>
                 <Route index element={<DashboardPage />} />
-                <Route path="push" element={<Navigate to="/push/queue" replace />} />
-                <Route path="push/queue" element={<PushQueuePage />} />
-                <Route path="push/records" element={<PushRecordsPage />} />
-                <Route path="push/settings" element={<PushSettingsPage />} />
+                <Route element={<AdminGuard />}>
+                  <Route path="push" element={<Navigate to="/push/queue" replace />} />
+                  <Route path="push/queue" element={<PushQueuePage />} />
+                  <Route path="push/records" element={<PushRecordsPage />} />
+                  <Route path="push/settings" element={<PushSettingsPage />} />
+                </Route>
                 <Route path="bilibili/dynamic" element={<DynamicMonitorPage />} />
                 <Route path="bilibili/live" element={<LiveMonitorPage />} />
                 <Route path="x/subscriptions" element={<XMonitorPage />} />

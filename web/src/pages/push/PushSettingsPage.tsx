@@ -96,7 +96,7 @@ export function PushSettingsPage() {
             onChange={(e) => setIntervalRaw(e.target.value)}
           />
           <p className="text-xs leading-5 text-muted-foreground">
-            同一个群或好友在 B 站动态、B 站直播与 X 推文之间共用此时钟，人工批量补发始终强制正间隔（建议默认 15 秒，范围 1–3600 秒）。不同群之间互不阻塞，且不限制命令与链接解析回复。
+            同一通道内，每个群或好友在 B 站动态、直播和 X 推文之间共用发送间隔（默认 15 秒，范围 1–3600 秒）。人工补发始终限速，每段消息和重试都从上一次消息请求完成后计时，重启后继续等待剩余时间。命令回复不使用人工补发间隔。官方 QQ 同一会话仍有 3 秒协议保护。
           </p>
         </div>
 

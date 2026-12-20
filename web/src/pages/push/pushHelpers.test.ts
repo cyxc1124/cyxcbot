@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { PushQueueItem } from '../../api/types'
 import {
+  actionStatusSummary,
   applyBacklogCount,
   createBacklogModalState,
   dismissBacklogModal,
   handleBacklogQueryError,
   isRecordExpired,
+  outcomeMeta,
   selectAllVisible,
   summarizeSelection,
   toggleSelectedId,
@@ -162,4 +164,17 @@ describe('Selection and settings validation helpers', () => {
     expect(isRecordExpired('aborted', 'expired')).toBe(true)
     expect(isRecordExpired('failed', 'pending')).toBe(false)
   })
+})
+
+it('separates the action from the resulting status when only some recipients are handled', () => {
+  expect(actionStatusSummary([
+    { item_id: 1, status: 'accepted', current_status: 'pending', message: '' },
+    { item_id: 2, status: 'conflict', current_status: 'pending', message: '' },
+  ])).toContain('1 条仍有待处理目标')
+  expect(actionStatusSummary([
+    { item_id: 1, status: 'ignored', current_status: 'sending', message: '' },
+  ])).toContain('1 条投递中')
+  expect(outcomeMeta('partial', 'ignore').label).toBe('已忽略剩余待处理目标')
+  expect(outcomeMeta('ignored', 'ignore').label).toBe('已忽略整条消息')
+  expect(outcomeMeta('partial', 'release').label).toBe('部分完成')
 })

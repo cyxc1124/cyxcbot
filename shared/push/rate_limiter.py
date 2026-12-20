@@ -10,7 +10,8 @@ Key invariants (#458):
   so historical backlogs cannot starve live updates.
 - Intervals are measured from actual send completion time (no catch-up bursts).
 - Different targets are fully independent and never block each other or polling.
-- Command replies and link parser replies do NOT use this limiter.
+- Command and link parser replies share only the QQ protocol minimum. Their
+  completion times never advance the business interval or overwrite a manual deadline.
 """
 
 from __future__ import annotations
@@ -19,43 +20,176 @@ import asyncio
 import heapq
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Literal, Optional
 
+from nonebot.log import logger
+from nonebot_plugin_orm import get_session
+from sqlalchemy import exists, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from shared.adapter.ids import normalize_target_id
+from shared.db.defaults import utcnow
+from shared.db.models import PushQueueTarget, PushTargetClock
 from shared.push.settings import DEFAULT_PUSH_TARGET_INTERVAL_SECONDS
+from shared.push.types import CHANNEL_OFFICIAL_QQ, ensure_utc
 
 TargetKey = tuple[str, str, str]  # (channel, target_type, target_id)
 SendMode = Literal["auto", "manual"]
+SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+
+
+# Separate rows in the same clock table keep the business deadline intact.
+_OFFICIAL_REPLY_CLOCK = "official_qq_reply"
 
 
 class DispatchAbortedError(RuntimeError):
     """Raised when a queued rate-limit wait is cancelled by batch abort or channel offline."""
 
 
+async def wait_with_abort(
+    wait: Callable[[], Awaitable[object]], abort_events: tuple[asyncio.Event, ...]
+) -> None:
+    """Race a wait against shutdown and channel loss, including simultaneous wakeups."""
+    if any(ev.is_set() for ev in abort_events):
+        raise DispatchAbortedError("发送等待已中止")
+    if not abort_events:
+        await wait()
+        return
+    pending = asyncio.ensure_future(wait())
+    tasks = [pending, *(asyncio.create_task(ev.wait()) for ev in abort_events)]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if any(ev.is_set() for ev in abort_events):
+        raise DispatchAbortedError("发送等待已中止")
+    pending.result()
+
+
 @dataclass
 class _TargetClockState:
     last_sent_at: Optional[float] = None
-    last_manual_sent_at: Optional[float] = None
+    last_reply_at: float | None = None
+    manual_deadline: Optional[float] = None
     busy: bool = False
-    active_manual_count: int = 0
+    manual_intervals: list[float] = field(default_factory=list)
     # Min-heap of (priority, seq, ready_event) where auto=0, manual=1.
     waiters: list[tuple[int, int, asyncio.Event]] = field(default_factory=list)
 
 
+@dataclass
 class SlotLease:
-    """Handle yielded inside ``TargetRateLimiter.acquire_slot``."""
+    """Keep one target exclusive while spacing each actual request independently."""
 
-    def __init__(self) -> None:
-        self._sent = False
+    limiter: TargetRateLimiter
+    key: TargetKey
+    state: _TargetClockState
+    mode: SendMode
+    interval_seconds: float
+    auto_rate_limit_enabled: bool
+    abort_events: tuple[asyncio.Event, ...]
+    session: SessionFactory | None
+    _sent: bool = False
+    _waited_until: float = float("-inf")
 
     @property
     def sent(self) -> bool:
         return self._sent
 
     def mark_sent(self) -> None:
-        """Record that an actual send took place so the target clock advances."""
+        """Advance the in-process clock at completion, including uncertain receipts."""
         self._sent = True
+        self._waited_until = float("-inf")
+        self.state.last_sent_at = self.limiter._clock()
+        self.state.manual_deadline = (
+            self.state.last_sent_at + self.interval_seconds
+            if self.mode == "manual"
+            else None
+        )
+
+    def capture_attempt(self) -> PushTargetClock:
+        """Freeze completion time once, even if saving the receipt takes several transactions."""
+        self.mark_sent()
+        now = self.limiter._wall_clock()
+        channel, target_type, target_id = self.key
+        return PushTargetClock(
+            channel=channel,
+            target_type=target_type,
+            target_id=target_id,
+            last_sent_at=now,
+            manual_deadline=now + timedelta(seconds=self.interval_seconds)
+            if self.mode == "manual"
+            else None,
+        )
+
+    async def record_attempt(self, db: AsyncSession | None = None) -> None:
+        row = self.capture_attempt()
+        if db is not None:
+            await db.merge(row)
+        elif self.session is not None:
+            async with self.session() as session, session.begin():
+                await session.merge(row)
+
+    async def restore(self) -> None:
+        # Only wall time survives restart. Use monotonic elapsed time within a process.
+        if self.session is None or self.state.last_sent_at is not None:
+            return
+        async with self.session() as db:
+            if self.key[0] == CHANNEL_OFFICIAL_QQ:
+                reply = await db.get(
+                    PushTargetClock, (_OFFICIAL_REPLY_CLOCK, *self.key[1:])
+                )
+                if reply is not None:
+                    self.state.last_reply_at = self.limiter._restore_monotonic(
+                        reply.last_sent_at
+                    )
+            saved = await db.get(PushTargetClock, self.key)
+            if saved is None:
+                return
+            last = ensure_utc(saved.last_sent_at)
+            self.state.last_sent_at = self.limiter._restore_monotonic(last)
+            if saved.manual_deadline is not None:
+                gap = (ensure_utc(saved.manual_deadline) - last).total_seconds()
+                self.state.manual_deadline = self.state.last_sent_at + gap
+
+    def remaining_wait(self) -> float:
+        gap = self.limiter._effective_interval(
+            self.state,
+            mode=self.mode,
+            interval_seconds=self.interval_seconds,
+            auto_rate_limit_enabled=self.auto_rate_limit_enabled,
+        )
+        now = max(self._waited_until, self.limiter._clock())
+        remaining = 0.0
+        if self.key[0] == CHANNEL_OFFICIAL_QQ:
+            # The adapter's in-process clock is empty immediately after a restart.
+            from shared.adapter.outbound import _OFFICIAL_MIN_INTERVAL
+
+            gap = max(gap, _OFFICIAL_MIN_INTERVAL)
+            if self.state.last_reply_at is not None:
+                remaining = max(
+                    0.0, self.state.last_reply_at + _OFFICIAL_MIN_INTERVAL - now
+                )
+        if gap > 0 and self.state.last_sent_at is not None:
+            remaining = max(remaining, self.state.last_sent_at + gap - now)
+        return remaining
+
+    async def wait(self, delay: float = 0.0) -> None:
+        # A newly queued manual batch can extend an automatic send's deadline.
+        while (remaining := max(delay, self.remaining_wait())) > 0:
+            deadline = max(self._waited_until, self.limiter._clock()) + remaining
+            await self.limiter._sleep_with_abort(remaining, self.abort_events)
+            # A completed sleep satisfies this deadline even when the injected
+            # clock has not advanced. Only a longer interval needs another wait.
+            self._waited_until = deadline
+            delay = 0.0
+        if any(ev.is_set() for ev in self.abort_events):
+            raise DispatchAbortedError("发送已中止")
 
 
 class TargetRateLimiter:
@@ -65,17 +199,21 @@ class TargetRateLimiter:
         self,
         *,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], datetime] = utcnow,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._clock = clock
+        self._wall_clock = wall_clock
         self._sleep = sleep
         self._targets: dict[TargetKey, _TargetClockState] = {}
         self._seq = 0
+        self._reply_db_retry_at = 0.0
 
     def reset(self) -> None:
         """Clear all target clocks (primarily for tests)."""
         self._targets.clear()
         self._seq = 0
+        self._reply_db_retry_at = 0.0
 
     def _state_for(self, key: TargetKey) -> _TargetClockState:
         state = self._targets.get(key)
@@ -87,8 +225,74 @@ class TargetRateLimiter:
     def last_sent_at(
         self, channel: str, target_type: str, target_id: str
     ) -> Optional[float]:
-        state = self._targets.get((channel, target_type, target_id))
+        state = self._targets.get(
+            (channel, target_type, normalize_target_id(target_id))
+        )
         return state.last_sent_at if state else None
+
+    def _restore_monotonic(self, when: datetime) -> float:
+        elapsed = max(0.0, (self._wall_clock() - ensure_utc(when)).total_seconds())
+        return self._clock() - elapsed
+
+    async def official_reply_delay(
+        self, target_type: str, target_id: str, interval: float
+    ) -> float:
+        """Check both previous-process clocks, even before interrupted jobs are settled."""
+        if self._clock() < self._reply_db_retry_at:
+            return interval
+        target_id = normalize_target_id(target_id)
+        state = self._targets.get((CHANNEL_OFFICIAL_QQ, target_type, target_id))
+        t = PushQueueTarget
+        c = PushTargetClock
+        # An active local lease can reserve before it acquires the adapter lock.
+        # That reservation is still revocable. Only startup orphans need protection.
+        pending = exists().where(
+            t.channel == CHANNEL_OFFICIAL_QQ,
+            t.target_type == target_type,
+            t.target_id == target_id,
+            t.in_flight_part.is_not(None),
+        )
+        try:
+            async with get_session() as db:
+                last, interrupted = (
+                    await db.execute(
+                        select(
+                            func.max(c.last_sent_at),
+                            False if state and state.busy else pending,
+                        ).where(
+                            c.channel.in_((CHANNEL_OFFICIAL_QQ, _OFFICIAL_REPLY_CLOCK)),
+                            c.target_type == target_type,
+                            c.target_id == target_id,
+                        )
+                    )
+                ).one()
+        except Exception:
+            self._reply_db_retry_at = self._clock() + interval
+            raise
+        if interrupted:
+            return interval
+        if last is None:
+            return 0.0
+        return max(0.0, self._restore_monotonic(last) + interval - self._clock())
+
+    async def record_official_reply(
+        self, target_type: str, target_id: str, interval: float
+    ) -> None:
+        """Best effort only. A failed clock write must not cause a duplicate reply."""
+        if self._clock() < self._reply_db_retry_at:
+            return
+        row = PushTargetClock(
+            channel=_OFFICIAL_REPLY_CLOCK,
+            target_type=target_type,
+            target_id=normalize_target_id(target_id),
+            last_sent_at=self._wall_clock(),
+        )
+        try:
+            async with asyncio.timeout(interval), get_session() as db, db.begin():
+                await db.merge(row)
+        except Exception:
+            self._reply_db_retry_at = self._clock() + interval
+            logger.warning("官方 QQ 回复时钟暂时无法写入，继续使用进程内协议间隔")
 
     async def _sleep_with_abort(
         self,
@@ -97,31 +301,7 @@ class TargetRateLimiter:
     ) -> None:
         if delay <= 0:
             return
-        if any(ev.is_set() for ev in abort_events):
-            raise DispatchAbortedError("发送等待已中止")
-        if not abort_events:
-            await self._sleep(delay)
-            return
-
-        sleep_task = asyncio.create_task(self._sleep(delay))
-        abort_tasks = [asyncio.create_task(ev.wait()) for ev in abort_events]
-        try:
-            done, pending = await asyncio.wait(
-                [sleep_task, *abort_tasks],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            if any(ev.is_set() for ev in abort_events):
-                raise DispatchAbortedError("发送等待已中止")
-            if sleep_task in done:
-                sleep_task.result()
-        finally:
-            for task in (sleep_task, *abort_tasks):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(sleep_task, *abort_tasks, return_exceptions=True)
+        await wait_with_abort(lambda: self._sleep(delay), abort_events)
 
     async def _wait_for_turn(
         self,
@@ -142,49 +322,17 @@ class TargetRateLimiter:
         entry = (priority, self._seq, ready)
         heapq.heappush(state.waiters, entry)
 
-        ready_task = asyncio.create_task(ready.wait())
-        abort_tasks = [asyncio.create_task(ev.wait()) for ev in abort_events]
-        turn_released = False
         try:
-            _, pending = await asyncio.wait(
-                [ready_task, *abort_tasks],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-
-            if not ready.is_set():
-                # Cancelled or aborted before granted turn; remove waiter entry.
-                try:
-                    state.waiters.remove(entry)
-                    heapq.heapify(state.waiters)
-                except ValueError:
-                    pass
-                raise DispatchAbortedError("发送等待已中止")
-
-            if any(ev.is_set() for ev in abort_events):
-                self._release_turn(state)
-                turn_released = True
-                raise DispatchAbortedError("发送等待已中止")
+            # Include waiter cleanup in the handoff. Cancellation during cleanup
+            # must still pass the recipient turn on to the next waiter.
+            await wait_with_abort(ready.wait, abort_events)
         except BaseException:
             if ready.is_set():
-                # Hand off turn if woken right as cancellation or abort hit.
-                if not turn_released:
-                    self._release_turn(state)
-                    turn_released = True
+                self._release_turn(state)
             else:
-                try:
-                    state.waiters.remove(entry)
-                    heapq.heapify(state.waiters)
-                except ValueError:
-                    pass
+                state.waiters.remove(entry)
+                heapq.heapify(state.waiters)
             raise
-        finally:
-            for task in (ready_task, *abort_tasks):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(ready_task, *abort_tasks, return_exceptions=True)
 
     @staticmethod
     def _release_turn(state: _TargetClockState) -> None:
@@ -203,18 +351,16 @@ class TargetRateLimiter:
         auto_rate_limit_enabled: bool,
     ) -> float:
         positive_interval = max(1.0, float(interval_seconds))
-        if mode == "manual":
-            return positive_interval
-        if auto_rate_limit_enabled:
-            return positive_interval
-        # Auto-push interleaved with a manual release must still respect the interval.
-        if state.active_manual_count > 0:
-            return positive_interval
-        if state.last_manual_sent_at is not None:
-            now = self._clock()
-            if now - state.last_manual_sent_at < positive_interval:
-                return positive_interval
-        return 0.0
+        required = (
+            positive_interval if mode == "manual" or auto_rate_limit_enabled else 0.0
+        )
+        # Manual plans keep their approved spacing even if an older automatic
+        # plan was prepared with a shorter interval before configuration reload.
+        if state.manual_intervals:
+            required = max(required, positive_interval, max(state.manual_intervals))
+        if state.manual_deadline is not None and state.last_sent_at is not None:
+            required = max(required, state.manual_deadline - state.last_sent_at)
+        return required
 
     @asynccontextmanager
     async def acquire_slot(
@@ -227,46 +373,38 @@ class TargetRateLimiter:
         interval_seconds: float = DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
         auto_rate_limit_enabled: bool = False,
         abort_events: tuple[asyncio.Event, ...] = (),
+        session: SessionFactory | None = None,
     ) -> AsyncIterator[SlotLease]:
         """Acquire a rate-limited send slot for one target across all plugins."""
-        key: TargetKey = (channel, target_type, str(target_id))
+        key: TargetKey = (channel, target_type, normalize_target_id(target_id))
         state = self._state_for(key)
         priority = 0 if mode == "auto" else 1
 
         if mode == "manual":
-            state.active_manual_count += 1
+            state.manual_intervals.append(interval_seconds)
         acquired = False
-        lease = SlotLease()
+        lease = SlotLease(
+            self,
+            key,
+            state,
+            mode,
+            max(1.0, float(interval_seconds)),
+            auto_rate_limit_enabled,
+            abort_events,
+            session,
+        )
         try:
             await self._wait_for_turn(
                 state, priority=priority, abort_events=abort_events
             )
             acquired = True
 
-            required_gap = self._effective_interval(
-                state,
-                mode=mode,
-                interval_seconds=interval_seconds,
-                auto_rate_limit_enabled=auto_rate_limit_enabled,
-            )
-            if required_gap > 0 and state.last_sent_at is not None:
-                now = self._clock()
-                wait = required_gap - (now - state.last_sent_at)
-                if wait > 0:
-                    await self._sleep_with_abort(wait, abort_events)
-
-            if any(ev.is_set() for ev in abort_events):
-                raise DispatchAbortedError("发送已中止")
-
+            await lease.restore()
+            await lease.wait()
             yield lease
         finally:
-            if lease.sent:
-                sent_time = self._clock()
-                state.last_sent_at = sent_time
-                if mode == "manual":
-                    state.last_manual_sent_at = sent_time
             if mode == "manual":
-                state.active_manual_count = max(0, state.active_manual_count - 1)
+                state.manual_intervals.remove(interval_seconds)
             if acquired:
                 self._release_turn(state)
 
