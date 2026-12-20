@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from shared.db.models import LiveMonitorState
 from shared.notify.delivery import PendingDelivery
+from shared.push.live_sources import live_state_scope, merge_live_states
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo
 
 from .models import LiveRoomState
@@ -33,12 +34,14 @@ class LiveMonitorStateStore:
             async with session.begin():
                 rows = (
                     await session.scalars(
-                        select(LiveMonitorState).where(
-                            LiveMonitorState.room_id.in_(room_ids)
-                        )
+                        select(LiveMonitorState)
+                        .where(live_state_scope(room_ids))
+                        .order_by(LiveMonitorState.room_id)
+                        .with_for_update()
                     )
                 ).all()
                 by_room_id = {row.room_id: row for row in rows}
+                await merge_live_states(session, by_room_id, room_ids)
 
                 for room_id in room_ids:
                     row = by_room_id.get(room_id)

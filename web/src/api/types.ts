@@ -311,6 +311,7 @@ export interface DynamicTarget {
   group_ids: string[]
   user_ids: string[]
   created_at: string
+  updated_at: string
 }
 
 export interface LiveTarget {
@@ -322,6 +323,7 @@ export interface LiveTarget {
   group_ids: string[]
   user_ids: string[]
   created_at: string
+  updated_at: string
 }
 
 export interface XTarget {
@@ -335,7 +337,7 @@ export interface XTarget {
   group_ids: string[]
   user_ids: string[]
   created_at: string
-  updated_at?: string
+  updated_at: string
 }
 
 export interface DynamicTargetCreate {
@@ -366,9 +368,9 @@ export interface XTargetCreate {
 }
 
 export type DynamicTargetUpdate = Partial<
-  Omit<DynamicTarget, 'id' | 'created_at'>
+  Omit<DynamicTarget, 'id' | 'created_at' | 'updated_at'>
 >
-export type LiveTargetUpdate = Partial<Omit<LiveTarget, 'id' | 'created_at'>>
+export type LiveTargetUpdate = Partial<Omit<LiveTarget, 'id' | 'created_at' | 'updated_at'>>
 export type XTargetUpdate = Partial<
   Omit<XTarget, 'id' | 'created_at' | 'updated_at' | 'x_user_id'>
 >

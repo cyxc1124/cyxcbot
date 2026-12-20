@@ -104,3 +104,9 @@ TLS 代理应保留浏览器原始 Host。若代理改写 Host，请设置启动
 ## B 站多账号
 
 B 站账号页支持连续扫码添加不同 UID，同 UID 重登更新凭据；已登录时仍可获取二维码添加账号。账号列表只返回 UID 与昵称，提供逐个验证、移除及清空的确认操作，变更后自动刷新。HTTP 查询按账号轮换；截图与弹幕连接固定使用列表首账号。失效或受限账号需重新扫码或移除，不自动隔离或切换重试；轮换不能保证避免风控。旧版单账号保留，详见 [账号配置](../docs/docs/configuration/web-admin-setup.md#4-配置-b-站账号)。
+
+## 订阅编辑
+
+升级后请刷新订阅页。编辑、删除、切换开关和更新 X 用户资料都使用页面读取时的版本。若订阅已被修改或重建，先刷新页面，核对内容后再提交。
+
+直接调用 API 时，对 `/api/v1/dynamic-targets/{id}`、`/api/v1/live-targets/{id}`、`/api/v1/x-targets/{id}` 的 `PATCH`、`DELETE` 以及 `POST /api/v1/x-targets/{id}/refresh-profile`，须将读取该订阅时返回的 `created_at`、`updated_at` 原样作为查询参数传回，保留微秒和时区。版本缺失或冲突时返回 HTTP 409。数字 QQ 群号与好友号去掉前导零后去重，非数字 openid 保持原样。

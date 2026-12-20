@@ -1,0 +1,256 @@
+"""Keep recipient decisions after the queue releases its message snapshots."""
+
+from datetime import datetime
+from itertools import batched
+
+from sqlalchemy import and_, delete, exists, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from shared.adapter.ids import live_room_number, normalize_target_id
+from shared.db.models import PushAttempt, PushDecision, PushQueueItem, PushQueueTarget
+from shared.push.types import (
+    EVENT_TYPE_LIVE_END,
+    EVENT_TYPE_LIVE_START,
+    EVENT_TYPE_PINNED,
+    PLATFORM_BILIBILI,
+    QUEUE_STATUS_EXPIRED,
+    QUEUE_STATUS_IGNORED,
+    TARGET_STATUS_REJECTED,
+    TARGET_STATUS_SENT,
+    TARGET_STATUS_SKIPPED,
+    TARGET_STATUS_UNCERTAIN,
+    TARGET_STATUS_UNSUBSCRIBED,
+    TERMINAL_QUEUE_STATUSES,
+    PushEnqueueRequest,
+    dedupe_key_for,
+    ensure_utc,
+)
+
+_OBSERVED = "observed"
+
+
+def _event_key(platform: str, event_type: str, source: str, event: str) -> str:
+    # Keep the spelling of the subscription owner, normalize only the session.
+    if platform == PLATFORM_BILIBILI and event_type in (
+        EVENT_TYPE_LIVE_START,
+        EVENT_TYPE_LIVE_END,
+    ):
+        prefix, sep, suffix = event.partition(":")
+        number = live_room_number(source)
+        if number and sep and live_room_number(prefix) == number:
+            event = f"{number}:{suffix}"
+    return dedupe_key_for(platform, event_type, source, event)
+
+
+def _sources(platform: str, event_type: str, source: str, event: str) -> dict[str, str]:
+    keys = [source]
+    if platform == PLATFORM_BILIBILI and event_type in (
+        EVENT_TYPE_LIVE_START,
+        EVENT_TYPE_LIVE_END,
+    ):
+        from shared.push.live_sources import live_room_variants
+
+        keys = live_room_variants(source)
+    return {_event_key(platform, event_type, key, event): key for key in keys}
+
+
+async def sent_receipts(
+    db: AsyncSession, platform: str, event_type: str, source_key: str, event_id: str
+) -> list[tuple[str, str, str]]:
+    """Keep original source and subscription together for live start eligibility."""
+    sources = _sources(platform, event_type, source_key, event_id)
+    rows = await db.execute(
+        select(
+            PushDecision.event_key,
+            PushDecision.target_key,
+            PushDecision.subscription_id,
+        )
+        .where(
+            PushDecision.event_key.in_(sources),
+            PushDecision.decision == TARGET_STATUS_SENT,
+        )
+        .order_by(PushDecision.id)
+    )
+    return [(sources[key], target, subscription) for key, target, subscription in rows]
+
+
+async def read_decisions(
+    db: AsyncSession,
+    request: PushEnqueueRequest | PushQueueItem,
+    *,
+    reopen_terminal: bool = False,
+    scope: dict[str, str] | None = None,
+) -> tuple[dict[str, str], datetime | None]:
+    """Suppress repeats even after re-subscription. Only a new pin round resets decisions."""
+    sources = _sources(
+        request.platform,
+        request.event_type,
+        str(request.source_key),
+        str(request.event_id),
+    )
+    matching = PushDecision.event_key.in_(sources)
+    if reopen_terminal and request.event_type == EVENT_TYPE_PINNED:
+        await db.execute(delete(PushDecision).where(matching))
+        return {}, None
+    rows = await db.execute(
+        select(
+            PushDecision.event_key,
+            PushDecision.target_key,
+            PushDecision.subscription_id,
+            PushDecision.decision,
+            PushDecision.created_at,
+        ).where(matching)
+    )
+    decisions = {}
+    cutoff = None
+    for key, target, identity, decision, at in rows:
+        at = ensure_utc(at)
+        cutoff = min(cutoff, at) if cutoff else at
+        if decision == _OBSERVED:
+            # A replacement may already have joined before the poll returned.
+            # Compare IDs only within the source that captured this subscription.
+            if (
+                scope is not None
+                and sources[key] == str(request.source_key)
+                and target in scope
+                and scope[target] != identity
+            ):
+                decisions.setdefault(target, TARGET_STATUS_UNSUBSCRIBED)
+            continue
+        if (
+            decisions.get(target) in (None, TARGET_STATUS_UNSUBSCRIBED)
+            or decision == TARGET_STATUS_SENT
+        ):
+            decisions[target] = decision
+    return decisions, cutoff
+
+
+async def preserve_observation(
+    db: AsyncSession,
+    request: PushEnqueueRequest,
+    cutoff: datetime,
+    replaced: dict[str, str],
+) -> None:
+    """Remember the first poll and any identities replaced while it was in flight."""
+    key = _event_key(
+        request.platform,
+        request.event_type,
+        str(request.source_key),
+        str(request.event_id),
+    )
+    entries = {
+        (key, name, identity, _OBSERVED): cutoff for name, identity in replaced.items()
+    }
+    await _write_decisions(db, entries or {(key, "*", "", _OBSERVED): cutoff})
+
+
+async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
+    """Fold one maintenance page into the ledger in the caller's transaction."""
+    item, target = PushQueueItem, PushQueueTarget
+    rows = await db.execute(
+        select(
+            item.platform,
+            item.event_type,
+            item.source_key,
+            item.event_id,
+            item.observed_at,
+            item.event_time,
+            item.event_time_reliable,
+            item.status.label("item_status"),
+            target.target_type,
+            target.target_id,
+            target.subscription_id,
+            target.status.label("target_status"),
+        )
+        .outerjoin(
+            target,
+            and_(
+                target.item_id == item.id,
+                # Partial ignores also visit active rows. Only close a pending
+                # or uncertain recipient when its whole snapshot is terminal.
+                or_(
+                    target.status.in_(
+                        (
+                            TARGET_STATUS_SENT,
+                            TARGET_STATUS_SKIPPED,
+                            TARGET_STATUS_REJECTED,
+                        )
+                    ),
+                    and_(
+                        item.status.in_(TERMINAL_QUEUE_STATUSES),
+                        or_(
+                            target.status != TARGET_STATUS_UNSUBSCRIBED,
+                            target.part_progress > 0,
+                            exists().where(PushAttempt.target_pk == target.id),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        .where(item.id.in_(item_ids), ~item.dedupe_key.startswith("archived:"))
+    )
+    entries = {}
+    for row in rows:
+        key = _event_key(row.platform, row.event_type, row.source_key, row.event_id)
+        # The original subscription cutoff must not advance to the cleanup date.
+        at = ensure_utc(row.observed_at)
+        if (
+            row.event_type != EVENT_TYPE_PINNED
+            and row.event_time_reliable
+            and row.event_time
+        ):
+            at = min(at, ensure_utc(row.event_time))
+        if row.item_status == QUEUE_STATUS_IGNORED:
+            marker = (key, "*", "", QUEUE_STATUS_IGNORED)
+            entries[marker] = min(at, entries.get(marker, at))
+        elif row.target_status is None:
+            # All recipients may have been retired. Keep their original cutoff
+            # without inventing a receipt or ignoring future eligible recipients.
+            marker = (key, "*", "", _OBSERVED)
+            entries[marker] = min(at, entries.get(marker, at))
+        if row.target_status:
+            name = f"{row.target_type}:{normalize_target_id(row.target_id)}"
+            decision = row.target_status
+            if decision == TARGET_STATUS_SKIPPED:
+                decision = QUEUE_STATUS_IGNORED
+            elif decision not in (
+                TARGET_STATUS_SENT,
+                TARGET_STATUS_REJECTED,
+                TARGET_STATUS_UNCERTAIN,
+            ):
+                # Expiring a snapshot need not change individual pending offsets.
+                # Once the attempts are gone, never rebuild that plan from zero.
+                decision = QUEUE_STATUS_EXPIRED
+            marker = (key, name, row.subscription_id, decision)
+            entries[marker] = min(at, entries.get(marker, at))
+    await _write_decisions(db, entries)
+
+
+async def _write_decisions(
+    db: AsyncSession, entries: dict[tuple[str, str, str, str], datetime]
+) -> None:
+    if not entries:
+        return
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    stmt = insert(PushDecision.__table__)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["event_key", "target_key", "subscription_id", "decision"],
+        set_={"created_at": stmt.excluded.created_at},
+        where=stmt.excluded.created_at < PushDecision.created_at,
+    )
+    for page in batched(entries.items(), 160):
+        await db.execute(
+            stmt,
+            [
+                dict(
+                    event_key=key,
+                    target_key=name,
+                    subscription_id=subscription,
+                    decision=decision,
+                    created_at=at,
+                )
+                for (key, name, subscription, decision), at in page
+            ],
+        )

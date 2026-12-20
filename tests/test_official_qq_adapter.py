@@ -440,9 +440,21 @@ async def test_startup_starts_official_websocket_once_and_reload_reconnects(
     from nonebot.adapters.qq import Adapter as QQAdapter
     from nonebot.adapters.qq.config import Config as QQConfig
     from nonebot.internal.driver._lifespan import Lifespan
+    from test_config_service_load_perf import _ensure_real_db_modules
 
+    _ensure_real_db_modules()
+    from shared import push
     from shared.adapter import official_runtime as runtime
 
+    # Each simulated lifespan owns its own shutdown state and never opens a real DB.
+    channels = push.ChannelAvailabilityService()
+    monkeypatch.setattr(channels, "record_process_startup", AsyncMock())
+    monkeypatch.setattr(push, "get_channel_availability_service", lambda: channels)
+    monkeypatch.setattr(push, "get_push_queue_store", lambda: AsyncMock())
+    if hasattr(push, "get_push_dispatcher"):
+        monkeypatch.setattr(
+            push, "get_push_dispatcher", lambda: MagicMock(shutdown=AsyncMock())
+        )
     lifespan = Lifespan()
     driver = SimpleNamespace(
         on_startup=lifespan.on_startup,
@@ -480,7 +492,9 @@ async def test_startup_starts_official_websocket_once_and_reload_reconnects(
         official_qq_use_websocket=True,
     )
     config = SimpleNamespace(
-        load=AsyncMock(return_value=snapshot), register_reload_callback=MagicMock()
+        load=AsyncMock(return_value=snapshot),
+        register_reload_callback=MagicMock(),
+        stop_reloads=MagicMock(return_value=None),
     )
     monkeypatch.setitem(
         sys.modules,

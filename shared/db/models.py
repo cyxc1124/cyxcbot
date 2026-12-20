@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     ForeignKey,
@@ -15,9 +16,10 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     text,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, query_expression, relationship
 
 from .base import Model
 from .defaults import utcnow
@@ -184,6 +186,8 @@ class DynamicMonitorState(Model):
     uid: Mapped[str] = mapped_column(String(32), primary_key=True)
     last_dynamic_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     initialized: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    pin_origins: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True))
+    pinned_queue_item_id: Mapped[Optional[int]] = mapped_column(Integer)
     pinned_dynamic_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     pending_deliveries: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -268,6 +272,26 @@ class XTargetUser(Model):
     __table_args__ = (
         UniqueConstraint("x_target_id", "user_id", name="uq_x_target_user"),
     )
+
+
+class DynamicTimelineCapture(Model):
+    """Durable snapshots from an incomplete Bilibili timeline scan."""
+
+    __tablename__ = "shared_db_dynamictimelinecapture"
+
+    uid: Mapped[str] = mapped_column(String(32), primary_key=True)
+    dynamic_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class XTimelineCapture(Model):
+    """A page already fetched before the rest of the timeline has been collected."""
+
+    __tablename__ = "shared_db_xtimelinecapture"
+
+    username: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tweet_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class XMonitorState(Model):
@@ -708,6 +732,63 @@ class PushBatch(Model):
     )
 
 
+class PushDispatchJob(Model):
+    """每个可执行批次的唯一任务及其执行权。"""
+
+    __tablename__ = "shared_db_pushdispatchjob"
+    __table_args__ = (
+        Index("ix_pushdispatchjob_phase_run_batch", "phase", "run_id", "batch_id"),
+        Index("ix_pushdispatchjob_phase_expires", "phase", "expires_at"),
+    )
+
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("shared_db_pushbatch.id", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,
+    )
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    phase: Mapped[str] = mapped_column(
+        String(16), default="ready", server_default="ready", nullable=False
+    )
+    owner_id: Mapped[Optional[str]] = mapped_column(String(64))
+    claim_token: Mapped[Optional[str]] = mapped_column(String(64))
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    auto_rate_limit_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class PushTargetClock(Model):
+    """Most recent contact with a recipient, shared across sources and restarts."""
+
+    __tablename__ = "shared_db_pushtargetclock"
+
+    channel: Mapped[str] = mapped_column(String(32), primary_key=True)
+    target_type: Mapped[str] = mapped_column(String(16), primary_key=True)
+    target_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    last_sent_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    manual_deadline: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class PushSubscriptionState(Model):
+    """Per-source subscription identities. An empty map retires the whole source."""
+
+    __tablename__ = "shared_db_pushsubscriptionstate"
+
+    source_plugin: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    members: Mapped[Optional[dict[str, str]]] = mapped_column(JSON(none_as_null=True))
+    joined_at: Mapped[Optional[dict[str, str]]] = mapped_column(JSON(none_as_null=True))
+
+
 class PushQueueItem(Model):
     """跨监控插件的统一待发送消息记录。"""
 
@@ -769,6 +850,9 @@ class PushQueueItem(Model):
     last_attempt_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    recipients_retired: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
@@ -812,6 +896,9 @@ class PushQueueTarget(Model):
     target_type: Mapped[str] = mapped_column(String(16), nullable=False)
     target_id: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    subscription_id: Mapped[str] = mapped_column(
+        String(32), default="", server_default="", nullable=False
+    )
     owner_batch_id: Mapped[Optional[int]] = mapped_column(Integer, index=True)
     in_flight_part: Mapped[Optional[int]] = mapped_column(Integer)
     part_progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -830,6 +917,7 @@ class PushQueueTarget(Model):
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
 
+    pin_body_fact: Mapped[Optional[str]] = query_expression()
     item: Mapped["PushQueueItem"] = relationship(back_populates="targets")
 
 
@@ -850,6 +938,59 @@ class PushPlanTarget(Model):
     approved_version: Mapped[int] = mapped_column(Integer, nullable=False)
     plan_fingerprint: Mapped[str] = mapped_column(
         String(128), nullable=False, default=""
+    )
+
+
+class PushAttempt(Model):
+    """记录目标的每一次分段提交，提醒前缀与正文分别留痕。"""
+
+    __tablename__ = "shared_db_pushattempt"
+    __table_args__ = (
+        Index("ix_pushattempt_target_part_id", "target_pk", "part_key", "id"),
+        Index("ix_pushattempt_batch_status", "batch_id", "status"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    target_pk: Mapped[int] = mapped_column(
+        ForeignKey("shared_db_pushqueuetarget.id", ondelete="CASCADE"), nullable=False
+    )
+    batch_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    claim_token: Mapped[Optional[str]] = mapped_column(String(64))
+    part_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class PushDecision(Model):
+    """保留事件及原订阅的处理决定，清理消息正文时不删除。"""
+
+    __tablename__ = "shared_db_pushdecision"
+    __table_args__ = (
+        UniqueConstraint(
+            "event_key",
+            "target_key",
+            "subscription_id",
+            "decision",
+            name="uq_pushdecision_event_target_subscription_decision",
+        ),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    target_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    subscription_id: Mapped[str] = mapped_column(
+        String(32), default="", server_default=text("''"), nullable=False
+    )
+    decision: Mapped[str] = mapped_column(String(24), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
     )
 
 
@@ -886,6 +1027,7 @@ class PushDeliveryRecord(Model):
     )
     trigger_mode: Mapped[str] = mapped_column(String(32), nullable=False)
     action: Mapped[str] = mapped_column(String(32), nullable=False)
+    counted_as_aborted: Mapped[Optional[bool]] = mapped_column(Boolean)
     outcome: Mapped[str] = mapped_column(String(32), nullable=False)
     platform: Mapped[str] = mapped_column(String(32), nullable=False)
     source_plugin: Mapped[str] = mapped_column(String(32), nullable=False)

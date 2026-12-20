@@ -296,7 +296,7 @@ async def _seed_targets(
         async with session.begin():
             for i in range(count):
                 uid = f"d{i:04d}"
-                room_id = f"l{i:04d}"
+                room_id = str(1000 + i)
                 enabled = i % 5 != 0
                 dynamic = DynamicTarget(
                     uid=uid,

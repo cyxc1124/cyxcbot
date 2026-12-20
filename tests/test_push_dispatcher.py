@@ -32,6 +32,7 @@ from shared.push import (  # noqa: E402
     TARGET_STATUS_PENDING,
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
+    TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
     ChannelAvailabilityService,
     DispatchAbortedError,
@@ -50,6 +51,7 @@ from shared.push import (  # noqa: E402
 from shared.push import channel_state as channel_state_mod  # noqa: E402
 from shared.push import dispatcher as dispatcher_mod  # noqa: E402
 from shared.push import queue_store as queue_store_mod  # noqa: E402
+from shared.push import rate_limiter as rate_limiter_mod  # noqa: E402
 
 
 class _VirtualClock:
@@ -123,6 +125,7 @@ class _FakeHandler:
         on_send=None,
         validation_fn=None,
         prepare_fn=None,
+        official_parts: int = 1,
     ) -> None:
         self.active_groups = active_groups
         self.active_users = active_users or {}
@@ -130,6 +133,7 @@ class _FakeHandler:
         self.on_send = on_send
         self.validation_fn = validation_fn
         self.prepare_fn = prepare_fn
+        self.official_parts = official_parts
         self.sent_log: list[dict[str, Any]] = []
 
     async def get_active_targets(self, source_key: str) -> tuple[set[str], set[str]]:
@@ -154,7 +158,10 @@ class _FakeHandler:
             payload={"event_id": item.event_id, "at_all": at_all},
             frozen_segments=True,
             fingerprint=f"body:{item.event_id}",
-            total_parts_by_channel={CHANNEL_ONEBOT: 1, CHANNEL_OFFICIAL_QQ: 3},
+            total_parts_by_channel={
+                CHANNEL_ONEBOT: 1,
+                CHANNEL_OFFICIAL_QQ: self.official_parts,
+            },
         )
 
     async def send_to_target(
@@ -178,20 +185,19 @@ class _FakeHandler:
                 on_part_sent=on_part_sent,
                 can_send=can_send,
             )
-            self.sent_log.append(
-                {
-                    "time": self.clock.now if self.clock else 0.0,
-                    "plugin": item.source_plugin,
-                    "event_id": item.event_id,
-                    "target_id": target.target_id,
-                    "at_all": at_all,
-                    "effective_start": effective_start,
-                    "success": res.success,
-                }
+        else:
+            total = prepared.total_parts_by_channel[target.channel] + int(
+                at_all and target.channel in prepared.at_all_prefix_channels
             )
-            return res
-
-        await on_part_sent(1)
+            for index in range(effective_start, total):
+                if not await can_send.before_part():
+                    return TargetSendResult(
+                        success=False,
+                        part_progress=index,
+                        actually_attempted=index > effective_start,
+                    )
+                await on_part_sent(index + 1)
+            res = TargetSendResult(success=True, part_progress=total, total_parts=total)
         self.sent_log.append(
             {
                 "time": self.clock.now if self.clock else 0.0,
@@ -200,10 +206,10 @@ class _FakeHandler:
                 "target_id": target.target_id,
                 "at_all": at_all,
                 "effective_start": effective_start,
-                "success": True,
+                "success": res.success,
             }
         )
-        return TargetSendResult(success=True, part_progress=1, total_parts=1)
+        return res
 
 
 @pytest.fixture
@@ -225,6 +231,7 @@ async def dispatcher_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(channel_state_mod, "get_session", _get_session)
     monkeypatch.setattr(queue_store_mod, "get_session", _get_session)
     monkeypatch.setattr(dispatcher_mod, "get_session", _get_session)
+    monkeypatch.setattr(rate_limiter_mod, "get_session", _get_session)
 
     vclock = _VirtualClock(start=100.0)
     limiter = TargetRateLimiter(clock=vclock, sleep=vclock.sleep)
@@ -338,7 +345,10 @@ async def test_cross_plugin_rate_limit_and_independent_groups(dispatcher_env) ->
     assert auto_sent_at[0] - g1_logs[1]["time"] >= 15.0
 
 
-async def test_auto_push_gets_priority_over_queued_manual_items(dispatcher_env) -> None:
+@pytest.mark.parametrize("automatic_gap", [1, 15])
+async def test_auto_push_gets_priority_over_queued_manual_items(
+    dispatcher_env, automatic_gap
+) -> None:
     """When manual items wait on a target, an arriving auto-push goes next before manual."""
     _, _, limiter, _, vclock = dispatcher_env
     order: list[tuple[str, float]] = []
@@ -349,7 +359,7 @@ async def test_auto_push_gets_priority_over_queued_manual_items(dispatcher_env) 
             "group",
             "10001",
             mode=mode,  # type: ignore[arg-type]
-            interval_seconds=15,
+            interval_seconds=automatic_gap if mode == "auto" else 15,
             auto_rate_limit_enabled=True,
         ) as lease:
             order.append((label, vclock.now))
@@ -554,13 +564,16 @@ async def test_at_all_prefix_drop_preserves_part_resume_and_terminal_rejection(
         item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
     ):
         seen_starts[target.target_id] = effective_start
+        assert await can_send.before_part()
         if target.target_id == "OPENID_REJECTED":
+            await can_send.not_sent(attempted=True)
             return TargetSendResult(
                 success=False,
                 terminal_rejected=True,
                 error="40054002 机器人被禁言",
             )
         await on_part_sent(1)
+        assert await can_send.before_part()
         await on_part_sent(2)
         return TargetSendResult(success=True, part_progress=2, total_parts=2)
 
@@ -568,6 +581,7 @@ async def test_at_all_prefix_drop_preserves_part_resume_and_terminal_rejection(
         active_groups={"400": {"OPENID_G1", "OPENID_REJECTED"}},
         clock=vclock,
         on_send=custom_send,
+        official_parts=2,
     )
     dispatcher.register_handler("dynamic_monitor", handler)
 
@@ -587,6 +601,7 @@ async def test_at_all_prefix_drop_preserves_part_resume_and_terminal_rejection(
     by_tid = {tg.target_id: tg for tg in item.targets}
     assert by_tid["OPENID_G1"].status == TARGET_STATUS_SENT
     assert by_tid["OPENID_G1"].had_at_all_prefix is False
+    assert by_tid["OPENID_G1"].part_progress == by_tid["OPENID_G1"].total_parts == 2
     assert by_tid["OPENID_REJECTED"].status == TARGET_STATUS_REJECTED
     assert "40054002" in (by_tid["OPENID_REJECTED"].last_error or "")
 
@@ -938,9 +953,11 @@ async def test_externally_expired_queued_item_is_skipped_when_mark_sending_fails
     async def on_send(
         item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
     ):
+        assert await can_send.before_part()
         if item.event_id == "q_first":
             first_sending.set()
             await resume_first.wait()
+        await on_part_sent(1)
         return TargetSendResult(success=True, part_progress=1, total_parts=1)
 
     handler = _FakeHandler(
@@ -960,6 +977,7 @@ async def test_externally_expired_queued_item_is_skipped_when_mark_sending_fails
     await vclock.drive_until(dispatcher.wait_for_batch(res.batch_id))
 
     assert [e["event_id"] for e in handler.sent_log] == ["q_first"]
+    assert (await store.get_item(o1.item_id)).targets[0].status == TARGET_STATUS_SENT
     item2 = await store.get_item(o2.item_id)
     assert item2 is not None and item2.status == QUEUE_STATUS_EXPIRED
 
@@ -998,14 +1016,23 @@ async def test_at_all_prefix_transitions_never_duplicate_or_skip_parts(
         item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
     ):
         attempts_a.append((effective_start, at_all))
+        assert await can_send.before_part()
         if len(attempts_a) == 1:
             await on_part_sent(1)
+            assert await can_send.before_part()
+            await can_send.not_sent(attempted=True)
             return TargetSendResult(success=False, part_progress=1, error="part 1 fail")
+        await on_part_sent(2)
         return TargetSendResult(success=True, part_progress=2, total_parts=2)
 
     dispatcher.register_handler(
         "dynamic_monitor",
-        _FakeHandler(active_groups={"810": {"OPENID_A"}}, clock=vclock, on_send=send_a),
+        _FakeHandler(
+            active_groups={"810": {"OPENID_A"}},
+            clock=vclock,
+            on_send=send_a,
+            official_parts=2,
+        ),
     )
     await vclock.drive_until(
         dispatcher.release_items(
@@ -1015,6 +1042,7 @@ async def test_at_all_prefix_transitions_never_duplicate_or_skip_parts(
     mid_a = await store.get_item(o_a.item_id)
     assert mid_a is not None and mid_a.targets[0].had_at_all_prefix is False
     assert mid_a.targets[0].part_progress == 1
+    assert mid_a.targets[0].status == TARGET_STATUS_FAILED
 
     # Case B: mid-resume with at_all=True on target that sent Part 0 WITHOUT @all
     # must NOT inject @all mid-message and must resume at effective_start=1!
@@ -1024,6 +1052,7 @@ async def test_at_all_prefix_transitions_never_duplicate_or_skip_parts(
         )
     )
     assert attempts_a == [(0, False), (1, False)]
+    assert (await store.get_item(o_a.item_id)).targets[0].status == TARGET_STATUS_SENT
 
     # Case C: fresh target (part_progress=0, had_at_all_prefix=False) released with at_all=True
     # fails after Part 0 (@all) -> persists had_at_all_prefix=True so retry with at_all=False
@@ -1053,14 +1082,23 @@ async def test_at_all_prefix_transitions_never_duplicate_or_skip_parts(
         item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
     ):
         attempts_c.append((effective_start, at_all))
+        assert await can_send.before_part()
+        await on_part_sent(1)
+        assert await can_send.before_part()
         if len(attempts_c) == 1:
-            await on_part_sent(1)
+            await can_send.not_sent(attempted=True)
             return TargetSendResult(success=False, part_progress=1, error="part 1 fail")
+        await on_part_sent(2)
         return TargetSendResult(success=True, part_progress=2, total_parts=2)
 
     dispatcher.register_handler(
         "dynamic_monitor",
-        _FakeHandler(active_groups={"811": {"OPENID_C"}}, clock=vclock, on_send=send_c),
+        _FakeHandler(
+            active_groups={"811": {"OPENID_C"}},
+            clock=vclock,
+            on_send=send_c,
+            official_parts=2,
+        ),
     )
     await vclock.drive_until(
         dispatcher.release_items(
@@ -1069,12 +1107,17 @@ async def test_at_all_prefix_transitions_never_duplicate_or_skip_parts(
     )
     mid_c = await store.get_item(o_c.item_id)
     assert mid_c is not None and mid_c.targets[0].had_at_all_prefix is True
+    assert mid_c.targets[0].status == TARGET_STATUS_FAILED
+    assert mid_c.targets[0].part_progress == 1 and mid_c.targets[0].total_parts == 3
     await vclock.drive_until(
         dispatcher.release_items(
             [o_c.item_id], actor="admin", at_all=False, wait_for_completion=True
         )
     )
     assert attempts_c == [(0, True), (0, False)]
+    final_c = (await store.get_item(o_c.item_id)).targets[0]
+    assert final_c.status == TARGET_STATUS_SENT and not final_c.had_at_all_prefix
+    assert final_c.part_progress == final_c.total_parts == 2
 
 
 async def test_prepared_media_degradation_persisted_on_queue_item(
@@ -1120,8 +1163,9 @@ async def test_prepared_media_degradation_persisted_on_queue_item(
     assert updated.media_note == "截图超时，已降级为纯文本"
 
 
+@pytest.mark.parametrize("timeout", [False, True])
 async def test_failed_at_all_false_resume_preserves_had_at_all_prefix_on_zero_progress(
-    dispatcher_env,
+    dispatcher_env, timeout
 ) -> None:
     """had_at_all_prefix=True 目标以 at_all=False 续发且未推进任何分段时，不得覆写 had_at_all_prefix=False。"""
     store, dispatcher, _, _, vclock = dispatcher_env
@@ -1151,14 +1195,24 @@ async def test_failed_at_all_false_resume_preserves_had_at_all_prefix_on_zero_pr
         item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
     ):
         attempts.append(effective_start)
+        assert await can_send.before_part()
         if len(attempts) == 1:
-            return TargetSendResult(success=False, error="network error")
+            if timeout:
+                raise TimeoutError("等待回执超时")
+            await can_send.not_sent()
+            return TargetSendResult(
+                success=False, error="连接失败，尚未提交", actually_attempted=False
+            )
+        await on_part_sent(2)
         return TargetSendResult(success=True, part_progress=2, total_parts=2)
 
     dispatcher.register_handler(
         "dynamic_monitor",
         _FakeHandler(
-            active_groups={"830": {"OPENID_KEEP"}}, clock=vclock, on_send=send_fn
+            active_groups={"830": {"OPENID_KEEP"}},
+            clock=vclock,
+            on_send=send_fn,
+            official_parts=2,
         ),
     )
     await vclock.drive_until(
@@ -1170,13 +1224,25 @@ async def test_failed_at_all_false_resume_preserves_had_at_all_prefix_on_zero_pr
     assert mid is not None
     assert mid.targets[0].part_progress == 2
     assert mid.targets[0].had_at_all_prefix is True
+    if timeout:
+        assert mid.targets[0].status == TARGET_STATUS_UNCERTAIN
+        assert not (await dispatcher.release_items([o.item_id])).accepted_ids
+    else:
+        assert mid.targets[0].status == TARGET_STATUS_FAILED
 
     await vclock.drive_until(
         dispatcher.release_items(
-            [o.item_id], actor="admin", at_all=False, wait_for_completion=True
+            [o.item_id],
+            actor="admin",
+            at_all=False,
+            allow_uncertain=timeout,
+            wait_for_completion=True,
         )
     )
     assert attempts == [1, 1]
+    final = (await store.get_item(o.item_id)).targets[0]
+    assert final.status == TARGET_STATUS_SENT and not final.had_at_all_prefix
+    assert final.part_progress == final.total_parts == 2
 
 
 async def test_channel_disconnect_mid_send_marks_item_aborted_and_shutdown_drains(
@@ -1243,21 +1309,9 @@ async def test_channel_disconnect_mid_send_marks_item_aborted_and_shutdown_drain
             targets=[PlannedTarget(target_type="group", target_id="10002")],
         )
     )
-    started = asyncio.Event()
-
-    async def send_first_then_block(
-        item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
-    ):
-        started.set()
-        return TargetSendResult(success=True, part_progress=1, total_parts=1)
-
     dispatcher.register_handler(
         "dynamic_monitor",
-        _FakeHandler(
-            active_groups={"831": {"10002"}},
-            clock=vclock,
-            on_send=send_first_then_block,
-        ),
+        _FakeHandler(active_groups={"831": {"10002"}}, clock=vclock),
     )
     res2 = await dispatcher.release_items(
         [o2.item_id, o3.item_id],
@@ -1265,8 +1319,8 @@ async def test_channel_disconnect_mid_send_marks_item_aborted_and_shutdown_drain
         interval_seconds=60,
         wait_for_completion=False,
     )
-    await asyncio.wait_for(started.wait(), timeout=2.0)
-    await asyncio.sleep(0.05)
+    await vclock.wait_for_sleepers()
+    assert (await store.get_item(o2.item_id)).targets[0].status == TARGET_STATUS_SENT
     await dispatcher.shutdown(timeout=2.0)
     batch2 = await dispatcher.get_batch(res2.batch_id)
     assert batch2 is not None and batch2.status == BATCH_STATUS_ABORTED
@@ -1307,9 +1361,11 @@ async def test_batch_abort_skips_externally_expired_item_and_cancel_updates_coun
     async def send_and_expire_o2(
         item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
     ):
+        assert await can_send.before_part()
         await store.expire_item(o2.item_id, reason="外部失效")
         await channels.record_channel_disconnected(CHANNEL_ONEBOT)
         await dispatcher.on_channel_disconnected(CHANNEL_ONEBOT)
+        await on_part_sent(1)
         return TargetSendResult(success=True, part_progress=1, total_parts=1)
 
     dispatcher.register_handler(
@@ -1374,7 +1430,8 @@ async def test_batch_abort_skips_externally_expired_item_and_cancel_updates_coun
     )
     entered = asyncio.Event()
 
-    async def hung_send(*_args, **_kwargs):
+    async def hung_send(*_args, can_send, **_kwargs):
+        assert await can_send.before_part()
         entered.set()
         await asyncio.Future()
 
@@ -1408,7 +1465,7 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
     await channels.record_channel_connected(CHANNEL_ONEBOT)
     await channels.record_channel_connected(CHANNEL_OFFICIAL_QQ)
 
-    # 1. Stale in-flight on_part_sent after expire+reopen must be ignored.
+    # 1. A late receipt only advances the expired cycle, never the reopened one.
     o_stale = await store.enqueue(
         PushEnqueueRequest(
             platform="bilibili",
@@ -1424,11 +1481,14 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
     entered_stale = asyncio.Event()
     proceed_stale = asyncio.Event()
 
-    async def stale_send(item, prepared, target, **kwargs):
+    async def stale_send(*args, can_send, on_part_sent, **kwargs):
+        assert await can_send.before_part()
         entered_stale.set()
         await proceed_stale.wait()
-        await kwargs["on_part_sent"](1)
-        return TargetSendResult(success=True, part_progress=1, total_parts=2)
+        await on_part_sent(1)
+        return TargetSendResult(
+            success=False, part_progress=1, total_parts=2, error="superseded"
+        )
 
     dispatcher.register_handler(
         "dynamic_monitor",
@@ -1436,6 +1496,7 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
             active_groups={"850": {"OPENID_R5"}},
             clock=vclock,
             on_send=stale_send,
+            official_parts=2,
         ),
     )
     res_s = await dispatcher.release_items(
@@ -1459,6 +1520,9 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
     proceed_stale.set()
     await dispatcher.wait_for_batch(res_s.batch_id)
     assert next_cycle.item_id != o_stale.item_id
+    stale = await store.get_item(o_stale.item_id)
+    assert stale.status == QUEUE_STATUS_EXPIRED
+    assert stale.targets[0].part_progress == 1 and stale.targets[0].total_parts == 2
     reopened = await store.get_item(next_cycle.item_id)
     assert reopened is not None and reopened.status == QUEUE_STATUS_PENDING
     assert reopened.targets[0].part_progress == 0
@@ -1493,11 +1557,16 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
     )
     hung_o0 = asyncio.Event()
 
-    async def send_block_o0(item, prepared, target, **kwargs):
+    async def send_block_o0(
+        item, prepared, target, *, can_send, on_part_sent, **kwargs
+    ):
+        if not await can_send.before_part():
+            return TargetSendResult(success=False, actually_attempted=False)
         if item.id == o0.item_id:
             await store.expire_item(o1.item_id, reason="external")
             hung_o0.set()
             await asyncio.Future()
+        await on_part_sent(1)
         return TargetSendResult(success=True, part_progress=1, total_parts=1)
 
     dispatcher.register_handler(
@@ -1542,9 +1611,11 @@ async def test_recheck_at_send(dispatcher_env, change):
         lease.mark_sent()
     sent = []
 
-    async def send(item, prepared, target, *, can_send, **kwargs):
-        if can_send():
-            sent.append((item.event_id, target.target_id))
+    async def send(item, prepared, target, *, can_send, on_part_sent, **kwargs):
+        if not can_send() or not await can_send.before_part():
+            return TargetSendResult(success=False, actually_attempted=False)
+        sent.append((item.event_id, target.target_id))
+        await on_part_sent(1)
         return TargetSendResult(success=True, part_progress=1)
 
     h = _FakeHandler(active_groups={"100": {"10001"}}, clock=v, on_send=send)
@@ -1645,15 +1716,18 @@ async def test_protocol_part_reservations(dispatcher_env, monkeypatch, change):
 
     store, d, _, _, clock = dispatcher_env
     sent = []
+    sent_at = []
 
     async def bot_send(**kwargs):
         sent.append(kwargs["message"][0].type)
+        sent_at.append(clock.now)
         if change == "unsubscribe":
             h.active_groups["100"].clear()
         elif change == "expire":
             await store.expire_item(out.item_id, reason="superseded")
         elif change == "timeout":
             raise TimeoutError()
+        return {"id": "sent"}
 
     monkeypatch.setattr(
         outbound,
@@ -1674,7 +1748,9 @@ async def test_protocol_part_reservations(dispatcher_env, monkeypatch, change):
             return TargetSendResult(success=False, error="cancel")
         return TargetSendResult(success=True, part_progress=2, total_parts=2)
 
-    h = _FakeHandler(active_groups={"100": {"OPENID_B"}}, clock=clock, on_send=send)
+    h = _FakeHandler(
+        active_groups={"100": {"OPENID_B"}}, clock=clock, on_send=send, official_parts=2
+    )
     d.register_handler("dynamic_monitor", h)
     out = await store.enqueue(
         PushEnqueueRequest(
@@ -1687,8 +1763,13 @@ async def test_protocol_part_reservations(dispatcher_env, monkeypatch, change):
             targets=[PlannedTarget("group", "OPENID_B")],
         )
     )
-    await d.release_items([out.item_id], wait_for_completion=True)
+    await clock.drive_until(d.release_items([out.item_id], wait_for_completion=True))
     assert sent == (["text", "file_image"] if change == "normal" else ["text"])
+    assert sent_at == ([100, 115] if change == "normal" else [100])
+    if change == "normal":
+        target = (await store.get_item(out.item_id)).targets[0]
+        assert target.status == TARGET_STATUS_SENT
+        assert target.part_progress == target.total_parts == 2
     if change == "timeout":
         row = await store.get_item(out.item_id)
         assert row.targets[0].status == "uncertain"
@@ -1774,3 +1855,270 @@ async def test_old_attempt_cannot_reset_new_owner_or_rewind_progress(dispatcher_
     )
     fresh = (await store.get_item(item.item_id)).targets[0]
     assert fresh.owner_batch_id == second and fresh.in_flight_part == 3
+
+
+def _part_request(event_id, group="10001"):
+    return PushEnqueueRequest(
+        platform="bilibili",
+        source_plugin="dynamic_monitor",
+        event_type=EVENT_TYPE_DYNAMIC,
+        source_key="100",
+        event_id=event_id,
+        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        targets=[PlannedTarget("group", group)],
+    )
+
+
+@pytest.mark.parametrize(
+    "receipts,progress,status",
+    [
+        ("none", 0, TARGET_STATUS_FAILED),
+        ("first_only", 1, TARGET_STATUS_FAILED),
+        ("last_in_flight", 1, TARGET_STATUS_UNCERTAIN),
+    ],
+)
+async def test_aggregate_success_cannot_replace_final_receipt(
+    dispatcher_env, receipts, progress, status
+):
+    store, dispatcher, _, _, clock = dispatcher_env
+
+    async def send(*args, can_send, on_part_sent, **kwargs):
+        if receipts != "none":
+            assert await can_send.before_part()
+            await on_part_sent(1)
+        if receipts == "last_in_flight":
+            assert await can_send.before_part()
+        # A buggy handler reports success even though the final receipt is absent.
+        return TargetSendResult(success=True, part_progress=2, total_parts=2)
+
+    handler = _FakeHandler(
+        active_groups={"100": {"OPENID_B"}}, on_send=send, official_parts=2
+    )
+    dispatcher.register_handler("dynamic_monitor", handler)
+    out = await store.enqueue(_part_request("401", "OPENID_B"))
+    await clock.drive_until(
+        dispatcher.release_items([out.item_id], wait_for_completion=True)
+    )
+    assert [entry["success"] for entry in handler.sent_log] == [True]
+    item = await store.get_item(out.item_id)
+    assert item.status == QUEUE_STATUS_PENDING
+    target = item.targets[0]
+    assert target.status == status and target.part_progress == progress
+    assert target.sent_at is None and target.in_flight_part is None
+    if status == TARGET_STATUS_UNCERTAIN:
+        assert not (await dispatcher.release_items([out.item_id])).accepted_ids
+
+
+@pytest.mark.parametrize("mode,gap", [("manual", 15), ("limited", 15), ("free", 0)])
+async def test_part_intervals_include_explicit_rejections(dispatcher_env, mode, gap):
+    store, d, limiter, _, clock = dispatcher_env
+    starts = []
+
+    async def send(*args, can_send, on_part_sent, **kwargs):
+        for index in range(3):
+            assert await can_send.before_part()
+            starts.append(clock.now)
+            clock.now += 2  # The next interval starts after the request completes.
+            if index == 0:
+                await can_send.not_sent(attempted=True)
+            else:
+                await on_part_sent(index)
+        return TargetSendResult(success=True, part_progress=2, total_parts=2)
+
+    async def prepare(*args, **kwargs):
+        return PreparedPushMessage(
+            payload={}, total_parts_by_channel={CHANNEL_ONEBOT: 2}
+        )
+
+    d.register_handler(
+        "dynamic_monitor",
+        _FakeHandler(
+            active_groups={"100": {"10001"}}, on_send=send, prepare_fn=prepare
+        ),
+    )
+    request = _part_request("401")
+    if mode == "manual":
+        out = await store.enqueue(request)
+        await clock.drive_until(
+            d.release_items(
+                [out.item_id], interval_seconds=15, wait_for_completion=True
+            )
+        )
+    else:
+        async with d.session() as db, db.begin():
+            out = await d.stage_event(
+                request,
+                session=db,
+                auto_targets={("group", "10001")},
+                interval_seconds=15,
+                auto_rate_limit_enabled=mode == "limited",
+            )
+        await clock.drive_until(d.start_auto(out))
+    assert starts == [100, 102 + gap, 104 + gap * 2]
+    assert limiter.last_sent_at(CHANNEL_ONEBOT, "group", "010001") == starts[-1] + 2
+    assert (await store.get_item(out.item_id)).status == QUEUE_STATUS_COMPLETED
+
+
+@pytest.mark.parametrize(
+    "mode,elapsed,expected_gap", [("manual", 4, 11), ("manual", 18, 0), ("auto", 4, 3)]
+)
+async def test_restart_uses_only_remaining_wait(
+    dispatcher_env, mode, elapsed, expected_gap
+):
+    _, d, _, _, _ = dispatcher_env
+    now = datetime(2026, 12, 18, 6, tzinfo=timezone.utc)
+    key = CHANNEL_ONEBOT, "group", "010001"
+    clock = _VirtualClock(100)
+    limiter = TargetRateLimiter(clock=clock, sleep=clock.sleep, wall_clock=lambda: now)
+    async with limiter.acquire_slot(
+        *key, mode=mode, interval_seconds=15, session=d.session
+    ) as slot:
+        await slot.record_attempt()
+    now += timedelta(seconds=elapsed)
+    clock = _VirtualClock(10)
+    limiter = TargetRateLimiter(clock=clock, sleep=clock.sleep, wall_clock=lambda: now)
+
+    async def receive():
+        async with limiter.acquire_slot(
+            CHANNEL_ONEBOT,
+            "group",
+            "10001",
+            mode="auto",
+            interval_seconds=7,
+            auto_rate_limit_enabled=mode == "auto",
+            session=d.session,
+        ):
+            return clock.now
+
+    assert await clock.drive_until(receive()) == 10 + expected_gap
+
+
+async def test_abort_between_parts_keeps_other_groups_independent(dispatcher_env):
+    store, d, _, _, clock = dispatcher_env
+    d._network = asyncio.Semaphore(1)
+    calls = []
+
+    async def prepare(item, **kwargs):
+        return PreparedPushMessage(
+            payload={},
+            total_parts_by_channel={CHANNEL_ONEBOT: 2 if item.event_id == "401" else 1},
+        )
+
+    async def send(item, *args, can_send, on_part_sent, **kwargs):
+        for part in range(1, 3 if item.event_id == "401" else 2):
+            if not await can_send.before_part():
+                return TargetSendResult(success=False, part_progress=part - 1)
+            calls.append((item.event_id, clock.now))
+            await on_part_sent(part)
+        return TargetSendResult(success=True, part_progress=part, total_parts=part)
+
+    handler = _FakeHandler(
+        active_groups={"100": {"10001", "10002"}}, on_send=send, prepare_fn=prepare
+    )
+    d.register_handler("dynamic_monitor", handler)
+    d.register_handler("x_monitor", handler)
+    first = await store.enqueue(_part_request("401"))
+    batch = await d.release_items([first.item_id], interval_seconds=15)
+    await clock.wait_for_sleepers()
+    # The group turn stays held during the interval. The single network slot must be free.
+    second = _part_request("402")
+    second.platform, second.source_plugin, second.event_type = (
+        "x",
+        "x_monitor",
+        EVENT_TYPE_TWEET,
+    )
+    async with d.session() as db, db.begin():
+        staged = await d.stage_event(
+            second, session=db, auto_targets={("group", "10001")}
+        )
+    auto = d.start_auto(staged)
+    other = await store.enqueue(_part_request("403", "10002"))
+    await asyncio.wait_for(
+        d.release_items([other.item_id], wait_for_completion=True), 2
+    )
+    assert calls == [("401", 100), ("403", 100)]
+    aborted = await asyncio.wait_for(d.abort_batch(batch.batch_id), 2)
+    assert aborted.status == BATCH_STATUS_ABORTED
+    await clock.drive_until(auto)
+    assert calls[-1] == ("402", 115)
+    assert (await store.get_item(staged.item_id)).status == QUEUE_STATUS_COMPLETED
+    assert (await store.get_item(other.item_id)).status == QUEUE_STATUS_COMPLETED
+    row = await store.get_item(first.item_id)
+    assert row.status == QUEUE_STATUS_PENDING
+    assert row.targets[0].part_progress == 1 and row.targets[0].in_flight_part is None
+
+
+async def test_cancelled_expired_request_keeps_unknown_receipt(dispatcher_env):
+    store, d, limiter, _, clock = dispatcher_env
+
+    async def send(item, *args, can_send, **kwargs):
+        assert await can_send.before_part()
+        await store.expire_item(item.id, reason="superseded")
+        raise asyncio.CancelledError()
+
+    d.register_handler(
+        "dynamic_monitor", _FakeHandler(active_groups={"100": {"10001"}}, on_send=send)
+    )
+    out = await store.enqueue(_part_request("401"))
+    batch = await d.release_items([out.item_id])
+    await d.wait_for_batch(batch.batch_id)
+    row = await store.get_item(out.item_id)
+    target = row.targets[0]
+    assert row.status == "expired" and target.status == "uncertain"
+    assert target.owner_batch_id is None and target.in_flight_part is None
+    assert limiter.last_sent_at(CHANNEL_ONEBOT, "group", "10001") == clock.now
+    records, count = await d.list_records(trigger_mode="manual")
+    assert count == 1 and "待核实" in records[0][0].reason
+    assert not (await d.release_items([out.item_id], allow_uncertain=True)).accepted_ids
+
+
+async def test_batches_release_prepared_payload_after_last_recipient(
+    dispatcher_env, monkeypatch
+):
+    from shared.push.execution import BatchExecution
+
+    store, d, _, _, clock = dispatcher_env
+    prepared, released = [], []
+    finish = BatchExecution._finish_item
+
+    async def prepare(item, **kwargs):
+        prepared.append(item.id)
+        return PreparedPushMessage(
+            payload={"image": "a" * 1024}, total_parts_by_channel={CHANNEL_ONEBOT: 1}
+        )
+
+    async def check(self, item_id):
+        if item_id not in self.prepared:
+            released.append(item_id)
+        await finish(self, item_id)
+
+    monkeypatch.setattr(BatchExecution, "_finish_item", check)
+    h = _FakeHandler(active_groups={"100": {"10001", "10002"}}, prepare_fn=prepare)
+    d.register_handler("dynamic_monitor", h)
+    ids = []
+    for n in range(6):
+        req = _part_request(str(401 + n))
+        req.targets.append(PlannedTarget("group", "10002"))
+        ids.append((await store.enqueue(req)).item_id)
+    await clock.drive_until(d.release_items(ids, wait_for_completion=True))
+    assert len(h.sent_log) == 2 * len(ids)
+    assert sorted(prepared) == sorted(released) == ids
+
+
+async def test_unsubmitted_media_does_not_delay_next_message(dispatcher_env):
+    store, d, limiter, _, clock = dispatcher_env
+
+    async def upload(*args, can_send, **kwargs):
+        can_send.track_requests()
+        return TargetSendResult(success=False, error="上传失败")
+
+    handler = _FakeHandler(
+        active_groups={"100": {"10001"}}, on_send=upload, clock=clock
+    )
+    d.register_handler("dynamic_monitor", handler)
+    out = await store.enqueue(_part_request("401"))
+    await d.release_items([out.item_id], wait_for_completion=True)
+    assert limiter.last_sent_at(CHANNEL_ONEBOT, "group", "10001") is None
+    handler.on_send = None
+    await clock.drive_until(d.release_items([out.item_id], wait_for_completion=True))
+    assert [e["time"] for e in handler.sent_log] == [100, 100]

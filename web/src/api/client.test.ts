@@ -1,3 +1,7 @@
+import {
+  updateDynamicTarget, updateLiveTarget, updateXTarget,
+  deleteDynamicTarget, deleteLiveTarget, deleteXTarget, refreshXTargetProfile,
+} from './client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiClientError, getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken, getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin, pollDouyinQrcodeLogin, putPassword, streamLogs } from './client'
 
@@ -259,4 +263,22 @@ describe('authenticated log SSE requests', () => {
     await rejected
     expect(fetchMock.mock.calls[0][1].signal).toBe(controller.signal)
   })
+})
+
+it('uses the displayed subscription timestamps without losing microseconds on every write', async () => {
+  const target = { id: 7, created_at: '2026-12-18T09:00:00.123456Z', updated_at: '2026-12-18T10:00:00.654321+00:00' }
+  fetchMock.mockImplementation(async () => new Response('{}'))
+  await updateDynamicTarget(target, { enabled: false })
+  await updateLiveTarget(target, { at_all: true })
+  await updateXTarget(target, { group_ids: ['10001'] })
+  await deleteDynamicTarget(target)
+  await deleteLiveTarget(target)
+  await deleteXTarget(target)
+  await refreshXTargetProfile(target)
+  expect(fetchMock).toHaveBeenCalledTimes(7)
+  for (const [path] of fetchMock.mock.calls) {
+    const url = new URL(path, 'https://admin.test')
+    expect(url.searchParams.get('created_at')).toBe(target.created_at)
+    expect(url.searchParams.get('updated_at')).toBe(target.updated_at)
+  }
 })

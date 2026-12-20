@@ -22,7 +22,7 @@ interface TargetDetailProps {
   onToggleEnabled: (target: SubscriptionTarget, enabled: boolean) => void
   onToggleAtAll: (target: SubscriptionTarget, atAll: boolean) => void
   onEdit: (target: SubscriptionTarget) => void
-  onDelete: (id: number) => void
+  onDelete: (target: SubscriptionTarget) => void
   onRefreshProfile?: (target: SubscriptionTarget) => void
 }
 
@@ -125,7 +125,7 @@ export function TargetDetail({
               type="button"
               className="btn-secondary text-sm text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
               disabled={busy}
-              onClick={() => void onDelete(target.id)}
+              onClick={() => void onDelete(target)}
             >
               删除
             </button>

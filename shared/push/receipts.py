@@ -1,0 +1,367 @@
+"""Transport facts and the resumable cursor share the caller's short transaction."""
+
+from __future__ import annotations
+
+from collections.abc import Collection
+from datetime import datetime
+from itertools import batched
+
+from sqlalchemy import exists, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from shared.db.defaults import utcnow
+from shared.db.models import PushAttempt, PushDispatchJob, PushQueueTarget
+from shared.push.outbox import active_claim, claim_is_current, lock_claim
+from shared.push.types import (
+    SENDABLE_TARGET_STATUSES,
+    TARGET_STATUS_FAILED,
+    TARGET_STATUS_PENDING,
+    TARGET_STATUS_SENT,
+    TARGET_STATUS_UNCERTAIN,
+    TARGET_STATUS_UNSUBSCRIBED,
+    ensure_utc,
+)
+
+
+class StaleReceiptError(ValueError):
+    """Reject the whole receipt transaction, including its recipient clock."""
+
+
+async def interrupt_attempts(
+    db: AsyncSession, batch_id: int, target_pks: Collection[int]
+) -> None:
+    for page in batched(target_pks, 400):
+        await db.execute(
+            update(PushAttempt)
+            .where(
+                PushAttempt.batch_id == batch_id,
+                PushAttempt.target_pk.in_(page),
+                PushAttempt.status == "reserved",
+            )
+            .values(status="unknown")
+            .execution_options(synchronize_session=False)
+        )
+
+
+def reservation(batch_id: int, attempt_id: int):
+    return exists(
+        select(PushAttempt.id).where(
+            PushAttempt.id == attempt_id,
+            PushAttempt.target_pk == PushQueueTarget.id,
+            PushAttempt.batch_id == batch_id,
+            PushAttempt.claim_token == active_claim(batch_id),
+            PushAttempt.status == "reserved",
+        )
+    )
+
+
+async def _lock_target(db, item_id, target_type, target_id, batch_id, *, strict):
+    """Serialize with settlement even on SQLite, where SELECT FOR UPDATE is ignored."""
+    t = PushQueueTarget
+    filters = [
+        t.item_id == item_id,
+        t.target_type == target_type,
+        t.target_id == target_id,
+    ]
+    if batch_id is not None:
+        if active_claim(batch_id) and not await lock_claim(db, batch_id):
+            raise StaleReceiptError("执行权已失效")
+        filters.extend([t.owner_batch_id == batch_id, claim_is_current(batch_id)])
+    else:
+        # Local legacy imports may only touch rows outside the durable dispatcher.
+        filters.append(
+            ~exists(
+                select(PushDispatchJob.batch_id).where(
+                    PushDispatchJob.batch_id == t.owner_batch_id
+                )
+            )
+        )
+    if db.get_bind().dialect.name == "sqlite" and (
+        batch_id is None or active_claim(batch_id) is None
+    ):
+        # Managed jobs already hold the SQLite writer lock through lock_claim.
+        await db.execute(
+            update(t)
+            .where(*filters)
+            .values(updated_at=t.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    target = await db.scalar(
+        select(t)
+        .where(*filters)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if target is None and strict:
+        raise StaleReceiptError("目标已不属于本次执行")
+    if (
+        target is not None
+        and target.status not in SENDABLE_TARGET_STATUSES
+        and not (
+            target.status == TARGET_STATUS_UNSUBSCRIBED
+            and target.in_flight_part is not None
+        )
+    ):
+        return None
+    return target
+
+
+def _body_key(t):
+    return f"body:{t.part_progress - int(t.had_at_all_prefix and t.part_progress > 0)}"
+
+
+async def bind_legacy_unknown(
+    db: AsyncSession, batch_id: int, targets: list[PushQueueTarget]
+) -> None:
+    for page in batched(targets, 400):
+        tracked = set(
+            await db.scalars(
+                select(PushAttempt.target_pk)
+                .where(
+                    PushAttempt.target_pk.in_([t.id for t in page]),
+                    PushAttempt.status.in_(("unknown", "legacy_unknown")),
+                )
+                .distinct()
+            )
+        )
+        for target in page:
+            if target.id not in tracked:
+                db.add(
+                    PushAttempt(
+                        target_pk=target.id,
+                        batch_id=batch_id,
+                        part_key=_body_key(target),
+                        status="legacy_unknown",
+                    )
+                )
+
+
+async def _finish_attempt(db, target, batch_id, attempt_id, result):
+    """Only the worker that reserved this exact request may record a response."""
+    token = active_claim(batch_id)
+    filters = [
+        PushAttempt.target_pk == target.id,
+        PushAttempt.batch_id == batch_id,
+        PushAttempt.claim_token == token,
+        PushAttempt.status == "reserved",
+    ]
+    if attempt_id is not None:
+        filters.append(PushAttempt.id == attempt_id)
+    elif token is not None:
+        raise StaleReceiptError("回执缺少尝试编号")
+    attempt = await db.scalar(
+        select(PushAttempt)
+        .where(*filters)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if attempt is None:
+        raise StaleReceiptError("尝试已结算或执行权已变更")
+    attempt.status = result
+    return attempt.part_key
+
+
+async def _unknown_parts(db, target):
+    # Rejections, local cancellation and missing media never resolve an earlier
+    # ambiguous post. Only a confirmation for the same stable key may do so.
+    facts = await db.execute(
+        select(PushAttempt.part_key, PushAttempt.status)
+        .where(
+            PushAttempt.target_pk == target.id,
+            PushAttempt.status.in_(("unknown", "legacy_unknown", "confirmed")),
+        )
+        .order_by(PushAttempt.id)
+    )
+    unknown = set()
+    for key, status in facts:
+        if status in ("unknown", "legacy_unknown"):
+            unknown.add(key)
+        else:
+            unknown.discard(key)
+    return unknown
+
+
+def _set_plan(t, total_parts, fingerprint, prefix):
+    if total_parts is not None:
+        t.total_parts = total_parts
+    if fingerprint is not None:
+        if t.plan_fingerprint and t.plan_fingerprint != fingerprint:
+            raise StaleReceiptError("分段计划已变化")
+        t.plan_fingerprint = fingerprint
+    if prefix is not None:
+        t.had_at_all_prefix = prefix
+
+
+async def checkpoint(
+    db: AsyncSession,
+    item_id: int,
+    target_type: str,
+    target_id: str,
+    *,
+    batch_id: int | None,
+    attempt_id: int | None,
+    receipt: str | None,
+    part_key: str | None,
+    part_progress: int,
+    total_parts: int | None,
+    plan_fingerprint: str | None,
+    had_at_all_prefix: bool | None,
+    keep_in_flight: bool,
+    body_acknowledged: bool,
+) -> None:
+    token = active_claim(batch_id) if batch_id is not None else None
+    strict = attempt_id is not None or receipt is not None or token is not None
+    t = await _lock_target(db, item_id, target_type, target_id, batch_id, strict=strict)
+    if t is None:
+        if attempt_id is not None:
+            raise StaleReceiptError("目标已结算")
+        return
+    if receipt is None:
+        if strict:
+            raise StaleReceiptError("分段回执缺少结果")
+        if t.part_progress > part_progress:
+            return
+        if t.in_flight_part is not None:
+            receipt = "confirmed" if part_progress > t.part_progress else "not_sent"
+        else:
+            receipt = "standalone"
+    if receipt not in ("confirmed", "rejected", "not_sent", "missing", "standalone"):
+        raise ValueError("无效的分段结果")
+    if token and receipt == "standalone":
+        raise StaleReceiptError("受管投递必须提供分段回执")
+    if keep_in_flight and (receipt != "confirmed" or not batch_id or part_progress < 1):
+        raise ValueError("保留在途标记需要有效批次和已确认的分段")
+    was_unknown = t.status == TARGET_STATUS_UNCERTAIN
+    if receipt in ("confirmed", "rejected", "not_sent"):
+        if (
+            t.in_flight_part is None
+            or batch_id is None
+            or (strict and attempt_id is None)
+        ):
+            raise StaleReceiptError("找不到对应的在途请求")
+        unknown = (
+            await _unknown_parts(db, t)
+            if was_unknown and receipt == "confirmed"
+            else set()
+        )
+        key = await _finish_attempt(db, t, batch_id, attempt_id, receipt)
+        if part_key is not None and key != part_key:
+            raise StaleReceiptError("回执分段不匹配")
+        t.in_flight_part = part_progress - 1 if keep_in_flight else None
+        if receipt != "confirmed":
+            return
+        body_acknowledged = key != "prefix"
+        # A newly approved retry without an optional mention settles the body
+        # independently. Its earlier unknown prefix stays in the attempt log.
+        if was_unknown and body_acknowledged and had_at_all_prefix is False:
+            unknown.discard("prefix")
+        # Old databases have a cursor but no attempts. Only the body at
+        # that cursor can resolve the legacy unknown, never a new prefix.
+        if was_unknown and (unknown == {key} or (not unknown and key == _body_key(t))):
+            t.status = TARGET_STATUS_PENDING
+            t.last_error = None
+        if strict:
+            prefix = (
+                t.had_at_all_prefix if had_at_all_prefix is None else had_at_all_prefix
+            )
+            if key == "prefix":
+                if not prefix or part_progress != 1:
+                    raise StaleReceiptError("提醒前缀回执不匹配")
+            elif key != f"body:{part_progress - 1 - int(prefix)}":
+                raise StaleReceiptError("正文回执不匹配")
+    else:
+        if attempt_id is not None or t.in_flight_part is not None:
+            raise StaleReceiptError("不能以进度覆盖在途请求")
+        if receipt == "missing":
+            prefix = (
+                t.had_at_all_prefix if had_at_all_prefix is None else had_at_all_prefix
+            )
+            if (
+                batch_id is None
+                or part_key != _body_key(t)
+                or part_key != f"body:{part_progress - 1 - int(prefix)}"
+            ):
+                raise StaleReceiptError("缺失素材与当前分段不匹配")
+            db.add(
+                PushAttempt(
+                    target_pk=t.id,
+                    batch_id=batch_id,
+                    claim_token=token,
+                    part_key=part_key,
+                    status="missing",
+                )
+            )
+            # Do not skip an unknown post. A later manual retry must still be
+            # able to reach it after the source media becomes available again.
+            bound = total_parts
+            if bound is None and t.total_parts is not None:
+                shift = int(prefix) - int(t.had_at_all_prefix) if t.part_progress else 0
+                bound = t.total_parts + shift
+            if was_unknown or bound is None or part_progress >= bound:
+                # Nothing follows a missing tail. Leave it reachable when the
+                # original media is restored, even if the caption was received.
+                return
+        elif was_unknown:
+            return
+    _set_plan(t, total_parts, plan_fingerprint, had_at_all_prefix)
+    t.part_progress = part_progress
+    if (
+        receipt == "confirmed"
+        and body_acknowledged
+        and total_parts
+        and part_progress == total_parts
+        and t.status != TARGET_STATUS_UNCERTAIN
+    ):
+        t.status = TARGET_STATUS_SENT
+        t.sent_at = utcnow()
+        t.last_error = None
+
+
+async def outcome(
+    db: AsyncSession,
+    item_id: int,
+    target_type: str,
+    target_id: str,
+    *,
+    status: str,
+    batch_id: int | None,
+    attempt_id: int | None,
+    part_progress: int | None,
+    total_parts: int | None,
+    plan_fingerprint: str | None,
+    had_at_all_prefix: bool | None,
+    error: str | None,
+    sent_at: datetime | None,
+    standalone: bool,
+) -> None:
+    token = active_claim(batch_id) if batch_id is not None else None
+    strict = attempt_id is not None or token is not None
+    t = await _lock_target(db, item_id, target_type, target_id, batch_id, strict=strict)
+    if t is None:
+        if attempt_id is not None:
+            raise StaleReceiptError("目标已结算")
+        return
+    if t.in_flight_part is not None or attempt_id is not None:
+        if batch_id is None or t.in_flight_part is None:
+            raise StaleReceiptError("找不到对应的在途请求")
+        await _finish_attempt(db, t, batch_id, attempt_id, "unknown")
+        t.in_flight_part = None
+        t.last_error = "送达待核实，重发可能重复"
+        if t.status != TARGET_STATUS_UNSUBSCRIBED:
+            t.status = TARGET_STATUS_UNCERTAIN
+        return
+    if t.status == TARGET_STATUS_UNCERTAIN and status != TARGET_STATUS_UNSUBSCRIBED:
+        return
+    if part_progress is not None and t.part_progress > part_progress:
+        return
+    if status == TARGET_STATUS_SENT and strict:
+        # Managed completion is written only by the last confirmed body checkpoint.
+        # A handler's aggregate success cannot overrule a missing or rejected part.
+        status, error = TARGET_STATUS_FAILED, "缺少完整的正文送达回执"
+    if not strict:
+        if part_progress is not None:
+            t.part_progress = part_progress
+        _set_plan(t, total_parts, plan_fingerprint, had_at_all_prefix)
+    t.status, t.last_error = status, error
+    if status == TARGET_STATUS_SENT:
+        t.sent_at, t.last_error = ensure_utc(sent_at) or utcnow(), None

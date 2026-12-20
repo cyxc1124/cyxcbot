@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 from shared.config.ai_image import CACHE_MAX_ENTRIES_DEFAULT, CACHE_MAX_ENTRIES_LIMIT
 from shared.config.message_templates import (
@@ -220,7 +220,7 @@ class SettingsUpdateRequest(BaseModel):
         ge=MIN_PUSH_TARGET_INTERVAL_SECONDS,
         le=MAX_PUSH_TARGET_INTERVAL_SECONDS,
     )
-    push_auto_rate_limit_enabled: Optional[bool] = None
+    push_auto_rate_limit_enabled: Optional[StrictBool] = None
     dynamic_online_push_timeout_minutes: Optional[StrictInt] = Field(
         default=None,
         ge=MIN_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,

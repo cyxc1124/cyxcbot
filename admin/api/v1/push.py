@@ -154,6 +154,7 @@ async def push_queue_release(body: PushReleaseRequest, admin: AdminUser):
     try:
         data = await release_push_items(
             body.expected_versions,
+            expected_interval_seconds=body.expected_interval_seconds,
             actor=admin.username,
             at_all=body.at_all,
             command_id=body.command_id,
@@ -181,8 +182,9 @@ async def push_batches_list(
         Literal["running", "completed", "partial", "aborted", "failed"]
     ] = Query(None),
     limit: int = Query(20, ge=1, le=100),
+    before_id: int | None = Query(None, ge=1, le=_MAX_INT64),
 ):
-    data = await list_push_batches(status=status, limit=limit)
+    data = await list_push_batches(status=status, limit=limit, before_id=before_id)
     return PushBatchListResponse(**data)
 
 
