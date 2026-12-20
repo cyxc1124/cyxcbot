@@ -88,10 +88,9 @@ def test_find_pinned_dynamic():
 
 
 def test_failed_target_ids_splits_groups_and_users():
-    delivery_mod = _load_module(
-        "shared.notify.delivery",
-        ROOT / "shared" / "notify" / "delivery.py",
-    )
+    # Reuse the module that owns the cancellation exception used by adapters.
+    from shared.notify import delivery as delivery_mod
+
     notification_delivery = _load_notification_delivery()
     delivery = delivery_mod.DeliveryResult(
         targets=[

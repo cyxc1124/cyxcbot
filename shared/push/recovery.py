@@ -1,0 +1,338 @@
+"""Reconcile interrupted plans in one transaction, never resuming delivery."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from sqlalchemy import and_, insert, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer, selectinload
+
+from shared.db.models import (
+    PushAttempt,
+    PushBatch,
+    PushDeliveryRecord,
+    PushPlanTarget,
+    PushQueueItem,
+    PushQueueTarget,
+)
+from shared.push.outbox import SETTLING, close_jobs, lock_claim
+from shared.push.receipts import interrupt_attempts
+from shared.push.settlement import (
+    attempt_outcome,
+    counted_outcome,
+    interrupt_target,
+    project_status,
+    restore_interrupted_clocks,
+    settle_batch,
+)
+from shared.push.types import (
+    ACTION_EXPIRE,
+    ACTION_PUSH,
+    ACTION_RELEASE,
+    BATCH_STATUS_RUNNING,
+    OUTCOME_ABORTED,
+    OUTCOME_EXPIRED,
+    OUTCOME_PARTIAL,
+    QUEUE_STATUS_EXPIRED,
+    QUEUE_STATUS_PENDING,
+    QUEUE_STATUS_QUEUED,
+    QUEUE_STATUS_SENDING,
+    TARGET_STATUS_PENDING,
+    TARGET_STATUS_SENT,
+    TARGET_STATUS_UNCERTAIN,
+    TERMINAL_QUEUE_STATUSES,
+    TRIGGER_MODE_AUTO,
+)
+
+if TYPE_CHECKING:
+    from shared.push.queue_store import PushQueueStore
+
+
+async def _load_batches(db: AsyncSession, batch_id: int | None):
+    affected = (
+        PushBatch.id == batch_id
+        if batch_id is not None
+        else or_(
+            PushBatch.status == BATCH_STATUS_RUNNING,
+            PushBatch.id.in_(
+                select(PushQueueTarget.owner_batch_id).where(
+                    PushQueueTarget.owner_batch_id.is_not(None)
+                )
+            ),
+        )
+    )
+    batches = {
+        b.id: b
+        for b in await db.scalars(
+            select(PushBatch)
+            .options(defer(PushBatch.result_json))
+            .where(affected)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    }
+    # A receipt audit may have committed just before the batch counters. Only
+    # the latest result for the same batch and item counts, including late receipts.
+    outcomes = defaultdict(dict)
+    if batches:
+        audit = PushDeliveryRecord
+        prior = await db.execute(
+            select(
+                audit.batch_id,
+                audit.queue_item_id,
+                audit.outcome,
+                audit.counted_as_aborted,
+            )
+            .join(PushBatch, PushBatch.id == audit.batch_id)
+            .where(
+                affected,
+                audit.queue_item_id.is_not(None),
+                audit.action.in_((ACTION_PUSH, ACTION_RELEASE, ACTION_EXPIRE)),
+            )
+            .order_by(audit.id)
+        )
+        for bid, item_id, outcome, counted in prior:
+            outcomes[bid][item_id] = counted_outcome(outcome, counted)
+    return batches, outcomes
+
+
+async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
+    # Expiration can release non-flight members before their batch is audited.
+    plans = (
+        select(PushPlanTarget.target_pk, PushPlanTarget.batch_id)
+        .join(PushBatch, PushBatch.id == PushPlanTarget.batch_id)
+        .join(PushQueueTarget, PushQueueTarget.id == PushPlanTarget.target_pk)
+        .where(PushBatch.status == BATCH_STATUS_RUNNING)
+    )
+    if batch_id is not None:
+        plans = plans.where(PushPlanTarget.batch_id == batch_id)
+        owned = PushQueueItem.targets.any(PushQueueTarget.owner_batch_id == batch_id)
+    else:
+        owned = or_(
+            PushQueueItem.status.in_((QUEUE_STATUS_QUEUED, QUEUE_STATUS_SENDING)),
+            PushQueueItem.targets.any(
+                or_(
+                    PushQueueTarget.owner_batch_id.is_not(None),
+                    PushQueueTarget.in_flight_part.is_not(None),
+                )
+            ),
+        )
+    outstanding = or_(
+        owned,
+        and_(
+            PushQueueItem.status == QUEUE_STATUS_EXPIRED,
+            PushQueueItem.id.in_(plans.with_only_columns(PushQueueTarget.item_id)),
+        ),
+    )
+    last_id = 0
+    while True:
+        items = (
+            await db.scalars(
+                select(PushQueueItem)
+                .options(
+                    defer(PushQueueItem.payload_json),
+                    selectinload(PushQueueItem.targets),
+                )
+                .where(PushQueueItem.id > last_id, outstanding)
+                .order_by(PushQueueItem.id)
+                .limit(page_size)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+        if not items:
+            return
+        last_id = items[-1].id
+        membership = defaultdict(set)
+        expired = [r.id for r in items if r.status == QUEUE_STATUS_EXPIRED]
+        confirmed = set()
+        if expired:
+            # Missing media and a confirmed @all prefix can also advance the cursor.
+            confirmed.update(
+                await db.scalars(
+                    select(PushAttempt.target_pk)
+                    .join(PushQueueTarget, PushQueueTarget.id == PushAttempt.target_pk)
+                    .where(
+                        PushQueueTarget.item_id.in_(expired),
+                        PushAttempt.batch_id == PushQueueTarget.owner_batch_id,
+                        PushAttempt.status == "confirmed",
+                        PushAttempt.part_key.like("body:%"),
+                    )
+                    .distinct()
+                )
+            )
+            for target_pk, bid in await db.execute(
+                plans.where(PushQueueTarget.item_id.in_(expired))
+            ):
+                membership[target_pk].add(bid)
+        pending = defaultdict(list)
+        for row in items:
+            for target in row.targets:
+                owner = target.owner_batch_id
+                if owner is None or (batch_id is not None and owner != batch_id):
+                    continue
+                membership[target.id].add(owner)
+                if target.in_flight_part is not None:
+                    pending[owner].append(target.id)
+        for bid, target_ids in pending.items():
+            await interrupt_attempts(db, bid, target_ids)
+        yield items, membership, confirmed
+
+
+def _audit_result(
+    members: list[PushQueueTarget],
+    batch: PushBatch,
+    terminal: bool,
+    in_flight: bool,
+    prior: str | None,
+    confirmed: set[int],
+) -> tuple[str, bool] | None:
+    """Return the delivery facts and the durable classification for batch counters."""
+    late = terminal and any(
+        t.owner_batch_id == batch.id
+        and (t.status == TARGET_STATUS_SENT or t.id in confirmed)
+        for t in members
+    )
+    if prior is not None and not (prior == OUTCOME_EXPIRED and (in_flight or late)):
+        return None
+    unfinished = in_flight or (
+        not terminal and any(t.status == TARGET_STATUS_PENDING for t in members)
+    )
+    outcome = attempt_outcome(members, aborted=unfinished or batch.abort_requested)
+    if late:
+        outcome = OUTCOME_PARTIAL
+    elif terminal and not in_flight:
+        outcome = OUTCOME_EXPIRED
+    # Only outstanding requests can interrupt an expired delivery. Persist that
+    # distinction beside the receipt so replay uses the same counter.
+    counted = (
+        unfinished
+        or outcome == OUTCOME_ABORTED
+        or (outcome == OUTCOME_PARTIAL and not terminal and batch.abort_requested)
+    )
+    return outcome, counted
+
+
+async def recover_interrupted(
+    store: PushQueueStore,
+    db: AsyncSession,
+    now: datetime,
+    *,
+    batch_id: int | None,
+    claim_token: str | None,
+    page_size: int,
+) -> tuple[int, int]:
+    """Startup closes every job. A lease reaper must own just the specified settling job."""
+    if batch_id is not None:
+        if not await lock_claim(
+            db, batch_id, claim_token, phase=SETTLING, allow_legacy=False
+        ):
+            return 0, 0
+        await close_jobs(db, [batch_id])
+        cause = "批次执行权已失效"
+    else:
+        if claim_token is not None:
+            raise ValueError("指定执行凭证时必须提供批次")
+        # This write serializes SQLite recovery without changing abort_requested.
+        await close_jobs(db)
+        cause = "进程重启"
+
+    batches, outcomes = await _load_batches(db, batch_id)
+    reverted = 0
+    intervals = {}
+    async for items, membership, confirmed in _item_pages(db, batch_id, page_size):
+        history = []
+        for row in items:
+            terminal = row.status in TERMINAL_QUEUE_STATUSES
+            by_batch = defaultdict(list)
+            in_flight = set()
+            released = []
+            for target in row.targets:
+                owner = target.owner_batch_id
+                if batch_id is not None and owner not in (None, batch_id):
+                    continue
+                for bid in membership[target.id]:
+                    if bid in batches:
+                        by_batch[bid].append(target)
+                if batch_id is not None and owner != batch_id:
+                    continue
+                released.append(target)
+                if target.in_flight_part is not None:
+                    if target.in_flight_part >= target.part_progress:
+                        in_flight.add(owner)
+                    interrupt_target(target, batches.get(owner), intervals)
+                    if terminal and target.status == TARGET_STATUS_UNCERTAIN:
+                        target.last_error = "提醒已失效，在途请求送达情况未知，不能重发"
+
+            item_outcomes = []
+            for bid, members in by_batch.items():
+                batch = batches[bid]
+                result = _audit_result(
+                    members,
+                    batch,
+                    terminal,
+                    bid in in_flight,
+                    outcomes[bid].get(row.id),
+                    confirmed,
+                )
+                if result is None:
+                    continue
+                outcome, counted = result
+                item_outcomes.append(outcome)
+                entry = store._item_record(
+                    row,
+                    members,
+                    trigger_mode=batch.trigger_mode,
+                    action=ACTION_PUSH
+                    if batch.trigger_mode == TRIGGER_MODE_AUTO
+                    else ACTION_RELEASE,
+                    outcome=outcome,
+                    counted_as_aborted=counted,
+                    actor=batch.created_by or "system",
+                    batch_id=bid,
+                    reason=f"{cause}，提醒已失效，不能重发"
+                    if terminal
+                    else f"{cause}，按已确认的投递进度结算",
+                )
+                history.append(store._record_values(entry, now))
+                outcomes[bid][row.id] = counted_outcome(outcome, counted)
+
+            for target in released:
+                target.owner_batch_id = None
+            if terminal:
+                if batch_id is None or row.current_batch_id == batch_id:
+                    row.current_batch_id = None
+                continue
+            project_status(row, now)
+            row.last_outcome = (
+                item_outcomes[0]
+                if len(item_outcomes) == 1
+                else attempt_outcome(released, aborted=True)
+            )
+            if row.status == QUEUE_STATUS_PENDING:
+                row.status_reason = f"{cause}，已回到待发送等待人工决定"
+                reverted += 1
+            else:
+                row.status_reason = f"{cause}，已结算中断的投递"
+            row.version += 1
+            row.updated_at = now
+        if history:
+            await db.execute(insert(PushDeliveryRecord.__table__), history)
+        await db.flush()
+
+    await restore_interrupted_clocks(db, now, intervals)
+    aborted = 0
+    for bid, batch in batches.items():
+        if settle_batch(
+            batch,
+            outcomes[bid].values(),
+            now,
+            interrupted=False,
+            reason=f"{cause}，未完成且仍有效的项目已回到待发送队列",
+        ):
+            aborted += 1
+    await db.flush()
+    return reverted, aborted

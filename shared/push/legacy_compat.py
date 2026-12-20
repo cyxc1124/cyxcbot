@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
+from shared.adapter.ids import normalize_target_id, normalize_target_ids
 from shared.push.media import inspect_media_refs, promote_pending_segments
 from shared.push.types import (
     CHANNEL_OFFICIAL_QQ,
@@ -104,19 +105,21 @@ def build_request_from_legacy_pending_delivery(
         media_note = None
 
     at_all = bool(pending_data.get("at_all", False))
-    group_starts = {
-        str(k): max(0, int(v or 0))
-        for k, v in (pending_data.get("group_starts") or {}).items()
-    }
-    user_starts = {
-        str(k): max(0, int(v or 0))
-        for k, v in (pending_data.get("user_starts") or {}).items()
-    }
+
+    def starts(key):
+        progress = {}
+        for raw, offset in (pending_data.get(key) or {}).items():
+            target = normalize_target_id(raw)
+            progress[target] = max(progress.get(target, 0), int(offset or 0))
+        return progress
+
+    group_starts = starts("group_starts")
+    user_starts = starts("user_starts")
 
     targets: list[PlannedTarget] = []
     seen: set[tuple[str, str]] = set()
 
-    for gid in confirmed_groups or []:
+    for gid in normalize_target_ids(confirmed_groups or []):
         gid_str = str(gid)
         seen.add(("group", gid_str))
         targets.append(
@@ -127,7 +130,7 @@ def build_request_from_legacy_pending_delivery(
                 status=TARGET_STATUS_SENT,
             )
         )
-    for uid in confirmed_users or []:
+    for uid in normalize_target_ids(confirmed_users or []):
         uid_str = str(uid)
         seen.add(("user", uid_str))
         targets.append(
@@ -139,7 +142,7 @@ def build_request_from_legacy_pending_delivery(
             )
         )
 
-    for gid in pending_data.get("groups") or []:
+    for gid in normalize_target_ids(pending_data.get("groups") or []):
         gid_str = str(gid)
         if ("group", gid_str) in seen:
             continue
@@ -159,7 +162,7 @@ def build_request_from_legacy_pending_delivery(
             )
         )
 
-    for uid in pending_data.get("users") or []:
+    for uid in normalize_target_ids(pending_data.get("users") or []):
         uid_str = str(uid)
         if ("user", uid_str) in seen:
             continue

@@ -13,6 +13,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime
+from enum import StrEnum
 from typing import Any, Optional
 
 from nonebot.log import logger
@@ -42,6 +43,14 @@ from shared.push.types import (
 )
 
 ChannelDisconnectCallback = Callable[[str], Awaitable[None]]
+
+
+class RuntimePhase(StrEnum):
+    INITIALIZING = "initializing"
+    RECOVERING = "recovering"
+    READY = "ready"
+    STOPPING = "stopping"
+    CLOSED = "closed"
 
 
 def channel_for_bot(bot: Any) -> Optional[str]:
@@ -77,11 +86,23 @@ class ChannelAvailabilityService:
             ch: ChannelAvailability(channel=ch, available=False)
             for ch in KNOWN_CHANNELS
         }
-        # Channels that have completed at least one connect in the current process.
+        # Channels observed online in this process, including uncommitted connects.
         self._connected_in_process: set[str] = set()
         self._instances: dict[str, tuple[Any, ...]] = {}
+        self._pending: dict[str, ChannelAvailability] = {}
+        self._retries: dict[str, asyncio.Task[None]] = {}
+        self._phase = RuntimePhase.INITIALIZING
+        self._on_ready: Callable[[], None] | None = None
+        self._on_stopping: Callable[[], asyncio.Future | None] | None = None
+        self._draining: asyncio.Future | None = None
+        self._shutdown_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._startup: Callable[[], Awaitable[None]] | None = None
+        self._startup_task: asyncio.Task[None] | None = None
+        self._startup_retry: asyncio.Task | None = None
+        self._waiting_connections: set[str] = set()
         self._disconnect_callbacks: list[ChannelDisconnectCallback] = []
+        self._notifications: set[asyncio.Task[None]] = set()
 
     def _now(self) -> datetime:
         return ensure_utc(self._clock()) or utcnow()
@@ -89,7 +110,7 @@ class ChannelAvailabilityService:
     def register_disconnect_callback(
         self, callback: ChannelDisconnectCallback
     ) -> Callable[[], None]:
-        if callback not in self._disconnect_callbacks:
+        if not self.stopping and callback not in self._disconnect_callbacks:
             self._disconnect_callbacks.append(callback)
 
         def unregister() -> None:
@@ -108,6 +129,10 @@ class ChannelAvailabilityService:
         }
         self._connected_in_process.clear()
         self._instances.clear()
+        self._pending.clear()
+        for task in self._retries.values():
+            task.cancel()
+        self._retries.clear()
 
     def has_recorded_lifecycle(self) -> bool:
         """Return True once startup or any bot connect/disconnect updated state."""
@@ -124,6 +149,8 @@ class ChannelAvailabilityService:
         async with self._lock:
             async with get_session() as session:
                 rows = (await session.scalars(select(PushChannelState))).all()
+                if self.stopping:
+                    return self.snapshot_all()
                 for row in rows:
                     self._states[row.channel] = ChannelAvailability(
                         channel=row.channel,
@@ -135,6 +162,107 @@ class ChannelAvailabilityService:
                     )
             return dict(self._states)
 
+    @property
+    def phase(self) -> RuntimePhase:
+        return self._phase
+
+    @property
+    def ready(self) -> bool:
+        return self._phase is RuntimePhase.READY
+
+    @property
+    def stopping(self) -> bool:
+        return self._phase in (RuntimePhase.STOPPING, RuntimePhase.CLOSED)
+
+    async def initialize_queue(
+        self,
+        recover: Callable[[], Awaitable[None]],
+        *,
+        on_ready: Callable[[], None] | None = None,
+        on_stopping: Callable[[], asyncio.Future | None] | None = None,
+    ) -> bool:
+        """One process owns recovery, including attempts started by bot hooks."""
+        if self._phase is RuntimePhase.INITIALIZING:
+            self._phase = RuntimePhase.RECOVERING
+            self.reset_memory()
+            self._startup = recover
+            self._on_ready = on_ready
+            self._on_stopping = on_stopping
+        return await self._ensure_started()
+
+    async def _ensure_started(self) -> bool:
+        if self._startup is None:
+            return self.ready
+        if self._startup_task is None:
+            self._startup_task = asyncio.create_task(
+                self._recover(self._startup), name="push-startup-attempt"
+            )
+        try:
+            # Cancelling one connection hook must not interrupt the transaction
+            # or leave a shared configuration reload running without its owner.
+            await asyncio.shield(self._startup_task)
+        except asyncio.CancelledError:
+            if self.stopping and not asyncio.current_task().cancelling():
+                return False
+            raise
+        return self.ready
+
+    async def _recover(self, recover: Callable[[], Awaitable[None]]) -> None:
+        try:
+            try:
+                await recover()
+                if self.stopping:
+                    return
+                self._phase = RuntimePhase.READY
+                if self._on_ready is not None:
+                    self._on_ready()
+            except Exception:
+                if self.stopping:
+                    return
+                self._phase = RuntimePhase.RECOVERING
+                logger.opt(exception=True).warning(
+                    "推送队列尚未恢复，保持离线并等待重试"
+                )
+                return
+            if self.stopping:
+                return
+            self._startup = None
+            self._on_ready = None
+            # Connections observed during a failed boot must be verified anew.
+            # Treat events before recovery completed as offline backlog.
+            for channel in list(self._waiting_connections):
+                if self.stopping:
+                    return
+                self._waiting_connections.discard(channel)
+                if has_runtime_bots(channel):
+                    try:
+                        await self._record(
+                            channel, self._now(), connected=None, refresh=True
+                        )
+                    except Exception:
+                        logger.opt(exception=True).warning(
+                            "推送通道 {} 恢复写入失败", channel
+                        )
+            if not self.stopping:
+                logger.info("推送队列启动恢复完成")
+        finally:
+            self._startup_task = None
+            if self._startup is not None and self._startup_retry is None:
+                self._startup_retry = asyncio.create_task(
+                    self._retry_startup(), name="push-startup-recovery"
+                )
+
+    async def _retry_startup(self) -> None:
+        delay = 0.25
+        try:
+            while self._startup is not None and not self.stopping:
+                await asyncio.sleep(delay)
+                if await self._ensure_started():
+                    return
+                delay = min(delay * 2, 30.0)
+        finally:
+            self._startup_retry = None
+
     async def record_process_startup(self, *, at: datetime | None = None) -> None:
         """Mark all channels offline at process boot before bots connect.
 
@@ -144,6 +272,9 @@ class ChannelAvailabilityService:
         """
         now = ensure_utc(at) or self._now()
         async with self._lock:
+            if self.stopping:
+                return
+            self.reset_memory()
             next_states: dict[str, ChannelAvailability] = {}
             async with get_session() as session:
                 async with session.begin():
@@ -179,9 +310,8 @@ class ChannelAvailabilityService:
                                 row.last_seen_available_at
                             ),
                         )
-            self._connected_in_process.clear()
-            self._instances.clear()
-            self._states.update(next_states)
+            if not self.stopping:
+                self._states.update(next_states)
 
     async def record_channel_connected(
         self,
@@ -191,79 +321,19 @@ class ChannelAvailabilityService:
         verify_connected: bool = False,
     ) -> ChannelAvailability:
         """Record that a bot on *channel* connected and is ready to deliver."""
-        now = ensure_utc(at) or self._now()
-        async with self._lock:
-            if verify_connected and not has_runtime_bots(channel):
-                return self.get_state(channel)
-            instances = _connections(channel) if verify_connected else ()
-            if verify_connected and not self.connection_unchanged(channel):
-                self._invalidate(channel, now)
-            async with get_session() as session:
-                async with session.begin():
-                    row = await session.get(PushChannelState, channel)
-                    was_available_here = (
-                        channel in self._connected_in_process
-                        and self._states.get(
-                            channel, ChannelAvailability(channel, False)
-                        ).available
-                    )
-                    if row is None:
-                        row = PushChannelState(
-                            channel=channel,
-                            available=True,
-                            unavailable_since=None,
-                            recovered_at=now,
-                            last_seen_available_at=now,
-                            updated_at=now,
-                        )
-                        session.add(row)
-                    else:
-                        if not was_available_here or not row.available:
-                            row.recovered_at = now
-                        elif row.recovered_at is None:
-                            row.recovered_at = now
-                        row.available = True
-                        row.last_seen_available_at = now
-                        row.updated_at = now
-
-                    # 未完成的断线持久化也不能让旧计划恢复发送资格。
-                    row.epoch = max(row.epoch or 0, self.get_state(channel).epoch, 1)
-                    state = ChannelAvailability(
-                        epoch=row.epoch,
-                        channel=channel,
-                        available=True,
-                        unavailable_since=ensure_utc(row.unavailable_since),
-                        recovered_at=ensure_utc(row.recovered_at),
-                        last_seen_available_at=ensure_utc(row.last_seen_available_at),
-                    )
-            self._states[channel] = state
+        if self.stopping:
+            return self.get_state(channel)
+        if self._startup is not None:
             if verify_connected:
-                self._instances[channel] = instances
-            self._connected_in_process.add(channel)
-            logger.info(
-                "推送通道 {} 已就绪（恢复边界: {}）",
-                channel,
-                state.recovered_at.isoformat() if state.recovered_at else "N/A",
-            )
-            return state
-
-    def connection_unchanged(self, channel: str) -> bool:
-        previous = self._instances.get(channel)
-        if not previous:
-            return True
-        current = _connections(channel)
-        return any(bot is old for bot in current for old in previous)
-
-    def _invalidate(self, channel, now):
-        previous = self.get_state(channel)
-        self._states[channel] = replace(
-            previous,
-            available=False,
-            epoch=previous.epoch + int(previous.available),
-            unavailable_since=now,
+                self._waiting_connections.add(channel)
+            if not await self._ensure_started() or verify_connected:
+                return self.get_state(channel)
+        return await self._record(
+            channel,
+            ensure_utc(at) or self._now(),
+            connected=None if verify_connected else True,
+            refresh=True,
         )
-        self._connected_in_process.discard(channel)
-        self._instances.pop(channel, None)
 
     async def record_channel_disconnected(
         self,
@@ -272,87 +342,266 @@ class ChannelAvailabilityService:
         at: datetime | None = None,
         still_connected: Optional[bool] = None,
     ) -> ChannelAvailability:
-        """Mark *channel* unavailable if no remaining bots exist for that channel."""
-        # NoneBot mutates its bot map before scheduling the hooks. Remember a gap
-        # observed before lock contention and distinguish replacement from overlap.
-        now = ensure_utc(at) or self._now()
-        gap = still_connected is False or (
-            still_connected is None
-            and (
-                not has_runtime_bots(channel) or not self.connection_unchanged(channel)
-            )
+        """Mark the channel offline only when no continuous connection remains."""
+        if self._startup is not None:
+            if still_connected is False or not has_runtime_bots(channel):
+                self._waiting_connections.discard(channel)
+            return self.get_state(channel)
+        if self.stopping or still_connected is True:
+            return self.get_state(channel)
+        return await self._record(
+            channel, ensure_utc(at) or self._now(), connected=still_connected
         )
-        if gap:
-            self._invalidate(channel, now)
-        async with self._lock:
-            reconnected = (
-                has_runtime_bots(channel)
-                if still_connected is None
-                else still_connected
+
+    def connection_unchanged(self, channel: str) -> bool:
+        previous = self._instances.get(channel)
+        if not previous:
+            return True
+        return any(bot is old for bot in _connections(channel) for old in previous)
+
+    def _observe(
+        self,
+        channel: str,
+        now: datetime,
+        *,
+        connected: bool | None = None,
+        refresh: bool = False,
+    ) -> bool:
+        """Capture the latest transition synchronously. Return whether to abort old plans."""
+        published = self._states.get(
+            channel, ChannelAvailability(channel=channel, available=False)
+        )
+        target = self._pending.get(channel, published)
+        replaced = False
+        if connected is None:
+            previous = self._instances.get(channel)
+            connected = has_runtime_bots(channel)
+            current = _connections(channel) if connected else ()
+            if previous:
+                replaced = not any(bot is old for bot in current for old in previous)
+            self._instances[channel] = current
+        else:
+            self._instances.pop(channel, None)
+
+        # Invalidate before waiting for any SQL. A retry must never resurrect the
+        # old generation, even if the previous connect is still committing.
+        abort = False
+        if target.available and (not connected or replaced):
+            abort = published.available
+            target = replace(
+                target, available=False, epoch=target.epoch + 1, unavailable_since=now
             )
-            if reconnected and not gap:
-                if channel in self._instances:
-                    self._instances[channel] = _connections(channel)
+            self._states[channel] = replace(
+                published, available=False, epoch=target.epoch, unavailable_since=now
+            )
+            self._pending[channel] = target
+            self._connected_in_process.discard(channel)
+
+        if connected and (refresh or not target.available):
+            continuous = target.available and channel in self._connected_in_process
+            self._pending[channel] = replace(
+                target,
+                available=True,
+                epoch=max(target.epoch, 1),
+                recovered_at=target.recovered_at
+                if continuous and target.recovered_at
+                else now,
+                last_seen_available_at=now,
+            )
+            self._connected_in_process.add(channel)
+        elif not connected and target.unavailable_since is None:
+            self._pending[channel] = replace(target, unavailable_since=now)
+        return abort
+
+    async def _record(
+        self,
+        channel: str,
+        now: datetime,
+        *,
+        connected: bool | None,
+        refresh: bool = False,
+    ) -> ChannelAvailability:
+        if self._observe(channel, now, connected=connected, refresh=refresh):
+            try:
+                await self._notify_disconnected(channel)
+            except asyncio.CancelledError:
+                # The hook's caller can go away while the notification drains.
+                if not self.stopping:
+                    await self._reconcile(channel)
+                raise
+            if self.stopping:
                 return self.get_state(channel)
-            if self.get_state(channel).available:
-                self._invalidate(channel, now)
-            async with get_session() as session:
-                async with session.begin():
-                    row = await session.get(PushChannelState, channel)
-                    if row is None:
-                        row = PushChannelState(
-                            channel=channel,
-                            available=False,
-                            unavailable_since=now,
-                            recovered_at=None,
-                            last_seen_available_at=None,
-                            updated_at=now,
+        return await self._reconcile(channel)
+
+    async def _reconcile(self, channel: str) -> ChannelAvailability:
+        abort = False
+        try:
+            async with self._lock:
+                # NoneBot updates its bot map before scheduling hooks. A handoff
+                # observed before waiting may no longer hold inside the lock.
+                if channel in self._instances:
+                    abort = self._observe(channel, self._now())
+                target = self._pending.get(channel)
+                if target is None:
+                    return self.get_state(channel)
+
+                try:
+                    state = await self._persist(target)
+                finally:
+                    if channel in self._instances:
+                        abort |= self._observe(channel, self._now())
+                if self._pending.get(channel) is target:
+                    self._pending.pop(channel)
+                    self._states[channel] = state
+                    if state.available:
+                        logger.info(
+                            "推送通道 {} 已就绪（恢复边界: {}）",
+                            channel,
+                            state.recovered_at,
                         )
-                        session.add(row)
-                    else:
-                        if row.available or row.unavailable_since is None:
-                            row.unavailable_since = now
-                        row.available = False
-                        row.updated_at = now
+                return self.get_state(channel)
+        finally:
+            # An error or a newer observation during commit leaves work pending.
+            if (
+                not self.stopping
+                and channel in self._instances
+                and channel in self._pending
+                and channel not in self._retries
+            ):
+                self._retries[channel] = asyncio.create_task(self._retry(channel))
+            if abort:
+                await self._notify_disconnected(channel)
 
-                    row.epoch = max(row.epoch or 0, self.get_state(channel).epoch, 1)
-                    if reconnected:
-                        row.available = True
-                        row.recovered_at = row.last_seen_available_at = self._now()
-                    state = ChannelAvailability(
-                        epoch=row.epoch,
-                        channel=channel,
-                        available=row.available,
-                        unavailable_since=ensure_utc(row.unavailable_since),
-                        recovered_at=ensure_utc(row.recovered_at),
-                        last_seen_available_at=ensure_utc(row.last_seen_available_at),
+    async def _persist(self, target: ChannelAvailability) -> ChannelAvailability:
+        async with get_session() as session, session.begin():
+            row = await session.get(PushChannelState, target.channel)
+            if row is None:
+                row = PushChannelState(channel=target.channel)
+                session.add(row)
+            row.available = target.available
+            row.epoch = max(row.epoch or 0, target.epoch, 1)
+            row.unavailable_since = target.unavailable_since or row.unavailable_since
+            row.recovered_at = target.recovered_at or row.recovered_at
+            row.last_seen_available_at = (
+                target.last_seen_available_at or row.last_seen_available_at
+            )
+            row.updated_at = self._now()
+            return replace(
+                target,
+                epoch=row.epoch,
+                unavailable_since=ensure_utc(row.unavailable_since),
+                recovered_at=ensure_utc(row.recovered_at),
+                last_seen_available_at=ensure_utc(row.last_seen_available_at),
+            )
+
+    async def _retry(self, channel: str) -> None:
+        delay = 0.25
+        try:
+            while channel in self._pending and not self.stopping:
+                await asyncio.sleep(delay)
+                if (
+                    channel not in self._pending
+                    or channel not in self._instances
+                    or self.stopping
+                ):
+                    return
+                try:
+                    await self._reconcile(channel)
+                except Exception as exc:
+                    logger.warning(
+                        "重试记录推送通道 {} 状态失败（{}）",
+                        channel,
+                        type(exc).__name__,
                     )
-            self._states[channel] = state
-            if reconnected:
-                self._connected_in_process.add(channel)
-                self._instances[channel] = _connections(channel)
-            callbacks = list(self._disconnect_callbacks)
+                delay = min(delay * 2, 30.0)
+        finally:
+            if self._retries.get(channel) is asyncio.current_task():
+                self._retries.pop(channel)
 
+    async def _notify_disconnected(self, channel: str) -> None:
+        if self.stopping:
+            return
+        task = asyncio.create_task(self._run_disconnect_callbacks(channel))
+        self._notifications.add(task)
+        task.add_done_callback(self._notifications.discard)
+        await asyncio.shield(task)
+
+    async def _run_disconnect_callbacks(
+        self, channel: str, *, shutdown: bool = False
+    ) -> None:
         logger.info("推送通道 {} 已结束旧连接", channel)
-        for cb in callbacks:
+        for cb in list(self._disconnect_callbacks):
+            if self.stopping and not shutdown:
+                return
             try:
                 await cb(channel)
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                logger.warning("推送通道 {} 离线回调已取消", channel)
             except Exception:
                 logger.opt(exception=True).warning(
                     "通知推送通道 {} 离线回调失败", channel
                 )
-        return state
+
+    def begin_shutdown(self) -> None:
+        """Fence all recovery entry points before the dispatcher starts draining."""
+        if self.stopping:
+            return
+        self._phase = RuntimePhase.STOPPING
+        self._startup = None
+        self._on_ready = None
+        self._waiting_connections.clear()
+        if self._startup_task is not None:
+            self._startup_task.cancel()
+        if self._on_stopping is not None:
+            self._draining = self._on_stopping()
+            self._on_stopping = None
 
     async def record_process_shutdown(self, *, at: datetime | None = None) -> None:
-        """Persist offline state for all known channels during graceful shutdown."""
-        now = ensure_utc(at) or self._now()
-        for ch in KNOWN_CHANNELS:
-            await self.record_channel_disconnected(ch, at=now, still_connected=False)
+        """Concurrent shutdown callers join a single process-owned drain."""
+        self.begin_shutdown()
+        if self._shutdown_task is None:
+            now = ensure_utc(at) or self._now()
+            self._shutdown_task = asyncio.create_task(
+                self._close(now), name="push-shutdown"
+            )
+        await asyncio.shield(self._shutdown_task)
+
+    async def _close(self, now: datetime) -> None:
+        aborted = [
+            ch for ch in KNOWN_CHANNELS if self._observe(ch, now, connected=False)
+        ]
+        tasks: list[asyncio.Future] = list(self._retries.values())
+        if self._startup_retry is not None:
+            tasks.append(self._startup_retry)
+        for task in tasks:
+            task.cancel()
+        if self._startup_task is not None:
+            tasks.append(self._startup_task)
+        if self._draining is not None:
+            tasks.append(self._draining)
+        tasks.extend(self._notifications)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._retries.clear()
+        self._startup_retry = self._startup_task = self._draining = None
+        try:
+            for ch in aborted:
+                await self._run_disconnect_callbacks(ch, shutdown=True)
+            for ch in KNOWN_CHANNELS:
+                await self._reconcile(ch)
+        finally:
+            self._disconnect_callbacks.clear()
+            self._phase = RuntimePhase.CLOSED
 
     def get_state(self, channel: str) -> ChannelAvailability:
-        return self._states.get(
+        state = self._states.get(
             channel, ChannelAvailability(channel=channel, available=False)
         )
+        if state.available and self.stopping:
+            return replace(state, available=False)
+        return state
 
     def is_available(self, channel: str) -> bool:
         return self.get_state(channel).available
@@ -430,7 +679,7 @@ class ChannelAvailabilityService:
 
 
 _service_instance: Optional[ChannelAvailabilityService] = None
-_hooks_installed = False
+_hooks_installed: tuple[Any, ChannelAvailabilityService] | None = None
 
 
 def get_channel_availability_service() -> ChannelAvailabilityService:
@@ -448,17 +697,24 @@ def set_channel_availability_service(
     _service_instance = service
 
 
-def install_channel_lifecycle_hooks(driver: Any) -> None:
+def install_channel_lifecycle_hooks(
+    driver: Any, *, service: ChannelAvailabilityService | None = None
+) -> None:
     """Register NoneBot connect/disconnect/shutdown hooks for channel tracking."""
     global _hooks_installed
-    if _hooks_installed:
-        return
     if not all(
         callable(getattr(driver, attr, None))
         for attr in ("on_bot_connect", "on_bot_disconnect", "on_shutdown")
     ):
         return
-    _hooks_installed = True
+    channels = service or get_channel_availability_service()
+    if (
+        _hooks_installed
+        and _hooks_installed[0] is driver
+        and _hooks_installed[1] is channels
+    ):
+        return
+    _hooks_installed = (driver, channels)
 
     @driver.on_bot_connect
     async def _on_push_bot_connect(bot) -> None:
@@ -466,9 +722,7 @@ def install_channel_lifecycle_hooks(driver: Any) -> None:
         if channel is None:
             return
         try:
-            await get_channel_availability_service().record_channel_connected(
-                channel, verify_connected=True
-            )
+            await channels.record_channel_connected(channel, verify_connected=True)
         except Exception:
             logger.opt(exception=True).warning("记录推送通道 {} 连接状态失败", channel)
 
@@ -478,15 +732,13 @@ def install_channel_lifecycle_hooks(driver: Any) -> None:
         if channel is None:
             return
         try:
-            await get_channel_availability_service().record_channel_disconnected(
-                channel
-            )
+            await channels.record_channel_disconnected(channel)
         except Exception:
             logger.opt(exception=True).warning("记录推送通道 {} 离线状态失败", channel)
 
     @driver.on_shutdown
     async def _on_push_shutdown() -> None:
         try:
-            await get_channel_availability_service().record_process_shutdown()
+            await channels.record_process_shutdown()
         except Exception:
             logger.opt(exception=True).warning("关闭时记录推送通道离线状态失败")

@@ -23,24 +23,69 @@ async def init_shared_services():
         get_push_queue_store,
         install_channel_lifecycle_hooks,
     )
+    from shared.push.channel_state import RuntimePhase
 
     try:
+        channel_svc = get_channel_availability_service()
+        if channel_svc.phase is not RuntimePhase.INITIALIZING:
+            return
         svc = get_config_service()
         svc.register_reload_callback(reload_log_levels)
-        install_channel_lifecycle_hooks(driver)
-        snapshot = await svc.load()
-        await reload_log_levels(snapshot)
-        svc.register_reload_callback(on_config_reload)
-        # 首连由 QQ 适配器的 on_ready 启动，避免同一 AppID 建立两个连接。
-        await apply_official_runtime(snapshot, start_websocket=False)
-        try:
-            store = get_push_queue_store()
-            await get_channel_availability_service().record_process_startup()
+        install_channel_lifecycle_hooks(driver, service=channel_svc)
+        store = get_push_queue_store()
+        channels_reset = False
+        runtime_ready = False
+        retry_config = False
+        adapter_ready = False
+
+        # The adapter normally opens its socket from on_ready. A deferred load
+        # that finishes after this hook must instead connect the runtime itself.
+        async def mark_adapter_ready():
+            nonlocal adapter_ready
+            if not channel_svc.stopping:
+                adapter_ready = True
+
+        lifespan = getattr(driver, "_lifespan", None)
+        if lifespan is not None:
+            lifespan.on_ready(mark_adapter_ready)
+
+        async def recover_queue():
+            nonlocal channels_reset, runtime_ready, retry_config
+            if not runtime_ready:
+                if retry_config:
+                    # Monitors may have started with an empty snapshot while
+                    # SQLite was busy. Publish the recovered configuration.
+                    snapshot = await svc.reload()
+                else:
+                    retry_config = True
+                    snapshot = await svc.load()
+                    await reload_log_levels(snapshot)
+                if channel_svc.stopping:
+                    return
+                await apply_official_runtime(snapshot, start_websocket=adapter_ready)
+                if channel_svc.stopping:
+                    return
+                svc.register_reload_callback(on_config_reload)
+                runtime_ready = True
+            if not channels_reset:
+                await channel_svc.record_process_startup()
+                channels_reset = True
+            if channel_svc.stopping:
+                return
             await store.recover_interrupted_items()
-            await store.cleanup_terminal_items()
+            if channel_svc.stopping:
+                return
             _register_push_cleanup_job(store)
-        except Exception as exc:
-            logger.warning("推送队列启动恢复失败: {}", exc)
+            try:
+                await store.cleanup_terminal_items()
+            except Exception:
+                logger.opt(exception=True).warning("启动清理推送队列失败，等待定时清理")
+
+        if not await channel_svc.initialize_queue(
+            recover_queue, on_stopping=lambda: svc.stop_reloads()
+        ):
+            logger.warning("配置或推送队列未就绪，等待恢复后再开放投递")
+            return
         logger.info("共享服务初始化完成")
     except Exception as exc:
         logger.warning("共享服务初始化失败: {}", exc)
@@ -53,7 +98,13 @@ def _register_push_cleanup_job(store) -> None:
     except Exception:
         return
 
+    from shared.push import get_channel_availability_service
+
+    channels = get_channel_availability_service()
+
     async def _cleanup_push_queue_job() -> None:
+        if not channels.ready:
+            return
         try:
             deleted, pruned = await store.cleanup_terminal_items()
             if deleted or pruned:

@@ -312,6 +312,13 @@ export const testBilibiliAccount = (uid: string) =>
 export const removeBilibiliAccount = (uid: string) =>
   request<BilibiliLogoutResult>(`/bilibili/accounts/${encodeURIComponent(uid)}`, { method: 'DELETE' })
 
+type TargetRevision = Pick<DynamicTarget, 'id' | 'created_at' | 'updated_at'>
+
+function targetPath(type: 'dynamic' | 'live' | 'x', { id, created_at, updated_at }: TargetRevision, suffix = '') {
+  // 时间戳按读取时的精度原样传回，转换成 JS Date 会丢失微秒。
+  return `/${type}-targets/${id}${suffix}${buildQuery({ created_at, updated_at })}`
+}
+
 // Dynamic Targets
 export const getDynamicTargets = () =>
   request<DynamicTarget[]>('/dynamic-targets')
@@ -319,11 +326,11 @@ export const getDynamicTargets = () =>
 export const createDynamicTarget = (data: DynamicTargetCreate) =>
   request<DynamicTarget>('/dynamic-targets', { method: 'POST', body: JSON.stringify(data) })
 
-export const updateDynamicTarget = (id: number, data: DynamicTargetUpdate) =>
-  request<DynamicTarget>(`/dynamic-targets/${id}`, { method: 'PATCH', body: JSON.stringify(data) })
+export const updateDynamicTarget = (target: TargetRevision, data: DynamicTargetUpdate) =>
+  request<DynamicTarget>(targetPath('dynamic', target), { method: 'PATCH', body: JSON.stringify(data) })
 
-export const deleteDynamicTarget = (id: number) =>
-  request<void>(`/dynamic-targets/${id}`, { method: 'DELETE' })
+export const deleteDynamicTarget = (target: TargetRevision) =>
+  request<void>(targetPath('dynamic', target), { method: 'DELETE' })
 
 // Live Targets
 export const getLiveTargets = () => request<LiveTarget[]>('/live-targets')
@@ -331,11 +338,11 @@ export const getLiveTargets = () => request<LiveTarget[]>('/live-targets')
 export const createLiveTarget = (data: LiveTargetCreate) =>
   request<LiveTarget>('/live-targets', { method: 'POST', body: JSON.stringify(data) })
 
-export const updateLiveTarget = (id: number, data: LiveTargetUpdate) =>
-  request<LiveTarget>(`/live-targets/${id}`, { method: 'PATCH', body: JSON.stringify(data) })
+export const updateLiveTarget = (target: TargetRevision, data: LiveTargetUpdate) =>
+  request<LiveTarget>(targetPath('live', target), { method: 'PATCH', body: JSON.stringify(data) })
 
-export const deleteLiveTarget = (id: number) =>
-  request<void>(`/live-targets/${id}`, { method: 'DELETE' })
+export const deleteLiveTarget = (target: TargetRevision) =>
+  request<void>(targetPath('live', target), { method: 'DELETE' })
 
 // X Targets
 export const getXTargets = () => request<XTarget[]>('/x-targets')
@@ -343,14 +350,14 @@ export const getXTargets = () => request<XTarget[]>('/x-targets')
 export const createXTarget = (data: XTargetCreate) =>
   request<XTarget>('/x-targets', { method: 'POST', body: JSON.stringify(data) })
 
-export const updateXTarget = (id: number, data: XTargetUpdate) =>
-  request<XTarget>(`/x-targets/${id}`, { method: 'PATCH', body: JSON.stringify(data) })
+export const updateXTarget = (target: TargetRevision, data: XTargetUpdate) =>
+  request<XTarget>(targetPath('x', target), { method: 'PATCH', body: JSON.stringify(data) })
 
-export const deleteXTarget = (id: number) =>
-  request<void>(`/x-targets/${id}`, { method: 'DELETE' })
+export const deleteXTarget = (target: TargetRevision) =>
+  request<void>(targetPath('x', target), { method: 'DELETE' })
 
-export const refreshXTargetProfile = (id: number) =>
-  request<XTarget>(`/x-targets/${id}/refresh-profile`, { method: 'POST' })
+export const refreshXTargetProfile = (target: TargetRevision) =>
+  request<XTarget>(targetPath('x', target, '/refresh-profile'), { method: 'POST' })
 
 // Rust RCON bindings
 export const getRustRconBindings = () =>
