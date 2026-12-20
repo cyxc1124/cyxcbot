@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from datetime import datetime
 from itertools import batched
 from typing import Any, Dict, List, Optional
@@ -13,7 +14,13 @@ from sqlalchemy import select
 
 from shared.config.service import get_config_service
 from shared.db.defaults import utcnow
-from shared.db.models import PushAttempt, PushBatch, PushDispatchJob, PushQueueTarget
+from shared.db.models import (
+    PushAttempt,
+    PushBatch,
+    PushDispatchJob,
+    PushQueueItem,
+    PushQueueTarget,
+)
 from shared.monitor.poll_schedule import (
     compute_dynamic_poll_schedule,
     compute_live_poll_schedule,
@@ -448,16 +455,16 @@ def get_x_monitor_details() -> List[Dict[str, Any]]:
     return details
 
 
-async def _execution_phases(ids: set[int]) -> dict[int, str]:
+async def _execution_phases(ids: set[int], *, session=None) -> dict[int, str]:
     """Expose only the dispatch phase, never a ticket or worker credential."""
     phases = {}
     if not ids:
         return phases
     dispatcher = get_push_dispatcher()
-    async with dispatcher.session() as session:
+    async with dispatcher.session() if session is None else nullcontext(session) as db:
         for chunk in batched(ids, 400):
             now = utcnow()
-            rows = await session.execute(
+            rows = await db.execute(
                 select(
                     PushBatch.id,
                     PushBatch.abort_requested,
@@ -489,21 +496,22 @@ def _inspect_queue_media(snapshots):
     return [inspect_snapshot_media(*snapshot, verified) for snapshot in snapshots]
 
 
-async def _serialize_queue_items(items):
+async def _serialize_queue_items(items, *, phases=None):
     if not items:
         return []
     media = await asyncio.to_thread(
         _inspect_queue_media,
         [(item.payload_json, item.media_status, item.media_note) for item in items],
     )
-    phases = await _execution_phases(
-        {
-            t.owner_batch_id
-            for item in items
-            for t in item.targets
-            if t.owner_batch_id is not None
-        }
-    )
+    if phases is None:
+        phases = await _execution_phases(
+            {
+                t.owner_batch_id
+                for item in items
+                for t in item.targets
+                if t.owner_batch_id is not None
+            }
+        )
     dispatcher = get_push_dispatcher()
     channels = get_channel_availability_service().snapshot_all()
     return [
@@ -614,7 +622,7 @@ def _serialize_batch(batch, phases) -> Dict[str, Any]:
     }
 
 
-async def _serialize_records(rows):
+async def _serialize_records(rows, *, session=None):
     """A successful batch can still leave other, previously offline targets pending."""
     ids = {
         rec.queue_item_id
@@ -629,7 +637,9 @@ async def _serialize_records(rows):
             for key, state in dispatcher.channel_service.snapshot_all().items()
             if state.available
         ]
-        async with dispatcher.session() as db:
+        async with (
+            dispatcher.session() if session is None else nullcontext(session)
+        ) as db:
             available.update(
                 await db.scalars(
                     select(PushQueueTarget.item_id)
@@ -784,7 +794,8 @@ async def list_push_queue(
     elif status and status != "all":
         status_filter = status
 
-    items, total = await store.list_items(
+    items, total, pending_total = await store.list_items(
+        include_pending_total=True,
         status=status_filter,
         statuses=statuses_filter,
         platform=resolved_platform,
@@ -796,10 +807,6 @@ async def list_push_queue(
         page=page,
         page_size=page_size,
     )
-    unfiltered = status == QUEUE_STATUS_PENDING and not any(
-        (resolved_platform, resolved_types, source_key, search, start_time, end_time)
-    )
-    pending_total = total if unfiltered else await store.count_pending()
     return {
         "items": await _serialize_queue_items(items),
         "total": total,
@@ -810,13 +817,29 @@ async def list_push_queue(
 
 
 async def get_push_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
-    item = await get_push_queue_store().get_item(item_id)
-    if item is None:
-        return None
-    (detail,) = await _serialize_queue_items([item])
-    # A cursor can pass a missing placeholder without an actual QQ confirmation.
-    # Keep the attempt history scoped to this snapshot, including repeated pin cycles.
-    async with get_push_dispatcher().session() as session:
+    dispatcher = get_push_dispatcher()
+    async with dispatcher.session() as session:
+        # A part receipt can change without bumping the queue item's version.
+        # SQLite legacy transaction control does not start a transaction on SELECT.
+        conn = await session.connection(bind_arguments={"mapper": PushQueueItem})
+        if conn.dialect.name == "sqlite":
+            raw = await conn.get_raw_connection()
+            if not raw.driver_connection.in_transaction:
+                await conn.exec_driver_sql("BEGIN")
+        elif conn.dialect.name == "postgresql":
+            await conn.exec_driver_sql(
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+            )
+
+        item = await get_push_queue_store().get_item(item_id, session=session)
+        if item is None:
+            return None
+        owners = {
+            t.owner_batch_id for t in item.targets if t.owner_batch_id is not None
+        }
+        phases = await _execution_phases(owners, session=session)
+        # A cursor can pass a missing placeholder without an actual QQ confirmation.
+        # Keep the attempt history scoped to this snapshot, including repeated pin cycles.
         attempts = await session.execute(
             select(
                 PushAttempt.batch_id,
@@ -832,18 +855,24 @@ async def get_push_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
             .order_by(PushAttempt.id.desc())
             .limit(50)
         )
-        detail["delivery_attempts"] = [dict(row) for row in attempts.mappings()]
-    records_rows, _ = await get_push_dispatcher().list_records(
-        source_key=item.source_key,
-        platform=item.platform,
-        event_types=[item.event_type],
-        queue_item_id=item.id,
-        # 同一动态可多次置顶，按动态 ID 匹配会串入上一轮的发送记录。
-        event_id=None if item.event_type == EVENT_TYPE_PINNED else item.event_id,
-        page=1,
-        page_size=20,
-    )
-    detail["records"] = await _serialize_records(records_rows)
+        history = [dict(row) for row in attempts.mappings()]
+        records_rows, _ = await dispatcher.list_records(
+            source_key=item.source_key,
+            platform=item.platform,
+            event_types=[item.event_type],
+            queue_item_id=item.id,
+            event_id=item.event_id,
+            session=session,
+        )
+        records = await _serialize_records(records_rows, session=session)
+        session.expunge_all()
+    # Do not hold the database snapshot open during filesystem access.
+    if owners:
+        (detail,) = await _serialize_queue_items([item], phases=phases)
+    else:
+        (detail,) = await _serialize_queue_items([item])
+    detail["delivery_attempts"] = history
+    detail["records"] = records
     return detail
 
 

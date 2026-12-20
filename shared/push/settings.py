@@ -59,9 +59,11 @@ def is_dynamic_post(event) -> bool:
     )
 
 
-def online_timeout_reached(event, minutes: int, now: datetime) -> bool:
-    """Only ordinary Bilibili posts and videos have an online delivery deadline."""
+def online_deadline(event, minutes: int) -> datetime | None:
+    """Return the last automatic-delivery boundary in UTC, independent of job leases."""
     if not minutes or not is_dynamic_post(event):
-        return False
+        return None
     published = ensure_utc(event.event_time)
-    return published is None or now - published >= timedelta(minutes=minutes)
+    if published is None or not event.event_time_reliable:
+        raise ValueError("无法确认原始发布时间")
+    return published + timedelta(minutes=minutes)

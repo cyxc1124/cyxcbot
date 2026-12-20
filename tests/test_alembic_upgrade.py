@@ -648,3 +648,49 @@ def test_dispatch_upgrade_keeps_feed_ignores_separate_from_pin_rounds(
             assert dict(rows)["bilibili:dynamic:42:4"] == "2026-01-01"
     finally:
         engine.dispose()
+
+
+def test_deadline_migration_preserves_jobs_and_recovers_empty_revision(
+    upgraded_dispatch_db,
+):
+    from shared.db.alembic_repair import (
+        _InspectorProbe,
+        infer_alembic_revision,
+        repair_alembic_version_if_needed,
+    )
+
+    cfg, engine = upgraded_dispatch_db
+    with engine.begin() as db:
+        db.exec_driver_sql(
+            "INSERT INTO shared_db_pushdispatchjob(batch_id,run_id,created_at,updated_at) "
+            "VALUES (5,'legacy',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        )
+    for _ in range(2):
+        command.upgrade(cfg, "73f05d0a29e4")
+        with engine.begin() as db:
+            assert db.exec_driver_sql(
+                "SELECT run_id, auto_deadline_at FROM shared_db_pushdispatchjob"
+            ).one() == ("legacy", None)
+            assert (
+                infer_alembic_revision(_InspectorProbe(inspect(db))) == "73f05d0a29e4"
+            )
+            db.exec_driver_sql("DELETE FROM alembic_version")
+        repair_alembic_version_if_needed(str(engine.url))
+        with engine.connect() as db:
+            assert (
+                db.exec_driver_sql(
+                    "SELECT version_num FROM alembic_version"
+                ).scalar_one()
+                == "73f05d0a29e4"
+            )
+        command.downgrade(cfg, "6cf18ad7e0f9")
+        with engine.connect() as db:
+            assert (
+                db.exec_driver_sql(
+                    "SELECT run_id FROM shared_db_pushdispatchjob"
+                ).scalar_one()
+                == "legacy"
+            )
+            assert (
+                infer_alembic_revision(_InspectorProbe(inspect(db))) == "6cf18ad7e0f9"
+            )

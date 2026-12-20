@@ -142,6 +142,7 @@ def stage_job(
     run_id: str,
     *,
     auto_rate_limit_enabled: bool = False,
+    auto_deadline_at: datetime | None = None,
 ) -> str:
     """Stage once in the same transaction as the approval, members and optional cursor."""
     ticket = uuid4().hex
@@ -153,6 +154,7 @@ def stage_job(
             claim_token=ticket,
             expires_at=utcnow() + HANDOFF,
             auto_rate_limit_enabled=auto_rate_limit_enabled,
+            auto_deadline_at=auto_deadline_at,
         )
     )
     return ticket

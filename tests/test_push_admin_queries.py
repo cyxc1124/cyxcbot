@@ -5,8 +5,9 @@ from datetime import timedelta
 from urllib.parse import urlencode
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
-from test_push_admin_api import _claim_request
+from test_push_admin_api import _claim_request, _SimpleHandler
 from test_push_admin_api import api_env as api_env
 from test_push_admin_contract import _api, _selection
 
@@ -18,7 +19,7 @@ from shared.push import (
 )
 
 
-async def _legacy_record(store, request):
+async def _legacy_record(store, request, *, item_id=None):
     return await store.record_delivery(
         DeliveryRecordInput(
             trigger_mode="auto",
@@ -29,11 +30,16 @@ async def _legacy_record(store, request):
             event_type=request.event_type,
             source_key=request.source_key,
             event_id=request.event_id,
+            queue_item_id=item_id,
         )
     )
 
 
-async def test_detail_keeps_each_live_snapshot_separate_after_cleanup(api_env):
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_detail_keeps_each_live_snapshot_separate_after_cleanup(
+    api_env, linked, reverse
+):
     store = api_env["store"]
 
     def snapshot(text, group):
@@ -49,12 +55,19 @@ async def test_detail_keeps_each_live_snapshot_separate_after_cleanup(api_env):
         )
 
     first = snapshot("A", "1001")
+    if reverse:
+        b = await store.enqueue(snapshot("B", "1002"))
     a = await store.enqueue(first)
-    b = await store.enqueue(snapshot("B", "1002"))
+    old = await _legacy_record(store, first, item_id=a.item_id if linked else None)
+    if not reverse:
+        assert (await _api(api_env, f"queue/{a.item_id}"))["records"][0]["id"] == old
+        b = await store.enqueue(snapshot("B", "1002"))
     assert a.item_id != b.item_id
     detail = await _api(api_env, f"queue/{a.item_id}")
     await _api(api_env, "queue/ignore", {"items": [_selection(detail)]})
-    (record,) = (await _api(api_env, f"queue/{a.item_id}"))["records"]
+    records = (await _api(api_env, f"queue/{a.item_id}"))["records"]
+    assert len(records) == 1 + int(linked)
+    record = records[0]
     assert record["queue_item_id"] == a.item_id
     assert record["targets"][0]["target_id"] == "1001"
     assert not (await _api(api_env, f"queue/{b.item_id}"))["records"]
@@ -65,8 +78,9 @@ async def test_detail_keeps_each_live_snapshot_separate_after_cleanup(api_env):
         )
     assert deleted == 1
     assert not (await _api(api_env, f"queue/{b.item_id}"))["records"]
-    (record,) = (await _api(api_env, "records"))["items"]
-    assert record["queue_item_id"] is None
+    records = (await _api(api_env, "records"))["items"]
+    assert {r["id"] for r in records} == {record["id"], old}
+    assert all(r["queue_item_id"] is None for r in records)
 
 
 async def test_event_only_legacy_records_require_an_unambiguous_non_pin(api_env):
@@ -138,12 +152,21 @@ async def test_pagination_counts_messages_and_keeps_total_on_empty_page(api_env)
             )
 
 
-@pytest.mark.parametrize("endpoint", ["queue", "records"])
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "queue",
+        "records",
+        "queue?category=bilibili_dynamic",
+        "queue?q=100",
+        "queue?q=100&page=2",
+    ],
+)
 async def test_count_and_page_share_a_snapshot(api_env, monkeypatch, endpoint):
     await api_env["store"].enqueue(_claim_request("1001"))
     item = (await _api(api_env, "queue"))["items"][0]
     before = await _api(api_env, endpoint)
-    table = "pushqueueitem" if endpoint == "queue" else "pushdeliveryrecord"
+    table = "pushqueueitem" if endpoint.startswith("queue") else "pushdeliveryrecord"
     changed = False
 
     def after_read(method):
@@ -168,3 +191,40 @@ async def test_count_and_page_share_a_snapshot(api_env, monkeypatch, endpoint):
     assert changed and middle == before
     after = await _api(api_env, endpoint)
     assert after["total"] == len(after["items"]) == 1 - before["total"]
+
+
+async def test_detail_reads_targets_attempts_and_records_from_one_snapshot(
+    api_env, monkeypatch
+):
+    store, dispatcher = api_env["store"], api_env["dispatcher"]
+    # Allow a writer to commit while the detail's read transaction remains open.
+    async with dispatcher.session() as db:
+        assert await db.scalar(text("PRAGMA journal_mode=WAL")) == "wal"
+    handler = _SimpleHandler({"100": {"1001"}})
+    dispatcher.register_handler("dynamic_monitor", handler)
+    item = await store.enqueue(_claim_request("1001"))
+    endpoint = f"queue/{item.item_id}"
+    before = await _api(api_env, endpoint)
+    original = type(store).get_item
+    changed = False
+
+    async def release_after_read(self, *args, **kwargs):
+        nonlocal changed
+        row = await original(self, *args, **kwargs)
+        if not changed:
+            changed = True
+            release = await _api(
+                api_env, "queue/release", {"items": [_selection(before)]}
+            )
+            await dispatcher.wait_for_batch(release["batch"]["id"])
+        return row
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(store), "get_item", release_after_read)
+        during = await _api(api_env, endpoint)
+    after = await _api(api_env, endpoint)
+    assert changed and handler.sent == [("201", "1001")]
+    assert during == before
+    assert after["status"] == "completed"
+    assert after["delivery_attempts"][0]["status"] == "confirmed"
+    assert after["records"][0]["outcome"] == "success"

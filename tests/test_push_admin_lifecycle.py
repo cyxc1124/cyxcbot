@@ -17,8 +17,9 @@ from shared.push import outbox
 api_env = _api_env
 
 
+@pytest.mark.parametrize("additional", [False, True])
 async def test_repeated_abort_keeps_first_actor_and_drains_receipt(
-    api_env, monkeypatch
+    api_env, monkeypatch, additional
 ):
     dispatcher = api_env["dispatcher"]
     entered, resume = asyncio.Event(), asyncio.Event()
@@ -37,7 +38,7 @@ async def test_repeated_abort_keeps_first_actor_and_drains_receipt(
                 replace(_claim_request("10001"), event_id=key)
             )
         ).item_id
-        for key in ("201", "202")
+        for key in (("201", "202") if additional else ("201",))
     ]
     bid = (await dispatcher.release_items(ids)).batch_id
     waiting = asyncio.Queue()
@@ -59,7 +60,7 @@ async def test_repeated_abort_keeps_first_actor_and_drains_receipt(
                 assert await waiting.get() == bid
                 batch = await _api(api_env, f"batches/{bid}")
                 assert batch["execution_phase"] == "stopping"
-                assert batch["error"] == "已由 first 中止"
+                assert batch["error"] == "first 已请求中止"
             assert not any(task.done() for task in requests)
     finally:
         resume.set()
@@ -68,9 +69,15 @@ async def test_repeated_abort_keeps_first_actor_and_drains_receipt(
 
     assert calls == [(10001, "201")]
     for batch in results:
-        assert batch.status == "aborted" and batch.error == "已由 first 中止"
-        assert batch.completed_items == batch.aborted_items == 1
+        assert batch.status == ("aborted" if additional else "completed")
+        assert batch.abort_requested and batch.error == "first 已请求中止"
+        assert batch.completed_items == 1 and batch.aborted_items == int(additional)
     assert (await _api(api_env, f"queue/{ids[0]}"))["targets"][0]["status"] == "sent"
+    if additional:
+        pending = await _api(api_env, f"queue/{ids[1]}")
+        assert pending["status"] == "pending" and not pending["delivery_attempts"]
+        assert pending["targets"][0]["channel_available"]
+        assert pending["records"][0]["reason"] == "管理员请求中止，未继续发送"
 
 
 @pytest.mark.parametrize("replace_handler", [False, True])
