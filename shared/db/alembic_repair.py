@@ -118,6 +118,22 @@ def infer_alembic_revision(probe: SchemaProbe) -> str:
     （例如 h8 的 dynamic_enabled 列）。因此新增会改表结构的 migration 时，仍需
     在此登记其可唯一识别的表/列特征，否则 upgrade 会因重复建表/加列而启动失败。
     """
+    if (
+        probe.table_exists("shared_db_pushdispatchjob")
+        and probe.table_exists("shared_db_pushattempt")
+        and probe.table_exists("shared_db_pushdecision")
+    ):
+        return "6cf18ad7e0f9"
+    if probe.column_exists("shared_db_pushdeliveryrecord", "counted_as_aborted"):
+        return "c8b41d3a070e"
+    if probe.table_exists("shared_db_pushtargetclock"):
+        return "eb93d1046a76"
+    if probe.table_exists("shared_db_pushsubscriptionstate"):
+        return "ce792d32b461"
+    if probe.table_exists("shared_db_pushplantarget"):
+        return "81bb625ba103"
+    if probe.table_exists("shared_db_pushqueueitem"):
+        return "f2g3h4i5j6k7"
     if probe.index_exists("shared_db_aiimagecache", "ix_aiimagecache_edited_used_id"):
         return "e1f2g3h4i5j6"
     if probe.table_exists("shared_db_aiimagecache"):
