@@ -165,14 +165,9 @@ def _running(*, allow_abort: bool):
     return exists(select(PushBatch.id).where(*filters).correlate(Job))
 
 
-async def _awaiting_predecessor(
-    db: AsyncSession, bid: int, now: datetime, *, run_id: str | None = None
-) -> bool:
-    """An ordered producer can hand off only after its previous worker returns.
-
-    Extend an expired ready ticket only on durable evidence of an overlapping
-    earlier automatic job for this exact source. Never revive a claimed job.
-    """
+def predecessor_query(bid, now: datetime, *, run_id: str | None = None):
+    """The most recent overlapping automatic plan, if this ticket may wait."""
+    batch = aliased(PushBatch)
     parent = aliased(Job)
     source = aliased(PushQueueItem)
     member = aliased(PushPlanTarget)
@@ -181,7 +176,7 @@ async def _awaiting_predecessor(
     same_source = (
         select(predecessor.finished_at)
         .select_from(Job)
-        .join(PushBatch, PushBatch.id == Job.batch_id)
+        .join(batch, batch.id == Job.batch_id)
         .join(PushPlanTarget, PushPlanTarget.batch_id == Job.batch_id)
         .join(PushQueueTarget, PushQueueTarget.id == PushPlanTarget.target_pk)
         .join(PushQueueItem, PushQueueItem.id == PushQueueTarget.item_id)
@@ -200,8 +195,8 @@ async def _awaiting_predecessor(
             Job.batch_id == bid,
             Job.phase == READY,
             Job.expires_at <= now,
-            PushBatch.trigger_mode == TRIGGER_MODE_AUTO,
-            PushBatch.abort_requested.is_(False),
+            batch.trigger_mode == TRIGGER_MODE_AUTO,
+            batch.abort_requested.is_(False),
             parent.run_id == Job.run_id,
             parent.batch_id < Job.batch_id,
             predecessor.trigger_mode == TRIGGER_MODE_AUTO,
@@ -220,7 +215,18 @@ async def _awaiting_predecessor(
     )
     if run_id:
         same_source = same_source.where(Job.run_id == run_id)
-    row = (await db.execute(same_source)).first()
+    return same_source
+
+
+async def _awaiting_predecessor(
+    db: AsyncSession, bid: int, now: datetime, *, run_id: str | None = None
+) -> bool:
+    """An ordered producer can hand off only after its previous worker returns.
+
+    Extend an expired ready ticket only on durable evidence of an overlapping
+    earlier automatic job for this exact source. Never revive a claimed job.
+    """
+    row = (await db.execute(predecessor_query(bid, now, run_id=run_id))).first()
     if not row:
         return False
     until = (ensure_utc(row[0]) or now) + HANDOFF

@@ -1786,7 +1786,8 @@ async def test_auto_plan_in_cursor_transaction(dispatcher_env):
         event_type="dynamic",
         source_key="100",
         event_id="401",
-        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        event_time=datetime.now(timezone.utc),
+        enqueue_reason="",
         targets=[PlannedTarget("group", "10001"), PlannedTarget("group", "OPENID_B")],
     )
     with pytest.raises(RuntimeError):
@@ -1864,7 +1865,8 @@ def _part_request(event_id, group="10001"):
         event_type=EVENT_TYPE_DYNAMIC,
         source_key="100",
         event_id=event_id,
-        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        event_time=datetime.now(timezone.utc),
+        enqueue_reason="",
         targets=[PlannedTarget("group", group)],
     )
 

@@ -9,6 +9,9 @@ from typing import Awaitable, Callable, List, Optional, TypeAlias
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import joinedload, selectinload
 
 from shared.adapter.ids import live_room_number, normalize_target_ids
@@ -587,14 +590,30 @@ class ConfigService:
                 return row.value if row else None
 
     async def set_settings(self, values: dict[str, str]) -> None:
+        if not values:
+            return
         async with get_session() as session:
             async with session.begin():
-                for key, value in values.items():
-                    row = await session.get(SystemSetting, key)
-                    if row:
-                        row.value = value
-                    else:
-                        session.add(SystemSetting(key=key, value=value))
+                # 并发首次保存由数据库按主键裁决，多键写入按固定顺序取锁。
+                rows = [{"key": k, "value": v} for k, v in sorted(values.items())]
+                dialect = session.get_bind(mapper=SystemSetting).dialect.name
+                if dialect in {"mysql", "mariadb"}:
+                    stmt = mysql_insert(SystemSetting).values(rows)
+                    stmt = stmt.on_duplicate_key_update(
+                        value=stmt.inserted.value, updated_at=stmt.inserted.updated_at
+                    )
+                else:
+                    insert = sqlite_insert if dialect == "sqlite" else postgresql_insert
+                    stmt = insert(SystemSetting).values(rows)
+                    stmt = stmt.on_conflict_do_update(
+                        index_elements=[SystemSetting.key],
+                        set_={
+                            "value": stmt.excluded.value,
+                            "updated_at": stmt.excluded.updated_at,
+                        },
+                        where=SystemSetting.value != stmt.excluded.value,
+                    )
+                await session.execute(stmt)
 
     async def _read_bilibili_accounts(self) -> tuple[BilibiliAccount, ...]:
         return load_accounts(
