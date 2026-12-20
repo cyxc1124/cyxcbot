@@ -15,6 +15,7 @@ from shared.adapter.inbound import (
     plaintext_of,
     user_id_of,
 )
+from shared.adapter.outbound import send_matcher_reply
 from shared.config.command_aliases import command_aliases_for_event, match_plain
 from shared.config.service import get_config_service
 from shared.monitor.system_metrics import (
@@ -70,14 +71,16 @@ async def handle_status_command(bot: Bot, event: Event):
     try:
         # 构建状态信息
         status_info = await get_bot_status()
-        await status_cmd.finish(status_info)
+        await send_matcher_reply(status_cmd, bot, event, status_info)
 
     except FinishedException:
         # FinishedException是NoneBot内部异常，用于结束处理器，不应该处理
         raise
     except Exception:
         logger.opt(exception=True).error("获取机器人状态失败")
-        await status_cmd.finish("❌ 获取状态信息失败，请稍后重试")
+        await send_matcher_reply(
+            status_cmd, bot, event, "❌ 获取状态信息失败，请稍后重试"
+        )
 
 
 async def get_bot_status() -> str:

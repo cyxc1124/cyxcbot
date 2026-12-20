@@ -106,6 +106,14 @@ from shared.db.models import (
     XTimelineCapture,
 )
 from shared.logging.levels import default_log_levels, normalize_log_level
+from shared.push.settings import (
+    DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED,
+    DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+    MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    MAX_PUSH_TARGET_INTERVAL_SECONDS,
+    MIN_PUSH_TARGET_INTERVAL_SECONDS,
+)
 from shared.security.crypto import decrypt_value, encrypt_value
 
 ReloadCallback = Callable[[AppConfigSnapshot], Awaitable[None]]
@@ -172,6 +180,15 @@ SETTING_KEYS = {
     "official_qq_app_secret_encrypted": ("", str),
     "official_qq_is_sandbox": ("false", bool),
     "official_qq_use_websocket": ("false", bool),
+    "push_target_interval_seconds": (str(DEFAULT_PUSH_TARGET_INTERVAL_SECONDS), int),
+    "push_auto_rate_limit_enabled": (
+        str(DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED).lower(),
+        bool,
+    ),
+    "dynamic_online_push_timeout_minutes": (
+        str(DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES),
+        int,
+    ),
 }
 
 for key, default in MESSAGE_TEMPLATE_KEYS.items():
@@ -499,6 +516,18 @@ class ConfigService:
             official_qq_app_secret_set=bool(official_qq_secret_encrypted),
             official_qq_is_sandbox=settings.get("official_qq_is_sandbox", False),
             official_qq_use_websocket=settings.get("official_qq_use_websocket", False),
+            push_target_interval_seconds=settings.get(
+                "push_target_interval_seconds",
+                DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+            ),
+            push_auto_rate_limit_enabled=settings.get(
+                "push_auto_rate_limit_enabled",
+                DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED,
+            ),
+            dynamic_online_push_timeout_minutes=settings.get(
+                "dynamic_online_push_timeout_minutes",
+                DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+            ),
         )
         bilibili_account_pool.configure(bilibili_accounts)
         apply_nonebot_superusers(self._snapshot.nonebot_superusers)
@@ -688,6 +717,15 @@ class ConfigService:
                     parsed = int(default)
                 if "retention" in key:
                     result[key] = max(0, min(3650, parsed))
+                elif key == "push_target_interval_seconds":
+                    result[key] = max(
+                        MIN_PUSH_TARGET_INTERVAL_SECONDS,
+                        min(MAX_PUSH_TARGET_INTERVAL_SECONDS, parsed),
+                    )
+                elif key == "dynamic_online_push_timeout_minutes":
+                    result[key] = max(
+                        0, min(MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES, parsed)
+                    )
                 elif key.startswith("dynamic") or key.startswith("x_"):
                     result[key] = max(10, min(3600, parsed))
                 elif key == "group_special_title_daily_limit":
@@ -1420,6 +1458,11 @@ class ConfigService:
                 "is_sandbox": False,
                 "use_websocket": snap.official_qq_use_websocket,
             },
+            "push_target_interval_seconds": snap.push_target_interval_seconds,
+            "push_auto_rate_limit_enabled": snap.push_auto_rate_limit_enabled,
+            "dynamic_online_push_timeout_minutes": (
+                snap.dynamic_online_push_timeout_minutes
+            ),
         }
 
 

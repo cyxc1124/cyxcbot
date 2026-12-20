@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from nonebot.adapters.qq.exception import ApiNotAvailable
 from nonebot.log import logger
 
 # 群聊与单聊共用同一套级别。两边都有的码只登记一次。
@@ -124,6 +125,19 @@ def qq_api_code(exc: BaseException) -> int | None:
     if isinstance(code, str) and code.isdigit():
         return int(code)
     return None
+
+
+def is_qq_send_rejection(exc: BaseException) -> bool:
+    """仅明确拒绝消息的回执允许解除在途登记。网关错误即使带业务码也待核实。"""
+    if isinstance(exc, ApiNotAvailable):
+        # SDK 会把 404 和 405 转成不带 HTTP 状态的异常。
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        return status in {400, 401, 403, 404, 405, 413, 415, 422, 429}
+    # 自定义协议实现可能只提供 QQ 业务码。
+    code = qq_api_code(exc)
+    return code in _TERMINAL or code in {304080, 40034004, 40034100, 40054016}
 
 
 def is_terminal_qq_error_text(error: str | None) -> bool:

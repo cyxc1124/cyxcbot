@@ -54,7 +54,7 @@ FastAPI 应用，提供 Web Admin REST API 与 SSE 日志推送。启动逻辑�
 - `shared/douyin/` — 抖音扫码登录
 - `shared/rust_player/` — Rust 群积分、签到、商城存储
 - `shared/monitor/` — 监控调度公共逻辑
-- `shared/push/` — 统一待发送队列、固定投递计划、通道连接代次与恢复判定、持久化媒体与旧快照兼容
+- `shared/push/` — 统一待发送队列、自动和人工共用的逐目标执行器、固定投递计划、通道连接代次与恢复判定、持久化媒体与旧快照兼容
 - `shared/logging/` — Web 日志广播（`broadcast.py`）与磁盘会话日志（`file_sink.py`）
 - `utils/bilibili_api/` — B 站 HTTP API 封装
 - `utils/douyin_api/` — 抖音解析与下载链路
