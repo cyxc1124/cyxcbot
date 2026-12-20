@@ -3,7 +3,12 @@ import { getRunningPushBatches } from '../../api/client'
 import type { PushBatch } from '../../api/types'
 import { formatApiError } from '../../utils/apiError'
 
-type ReadPage = (signal: AbortSignal) => Promise<void>
+// 页面摘要或最近批次可能比运行列表更新。
+type ReadPage = (signal: AbortSignal) => Promise<boolean | void>
+type PageState = 'running' | 'idle' | 'failed'
+
+const ACTIVE_DELAY = 2000
+const IDLE_DELAY = 10000
 
 export function usePushPolling(readPage: ReadPage, fallback: string) {
   const [runningBatches, setRunningBatches] = useState<PushBatch[]>([])
@@ -13,12 +18,14 @@ export function usePushPolling(readPage: ReadPage, fallback: string) {
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
-    let request: { batches: AbortController; page: AbortController } | null = null
+    let request: AbortController | null = null
+    let page: AbortController | null = null
     const stop = () => {
       clearTimeout(timer)
-      request?.batches.abort()
-      request?.page.abort()
+      request?.abort()
       request = null
+      page?.abort()
+      page = null
     }
     const showError = (error: string) => {
       setResult((prev) => ({
@@ -27,57 +34,71 @@ export function usePushPolling(readPage: ReadPage, fallback: string) {
         error,
       }))
     }
-    const loadPage = async (page: AbortController) => {
+    const loadPage = async (): Promise<PageState> => {
+      const controller = new AbortController()
+      page = controller
       try {
-        await readPage(page.signal)
-        if (!page.signal.aborted) setResult({ query: readPage, hasPage: true, error: '' })
-        return true
+        const running = await readPage(controller.signal)
+        if (!controller.signal.aborted) setResult({ query: readPage, hasPage: true, error: '' })
+        return running ? 'running' : 'idle'
       } catch (err) {
-        if (!page.signal.aborted) {
+        if (!controller.signal.aborted) {
           // 页面内的 Promise.all 首次失败时，取消尚未返回的其他读取。
-          page.abort()
+          controller.abort()
           showError(formatApiError(err, fallback))
         }
-        return false
+        return 'failed'
+      } finally {
+        if (page === controller) page = null
       }
     }
-    const refresh = async (canRetry = true) => {
-      if (request || writes.current) return
-      clearTimeout(timer)
-      const current = { batches: new AbortController(), page: new AbortController() }
+    const poll = async (canRetry = true, idleRound = 0) => {
+      if (writes.current) return
+      const current = new AbortController()
       request = current
       // 通常只需在批次查询后读一次页面。分页较慢时让列表先显示。
-      let earlyPage: Promise<boolean> | undefined
-      timer = setTimeout(() => { earlyPage = loadPage(current.page) }, 150)
+      let earlyPage: Promise<PageState> | undefined
+      if (!idleRound && !page) timer = setTimeout(() => { earlyPage = loadPage() }, 150)
       let batches: PushBatch[] | undefined
       let batchError = ''
       try {
-        batches = await getRunningPushBatches(current.batches.signal)
+        batches = await getRunningPushBatches(current.signal)
       } catch (err) {
         batchError = formatApiError(err, '加载运行批次失败')
       }
       if (request !== current) return
       clearTimeout(timer)
       if (batches) setRunningBatches(batches)
-      if (batches?.length === 0 && earlyPage) {
-        // 首次打开或写入后也可能恰逢末批结束，提前发出的请求即使晚返回也可能是旧快照。
-        current.page.abort()
-        current.page = new AbortController()
-        earlyPage = undefined
+      // 空闲时仅查批次，每三次同步一次页面，补上两次检查之间已结束的批次。
+      if (batches?.length === 0 && idleRound > 0 && idleRound < 3) {
+        timer = setTimeout(() => void poll(true, idleRound + 1), IDLE_DELAY)
+        return
       }
-      const loaded = await (earlyPage ?? loadPage(current.page))
-      if (request !== current) return
-      request = null
-      if (loaded && batchError) showError(batchError)
-
       if (batches?.length) {
-        timer = setTimeout(refresh, 2000)
-      } else if (canRetry && (!loaded || !batches)) {
-        timer = setTimeout(() => void refresh(false), 2000)
+        // 上一轮页面读取尚未完成时，继续核实批次，不重复请求设置和列表。
+        timer = setTimeout(poll, ACTIVE_DELAY)
+        if (page && !earlyPage) return
+      } else {
+        // 末批刚结束时，提前发出的页面读取即使晚返回也可能是旧快照。
+        if (batches) earlyPage = undefined
+        if (!earlyPage) page?.abort()
+      }
+      const state = await (earlyPage ?? loadPage())
+      if (request !== current) return
+      if (state !== 'failed' && batchError) showError(batchError)
+      if (batches?.length) return
+      if (state === 'running' || (canRetry && (state === 'failed' || !batches))) {
+        timer = setTimeout(() => void poll(false), ACTIVE_DELAY)
+      } else {
+        timer = setTimeout(() => void poll(true, 1), IDLE_DELAY)
       }
     }
+    const refresh = () => {
+      stop()
+      return poll()
+    }
     active.current = { refresh, stop }
-    void refresh()
+    void poll()
     return () => {
       active.current = null
       stop()

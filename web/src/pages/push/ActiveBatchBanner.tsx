@@ -58,13 +58,14 @@ export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatc
     } catch (err) {
       if (mounted.current) showToast('error', formatApiError(err, '中止结果未知，请刷新后核实'))
     } finally {
-      await onUpdated(batch)
       abortingRef.current.delete(batchId)
       if (mounted.current) setAbortingIds((prev) => {
         const next = new Set(prev)
         next.delete(batchId)
         return next
       })
+      // POST 已结束，重新核实批次时无需锁住按钮等待页面的其他读取。
+      void onUpdated(batch)
     }
   }
 

@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
 import { getPushSettings, updatePushSettings } from '../../api/client'
-import type { PushSettings, PushSettingsUpdate } from '../../api/types'
+import type { PushSettings } from '../../api/types'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
@@ -19,6 +19,7 @@ export function PushSettingsPage() {
   const [error, setError] = useState('')
   const [validationError, setValidationError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [unverified, setUnverified] = useState<(keyof PushSettings)[]>([])
 
   const load = useCallback(async () => {
     try {
@@ -46,33 +47,46 @@ export function PushSettingsPage() {
       return
     }
     setValidationError('')
-    const interval = Number(intervalRaw.trim())
-    const timeout = Number(timeoutRaw.trim())
-    const changes: PushSettingsUpdate = {}
-    if (interval !== initial.push_target_interval_seconds) {
-      changes.push_target_interval_seconds = interval
+    const values: PushSettings = {
+      push_target_interval_seconds: Number(intervalRaw.trim()),
+      push_auto_rate_limit_enabled: autoRateLimit,
+      dynamic_online_push_timeout_minutes: Number(timeoutRaw.trim()),
     }
-    if (autoRateLimit !== initial.push_auto_rate_limit_enabled) {
-      changes.push_auto_rate_limit_enabled = autoRateLimit
-    }
-    if (timeout !== initial.dynamic_online_push_timeout_minutes) {
-      changes.dynamic_online_push_timeout_minutes = timeout
-    }
-    if (!Object.keys(changes).length) {
+    // 写入可能已生效。即使改回原值，也要将上次提交的字段与服务器重新比较。
+    const edited = (Object.keys(values) as (keyof PushSettings)[])
+      .filter(key => unverified.includes(key) || values[key] !== initial[key])
+    if (!edited.length) {
       showToast('info', '推送设置没有变化')
       return
     }
-    setSaving(true)
-    try {
-      const updated = await updatePushSettings(changes)
+    const adopt = (updated: PushSettings, pending: (keyof PushSettings)[]) => {
+      setUnverified(pending)
       setInitial(updated)
-      setIntervalRaw(value => value === intervalRaw ? String(updated.push_target_interval_seconds) : value)
-      setAutoRateLimit(value => value === autoRateLimit ? updated.push_auto_rate_limit_enabled : value)
-      setTimeoutRaw(value => value === timeoutRaw ? String(updated.dynamic_online_push_timeout_minutes) : value)
-      setError('')
-      showToast('success', '推送设置已保存并热生效（不会自动放行待发送消息）')
+      if (!pending.includes('push_target_interval_seconds')) {
+        setIntervalRaw(value => value === intervalRaw ? String(updated.push_target_interval_seconds) : value)
+      }
+      if (!pending.includes('push_auto_rate_limit_enabled')) {
+        setAutoRateLimit(value => value === autoRateLimit ? updated.push_auto_rate_limit_enabled : value)
+      }
+      if (!pending.includes('dynamic_online_push_timeout_minutes')) {
+        setTimeoutRaw(value => value === timeoutRaw ? String(updated.dynamic_online_push_timeout_minutes) : value)
+      }
+    }
+
+    setSaving(true)
+    let baseline = initial
+    let pending: (keyof PushSettings)[] = []
+    try {
+      if (unverified.length) baseline = await getPushSettings()
+      pending = edited.filter(key => values[key] !== baseline[key])
+      const changes = Object.fromEntries(pending.map(key => [key, values[key]]))
+      const updated = pending.length ? await updatePushSettings(changes) : baseline
+      adopt(updated, [])
+      if (pending.length) showToast('success', '推送设置已保存并热生效（不会自动放行待发送消息）')
+      else showToast('info', '已核实，推送设置与服务器一致')
     } catch (err) {
-      showToast('error', formatApiError(err, '保存推送设置失败'))
+      if (pending.length) adopt(baseline, pending)
+      showToast('error', formatApiError(err, pending.length ? '保存推送设置失败' : '核实推送设置失败'))
     } finally {
       setSaving(false)
     }
@@ -145,7 +159,7 @@ export function PushSettingsPage() {
             onChange={(e) => setTimeoutRaw(e.target.value)}
           />
           <p className="text-xs leading-5 text-muted-foreground">
-            仅作用于机器人持续在线时的延迟投递（按动态原始发布时间计算），超时未送达的部分转入「待发送」。
+            普通动态和新投稿按原始发布时间计算，达到时限时未发送的部分转入「待发送」。放宽或关闭时限不会延长已批准计划的截止时间。
             <strong className="text-foreground"> 设为 0 表示仅关闭在线推送时限，不会影响离线积压规则；机器草或通道离线期间积压的历史消息无论该项设为 0 还是 240 分钟，始终进入待发送队列等待人工决定。</strong>
           </p>
         </div>
@@ -153,6 +167,12 @@ export function PushSettingsPage() {
         {validationError && (
           <p role="alert" className="text-sm text-red-600 dark:text-red-400">
             {validationError}
+          </p>
+        )}
+
+        {unverified.length > 0 && (
+          <p role="alert" className="text-sm text-amber-700 dark:text-amber-300">
+            上次保存结果尚未核实。已保留你的输入，再次保存时会先读取服务器设置，仅提交仍有差异的修改。
           </p>
         )}
 

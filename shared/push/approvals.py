@@ -7,6 +7,7 @@ import json
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -56,6 +57,7 @@ async def stage_event(
     auto_targets: set[tuple[str, str]],
     interval_seconds: int,
     auto_rate_limit_enabled: bool = False,
+    auto_deadline_at: datetime | None = None,
     reopen_terminal: bool = False,
     epochs: dict[str, int],
     closing: Callable[[], bool],
@@ -97,7 +99,11 @@ async def stage_event(
             await plan.rollback()
             return event
         ticket = outbox.stage_job(
-            session, batch.id, run_id, auto_rate_limit_enabled=auto_rate_limit_enabled
+            session,
+            batch.id,
+            run_id,
+            auto_rate_limit_enabled=auto_rate_limit_enabled,
+            auto_deadline_at=auto_deadline_at,
         )
         return replace(event, batch_id=batch.id, ticket=ticket)
 

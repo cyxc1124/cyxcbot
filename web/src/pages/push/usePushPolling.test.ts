@@ -37,7 +37,7 @@ vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ showToast }) 
 
 const getBatches = vi.mocked(getRunningPushBatches)
 const batch = { id: 5, status: 'running' } as PushBatch
-const read = vi.fn<(signal: AbortSignal) => Promise<void>>()
+const read = vi.fn<(signal: AbortSignal) => Promise<boolean | void>>()
 let unmount: (() => void) | undefined
 
 function render(query = read) {
@@ -76,7 +76,6 @@ it('keeps previous progress during slow cursor pagination, without overlapping o
   await vi.advanceTimersByTimeAsync(0)
   const finish = deferredBatches()
   await vi.advanceTimersByTimeAsync(9000)
-  await render().refresh()
   expect(read).toHaveBeenCalledTimes(2)
   expect(getBatches).toHaveBeenCalledTimes(2)
   expect(render().runningBatches).toEqual([batch])
@@ -85,20 +84,68 @@ it('keeps previous progress during slow cursor pagination, without overlapping o
   await vi.advanceTimersByTimeAsync(1999)
   expect(render().runningBatches).toEqual(many)
   expect(read).toHaveBeenCalledTimes(2)
-  getBatches.mockResolvedValueOnce([])
+  getBatches.mockResolvedValue([])
   await vi.advanceTimersByTimeAsync(10000)
   expect(read).toHaveBeenCalledTimes(3)
   expect(render().runningBatches).toEqual([])
 })
 
-it('reads idle pages just once after the running query, including empty lists', async () => {
+it('probes idle batches cheaply and refreshes pages for short-lived batches every third probe', async () => {
   getBatches.mockResolvedValue([])
   mount()
-  await vi.advanceTimersByTimeAsync(10000)
-  expect(getBatches).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(29999)
+  expect(getBatches).toHaveBeenCalledTimes(3)
   expect(read).toHaveBeenCalledOnce()
   expect(render()).toMatchObject({ hasPage: true, loading: false, error: '' })
+  expect(vi.getTimerCount()).toBe(1)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(getBatches).toHaveBeenCalledTimes(4)
+  expect(read).toHaveBeenCalledTimes(2)
+  unmount?.()
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each([true, false])('discovers a remote batch and refreshes after it ends (page hint: %s)', async (hint) => {
+  getBatches.mockResolvedValueOnce([]).mockResolvedValueOnce([batch]).mockResolvedValue([])
+  read.mockResolvedValueOnce(hint)
+  mount()
+  await vi.advanceTimersByTimeAsync(hint ? 1999 : 9999)
+  expect(getBatches).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(render().runningBatches).toEqual([batch])
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(render().runningBatches).toEqual([])
+  expect(read).toHaveBeenCalledTimes(3)
+})
+
+it.each([true, false])('manual refresh replaces a stuck batch query (early page failed: %s)', async (fail) => {
+  const finish = deferredBatches()
+  if (fail) read.mockRejectedValueOnce(new Error('设置读取失败'))
+  else read.mockImplementationOnce(() => new Promise<void>(() => {}))
+  mount()
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(render().error).toBe(fail ? '设置读取失败' : '')
+  await render().refresh()
+  expect(getBatches.mock.calls[0][0]?.aborted).toBe(true)
+  expect(read.mock.calls[0][0].aborted).toBe(true)
+  expect(getBatches).toHaveBeenCalledTimes(2)
+  finish([])
+  await vi.advanceTimersByTimeAsync(0)
+  expect(render()).toMatchObject({ runningBatches: [batch], error: '', hasPage: true })
+  expect(read).toHaveBeenCalledTimes(2)
+})
+
+it('updates active batches independently of stuck page reads and cancels those on completion', async () => {
+  read.mockImplementationOnce(() => new Promise<void>(() => {}))
+  mount()
+  await vi.advanceTimersByTimeAsync(6000)
+  expect(read).toHaveBeenCalledOnce()
+  expect(getBatches).toHaveBeenCalledTimes(4)
+  getBatches.mockResolvedValue([])
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(read.mock.calls[0][0].aborted).toBe(true)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(render()).toMatchObject({ runningBatches: [], hasPage: true })
 })
 
 it.each(['initial', 'poll', 'write'])('re-reads the page after a slow empty running query on %s', async (phase) => {
@@ -121,12 +168,13 @@ it.each(['initial', 'poll', 'write'])('re-reads the page after a slow empty runn
   expect(visible).toBe(0)
   expect(render().hasPage).toBe(true)
   pending = 1
+  getBatches.mockResolvedValue([])
   finish([])
   await vi.advanceTimersByTimeAsync(10000)
   expect(read).toHaveBeenCalledTimes(2)
   expect(visible).toBe(1)
   expect(render().runningBatches).toEqual([])
-  expect(vi.getTimerCount()).toBe(0)
+  expect(vi.getTimerCount()).toBe(1)
 })
 
 it('cancels an older page that is still in flight when the last batch ends', async () => {
@@ -144,7 +192,7 @@ it('cancels an older page that is still in flight when the last batch ends', asy
   finishOld()
   await vi.advanceTimersByTimeAsync(5000)
   expect(render().error).toBe('')
-  expect(vi.getTimerCount()).toBe(0)
+  expect(vi.getTimerCount()).toBe(1)
 })
 
 it('aborts sibling fetches on the first page failure without cancelling running pagination', async () => {
@@ -178,7 +226,7 @@ it('aborts sibling fetches on the first page failure without cancelling running 
   expect(render(filtered).error).toBe('')
 })
 
-it('keeps visible data on a failed final read and bounds retries until manual refresh', async () => {
+it('keeps visible data on a failed final read and bounds immediate retries', async () => {
   const finish = deferredBatches()
   getBatches.mockResolvedValue([])
   mount()
@@ -190,7 +238,7 @@ it('keeps visible data on a failed final read and bounds retries until manual re
   expect(read).toHaveBeenCalledTimes(2)
   await vi.advanceTimersByTimeAsync(10000)
   expect(read).toHaveBeenCalledTimes(3)
-  expect(vi.getTimerCount()).toBe(0)
+  expect(vi.getTimerCount()).toBe(1)
   read.mockResolvedValue(undefined)
   await render().refresh()
   expect(render().error).toBe('')
@@ -206,7 +254,7 @@ it('recovers on the next attempt when the running list fails but the page loads'
   expect(getBatches).toHaveBeenCalledTimes(2)
   expect(read).toHaveBeenCalledTimes(2)
   expect(render().error).toBe('')
-  expect(vi.getTimerCount()).toBe(0)
+  expect(vi.getTimerCount()).toBe(1)
 })
 
 it('ignores late errors from the final read after switching filters', async () => {
@@ -230,13 +278,14 @@ it('ignores late errors from the final read after switching filters', async () =
   await vi.advanceTimersByTimeAsync(5000)
   expect(filtered).toHaveBeenCalledOnce()
   expect(render(filtered)).toMatchObject({ hasPage: true, error: '' })
-  expect(vi.getTimerCount()).toBe(0)
+  expect(vi.getTimerCount()).toBe(1)
 })
 
 it('invalidates pre-write responses and preserves a confirmed abort on refresh failure', async () => {
   mount()
   await vi.advanceTimersByTimeAsync(0)
   const finish = deferredBatches()
+  read.mockImplementationOnce(() => new Promise<void>(() => {}))
   await vi.advanceTimersByTimeAsync(2200)
   render().beginWrite()
   expect(read.mock.calls[1][0].aborted).toBe(true)
@@ -254,7 +303,7 @@ it('uses the current filter after a write and discards reads completed after unm
   const before = render()
   before.beginWrite()
   unmount?.()
-  const filtered = vi.fn<typeof read>().mockResolvedValue(undefined)
+  const filtered = vi.fn<typeof read>().mockImplementationOnce(() => new Promise<void>(() => {}))
   mount(filtered)
   expect(render(filtered).hasPage).toBe(false)
   const finish = deferredBatches()
@@ -297,4 +346,19 @@ it.each([
   expect(onUpdating).toHaveBeenCalledOnce()
   expect(showToast).toHaveBeenCalledWith(kind, expect.stringContaining(message))
   expect(onUpdated).toHaveBeenCalledWith(status === 'unknown' ? undefined : returned)
+})
+
+it('allows abort retry immediately after a failed POST while page reconciliation is pending', async () => {
+  vi.mocked(abortPushBatch).mockRejectedValue(new Error('503'))
+  const onUpdated = vi.fn(() => new Promise<void>(() => {}))
+  const click = abortButton(ActiveBatchBanner({ batches: [batch], onUpdated }))!
+  click()
+  click()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(abortPushBatch).toHaveBeenCalledOnce()
+  expect(onUpdated).toHaveBeenCalledWith(undefined)
+  expect(showToast).toHaveBeenCalledWith('error', '503')
+  click()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(abortPushBatch).toHaveBeenCalledTimes(2)
 })

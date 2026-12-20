@@ -175,6 +175,14 @@ class PushQueueStore:
                 reopen_terminal=reopen_terminal,
             )
 
+    @staticmethod
+    def _pending_count():
+        return (
+            select(func.count())
+            .select_from(PushQueueItem)
+            .where(PushQueueItem.status == QUEUE_STATUS_PENDING)
+        )
+
     async def count_pending(self, *, session: Optional[AsyncSession] = None) -> int:
         """Return count of items awaiting admin decision (status == 'pending').
 
@@ -182,11 +190,7 @@ class PushQueueStore:
         Excludes queued, sending, completed, ignored, and expired items.
         """
         async with _use_session(session) as db:
-            count = await db.scalar(
-                select(func.count())
-                .select_from(PushQueueItem)
-                .where(PushQueueItem.status == QUEUE_STATUS_PENDING)
-            )
+            count = await db.scalar(self._pending_count())
             return int(count or 0)
 
     async def get_pending_summary(
@@ -276,9 +280,10 @@ class PushQueueStore:
         page: int = 1,
         page_size: int = 20,
         order_asc: bool = True,
+        include_pending_total: bool = False,
         session: Optional[AsyncSession] = None,
-    ) -> tuple[list[PushQueueItem], int]:
-        """Paginated query for push queue items ordered by event time."""
+    ) -> tuple[list[PushQueueItem], int] | tuple[list[PushQueueItem], int, int]:
+        """Return the page, filtered total and optionally the global pending count."""
         conditions = []
         if statuses:
             conditions.append(PushQueueItem.status.in_(statuses))
@@ -337,11 +342,23 @@ class PushQueueStore:
             stmt = select_counted_page(
                 PushQueueItem, conditions, order_clauses, page, page_size
             ).options(joinedload(PushQueueItem.targets))
+            pending_only = (
+                not statuses and status == QUEUE_STATUS_PENDING and len(conditions) == 1
+            )
+            if include_pending_total and not pending_only:
+                stmt = stmt.add_columns(
+                    self._pending_count()
+                    .correlate(None)
+                    .scalar_subquery()
+                    .label("pending_total")
+                )
             rows = (await db.execute(stmt)).unique().all()
             total = rows[0].total
-            items = [item for item, _ in rows if item is not None]
+            items = [row[0] for row in rows if row[0] is not None]
             if session is None:
                 db.expunge_all()
+            if include_pending_total:
+                return items, total, total if pending_only else rows[0].pending_total
             return items, total
 
     async def claim_for_release(

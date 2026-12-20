@@ -123,6 +123,8 @@ def infer_alembic_revision(probe: SchemaProbe) -> str:
         and probe.table_exists("shared_db_pushattempt")
         and probe.table_exists("shared_db_pushdecision")
     ):
+        if probe.column_exists("shared_db_pushdispatchjob", "auto_deadline_at"):
+            return "73f05d0a29e4"
         return "6cf18ad7e0f9"
     if probe.column_exists("shared_db_pushdeliveryrecord", "counted_as_aborted"):
         return "c8b41d3a070e"

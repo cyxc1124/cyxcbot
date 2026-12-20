@@ -223,3 +223,77 @@ async def test_records_reflect_current_pending_targets_not_previous_success(
     assert all(
         not rec["can_re_release"] for rec in (await _api(api_env, "records"))["items"]
     )
+
+
+@pytest.mark.parametrize("updated", [0, 2])
+async def test_approved_deadline_survives_relaxation_before_claim(
+    api_env, monkeypatch, updated
+):
+    from shared.push.types import ensure_utc
+
+    await _settings(api_env, 1)
+    d = api_env["dispatcher"]
+    handler = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    request = replace(_claim_request("10001"), event_type="video")
+    staged = await _stage(api_env, request)
+    deadline = request.event_time + timedelta(minutes=1)
+    async with d.session() as db:
+        job = await db.get(PushDispatchJob, staged.batch_id)
+        assert ensure_utc(job.auto_deadline_at) == deadline
+    monkeypatch.setattr(execution, "utcnow", lambda: deadline)
+    await _settings(api_env, updated)
+    await d.start_auto(staged)
+    row = await _api(api_env, f"queue/{staged.item_id}")
+    assert row["status"] == "pending"
+    assert row["enqueue_reason"] == "online_timeout" and not handler.sent
+    result = await _api(api_env, "queue/release", {"items": [_selection(row)]})
+    await d.wait_for_batch(result["batch"]["id"])
+    assert handler.sent == [(request.event_id, "10001")]
+
+
+async def test_tightening_interrupts_queued_render_and_never_revives_it(
+    api_env, monkeypatch
+):
+    import asyncio
+
+    d = api_env["dispatcher"]
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    class Rendering(_SimpleHandler):
+        async def prepare_message(self, item, *, at_all):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    handler = Rendering({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    await _settings(api_env, 0)
+    request = _claim_request("10001")
+    staged = await _stage(api_env, request)
+    task = d.start_auto(staged)
+    await asyncio.wait_for(entered.wait(), 3)
+    now = request.event_time + timedelta(minutes=2)
+    monkeypatch.setattr(execution, "utcnow", lambda: now)
+    await _settings(api_env, 1)
+    await _settings(api_env, 0)
+    await asyncio.wait_for(task, 3)
+    row = await _api(api_env, f"queue/{staged.item_id}")
+    assert cancelled.is_set() and not handler.sent
+    assert row["status"] == "pending" and row["enqueue_reason"] == "online_timeout"
+
+
+async def test_auto_connection_change_sets_hold_reason(api_env):
+    d = api_env["dispatcher"]
+    handler = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    staged = await _stage(api_env, _claim_request("10001"))
+    await d.channel_service.record_channel_disconnected(
+        CHANNEL_ONEBOT, still_connected=False
+    )
+    await d.channel_service.record_channel_connected(CHANNEL_ONEBOT)
+    await d.start_auto(staged)
+    row = await _api(api_env, f"queue/{staged.item_id}")
+    assert not handler.sent and row["enqueue_reason"] == "channel_offline"

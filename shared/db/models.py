@@ -753,6 +753,9 @@ class PushDispatchJob(Model):
     owner_id: Mapped[Optional[str]] = mapped_column(String(64))
     claim_token: Mapped[Optional[str]] = mapped_column(String(64))
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    auto_deadline_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
     auto_rate_limit_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )

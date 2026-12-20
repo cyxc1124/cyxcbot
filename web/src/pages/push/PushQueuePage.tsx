@@ -40,6 +40,7 @@ import {
   platformLabel,
   type QueueSelection,
   reconcileSelection,
+  releaseFeedback,
   selectAllVisible,
   summarizeSelection,
   targetStatusMeta,
@@ -136,7 +137,8 @@ export function PushQueuePage() {
   const ignoreSummary = summarizeSelection(ignoreSelection ?? [])
 
   const readPage = useCallback(async (signal: AbortSignal) => {
-    const [queueRes, summaryRes, settingsRes] = await Promise.all([
+    // 列表和批次状态可以先更新，设置读取不应延迟中止结果。
+    const pageData = Promise.all([
       getPushQueue({
         status: 'pending',
         category,
@@ -147,19 +149,22 @@ export function PushQueuePage() {
         page_size: PAGE_SIZE,
       }, signal),
       getPushSummary(signal),
-      getPushSettings(signal),
-    ])
-    if (signal.aborted) return
-    const lastPage = Math.max(1, Math.ceil(queueRes.total / PAGE_SIZE))
-    if (queueRes.items.length === 0 && page > lastPage) {
-      setSelection(new Map())
-      setPage(lastPage)
-      return
-    }
-    setQueue(queueRes)
-    setSummary(summaryRes)
-    setSettings(settingsRes)
-    setSelection((prev) => reconcileSelection(prev, queueRes.items))
+    ]).then(([queueRes, summaryRes]) => {
+      if (signal.aborted) return
+      const lastPage = Math.max(1, Math.ceil(queueRes.total / PAGE_SIZE))
+      if (queueRes.items.length === 0 && page > lastPage) {
+        setSelection(new Map())
+        setPage(lastPage)
+        return
+      }
+      setQueue(queueRes)
+      setSummary(summaryRes)
+      setSelection((prev) => reconcileSelection(prev, queueRes.items))
+      return summaryRes.active_batches > 0
+    })
+    const [running, settingsRes] = await Promise.all([pageData, getPushSettings(signal)])
+    if (!signal.aborted) setSettings(settingsRes)
+    return running
   }, [appliedEndTime, appliedSearch, appliedStartTime, category, page])
 
   const { runningBatches, loading, hasPage, error, refresh, beginWrite, finishWrite } =
@@ -221,17 +226,7 @@ export function PushQueuePage() {
       batch = res.batch
       setReleaseSelection(null)
       setSelection(new Map())
-      const conflicts = res.results.filter((r) => r.status !== 'accepted')
-      if (res.accepted_ids.length > 0 && conflicts.length === 0) {
-        showToast('success', `已提交放行 ${res.accepted_ids.length} 条消息（间隔 ${res.interval_seconds} 秒，关闭 @全体）${actionStatusSummary(res.results)}`)
-      } else if (res.accepted_ids.length > 0 && conflicts.length > 0) {
-        showToast(
-          'info',
-          `已提交放行 ${res.accepted_ids.length} 条${actionStatusSummary(res.results)}。${conflicts.length} 条未执行（${conflicts[0].message}）`,
-        )
-      } else {
-        showToast('error', conflicts[0]?.message || '所选消息当前无法放行，请刷新后重试')
-      }
+      showToast(...releaseFeedback(res))
     } catch (err) {
       const message = formatApiError(err, '提交放行失败')
       if (err instanceof ApiClientError && err.status === 409) {
@@ -485,7 +480,7 @@ export function PushQueuePage() {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="badge-info">{platformLabel(item.platform)}</span>
                         <span className="badge-neutral">{eventTypeLabel(item.event_type)}</span>
-                        <span className="badge-warning">{enqueueReasonLabel(item.enqueue_reason)}</span>
+                        <span className="badge-warning break-all">{enqueueReasonLabel(item.enqueue_reason, item.status_reason)}</span>
                         <span className={mediaMeta.className}>{mediaMeta.label}</span>
                         {!item.event_time_reliable && (
                           <span className="badge-danger">发布时间不可靠</span>

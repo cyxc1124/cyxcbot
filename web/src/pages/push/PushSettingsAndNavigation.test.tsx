@@ -70,12 +70,13 @@ function form() {
   hooks.index = 0
   const page = PushSettingsPage()
   const settings = page.props.children.find((child: { type: string }) => child.type === 'form')
-  const [interval, limit, timeout, alert] = settings.props.children
+  const [interval, limit, timeout, alert, unverified] = settings.props.children
   return {
     interval: interval.props.children[1].props,
     limit: limit.props.children[1].props,
     timeout: timeout.props.children[1].props,
     error: alert && alert.props.children,
+    warning: unverified && unverified.props.children,
     save: () => settings.props.onSubmit({ preventDefault: vi.fn() }),
   }
 }
@@ -127,8 +128,108 @@ it('retains the edits and the last saved values for a retry after failure', asyn
   expect(form().limit.checked).toBe(true)
   vi.mocked(updatePushSettings).mockResolvedValueOnce({ ...initial, push_auto_rate_limit_enabled: true })
   form().save()
+  await Promise.resolve()
   expect(updatePushSettings).toHaveBeenCalledTimes(2)
   expect(updatePushSettings).toHaveBeenLastCalledWith({ push_auto_rate_limit_enabled: true })
+})
+
+it.each([false, true])('verifies a reverted toggle after a lost reply (committed=%s)', async committed => {
+  let server = { ...initial, push_auto_rate_limit_enabled: true }
+  vi.mocked(getPushSettings).mockImplementation(async () => server)
+  vi.mocked(updatePushSettings)
+    .mockImplementationOnce(async changes => {
+      if (committed) server = { ...server, ...changes }
+      throw new Error('504')
+    })
+    .mockImplementation(async changes => (server = { ...server, ...changes }))
+  const page = await openSettings()
+  page.limit.onChange(false)
+  form().save()
+  await Promise.resolve()
+  expect(form().warning).toContain('尚未核实')
+  server = { ...server, push_target_interval_seconds: 33 }
+  form().limit.onChange(true)
+  form().save()
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(getPushSettings).toHaveBeenCalledTimes(2)
+  expect(updatePushSettings).toHaveBeenCalledTimes(committed ? 2 : 1)
+  if (committed) expect(updatePushSettings).toHaveBeenLastCalledWith({ push_auto_rate_limit_enabled: true })
+  expect(server.push_auto_rate_limit_enabled).toBe(true)
+  expect(form().limit.checked).toBe(true)
+  expect(form().interval.value).toBe('33')
+  expect(form().warning).toBeFalsy()
+})
+
+it('does not repeat a committed write on an identical retry or discard a new edit during verification', async () => {
+  const page = await openSettings()
+  vi.mocked(updatePushSettings).mockRejectedValueOnce(new Error('504'))
+  page.limit.onChange(true)
+  form().save()
+  await Promise.resolve()
+  const server = { ...initial, push_auto_rate_limit_enabled: true }
+  vi.mocked(getPushSettings).mockResolvedValueOnce(server)
+  form().save()
+  page.timeout.onChange({ target: { value: '60' } })
+  await Promise.resolve()
+  expect(updatePushSettings).toHaveBeenCalledOnce()
+  expect(hooks.showToast).toHaveBeenLastCalledWith('info', expect.stringContaining('已核实'))
+  expect(form().timeout.value).toBe('60')
+  vi.mocked(updatePushSettings).mockResolvedValueOnce({ ...server, dynamic_online_push_timeout_minutes: 60 })
+  form().save()
+  expect(updatePushSettings).toHaveBeenLastCalledWith({ dynamic_online_push_timeout_minutes: 60 })
+})
+
+it('keeps a reverted edit across failed verification and sends only intended changes after recovery', async () => {
+  const page = await openSettings()
+  vi.mocked(updatePushSettings).mockRejectedValueOnce(new Error('504'))
+  page.interval.onChange({ target: { value: '10' } })
+  form().save()
+  await Promise.resolve()
+  form().interval.onChange({ target: { value: '2' } })
+  vi.mocked(getPushSettings).mockRejectedValueOnce(new Error('读取失败'))
+  form().save()
+  await Promise.resolve()
+  expect(form().warning).toContain('尚未核实')
+  expect(hooks.showToast.mock.calls.map(([type]) => type)).toEqual(['error', 'error'])
+  expect(updatePushSettings).toHaveBeenCalledOnce()
+  form().timeout.onChange({ target: { value: '45' } })
+  const latest = { ...initial, push_auto_rate_limit_enabled: true, push_target_interval_seconds: 10 }
+  vi.mocked(getPushSettings).mockResolvedValueOnce(latest)
+  vi.mocked(updatePushSettings).mockImplementationOnce(async changes => ({ ...latest, ...changes }))
+  form().save()
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(updatePushSettings).toHaveBeenLastCalledWith({
+    push_target_interval_seconds: 2,
+    dynamic_online_push_timeout_minutes: 45,
+  })
+  expect(form().limit.checked).toBe(true)
+  expect(form().warning).toBeFalsy()
+})
+
+it('updates the baseline for verified fields even when a different patch loses its reply', async () => {
+  const page = await openSettings()
+  vi.mocked(updatePushSettings).mockRejectedValue(new Error('504'))
+  page.limit.onChange(true)
+  form().save()
+  await Promise.resolve()
+  const saved = { ...initial, push_auto_rate_limit_enabled: true }
+  vi.mocked(getPushSettings).mockResolvedValueOnce(saved)
+  form().timeout.onChange({ target: { value: '20' } })
+  form().save()
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(updatePushSettings).toHaveBeenLastCalledWith({ dynamic_online_push_timeout_minutes: 20 })
+  const latest = { ...saved, dynamic_online_push_timeout_minutes: 20 }
+  vi.mocked(getPushSettings).mockResolvedValueOnce(latest)
+  vi.mocked(updatePushSettings).mockImplementationOnce(async changes => ({ ...latest, ...changes }))
+  form().limit.onChange(false)
+  form().save()
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(updatePushSettings).toHaveBeenLastCalledWith({ push_auto_rate_limit_enabled: false })
+  expect(form().warning).toBeFalsy()
 })
 
 it('locks during a save and keeps an input event arriving after submission for the next patch', async () => {

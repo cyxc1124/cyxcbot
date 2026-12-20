@@ -1,19 +1,81 @@
 import { describe, expect, it } from 'vitest'
-import type { PushQueueItem } from '../../api/types'
+import type { PushQueueItem, PushReleaseResponse } from '../../api/types'
 import {
   actionStatusSummary,
   applyBacklogCount,
   createBacklogModalState,
   dismissBacklogModal,
+  enqueueReasonLabel,
   handleBacklogQueryError,
   isRecordExpired,
   outcomeMeta,
   reconcileSelection,
+  releaseFeedback,
   selectAllVisible,
   summarizeSelection,
   toggleSelectedItem,
   validatePushSettingsInput,
 } from './pushHelpers'
+
+function replay(status: string): PushReleaseResponse {
+  return {
+    batch: {
+      id: 2, status, execution_phase: 'finished', created_by: 'admin', total_items: 1,
+      completed_items: status === 'completed' ? 1 : 0, failed_items: status === 'failed' ? 1 : 0,
+      aborted_items: status === 'aborted' ? 1 : 0, interval_seconds: 1, at_all: false,
+      abort_requested: false, error: null, created_at: '', started_at: '', finished_at: '', updated_at: '',
+    },
+    accepted_ids: [1],
+    results: [{ item_id: 1, status: 'accepted', current_status: 'queued', message: '已加入放行批次' }],
+    interval_seconds: 1,
+    at_all: false,
+  }
+}
+
+it.each([
+  ['completed', 'success', '已完成'],
+  ['failed', 'error', '失败'],
+  ['partial', 'info', '部分完成'],
+  ['aborted', 'info', '已中止'],
+])('uses the current %s batch instead of the original queued decision', (status, type, label) => {
+  const [level, message] = releaseFeedback(replay(status))
+  expect(level).toBe(type)
+  expect(message).toContain(`批次 #2 ${label}`)
+  expect(message).not.toContain('已排队')
+  if (status !== 'completed') expect(message).toContain('核实送达')
+})
+
+it('preserves unresolved recipients and rejection details even on replay or missing batch', () => {
+  const res = replay('completed')
+  res.results[0].current_status = 'pending'
+  const conflict = { item_id: 3, status: 'conflict' as const, current_status: 'pending', message: '版本变化' }
+  res.results.push(conflict)
+  expect(releaseFeedback(res)).toEqual(['info', expect.stringContaining('仍有待处理目标')])
+  expect(releaseFeedback(res)[1]).toContain('1 条未执行（版本变化）')
+  res.batch = null
+  expect(releaseFeedback(res)).toEqual(['info', expect.stringContaining('批次状态未知')])
+  expect(releaseFeedback({ ...res, accepted_ids: [], results: [conflict] })).toEqual(['error', '版本变化'])
+})
+
+it.each([
+  ['queued', '已排队'],
+  ['running', '执行中'],
+  ['stopping', '正在中止'],
+  ['recovering', '等待回收'],
+] as const)('reports the actual %s phase of a running batch', (phase, label) => {
+  const res = replay('running')
+  const batch = { ...res.batch!, execution_phase: phase, finished_at: null }
+  const [level, message] = releaseFeedback({ ...res, batch })
+  expect(level).toBe('info')
+  expect(message).toContain(`批次 #2 ${label}`)
+  expect(message).toContain('间隔 1 秒，关闭 @全体')
+})
+
+it('uses the status explanation only when the queue reason is blank', () => {
+  expect(enqueueReasonLabel('offline_backlog', '其他原因')).toBe('离线积压')
+  expect(enqueueReasonLabel('', '通道离线或连接已变化')).toBe('通道离线或连接已变化')
+  expect(enqueueReasonLabel(' ', null)).toBe('待处理')
+})
 
 function makeItem(id: number, targets: PushQueueItem['targets']): PushQueueItem {
   return {

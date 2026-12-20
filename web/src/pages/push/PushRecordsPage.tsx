@@ -25,13 +25,13 @@ import { usePushPolling } from './usePushPolling'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
 import {
   CATEGORY_OPTIONS,
-  actionStatusSummary,
   batchStatusMeta,
   channelLabel,
   eventTypeLabel,
   isRecordExpired,
   outcomeMeta,
   platformLabel,
+  releaseFeedback,
   targetStatusMeta,
   targetTypeLabel,
 } from './pushHelpers'
@@ -58,7 +58,8 @@ export function PushRecordsPage() {
   const [loadingRecordId, setLoadingRecordId] = useState<number | null>(null)
 
   const readPage = useCallback(async (signal: AbortSignal) => {
-    const [recRes, batchRes, settingsRes] = await Promise.all([
+    // 列表和批次状态可以先更新，设置读取不应延迟中止结果。
+    const pageData = Promise.all([
       getPushRecords({
         trigger_mode: triggerMode || undefined,
         outcome: outcome || undefined,
@@ -68,17 +69,20 @@ export function PushRecordsPage() {
         page_size: PAGE_SIZE,
       }, signal),
       getPushBatches({ limit: 10 }, signal),
-      getPushSettings(signal),
-    ])
-    if (signal.aborted) return
-    const lastPage = Math.max(1, Math.ceil(recRes.total / PAGE_SIZE))
-    if (!recRes.items.length && page > lastPage) {
-      setPage(lastPage)
-      return
-    }
-    setData(recRes)
-    setBatches(batchRes.items)
-    setSettings(settingsRes)
+    ]).then(([recRes, batchRes]) => {
+      if (signal.aborted) return
+      const lastPage = Math.max(1, Math.ceil(recRes.total / PAGE_SIZE))
+      if (!recRes.items.length && page > lastPage) {
+        setPage(lastPage)
+        return
+      }
+      setData(recRes)
+      setBatches(batchRes.items)
+      return batchRes.items.some((batch) => batch.status === 'running')
+    })
+    const [running, settingsRes] = await Promise.all([pageData, getPushSettings(signal)])
+    if (!signal.aborted) setSettings(settingsRes)
+    return running
   }, [appliedSearch, category, outcome, page, triggerMode])
 
   const { runningBatches, loading, hasPage, error, refresh, beginWrite, finishWrite } =
@@ -134,11 +138,7 @@ export function PushRecordsPage() {
       const res = await releasePushItems([reReleaseRecord], commandId, allowUncertain, expectedIntervalSeconds)
       batch = res.batch
       setReReleaseRecord(null)
-      if (res.accepted_ids.length > 0) {
-        showToast('success', `已重新提交放行（间隔 ${res.interval_seconds} 秒，关闭 @全体）${actionStatusSummary(res.results)}`)
-      } else {
-        showToast('error', res.results[0]?.message || '该消息当前不可再次放行')
-      }
+      showToast(...releaseFeedback(res))
     } catch (err) {
       const message = formatApiError(err, '重新放行失败')
       if (err instanceof ApiClientError && err.status === 409) {

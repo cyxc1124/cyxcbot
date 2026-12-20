@@ -1,4 +1,5 @@
-import type { PushCategory, PushExecutionPhase, PushItemActionResult, PushQueueItem } from '../../api/types'
+import type { PushCategory, PushExecutionPhase, PushItemActionResult, PushQueueItem, PushReleaseResponse } from '../../api/types'
+import type { ToastType } from '../../contexts/ToastContext'
 
 export interface BacklogModalState {
   pendingCount: number | null
@@ -106,6 +107,31 @@ export function actionStatusSummary(results: PushItemActionResult[]): string {
   return [...counts].map(([key, count]) => `，${count} 条${labels[key] ?? key}`).join('')
 }
 
+export function releaseFeedback(response: PushReleaseResponse): [ToastType, string] {
+  const { accepted_ids, batch, results } = response
+  const conflicts = results.filter(item => item.status !== 'accepted')
+  if (!accepted_ids.length) {
+    return ['error', conflicts[0]?.message || '所选消息当前无法放行，请刷新后重试']
+  }
+
+  // 幂等重试返回原始受理决议，只有 batch 反映本次查询时的执行状态。
+  const rejected = conflicts.length ? `。${conflicts.length} 条未执行（${conflicts[0].message}）` : ''
+  const remaining = results.filter(item => item.status === 'accepted' && item.current_status === 'pending').length
+  const pending = remaining ? `，受理时有 ${remaining} 条消息仍有待处理目标` : ''
+  if (!batch) {
+    return ['info', `已受理 ${accepted_ids.length} 条消息，批次状态未知，请先核实发送记录${pending}${rejected}`]
+  }
+  const status = batchStatusMeta(batch.status, batch.execution_phase).label
+  const summary = `放行批次 #${batch.id} ${status}（${accepted_ids.length} 条消息）${pending}${rejected}`
+  if (batch.status === 'running') {
+    return ['info', `${summary}。间隔 ${batch.interval_seconds} 秒，${batch.at_all ? '开启' : '关闭'} @全体`]
+  }
+  if (batch.status === 'completed') {
+    return [conflicts.length || remaining ? 'info' : 'success', summary]
+  }
+  return [batch.status === 'failed' ? 'error' : 'info', `${summary}。再次放行前请先核实送达情况，避免重复发送`]
+}
+
 export const CATEGORY_OPTIONS: { value: PushCategory; label: string }[] = [
   { value: 'all', label: '全部' },
   { value: 'bilibili_dynamic', label: 'B 站动态' },
@@ -138,7 +164,8 @@ export function eventTypeLabel(eventType: string): string {
   }
 }
 
-export function enqueueReasonLabel(reason: string): string {
+export function enqueueReasonLabel(reason: string, statusReason: string | null): string {
+  if (!reason?.trim()) return statusReason?.trim() || '待处理'
   switch (reason) {
     case 'offline_backlog':
       return '离线积压'
