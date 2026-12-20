@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
-from shared.adapter.ids import is_numeric_qq_id
+from shared.adapter.ids import is_numeric_qq_id, normalize_target_id
 
 CHANNEL_ONEBOT = "onebot"
 CHANNEL_OFFICIAL_QQ = "official_qq"
@@ -98,6 +98,17 @@ OUTCOME_IGNORED = "ignored"
 OUTCOME_EXPIRED = "expired"
 
 
+def settled_batch_status(
+    total: int, completed: int, aborted: int, *, interrupted: bool
+) -> str:
+    """Classify both live and replayed audits, including per-channel stops."""
+    if total and completed == total:
+        return BATCH_STATUS_COMPLETED
+    if aborted or interrupted:
+        return BATCH_STATUS_ABORTED
+    return BATCH_STATUS_PARTIAL if completed else BATCH_STATUS_FAILED
+
+
 def ensure_utc(dt: datetime | None) -> datetime | None:
     """Normalize a datetime to timezone-aware UTC (SQLite reads back naive UTC)."""
     if dt is None:
@@ -185,6 +196,9 @@ class PlannedTarget:
     last_error: Optional[str] = None
     sent_at: Optional[datetime] = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "target_id", normalize_target_id(self.target_id))
+
     def resolved_channel(self) -> str:
         return self.channel or channel_for_target_id(self.target_id)
 
@@ -211,6 +225,7 @@ class PushEnqueueRequest:
     payload: dict[str, Any] = field(default_factory=dict)
     at_all_configured: bool = False
     dedupe_key: Optional[str] = None
+    subscription_scope: dict[str, str] | None = None
 
     def resolved_dedupe_key(self) -> str:
         if self.dedupe_key:
@@ -225,7 +240,12 @@ class EnqueueOutcome:
     """Result of inserting/merging a PushEnqueueRequest."""
 
     action: Literal[
-        "created", "merged", "ignored", "already_completed", "already_expired"
+        "created",
+        "merged",
+        "ignored",
+        "already_completed",
+        "already_expired",
+        "skipped",
     ]
     item_id: int
     dedupe_key: str
@@ -281,6 +301,7 @@ class DeliveryRecordInput:
     batch_id: Optional[int] = None
     targets: tuple[TargetRecordSnapshot, ...] = ()
     reason: Optional[str] = None
+    counted_as_aborted: bool | None = None
 
 
 @dataclass(frozen=True)

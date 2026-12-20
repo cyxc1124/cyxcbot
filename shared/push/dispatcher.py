@@ -3,27 +3,27 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Optional
+from typing import Optional
+from uuid import uuid4
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import event, func, or_, select, update
+from sqlalchemy.util import await_only
 
 from shared.db.defaults import utcnow
 from shared.db.models import (
     PushBatch,
     PushDeliveryRecord,
+    PushDispatchJob,
     PushQueueItem,
 )
 from shared.push.channel_state import (
     ChannelAvailabilityService,
     get_channel_availability_service,
 )
-from shared.push.plan_store import owns_item
 from shared.push.queue_store import PushQueueStore, get_push_queue_store
 from shared.push.rate_limiter import (
     TargetRateLimiter,
@@ -34,45 +34,26 @@ from shared.push.settings import (
     validate_push_target_interval,
 )
 from shared.push.types import (
-    BATCH_STATUS_ABORTED,
-    BATCH_STATUS_COMPLETED,
     BATCH_STATUS_RUNNING,
     KNOWN_CHANNELS,
     TRIGGER_MODE_AUTO,
     TRIGGER_MODE_MANUAL,
-    ItemActionResult,
     PushEnqueueRequest,
     ensure_utc,
 )
 
+from . import approvals, outbox
+from .approvals import ReleaseBatchResult as ReleaseBatchResult
+from .approvals import StagedEvent as StagedEvent
 from .contracts import PreparedPushMessage as PreparedPushMessage
 from .contracts import PushPluginHandler as PushPluginHandler
 from .contracts import ReleaseValidationResult as ReleaseValidationResult
 from .contracts import TargetSendResult as TargetSendResult
 from .contracts import resolve_effective_start as resolve_effective_start
 from .execution import BatchExecution
+from .tasks import finish_handoff
 
-
-@dataclass(frozen=True)
-class ReleaseBatchResult:
-    """Immediate response returned when an admin requests releasing selected items."""
-
-    batch_id: Optional[int]
-    batch_status: Optional[str]
-    accepted_ids: list[int]
-    results: list[ItemActionResult]
-    interval_seconds: int
-    at_all: bool
-
-
-@dataclass(frozen=True)
-class StagedEvent:
-    item_id: int
-    batch_id: int | None
-    interval_seconds: int
-    at_all: bool
-    auto_rate_limit_enabled: bool
-    action: str
+_STAGED_AUTO = "push.staged_auto"
 
 
 @dataclass
@@ -81,6 +62,7 @@ class _ActiveBatchState:
     abort_event: asyncio.Event
     channel_abort_events: dict[str, asyncio.Event]
     task: Optional[asyncio.Task] = None
+    claim: outbox.Claim | None = None
     automatic: bool = False
     auto_rate_limit_enabled: bool = False
 
@@ -100,9 +82,17 @@ class PushDispatcher:
         self._channel_service = channel_service
         self._handlers: dict[str, PushPluginHandler] = {}
         self._active_batches: dict[int, _ActiveBatchState] = {}
+        self._run_id = uuid4().hex
+        self._sweeper: asyncio.Task | None = None
+        self._validation_slots = asyncio.Semaphore(16)
+        self._preparation_slots = asyncio.Semaphore(16)
+        self._check_waiters: dict[asyncio.Task, int] = {}
+
+        self._closing = False
         self._lock = asyncio.Lock()
         self._checks: dict[tuple[int, int, int], asyncio.Task] = {}
         self._network = asyncio.Semaphore(16)
+        self._uploads = asyncio.Semaphore(16)
 
     @staticmethod
     def session():
@@ -154,378 +144,357 @@ class PushDispatcher:
             if state.available
         }
 
+    def start(self) -> None:
+        """Only started by the ready hook, after old plans have been recovered."""
+        if not self._closing and (not self._sweeper or self._sweeper.done()):
+            self._sweeper = asyncio.create_task(self._sweep(), name="push-reconcile")
+
+    async def _sweep(self) -> None:
+        while not self._closing:
+            try:
+                await self.reconcile()
+            except Exception:
+                logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
+            await asyncio.sleep(3)
+
+    async def reconcile(self, *, shutdown=False) -> None:
+        # A missed handoff is not permission to send history. A ready job
+        # whose ticket was never presented is returned to manual review.
+        # Advance even when one row cannot settle. Stop at this pass's high
+        # water mark so new work cannot keep a shutdown scan open indefinitely.
+        after = 0
+        async with self.session() as db:
+            last = await db.scalar(select(func.max(PushDispatchJob.batch_id))) or 0
+        while after < last:
+            async with self.session() as db:
+                due = await outbox.due_jobs(
+                    db, self._run_id, shutdown=shutdown, after_id=after
+                )
+            if not due:
+                break
+            for bid in due:
+                if bid > last:
+                    return
+                try:
+                    await self._finalize_orphaned_aborted_batch(
+                        bid, staged_only=shutdown
+                    )
+                except Exception:
+                    logger.opt(exception=True).warning(
+                        "回收推送批次 {} 失败，保留待后续恢复", bid
+                    )
+            after = due[-1]
+
+    async def _finalize_orphaned_aborted_batch(
+        self, batch_id, *, staged_only=False, local_only=True
+    ):
+        async with self.session() as db, db.begin():
+            claim = await outbox.take_for_recovery(
+                db,
+                batch_id,
+                self._run_id,
+                cancel_ready=staged_only,
+                run_id=self._run_id if local_only else None,
+            )
+            if claim is not None:
+                active = self._active_batches.get(batch_id)
+                if active is not None:
+                    active.abort_event.set()
+                await self.store.recover_interrupted_items(
+                    session=db, batch_id=batch_id, claim_token=claim.token
+                )
+
     async def stage_event(
         self,
         request: PushEnqueueRequest,
         *,
-        session: Any,
-        auto_targets: set[tuple[str, str]],
-        interval_seconds: int | None = None,
-        auto_rate_limit_enabled: bool = False,
-        reopen_terminal: bool = False,
-        epochs: dict[str, int] | None = None,
+        session,
+        auto_targets,
+        interval_seconds=None,
+        auto_rate_limit_enabled=False,
+        reopen_terminal=False,
+        epochs=None,
     ) -> StagedEvent:
-        """Within the cursor transaction: durably capture all targets, approve only new auto work.
+        staged = await approvals.stage_event(
+            self.store,
+            request,
+            session=session,
+            run_id=self._run_id,
+            auto_targets=auto_targets,
+            interval_seconds=self._resolve_interval(interval_seconds),
+            auto_rate_limit_enabled=auto_rate_limit_enabled,
+            reopen_terminal=reopen_terminal,
+            epochs=self._epochs() if epochs is None else epochs,
+            closing=lambda: self._closing,
+        )
+        if staged.ticket:
+            db = session.sync_session
+            if not event.contains(db, "after_transaction_end", self._cursor_ended):
+                event.listen(db, "after_transaction_end", self._cursor_ended)
+            db.info.setdefault(_STAGED_AUTO, []).append(
+                (self, staged.ticket, staged.batch_id, asyncio.current_task())
+            )
+        return staged
 
-        Call start_auto only after commit. Replayed ingestion cannot re-approve a held target.
-        """
-        interval = self._resolve_interval(interval_seconds)
-        epochs = self._epochs() if epochs is None else epochs
-        out = await self.store.enqueue(
-            request, session=session, reopen_terminal=reopen_terminal
-        )
-        batch_id = None
-        if out.action == "created" and auto_targets:
-            batch = PushBatch(
-                trigger_mode=TRIGGER_MODE_AUTO,
-                created_by="system",
-                total_items=1,
-                interval_seconds=interval,
-                at_all=request.at_all_configured,
-                started_at=utcnow(),
-            )
-            session.add(batch)
-            await session.flush()
-            ids, _ = await self.store.claim_for_release(
-                [out.item_id],
-                batch_id=batch.id,
-                session=session,
-                epochs=epochs,
-                recipients=auto_targets,
-            )
-            if ids:
-                batch_id = batch.id
-            else:
-                await session.delete(batch)
-        return StagedEvent(
-            out.item_id,
-            batch_id,
-            interval,
-            request.at_all_configured,
-            auto_rate_limit_enabled,
-            out.action,
-        )
+    @staticmethod
+    def _cursor_ended(db, transaction):
+        if transaction.parent is not None:
+            return
+        # Fast path only. A killed caller is also covered by the persisted deadline.
+        waiting = db.info.pop(_STAGED_AUTO, ())
+        late = [
+            (d, bid, ticket)
+            for d, ticket, bid, caller in waiting
+            if d._closing or caller.cancelling()
+        ]
+        if late:
+            await_only(finish_handoff(PushDispatcher._return_unstarted(late)))
+
+    @staticmethod
+    async def _return_unstarted(late):
+        for dispatcher, bid, ticket in late:
+            try:
+                # Nested rollbacks may reuse a numeric id. Match the ticket issued
+                # by the original transaction, not an expired ORM object's identity.
+                async with dispatcher.session() as db:
+                    current = await db.scalar(
+                        select(PushDispatchJob.claim_token).where(
+                            PushDispatchJob.batch_id == bid,
+                            PushDispatchJob.phase == outbox.READY,
+                            PushDispatchJob.run_id == dispatcher._run_id,
+                        )
+                    )
+                if current == ticket:
+                    await dispatcher._finalize_orphaned_aborted_batch(
+                        bid, staged_only=True
+                    )
+            except Exception:
+                logger.opt(exception=True).warning("批次 {} 等待执行权巡检", bid)
 
     def start_auto(self, event: StagedEvent) -> asyncio.Task | None:
         if event.batch_id is None:
             return None
-        return self._launch(
-            event.batch_id,
-            [event.item_id],
-            "system",
-            event.at_all,
-            event.interval_seconds,
-            automatic=True,
-            auto_rate_limit_enabled=event.auto_rate_limit_enabled,
-        )
-
-    def _launch(
-        self,
-        batch_id: int,
-        item_ids: list[int],
-        actor: str,
-        at_all: bool,
-        interval: int,
-        *,
-        automatic: bool = False,
-        auto_rate_limit_enabled: bool = False,
-    ) -> asyncio.Task:
-        existing = self._active_batches.get(batch_id)
-        if existing and existing.task:
-            return existing.task
-        active = _ActiveBatchState(
-            batch_id,
-            asyncio.Event(),
-            {ch: asyncio.Event() for ch in KNOWN_CHANNELS},
-            automatic=automatic,
-            auto_rate_limit_enabled=auto_rate_limit_enabled,
-        )
-        self._active_batches[batch_id] = active
-        active.task = asyncio.create_task(
-            self._run_batch(
-                active, item_ids, actor=actor, at_all=at_all, interval_seconds=interval
-            ),
-            name=f"push-batch-{batch_id}",
-        )
-        return active.task
+        return self._launch(event.batch_id, event.ticket, automatic=True)
 
     async def release_items(
         self,
         item_ids: list[int],
         *,
-        actor: str = "admin",
-        at_all: bool = False,
-        interval_seconds: Optional[int] = None,
-        wait_for_completion: bool = False,
-        expected_versions: dict[int, int] | None = None,
-        command_id: str | None = None,
-        allow_uncertain: bool = False,
+        actor="admin",
+        at_all=False,
+        interval_seconds=None,
+        wait_for_completion=False,
+        expected_versions=None,
+        expected_interval_seconds=None,
+        command_id=None,
+        allow_uncertain=False,
     ) -> ReleaseBatchResult:
-        """Claim selected pending items and start a rate-limited release batch."""
-        interval = self._resolve_interval(interval_seconds)
-        unique_ids = list(dict.fromkeys(int(i) for i in item_ids))
-        if not unique_ids:
-            return ReleaseBatchResult(
-                batch_id=None,
-                batch_status=None,
-                accepted_ids=[],
-                results=[],
-                interval_seconds=interval,
-                at_all=bool(at_all),
+        if not item_ids or (self._closing and not command_id):
+            return approvals.closed_result(
+                list(dict.fromkeys(item_ids)),
+                self._resolve_interval(interval_seconds),
+                at_all,
             )
 
-        now = utcnow()
-        epochs = self._epochs()
-        command_key = (
-            hashlib.sha256(json.dumps([actor, command_id]).encode()).hexdigest()
-            if command_id
-            else None
+        async def approve():
+            async with self._lock:
+                result = await approvals.approve_release(
+                    self.store,
+                    self.session,
+                    item_ids,
+                    run_id=self._run_id,
+                    actor=actor,
+                    at_all=at_all,
+                    interval_seconds=interval_seconds,
+                    resolve_interval=self._resolve_interval,
+                    expected_versions=expected_versions,
+                    expected_interval_seconds=expected_interval_seconds,
+                    command_id=command_id,
+                    allow_uncertain=allow_uncertain,
+                    epochs=self._epochs(),
+                    closing=lambda: self._closing,
+                )
+                if result.ticket:
+                    self._launch(result.batch_id, result.ticket, automatic=False)
+                return replace(result, ticket=None)
+
+        result = await finish_handoff(approve())
+        if wait_for_completion and result.batch_id is not None:
+            await self.wait_for_batch(result.batch_id)
+            batch = await self.get_batch(result.batch_id)
+            if batch:
+                result = replace(result, batch_status=batch.status)
+        return result
+
+    def _launch(self, bid, ticket, *, automatic):
+        existing = self._active_batches.get(bid)
+        if existing and existing.task:
+            return existing.task
+        active = _ActiveBatchState(
+            bid,
+            asyncio.Event(),
+            {ch: asyncio.Event() for ch in KNOWN_CHANNELS},
+            automatic=automatic,
         )
-        signature = hashlib.sha256(
-            json.dumps(
-                [
-                    sorted(unique_ids),
-                    expected_versions,
-                    at_all,
-                    interval_seconds,
-                    allow_uncertain,
-                ],
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
-        async with self._lock:
-            async with get_session() as session:
-                async with session.begin():
-                    if command_key:
-                        prior = await session.scalar(
-                            select(PushBatch).where(
-                                PushBatch.command_key == command_key
-                            )
-                        )
-                        if prior is not None:
-                            if prior.request_signature != signature:
-                                raise ValueError("同一操作标识不能用于不同的放行请求")
-                            data = json.loads(prior.result_json)
-                            return ReleaseBatchResult(
-                                prior.id,
-                                prior.status,
-                                data["accepted_ids"],
-                                [ItemActionResult(**r) for r in data["results"]],
-                                prior.interval_seconds,
-                                prior.at_all,
-                            )
-                    batch = PushBatch(
-                        command_key=command_key,
-                        request_signature=signature if command_key else None,
-                        status=BATCH_STATUS_RUNNING,
-                        created_by=actor or "admin",
-                        total_items=0,
-                        interval_seconds=interval,
-                        at_all=bool(at_all),
-                        abort_requested=False,
-                        created_at=now,
-                        started_at=now,
-                        updated_at=now,
-                    )
-                    session.add(batch)
-                    await session.flush()
-                    batch_id = batch.id
-
-                    accepted_ids, results = await self.store.claim_for_release(
-                        unique_ids,
-                        batch_id=batch_id,
-                        session=session,
-                        expected_versions=expected_versions,
-                        epochs=epochs,
-                        allow_uncertain=allow_uncertain,
-                    )
-                    if not accepted_ids:
-                        await session.delete(batch)
-                        return ReleaseBatchResult(
-                            batch_id=None,
-                            batch_status=None,
-                            accepted_ids=[],
-                            results=results,
-                            interval_seconds=interval,
-                            at_all=bool(at_all),
-                        )
-                    batch.total_items = len(accepted_ids)
-
-                    if command_key:
-                        batch.result_json = json.dumps(
-                            dict(
-                                accepted_ids=accepted_ids,
-                                results=[asdict(r) for r in results],
-                            ),
-                            ensure_ascii=False,
-                        )
-            task = self._launch(
-                batch_id, accepted_ids, actor or "admin", bool(at_all), interval
-            )
-
-        if wait_for_completion:
-            await asyncio.shield(task)
-            updated = await self.get_batch(batch_id)
-            return ReleaseBatchResult(
-                batch_id=batch_id,
-                batch_status=updated.status if updated else BATCH_STATUS_COMPLETED,
-                accepted_ids=accepted_ids,
-                results=results,
-                interval_seconds=interval,
-                at_all=bool(at_all),
-            )
-
-        return ReleaseBatchResult(
-            batch_id=batch_id,
-            batch_status=BATCH_STATUS_RUNNING,
-            accepted_ids=accepted_ids,
-            results=results,
-            interval_seconds=interval,
-            at_all=bool(at_all),
+        self._active_batches[bid] = active
+        task = asyncio.create_task(
+            self._run_batch(active, ticket), name=f"push-batch-{bid}", eager_start=True
         )
+        active.task = task
+        return task
 
-    async def abort_batch(
-        self, batch_id: int, *, actor: str = "admin"
-    ) -> Optional[PushBatch]:
-        """Request immediate abort of a running batch; unfinished items return to pending."""
-        now = utcnow()
-        task_to_wait: Optional[asyncio.Task] = None
-        needs_orphan_finalize = False
-        async with self._lock:
-            async with get_session() as session:
-                async with session.begin():
-                    batch = await session.get(PushBatch, batch_id)
-                    if batch is None:
-                        return None
-                    if batch.status != BATCH_STATUS_RUNNING:
-                        session.expunge(batch)
-                        return batch
-                    batch.abort_requested = True
-                    batch.error = f"已由 {actor or 'admin'} 中止"
-                    batch.updated_at = now
+    async def _claim_plan(self, active, ticket):
+        """Both trigger modes take one durable job, never a list from a caller."""
+        if not ticket or self._closing or active.abort_event.is_set():
+            return None
+        bid = active.batch_id
+        async with self.session() as db, db.begin():
+            claim = await outbox.take_job(
+                db, bid, self._run_id, self._run_id, ticket=ticket
+            )
+            if not claim:
+                return None
+            active.claim = claim
+            job = await db.get(PushDispatchJob, bid)
+            batch = await db.get(PushBatch, bid)
+            ids = await outbox.plan_items(db, bid)
+            if len(ids) != batch.total_items or not ids:
+                raise RuntimeError("投递计划成员不完整")
+            active.automatic = batch.trigger_mode == TRIGGER_MODE_AUTO
+            active.auto_rate_limit_enabled = job.auto_rate_limit_enabled
+            return ids, batch.created_by, batch.at_all, batch.interval_seconds
 
-            active = self._active_batches.get(batch_id)
-            if active is not None:
-                active.abort_event.set()
-                task_to_wait = active.task
-            else:
-                needs_orphan_finalize = True
-
-        if task_to_wait is not None:
-            await asyncio.gather(task_to_wait, return_exceptions=True)
-        elif needs_orphan_finalize:
-            # Batch had no live task in memory (e.g. stale state) -> finalize directly.
-            await self._finalize_orphaned_aborted_batch(batch_id, actor=actor)
-
-        return await self.get_batch(batch_id)
-
-    async def wait_for_batch(self, batch_id: int) -> None:
-        active = self._active_batches.get(batch_id)
-        if active is not None and active.task is not None:
-            await asyncio.gather(active.task, return_exceptions=True)
-
-    async def shutdown(self, *, timeout: float = 5.0) -> None:
-        """Gracefully abort and drain running release batches during process shutdown."""
-        async with self._lock:
-            active_entries = list(self._active_batches.items())
-        if not active_entries:
+    async def _heartbeat(self, active):
+        while True:
+            await asyncio.sleep(outbox.LEASE.total_seconds() / 3)
+            try:
+                async with self.session() as db, db.begin():
+                    live = await outbox.renew(db, active.claim)
+                    abort = await db.scalar(
+                        select(PushBatch.abort_requested).where(
+                            PushBatch.id == active.batch_id
+                        )
+                    )
+                if live:
+                    active.claim = live
+                    if abort:
+                        # Stop new submissions while retaining ownership of actual
+                        # requests until their receipt or shutdown timeout.
+                        active.abort_event.set()
+                    continue
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "推送批次 {} 续期失败，停止提交", active.batch_id
+                )
+            active.abort_event.set()
             return
-        batch_ids = [bid for bid, _ in active_entries]
-        now = utcnow()
+
+    async def _release(self, active, *, recover):
+        if active.claim:
+            async with self.session() as db, db.begin():
+                await outbox.retire_claim(db, active.claim)
+        if recover:
+            await self._finalize_orphaned_aborted_batch(
+                active.batch_id, staged_only=True
+            )
+
+    async def _run_batch(self, active, ticket):
+        heartbeat = None
+        execution = None
+        complete = False
         try:
-            async with get_session() as session:
-                async with session.begin():
-                    await session.execute(
+            params = await finish_handoff(self._claim_plan(active, ticket))
+            if params is None:
+                if self._closing or active.abort_event.is_set():
+                    await self._finalize_orphaned_aborted_batch(
+                        active.batch_id, staged_only=True
+                    )
+                return
+            if self._closing:
+                active.abort_event.set()
+            heartbeat = asyncio.create_task(
+                self._heartbeat(active), name=f"push-lease-{active.batch_id}"
+            )
+            with outbox.executing(active.claim):
+                execution = BatchExecution(self, active, *params)
+                await execution.run()
+                complete = not execution.deferred
+        except Exception:
+            logger.opt(exception=True).error("推送批次 {} 等待恢复", active.batch_id)
+        finally:
+            self._active_batches.pop(active.batch_id, None)
+            if heartbeat:
+                heartbeat.cancel()
+            if not complete and active.claim:
+                await finish_handoff(self._release(active, recover=execution is None))
+            if heartbeat:
+                await asyncio.gather(heartbeat, return_exceptions=True)
+
+    async def abort_batch(self, batch_id: int, *, actor="admin") -> Optional[PushBatch]:
+        local = self._active_batches.get(batch_id)
+        if local is not None and local.claim is None:
+            local.abort_event.set()
+
+        async def request():
+            async with self._lock:
+                async with self.session() as db, db.begin():
+                    changed = await db.execute(
                         update(PushBatch)
                         .where(
-                            PushBatch.id.in_(batch_ids),
+                            PushBatch.id == batch_id,
                             PushBatch.status == BATCH_STATUS_RUNNING,
                         )
                         .values(
                             abort_requested=True,
-                            error="系统正在关闭，批次已中止",
-                            updated_at=now,
+                            error=f"已由 {actor or 'admin'} 中止",
+                            updated_at=utcnow(),
                         )
                     )
-        except Exception:
-            logger.opt(exception=True).warning("停机前标记中止放行批次失败")
+                    if not changed.rowcount:
+                        return False
+                    if await db.get(PushDispatchJob, batch_id) is None:
+                        # Legacy empty plans have no worker or receipts to drain.
+                        await db.execute(
+                            update(PushBatch)
+                            .where(PushBatch.id == batch_id, PushBatch.total_items == 0)
+                            .values(status="aborted", finished_at=utcnow())
+                        )
+                active = self._active_batches.get(batch_id)
+                if active:
+                    active.abort_event.set()
+                return True
 
-        tasks: list[asyncio.Task] = []
-        for _, active in active_entries:
-            active.abort_event.set()
-            if active.task is not None and not active.task.done():
-                tasks.append(active.task)
+        if await finish_handoff(request()):
+            await self.wait_for_batch(batch_id)
+            await self._finalize_orphaned_aborted_batch(
+                batch_id, staged_only=True, local_only=False
+            )
+        return await self.get_batch(batch_id)
 
-        if not tasks:
-            return
-        done, pending = await asyncio.wait(tasks, timeout=max(0.1, float(timeout)))
-        for task in done:
-            if not task.cancelled():
-                task.exception()
-        if pending:
+    async def wait_for_batch(self, batch_id: int) -> None:
+        active = self._active_batches.get(batch_id)
+        if active and active.task:
+            await asyncio.shield(asyncio.gather(active.task, return_exceptions=True))
+
+    async def shutdown(self, *, timeout: float = 5.0) -> None:
+        self._closing = True
+        if self._sweeper:
+            self._sweeper.cancel()
+            await asyncio.gather(self._sweeper, return_exceptions=True)
+        for entry in self._active_batches.values():
+            entry.abort_event.set()
+        async with self._lock:
+            tasks = [a.task for a in self._active_batches.values() if a.task]
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=max(0.1, timeout))
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-
-    async def _finalize_orphaned_aborted_batch(
-        self, batch_id: int, *, actor: str
-    ) -> None:
-        now = utcnow()
-        async with get_session() as session:
-            async with session.begin():
-                batch = await session.get(PushBatch, batch_id)
-                if batch is None or batch.status != BATCH_STATUS_RUNNING:
-                    return
-                items = list(
-                    (
-                        await session.scalars(
-                            select(PushQueueItem).where(owns_item(batch_id))
-                        )
-                    ).all()
-                )
-                aborted_count = 0
-                for item in items:
-                    res = await self.store.finalize_item_after_attempt(
-                        item.id,
-                        aborted=True,
-                        reason=f"批次已由 {actor} 中止，未完成项已回到待发送",
-                        batch_id=batch_id,
-                        session=session,
-                    )
-                    if res is not None:
-                        aborted_count += 1
-                await session.execute(
-                    update(PushBatch)
-                    .where(
-                        PushBatch.id == batch_id,
-                        PushBatch.status == BATCH_STATUS_RUNNING,
-                    )
-                    .values(
-                        status=BATCH_STATUS_ABORTED,
-                        aborted_items=PushBatch.aborted_items + aborted_count,
-                        finished_at=now,
-                        updated_at=now,
-                    )
-                )
-
-    async def _run_batch(
-        self,
-        active: _ActiveBatchState,
-        accepted_ids: list[int],
-        *,
-        actor: str,
-        at_all: bool,
-        interval_seconds: int,
-    ) -> None:
-        try:
-            await BatchExecution(
-                self, active, accepted_ids, actor, at_all, interval_seconds
-            ).run()
-        except Exception:
-            logger.opt(exception=True).error("推送批次 {} 结算失败", active.batch_id)
-            await self._finalize_orphaned_aborted_batch(active.batch_id, actor="system")
-        finally:
-            self._active_batches.pop(active.batch_id, None)
+            await asyncio.gather(*tasks, return_exceptions=True)
+        checks = list(self._checks.values())
+        for task in checks:
+            task.cancel()
+        await asyncio.gather(*checks, return_exceptions=True)
+        await self.reconcile(shutdown=True)
 
     async def get_batch(self, batch_id: int) -> Optional[PushBatch]:
         async with get_session() as session:
@@ -538,17 +507,20 @@ class PushDispatcher:
         self,
         *,
         status: Optional[str] = None,
+        before_id: Optional[int] = None,
         limit: int = 20,
     ) -> list[PushBatch]:
         async with get_session() as session:
             stmt = (
                 select(PushBatch)
                 .where(PushBatch.trigger_mode == TRIGGER_MODE_MANUAL)
-                .order_by(PushBatch.created_at.desc(), PushBatch.id.desc())
+                .order_by(PushBatch.id.desc())
                 .limit(max(1, min(100, limit)))
             )
             if status:
                 stmt = stmt.where(PushBatch.status == status)
+            if before_id is not None:
+                stmt = stmt.where(PushBatch.id < before_id)
             rows = list((await session.scalars(stmt)).all())
             session.expunge_all()
             return rows

@@ -25,6 +25,7 @@ import { createRetryHandler } from '../utils/retryLoad'
 import {
   emptyForm,
   formFromTarget,
+  getTargetId,
   targetTypeMeta,
   type SubscriptionTarget,
   type TargetFormState,
@@ -51,9 +52,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   const [error, setError] = useState('')
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [showForm, setShowForm] = useState(false)
-  const [editingId, setEditingId] = useState<number | null>(null)
+  const [editingTarget, setEditingTarget] = useState<SubscriptionTarget | null>(null)
   const [form, setForm] = useState<TargetFormState>(() => emptyForm(type))
-  const [editOriginalId, setEditOriginalId] = useState('')
   const [saving, setSaving] = useState(false)
   const [togglingId, setTogglingId] = useState<number | null>(null)
   const [refreshingId, setRefreshingId] = useState<number | null>(null)
@@ -93,8 +93,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const resetForm = useCallback(() => {
     setShowForm(false)
-    setEditingId(null)
-    setEditOriginalId('')
+    setEditingTarget(null)
     setForm(emptyForm(type))
   }, [type])
 
@@ -106,8 +105,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const openEdit = useCallback(
     (target: SubscriptionTarget) => {
-      setEditingId(target.id)
-      setEditOriginalId(formFromTarget(target, type).id)
+      setEditingTarget(target)
       setSelectedId(target.id)
       setForm(formFromTarget(target, type))
       setShowForm(true)
@@ -117,14 +115,14 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const selectTarget = useCallback((target: SubscriptionTarget) => {
     setShowForm(false)
-    setEditingId(null)
+    setEditingTarget(null)
     setSelectedId(target.id)
   }, [])
 
   const clearSelection = useCallback(() => {
     setSelectedId(null)
     setShowForm(false)
-    setEditingId(null)
+    setEditingTarget(null)
   }, [])
 
   const handleSubmit = async (e: FormEvent) => {
@@ -146,8 +144,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
       }
 
       if (type === 'dynamic') {
-        if (editingId) {
-          await updateDynamicTarget(editingId, { uid: idValue, ...payload, name: form.name })
+        if (editingTarget) {
+          await updateDynamicTarget(editingTarget, { uid: idValue, ...payload, name: form.name })
           showToast('success', '订阅已更新')
         } else {
           const created = await createDynamicTarget({ uid: idValue, ...payload })
@@ -155,8 +153,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
           showToast('success', '订阅已创建')
         }
       } else if (type === 'x') {
-        if (editingId) {
-          await updateXTarget(editingId, {
+        if (editingTarget) {
+          await updateXTarget(editingTarget, {
             username: idValue,
             ...payload,
             name: form.name,
@@ -167,8 +165,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
           setSelectedId(created.id)
           showToast('success', '订阅已创建')
         }
-      } else if (editingId) {
-        await updateLiveTarget(editingId, {
+      } else if (editingTarget) {
+        await updateLiveTarget(editingTarget, {
           room_id: idValue,
           ...payload,
           name: form.name,
@@ -190,17 +188,17 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     }
   }
 
-  const handleDelete = async (id: number) => {
+  const handleDelete = async (target: SubscriptionTarget) => {
     if (!confirm('确定要删除此订阅吗？')) return
     try {
       if (type === 'dynamic') {
-        await deleteDynamicTarget(id)
+        await deleteDynamicTarget(target)
       } else if (type === 'x') {
-        await deleteXTarget(id)
+        await deleteXTarget(target)
       } else {
-        await deleteLiveTarget(id)
+        await deleteLiveTarget(target)
       }
-      if (selectedId === id) clearSelection()
+      if (selectedId === target.id) clearSelection()
       showToast('success', '已删除')
       await load()
       await notifyTargetsChanged()
@@ -213,11 +211,11 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     setTogglingId(target.id)
     try {
       if (type === 'dynamic') {
-        await updateDynamicTarget(target.id, { enabled })
+        await updateDynamicTarget(target, { enabled })
       } else if (type === 'x') {
-        await updateXTarget(target.id, { enabled })
+        await updateXTarget(target, { enabled })
       } else {
-        await updateLiveTarget(target.id, { enabled })
+        await updateLiveTarget(target, { enabled })
       }
       showToast('success', '状态已更新')
       await load()
@@ -233,11 +231,11 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     setTogglingId(target.id)
     try {
       if (type === 'dynamic') {
-        await updateDynamicTarget(target.id, { at_all })
+        await updateDynamicTarget(target, { at_all })
       } else if (type === 'x') {
-        await updateXTarget(target.id, { at_all })
+        await updateXTarget(target, { at_all })
       } else {
-        await updateLiveTarget(target.id, { at_all })
+        await updateLiveTarget(target, { at_all })
       }
       showToast('success', '@全体 设置已更新')
       await load()
@@ -252,7 +250,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     if (type !== 'x') return
     setRefreshingId(target.id)
     try {
-      await refreshXTargetProfile(target.id)
+      await refreshXTargetProfile(target)
       showToast('success', '用户资料已更新')
       await load()
       await notifyTargetsChanged()
@@ -273,10 +271,10 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     selectedId,
     selectedTarget,
     showForm,
-    editingId,
+    editingId: editingTarget?.id ?? null,
     form,
     setForm,
-    editOriginalId,
+    editOriginalId: editingTarget ? getTargetId(editingTarget, type) : '',
     saving,
     togglingId,
     refreshingId,

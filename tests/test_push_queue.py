@@ -1659,3 +1659,141 @@ async def test_bot_replacement_vs_continuous_overlap(isolated_push_db, monkeypat
     assert not svc.connection_unchanged(CHANNEL_ONEBOT)
     restored = await svc.record_channel_connected(CHANNEL_ONEBOT, verify_connected=True)
     assert restored.epoch > state.epoch and restored.available
+
+
+async def test_subscription_identity_must_survive_both_capture_and_approval(
+    isolated_push_db,
+):
+    from shared.push.subscriptions import capture_subscriptions, update_subscriptions
+
+    factory, _ = isolated_push_db
+    store = PushQueueStore()
+    source = ("dynamic_monitor", "120")
+    a, b = ("group", "1001"), ("user", "1001")
+
+    async def set_members(*members):
+        async with factory() as db, db.begin():
+            await update_subscriptions(db, *source, set(members))
+
+    await set_members(a, b)
+    scope = await capture_subscriptions(*source, ["1001"], ["1001"])
+    await set_members(b)
+    await set_members(a, b)
+    current = await capture_subscriptions(*source, ["1001"], ["1001"])
+    assert current["user:1001"] == scope["user:1001"]
+    assert current["group:1001"] != scope["group:1001"]
+    req = PushEnqueueRequest(
+        platform="bilibili",
+        source_plugin=source[0],
+        source_key=source[1],
+        event_type=EVENT_TYPE_DYNAMIC,
+        event_id="888",
+        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        subscription_scope=scope,
+        targets=[PlannedTarget(*a), PlannedTarget(*b)],
+    )
+    out = await store.enqueue(req)
+    item = await store.get_item(out.item_id)
+    assert [(t.target_type, t.target_id) for t in item.targets] == [b]
+    # Even if an older pending row survives a configuration replacement,
+    # approval cannot transfer that row to a new subscription.
+    await set_members(a)
+    await set_members(a, b)
+    assert not (await store.claim_for_release([item.id], batch_id=9))[0]
+    assert (await store.enqueue(req)).action == "skipped"
+    await set_members()
+    assert await capture_subscriptions(*source, ["1001"], ["1001"]) == {}
+
+
+@pytest.mark.parametrize(
+    "plugin,event_type",
+    [
+        ("dynamic_monitor", "dynamic"),
+        ("dynamic_monitor", "video"),
+        ("x_monitor", "tweet"),
+        ("live_monitor", "live_start"),
+    ],
+)
+async def test_pre_subscription_events_are_excluded_at_ingestion(
+    isolated_push_db, monkeypatch, plugin, event_type
+):
+    from shared.push import subscriptions
+
+    factory, _ = isolated_push_db
+    store = PushQueueStore()
+    key = (plugin, "100")
+    at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    now = _MutableClock(at)
+    monkeypatch.setattr(subscriptions, "utcnow", now)
+    a, b, c = ("group", "12345"), ("user", "12345"), ("group", "OPENID_B")
+
+    async def set_targets(*entries):
+        async with factory() as db, db.begin():
+            await subscriptions.update_subscriptions(
+                db, *key, set(entries), previous=set()
+            )
+
+    await set_targets(a, b)
+    now.advance(minutes=10)
+    await set_targets(a)
+    now.advance(minutes=10)
+    await set_targets(a, b, c)
+    now.advance(minutes=10)
+    await set_targets(a, b, c)
+
+    async def stage(minute):
+        req = PushEnqueueRequest(
+            platform="x" if event_type == "tweet" else "bilibili",
+            source_plugin=plugin,
+            event_type=event_type,
+            source_key=key[1],
+            event_id=str(minute),
+            event_time=at + timedelta(minutes=minute),
+            enqueue_reason=REASON_OFFLINE_BACKLOG,
+            targets=[PlannedTarget(*t) for t in (a, b, c, ("group", "012345"))],
+        )
+        out = await store.enqueue(req)
+        if out.action == "skipped":
+            return set()
+        item = await store.get_item(out.item_id)
+        return {(t.target_type, t.target_id) for t in item.targets}
+
+    assert await stage(-1) == set()
+    assert await stage(0) == {a}
+    assert await stage(15) == {a}
+    assert await stage(20) == {a, b, c}
+    assert await stage(21) == {a, b, c}
+    assert await store.count_pending() == 4
+
+
+async def test_legacy_promotion_preserves_inline_bytes_if_dest_unwritable(
+    isolated_push_db,
+):
+    from base64 import b64encode
+
+    data = b"mock media" * 2000
+    encoded = "base64://" + b64encode(data).decode("ascii")
+    src = pending_media.externalize_segments(
+        [{"type": "image", "data": {"file": encoded}}]
+    )
+    assert src[0]["data"]["file"].startswith("pending-media://")
+    push_media_mod.PUSH_MEDIA_DIR.write_bytes(b"unavailable")
+    promoted, refs, missing = push_media_mod.promote_pending_segments(src)
+    assert not refs and not missing
+    assert promoted[0]["data"]["file"] == encoded
+
+
+async def test_storing_video_does_not_load_whole_file(isolated_push_db, monkeypatch):
+    _, tmp = isolated_push_db
+    data = b"abc" * 750000
+    source = tmp / "clip.mp4"
+    source.write_bytes(data)
+    expected = push_media_mod.store_bytes(data, ext=".mp4")
+
+    def forbid_read_bytes(*_):
+        raise AssertionError("whole-file read")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_bytes", forbid_read_bytes)
+        assert push_media_mod.store_file(source) == expected
+    assert push_media_mod.resolve_media_path(expected).read_bytes() == data

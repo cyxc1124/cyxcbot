@@ -18,6 +18,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from nonebot.adapters.onebot.v11.message import Message
 from nonebot.log import logger
 
 from shared.notify import pending_media
@@ -38,7 +39,7 @@ _PENDING_REF_PREFIX = "pending-media://"
 _SAFE_NAME_RE = re.compile(r"^[0-9a-f]{64}(?:\.[a-z0-9]{1,8})?$")
 _REF_IN_JSON_RE = re.compile(r"push-media://([0-9a-f]{64}(?:\.[a-z0-9]{1,8})?)")
 _TMP_FILE_RE = re.compile(
-    r"^[0-9a-f]{64}(?:\.[a-z0-9]{1,8})?(?:\.[0-9a-f]{8,16})?\.tmp$"
+    r"^(?:\.[0-9a-f]{32}|[0-9a-f]{64}(?:\.[a-z0-9]{1,8})?(?:\.[0-9a-f]{8,16})?)\.tmp$"
 )
 
 
@@ -65,13 +66,37 @@ def ref_to_name(ref: str) -> str | None:
     return name
 
 
+def _matches_digest(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest() == path.stem
+    except OSError:
+        return False
+
+
+def _read_verified(path: Path) -> bytes:
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != path.stem:
+        raise ValueError("媒体内容与引用不符")
+    return raw
+
+
+def _read_pending(ref: str) -> bytes:
+    digest = ref.removeprefix(_PENDING_REF_PREFIX)
+    if not pending_media._REF_RE.fullmatch(digest):
+        raise ValueError("无效的 pending-media 引用")
+    return _read_verified(pending_media._path_for(digest))
+
+
 def resolve_media_path(ref: str) -> Path | None:
-    """Resolve a ``push-media://`` reference to an on-disk Path if safe and present."""
+    """Resolve a safe ``push-media://`` name only if its content matches the reference."""
     name = ref_to_name(ref)
     if name is None:
         return None
     path = PUSH_MEDIA_DIR / name
-    return path if path.is_file() else None
+    return path if _matches_digest(path) else None
 
 
 def store_bytes(raw: bytes, *, ext: str = "") -> str:
@@ -79,7 +104,7 @@ def store_bytes(raw: bytes, *, ext: str = "") -> str:
     digest = hashlib.sha256(raw).hexdigest()
     name = f"{digest}{_normalize_ext(ext)}"
     path = PUSH_MEDIA_DIR / name
-    if path.is_file():
+    if _matches_digest(path):
         try:
             os.utime(path)
         except OSError:
@@ -100,8 +125,23 @@ def store_bytes(raw: bytes, *, ext: str = "") -> str:
 def store_file(source_path: Path, *, ext: str | None = None) -> str:
     """Copy a local file into PUSH_MEDIA_DIR content-addressed and return its ref."""
     resolved_ext = _normalize_ext(ext if ext is not None else source_path.suffix)
-    raw = source_path.read_bytes()
-    return store_bytes(raw, ext=resolved_ext)
+    PUSH_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = PUSH_MEDIA_DIR / f".{uuid.uuid4().hex}.tmp"
+    digest = hashlib.sha256()
+    try:
+        with source_path.open("rb") as source, tmp.open("xb") as dest:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+                dest.write(chunk)
+        name = f"{digest.hexdigest()}{resolved_ext}"
+        final = PUSH_MEDIA_DIR / name
+        if _matches_digest(final):
+            os.utime(final)
+        else:
+            os.replace(tmp, final)
+        return f"{PUSH_MEDIA_PREFIX}{name}"
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def promote_pending_segments(
@@ -131,19 +171,23 @@ def promote_pending_segments(
             continue
 
         if isinstance(file_val, str) and file_val.startswith(_PENDING_REF_PREFIX):
-            digest = file_val[len(_PENDING_REF_PREFIX) :]
             try:
-                if not pending_media._REF_RE.match(digest):
-                    raise ValueError("无效的 pending-media 引用")
-                raw = pending_media._path_for(digest).read_bytes()
-                ref = store_bytes(raw)
-                stored_refs.append(ref)
-                data["file"] = ref
-                updated.append({"type": seg_type, "data": data})
-            except OSError, ValueError:
-                logger.warning("升级待发送媒体时文件已缺失，保留占位: {}", digest[:12])
+                raw = _read_pending(file_val)
+            except FileNotFoundError, ValueError:
+                logger.warning("升级待发送媒体时文件缺失或损坏，保留占位")
                 missing_refs.append(file_val)
                 updated.append({"type": MISSING_PENDING_MEDIA, "data": {}})
+                continue
+            try:
+                ref = store_bytes(raw)
+            except OSError:
+                # 旧媒体按时间清理，不能把新目录写入失败记作旧文件丢失。
+                logger.opt(exception=True).warning("迁移媒体写入失败，保留内联快照")
+                data["file"] = _BASE64_PREFIX + b64encode(raw).decode("ascii")
+            else:
+                stored_refs.append(ref)
+                data["file"] = ref
+            updated.append({"type": seg_type, "data": data})
             continue
 
         if isinstance(file_val, str) and file_val.startswith(_BASE64_PREFIX):
@@ -183,31 +227,30 @@ def materialize_push_segments(
         data = dict(segment.get("data") or {})
         file_val = data.get("file")
 
-        if isinstance(file_val, str) and file_val.startswith(PUSH_MEDIA_PREFIX):
-            path = resolve_media_path(file_val)
-            if path is None:
-                logger.warning("推送队列媒体文件缺失，将降级跳过该媒体段: {}", file_val)
-                missing.append(file_val)
-                result.append({"type": MISSING_PENDING_MEDIA, "data": {}})
-                continue
+        if isinstance(file_val, str) and file_val.startswith(
+            (PUSH_MEDIA_PREFIX, _PENDING_REF_PREFIX)
+        ):
             try:
-                if seg_type == "video":
+                if file_val.startswith(_PENDING_REF_PREFIX):
+                    data["file"] = (
+                        _BASE64_PREFIX + b64encode(_read_pending(file_val)).decode()
+                    )
+                elif seg_type == "video":
+                    path = resolve_media_path(file_val)
+                    if path is None:
+                        raise ValueError("视频缺失或损坏")
                     data["file"] = str(path.resolve())
                 else:
-                    raw = path.read_bytes()
+                    name = ref_to_name(file_val)
+                    if name is None:
+                        raise ValueError("无效的 push-media 引用")
+                    raw = _read_verified(PUSH_MEDIA_DIR / name)
                     data["file"] = _BASE64_PREFIX + b64encode(raw).decode()
                 result.append({"type": seg_type, "data": data})
-            except OSError:
-                logger.warning("读取推送队列媒体文件失败，降级跳过: {}", file_val)
+            except OSError, ValueError:
+                logger.warning("推送队列媒体文件缺失或损坏，保留占位")
                 missing.append(file_val)
                 result.append({"type": MISSING_PENDING_MEDIA, "data": {}})
-            continue
-
-        if isinstance(file_val, str) and file_val.startswith(_PENDING_REF_PREFIX):
-            inlined = pending_media.inline_segments([segment])[0]
-            if inlined.get("type") == MISSING_PENDING_MEDIA:
-                missing.append(file_val)
-            result.append(inlined)
             continue
 
         if seg_type == MISSING_PENDING_MEDIA:
@@ -215,6 +258,23 @@ def materialize_push_segments(
         result.append({"type": seg_type, "data": data})
 
     return result, missing
+
+
+def onebot_body_fingerprint(payload: Any, fingerprint: str) -> str:
+    """OneBot removes placeholders before posting the remaining body as one message."""
+    if not isinstance(payload, Message):
+        return fingerprint
+    missing = [
+        i for i, segment in enumerate(payload) if segment.type == MISSING_PENDING_MEDIA
+    ]
+    if not missing or not any(
+        segment.type != MISSING_PENDING_MEDIA
+        and (segment.type != "text" or str(segment.data.get("text", "")).strip())
+        for segment in payload
+    ):
+        # A media-only snapshot must remain restorable before its first submission.
+        return fingerprint
+    return "ob:" + hashlib.sha256(f"{fingerprint}:{missing}".encode()).hexdigest()
 
 
 def inspect_media_refs(refs: list[str]) -> tuple[str, str | None]:

@@ -9,8 +9,9 @@ from typing import Awaitable, Callable, List, Optional, TypeAlias
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
 from sqlalchemy import delete, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
+from shared.adapter.ids import live_room_number, normalize_target_ids
 from shared.bilibili.accounts import (
     BilibiliAccount,
     bilibili_account_pool,
@@ -88,6 +89,7 @@ from shared.db.models import (
     DouyinLinkParserUserPolicy,
     DynamicMonitorState,
     DynamicTarget,
+    DynamicTimelineCapture,
     LinkParserGroupPolicy,
     LinkParserUserPolicy,
     LiveMonitorState,
@@ -101,6 +103,7 @@ from shared.db.models import (
     XLinkParserUserPolicy,
     XMonitorState,
     XTarget,
+    XTimelineCapture,
 )
 from shared.logging.levels import default_log_levels, normalize_log_level
 from shared.push.settings import (
@@ -207,6 +210,7 @@ class ConfigService:
         self._reload_lock = asyncio.Lock()
         self._reload_task: asyncio.Task[AppConfigSnapshot] | None = None
         self._reload_pending = False
+        self._reload_closed = False
         self._bilibili_accounts_lock = asyncio.Lock()
         # 代理、视觉模型与各功能代理选择的写入共用一把锁，删除代理时的引用检查才可靠。
         self._proxy_lock = asyncio.Lock()
@@ -228,7 +232,7 @@ class ConfigService:
         self, callback: ReloadCallback
     ) -> UnregisterReloadCallback:
         """Register a reload callback. Returns a function to unregister it."""
-        if callback not in self._reload_callbacks:
+        if not self._reload_closed and callback not in self._reload_callbacks:
             self._reload_callbacks.append(callback)
         return lambda: self.unregister_reload_callback(callback)
 
@@ -239,8 +243,24 @@ class ConfigService:
         except ValueError:
             pass
 
+    def stop_reloads(self) -> asyncio.Task[AppConfigSnapshot] | None:
+        """Close admission synchronously and hand the shared worker to shutdown."""
+        task = self._reload_task
+        if not self._reload_closed:
+            self._reload_closed = True
+            self._reload_pending = False
+            self._reload_callbacks.clear()
+            if task is not None and not task.done():
+                task.cancel()
+        return task
+
+    def _check_open(self) -> None:
+        if self._reload_closed:
+            raise RuntimeError("配置服务已关闭")
+
     async def load(self) -> AppConfigSnapshot:
         """Load full config snapshot from database."""
+        self._check_open()
         async with get_session() as session:
             async with session.begin():
                 settings = await self._load_settings(session)
@@ -294,6 +314,7 @@ class ConfigService:
                 await self._prune_dynamic_monitor_states(session, set(dynamic_mapping))
                 await self._prune_live_monitor_states(session, set(live_mapping))
                 await self._prune_x_monitor_states(session, set(x_mapping))
+                self._check_open()
 
         cookie_encrypted = settings.get("bilibili_cookie_encrypted", "")
         accounts_encrypted = settings.get("bilibili_accounts_encrypted", "")
@@ -359,6 +380,7 @@ class ConfigService:
             )
 
         default_log_level, default_file_level = default_log_levels()
+        self._check_open()
         self._snapshot = AppConfigSnapshot(
             log_level=normalize_log_level(
                 settings.get("log_level", ""), default_log_level
@@ -523,6 +545,7 @@ class ConfigService:
     async def reload(self) -> AppConfigSnapshot:
         """Reload config and notify registered monitors (single-flight)."""
         async with self._reload_lock:
+            self._check_open()
             if self._reload_task is None or self._reload_task.done():
                 self._reload_task = asyncio.create_task(self._run_reload_loop())
             else:
@@ -534,7 +557,7 @@ class ConfigService:
         while True:
             snapshot = await self._do_reload()
             async with self._reload_lock:
-                if not self._reload_pending:
+                if self._reload_closed or not self._reload_pending:
                     return snapshot
                 self._reload_pending = False
 
@@ -542,8 +565,16 @@ class ConfigService:
         logger.info("正在从数据库热重载配置…")
         snapshot = await self.load()
         for callback in list(self._reload_callbacks):
+            # A callback may handle cancellation internally. Never invoke the
+            # remainder of the captured callback list after shutdown.
+            if self._reload_closed:
+                break
             try:
                 await callback(snapshot)
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                logger.warning("配置热重载回调已取消")
             except Exception:
                 logger.opt(exception=True).error("配置热重载回调执行失败")
         logger.info("配置热重载完成")
@@ -746,49 +777,48 @@ class ConfigService:
         self, session, active_uids: set[str]
     ) -> None:
         """Drop persisted dynamic monitor state for disabled or removed targets."""
-        stmt = delete(DynamicMonitorState)
-        if active_uids:
-            stmt = stmt.where(DynamicMonitorState.uid.not_in(active_uids))
-        result = await session.execute(stmt)
-        deleted = result.rowcount or 0
-        if deleted:
-            logger.info(
-                "已清除 {} 条动态监控持久化状态（当前启用目标: {} 个）",
-                deleted,
-                len(active_uids),
-            )
+        for model in (DynamicTimelineCapture, DynamicMonitorState):
+            stmt = delete(model)
+            if active_uids:
+                stmt = stmt.where(model.uid.not_in(active_uids))
+            result = await session.execute(stmt)
+            if result.rowcount:
+                logger.info(
+                    "已清除 {} 条动态监控{}（当前启用目标: {} 个）",
+                    result.rowcount,
+                    "分页暂存" if model is DynamicTimelineCapture else "持久化状态",
+                    len(active_uids),
+                )
 
-    async def _prune_live_monitor_states(
-        self, session, active_room_ids: set[str]
-    ) -> None:
+    async def _prune_live_monitor_states(self, session, polling: set[str]) -> None:
         """Drop persisted live monitor state for disabled or removed targets."""
-        stmt = delete(LiveMonitorState)
-        if active_room_ids:
-            stmt = stmt.where(LiveMonitorState.room_id.not_in(active_room_ids))
+        # 运行快照会合并同号房间，不能据此清掉其余原始编号的历史状态。
+        active = select(LiveTarget.room_id).where(LiveTarget.enabled.is_(True))
+        stmt = delete(LiveMonitorState).where(
+            LiveMonitorState.room_id.not_in(active),
+            LiveMonitorState.room_id.not_in(polling),
+        )
         result = await session.execute(stmt)
         deleted = result.rowcount or 0
         if deleted:
-            logger.info(
-                "已清除 {} 条直播监控持久化状态（当前启用目标: {} 个）",
-                deleted,
-                len(active_room_ids),
-            )
+            logger.info("已清除 {} 条直播监控持久化状态", deleted)
 
     async def _prune_x_monitor_states(
         self, session, active_usernames: set[str]
     ) -> None:
         """Drop persisted X monitor state for disabled or removed targets."""
-        stmt = delete(XMonitorState)
-        if active_usernames:
-            stmt = stmt.where(XMonitorState.username.not_in(active_usernames))
-        result = await session.execute(stmt)
-        deleted = result.rowcount or 0
-        if deleted:
-            logger.info(
-                "已清除 {} 条 X 监控持久化状态（当前启用目标: {} 个）",
-                deleted,
-                len(active_usernames),
-            )
+        for model in (XTimelineCapture, XMonitorState):
+            stmt = delete(model)
+            if active_usernames:
+                stmt = stmt.where(model.username.not_in(active_usernames))
+            result = await session.execute(stmt)
+            if result.rowcount:
+                logger.info(
+                    "已清除 {} 条 X 监控{}（当前启用目标: {} 个）",
+                    result.rowcount,
+                    "分页暂存" if model is XTimelineCapture else "持久化状态",
+                    len(active_usernames),
+                )
 
     async def _load_dynamic_target_data(
         self, session
@@ -812,15 +842,21 @@ class ConfigService:
         at_all: dict[str, bool] = {}
         for target in targets:
             if target.groups:
-                subscription_mapping[target.uid] = [g.group_id for g in target.groups]
+                subscription_mapping[target.uid] = normalize_target_ids(
+                    [g.group_id for g in target.groups]
+                )
             if target.users:
-                subscription_user_mapping[target.uid] = [
-                    u.user_id for u in target.users
-                ]
+                subscription_user_mapping[target.uid] = normalize_target_ids(
+                    [u.user_id for u in target.users]
+                )
             if not target.enabled:
                 continue
-            mapping[target.uid] = [g.group_id for g in target.groups]
-            user_mapping[target.uid] = [u.user_id for u in target.users]
+            mapping[target.uid] = normalize_target_ids(
+                [g.group_id for g in target.groups]
+            )
+            user_mapping[target.uid] = normalize_target_ids(
+                [u.user_id for u in target.users]
+            )
             at_all[target.uid] = target.at_all
         return (
             mapping,
@@ -833,23 +869,44 @@ class ConfigService:
     async def _load_live_target_data(
         self, session
     ) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, bool]]:
-        """One query for enabled live targets; derive monitor mappings."""
+        """One polling key per room, including receipts from a running session."""
+        from shared.push.live_sources import live_sources
+
         stmt = (
             select(LiveTarget)
             .where(LiveTarget.enabled.is_(True))
+            .order_by(LiveTarget.id)
             .options(
                 selectinload(LiveTarget.groups),
-                selectinload(LiveTarget.users),
+                joinedload(LiveTarget.users),
             )
         )
-        targets = (await session.scalars(stmt)).all()
+        targets = (await session.scalars(stmt)).unique().all()
         mapping: dict[str, list[str]] = {}
         user_mapping: dict[str, list[str]] = {}
         at_all: dict[str, bool] = {}
+        sources = await live_sources(session, (target.room_id for target in targets))
+        invalid = 0
         for target in targets:
-            mapping[target.room_id] = [g.group_id for g in target.groups]
-            user_mapping[target.room_id] = [u.user_id for u in target.users]
-            at_all[target.room_id] = target.at_all
+            number = live_room_number(target.room_id)
+            if number is None:
+                invalid += 1
+                continue
+            source = sources[number]
+            groups = mapping.setdefault(source, [])
+            users = user_mapping.setdefault(source, [])
+            # 仅当有群的映射都开启时才 @全体，避免扩大提醒范围。
+            if target.groups:
+                at_all[source] = target.at_all and (not groups or at_all[source])
+            else:
+                at_all.setdefault(source, target.at_all)
+            groups.extend(g.group_id for g in target.groups)
+            users.extend(u.user_id for u in target.users)
+        for source in mapping:
+            mapping[source] = normalize_target_ids(mapping[source])
+            user_mapping[source] = normalize_target_ids(user_mapping[source])
+        if invalid:
+            logger.warning("已跳过 {} 条无效的直播房间号配置，请在管理端修正", invalid)
         return mapping, user_mapping, at_all
 
     async def _load_x_target_data(
@@ -880,8 +937,12 @@ class ConfigService:
             username = (target.username or "").strip().lstrip("@").strip().lower()
             if not username:
                 continue
-            mapping[username] = [g.group_id for g in target.groups]
-            user_mapping[username] = [u.user_id for u in target.users]
+            mapping[username] = normalize_target_ids(
+                [g.group_id for g in target.groups]
+            )
+            user_mapping[username] = normalize_target_ids(
+                [u.user_id for u in target.users]
+            )
             at_all[username] = target.at_all
             if target.user_id:
                 x_user_ids[username] = str(target.user_id).strip()
