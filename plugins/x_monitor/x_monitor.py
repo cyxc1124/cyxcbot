@@ -6,19 +6,24 @@ X (Twitter) 监控核心模块
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections import defaultdict
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Literal, Optional, Set
 
 import aiohttp
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy import select
+from sqlalchemy import select, update
 
+from shared.adapter.qq_errors import is_terminal_qq_error_text
 from shared.config.service import get_config_service
 from shared.config.shared_media import chmod_shared_media_file, ensure_shared_media_dir
-from shared.db.models import XTarget
+from shared.db.defaults import utcnow
+from shared.db.models import PushQueueItem, XTarget
 from shared.monitor.background_task import spawn_background_task
 from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
 from shared.monitor.check_cycle import CheckCycleLogger
@@ -27,6 +32,27 @@ from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
 from shared.notify.delivery import (
     PENDING_DELIVERY_MAX_AGE_SECONDS,
     empty_delivery_result,
+)
+from shared.push import (
+    ACTIVE_QUEUE_STATUSES,
+    DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+    MEDIA_STATUS_DEFERRED,
+    MEDIA_STATUS_NONE,
+    PLUGIN_X_MONITOR,
+    REASON_CHANNEL_OFFLINE,
+    REASON_LEGACY_PENDING,
+    REASON_OFFLINE_BACKLOG,
+    REASON_ONLINE_TIMEOUT,
+    REASON_UNRELIABLE_EVENT_TIME,
+    SENDABLE_TARGET_STATUSES,
+    TARGET_STATUS_FAILED,
+    TARGET_STATUS_SENT,
+    PlannedTarget,
+    PushDispatcher,
+    StagedEvent,
+    build_request_from_legacy_x_pending,
+    ensure_utc,
+    get_push_dispatcher,
 )
 from utils.x_api import TweetItem, XApiClient, XUser, create_session
 from utils.x_api.client import TimelineCatchup
@@ -40,10 +66,36 @@ from .check_logic import (
     should_initialize_after_first_poll,
 )
 from .config import Config
-from .delivery_retry import COMPLETED_TARGET, ROSTER_PREFIX, failed_targets_with_resume
+from .delivery_retry import (
+    COMPLETED_TARGET,
+    QUEUED_TARGET,
+    ROSTER_PREFIX,
+    failed_targets_with_resume,
+)
 from .poll_scheduler import register_poll_job, remove_poll_job
+from .push_handler import (
+    XPushHandler,
+    build_x_enqueue_request,
+    persist_tweet_media_to_push_store,
+)
 from .sender import XSender
 from .state_store import XMonitorStateStore
+
+_REASON_PRIORITY = (
+    REASON_OFFLINE_BACKLOG,
+    REASON_CHANNEL_OFFLINE,
+    REASON_UNRELIABLE_EVENT_TIME,
+    REASON_ONLINE_TIMEOUT,
+    REASON_LEGACY_PENDING,
+)
+
+
+def _select_enqueue_reason(reasons: list[str]) -> str:
+    for preferred in _REASON_PRIORITY:
+        if preferred in reasons:
+            return preferred
+    return reasons[0] if reasons else "auto"
+
 
 x_monitor_instance: Optional["XMonitor"] = None
 _config_reload_registered = False
@@ -84,7 +136,13 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     _monitor_label = "X 监控"
     _delivery_task_name = "X 投递"
 
-    def __init__(self, config: Config):
+    def __init__(
+        self,
+        config: Config,
+        *,
+        dispatcher: Optional[PushDispatcher] = None,
+        clock: Optional[Callable[[], datetime]] = None,
+    ):
         super().__init__()
         self.config = config
         self.last_tweet_ids: Dict[str, str] = {}
@@ -112,6 +170,49 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self._failing_since: Dict[str, tuple[str, float]] = {}
         self._timeline_catchup: dict[str, TimelineCatchup] = {}
         self._state_store = XMonitorStateStore()
+        self._dispatcher = dispatcher
+        self._clock: Callable[[], datetime] = clock or utcnow
+        self._push_handler: Optional[XPushHandler] = None
+        self._auto_tasks: set[asyncio.Task] = set()
+        self._media_tasks: dict[int, asyncio.Task] = {}
+        self._media_slots = asyncio.Semaphore(4)
+
+    def _get_dispatcher(self) -> PushDispatcher:
+        return self._dispatcher or get_push_dispatcher()
+
+    def _now(self) -> datetime:
+        clock = getattr(self, "_clock", None) or utcnow
+        now = ensure_utc(clock())
+        assert now is not None
+        return now
+
+    def _get_rate_limit_settings(self) -> tuple[int, bool]:
+        try:
+            snap = get_config_service().get_snapshot()
+            interval = int(
+                getattr(
+                    snap,
+                    "push_target_interval_seconds",
+                    DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+                )
+            )
+            auto_enabled = bool(getattr(snap, "push_auto_rate_limit_enabled", False))
+            return max(1, interval), auto_enabled
+        except Exception:
+            return DEFAULT_PUSH_TARGET_INTERVAL_SECONDS, False
+
+    def _register_push_handler(self) -> None:
+        self._dispatcher = self._get_dispatcher()
+        if self._push_handler is None:
+            self._push_handler = XPushHandler(self)
+        self._get_dispatcher().register_handler(PLUGIN_X_MONITOR, self._push_handler)
+
+    def _unregister_push_handler(self) -> None:
+        if self._push_handler is None:
+            return
+        dispatcher = self._get_dispatcher()
+        if dispatcher.get_handler(PLUGIN_X_MONITOR) is self._push_handler:
+            dispatcher.register_handler(PLUGIN_X_MONITOR, XPushHandler(None))
 
     def _username_list(self) -> List[str]:
         return list(self.config.x_monitor_mapping.keys())
@@ -242,6 +343,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             )
 
         await self._load_persisted_states()
+        await self._migrate_legacy_pending_deliveries()
+        self._register_push_handler()
 
     async def _load_persisted_states(self):
         usernames = list(self.config.x_monitor_mapping.keys())
@@ -251,6 +354,64 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             initialized_usernames=self.initialized_usernames,
             pending_tweet_delivery=self._pending_tweet_delivery,
         )
+
+    async def _migrate_legacy_pending_deliveries(
+        self, only_username: str | None = None
+    ) -> None:
+        """将旧版 XMonitorState.pending_* 原子迁入统一待发送队列，保留目标与分段进度。"""
+        if not self._pending_tweet_delivery:
+            return
+        store = self._get_dispatcher().store
+        for username, pending in list(self._pending_tweet_delivery.items()):
+            if only_username is not None and username != only_username:
+                continue
+            if not self._is_active_username(username):
+                continue
+            tweet_id, fp_raw, group_pairs, user_pairs = pending
+            if not tweet_id:
+                continue
+            old_last = self.last_tweet_ids.get(username, "0")
+            req = build_request_from_legacy_x_pending(
+                username,
+                tweet_id=tweet_id,
+                fingerprint=fp_raw,
+                group_entries=group_pairs,
+                user_entries=user_pairs,
+                # Without a saved plan even a first checkpoint may have been body text.
+                at_all_configured=bool(
+                    self.config.x_at_all.get(username, False)
+                    and fp_raw.removeprefix(ROSTER_PREFIX)
+                ),
+                display_name=self.config.x_display_names.get(username, username),
+            )
+            try:
+                async with get_session() as session:
+                    async with session.begin():
+                        if any(
+                            t.status in SENDABLE_TARGET_STATUSES for t in req.targets
+                        ):
+                            await store.enqueue(req, session=session)
+                        next_id = max(old_last, tweet_id, key=tweet_id_as_int)
+                        await self._state_store.persist(
+                            username,
+                            last_tweet_ids={username: next_id},
+                            initialized_usernames=self.initialized_usernames,
+                            pending_tweet_delivery={},
+                            session=session,
+                        )
+                self.last_tweet_ids[username] = next_id
+                self._pending_tweet_delivery.pop(username, None)
+                logger.info(
+                    "X 博主 {} 旧版待重试推文 {} 已迁移至统一待发送队列",
+                    username,
+                    tweet_id,
+                )
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "迁移 X 博主 {} 旧版待重试推文 {} 失败，已回滚保留原状态",
+                    username,
+                    tweet_id,
+                )
 
     async def _persist_state(
         self, username: str, *, check_generation: Optional[int] = None
@@ -266,6 +427,13 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             last_tweet_ids=self.last_tweet_ids,
             initialized_usernames=self.initialized_usernames,
             pending_tweet_delivery=self._pending_tweet_delivery,
+            check_still_valid=lambda: (
+                self._is_active_username(username)
+                and (
+                    check_generation is None
+                    or self._check_still_valid(username, check_generation)
+                )
+            ),
         )
 
     async def reload_config(self):
@@ -376,12 +544,19 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self.session = None
         self.client = None
 
+    async def _drain_pending_deliveries(self) -> None:
+        await super()._drain_pending_deliveries()
+        if self._auto_tasks:
+            await asyncio.gather(*self._auto_tasks, return_exceptions=True)
+
     async def stop_monitoring(self):
         logger.info("正在停止 X 监控...")
         self.is_running = False
         remove_poll_job()
         await self._cancel_reload_tasks()
-        await self._drain_pending_deliveries()
+        # Waiting for a rate-limited dispatcher job here could block bot reconnection.
+        self._unregister_push_handler()
+        await super()._drain_pending_deliveries()
         await self._cleanup_resources()
         logger.info("X 监控已完全停止")
 
@@ -450,6 +625,11 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         if not self._is_active_username(username):
             return True
 
+        if self._dispatcher and username in self._pending_tweet_delivery:
+            # A failed startup migration must not let newer tweets clear the legacy roster.
+            await self._migrate_legacy_pending_deliveries(username)
+            if username in self._pending_tweet_delivery:
+                return False
         self.checks_total += 1
         check_generation = self._check_generation.get(username, 0)
         logger.debug("检查 X 博主 {} 的推文", username)
@@ -527,6 +707,10 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             if not self._check_still_valid(username, check_generation):
                 return True
             ordered = sorted(new_tweets, key=lambda t: tweet_id_as_int(t.id))
+            if self._dispatcher is not None:
+                return await self._deliver_new_tweets(
+                    username, ordered, check_generation
+                )
             self._spawn_delivery_task(
                 self._deliver_new_tweets(username, ordered, check_generation),
                 target=(username, check_generation),
@@ -539,9 +723,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         username: str,
         tweets: List[TweetItem],
         check_generation: int,
-    ) -> None:
+    ) -> bool:
         async with self._delivery_locks[username]:
-            delivered_ids: List[str] = []
             for tweet in tweets:
                 if tweet_id_as_int(tweet.id) <= tweet_id_as_int(
                     self.last_tweet_ids.get(username, "0")
@@ -549,43 +732,338 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     continue
                 if not self._check_still_valid(username, check_generation):
                     break
-                delivered = await self._send_tweet_notification(
+                if not await self._send_tweet_notification(
                     username, tweet, check_generation=check_generation
-                )
-                if not delivered:
-                    logger.warning(
-                        "X 博主 {} 推文 {} 通知投递失败，保留游标待重试",
-                        username,
-                        tweet.id,
-                    )
-                    break
-                delivered_ids.append(tweet.id)
-                self._failing_since.pop(username, None)
+                ):
+                    return False
+                if self._dispatcher is None:
+                    self._failing_since.pop(username, None)
+                    self.new_tweets_total += 1
+        return True
 
-            if delivered_ids:
-                self.new_tweets_total += len(delivered_ids)
-
-            if delivered_ids and self._check_still_valid(username, check_generation):
-                self.last_tweet_ids[username] = str(
-                    max(delivered_ids, key=tweet_id_as_int)
-                )
-                await self._persist_state(username, check_generation=check_generation)
-
-    async def _send_tweet_notification(
+    async def _process_tweet_notification(
         self,
         username: str,
         tweet: TweetItem,
         *,
-        check_generation: Optional[int] = None,
-    ) -> bool:
-        if check_generation is not None and not self._check_still_valid(
-            username, check_generation
-        ):
-            return False
+        check_generation: int | None = None,
+        wait_for_completion: bool = True,
+    ) -> Literal["scheduled", "sent", "queued", "retry"]:
+        """Commit an observation first. Polling never waits for media or QQ receipts."""
+        dispatcher = self._get_dispatcher()
+        generation = (
+            self._check_generation.get(username, 0)
+            if check_generation is None
+            else check_generation
+        )
+        if not self._check_still_valid(username, generation):
+            return "retry"
+        groups = self.config.x_monitor_mapping.get(username, [])
+        users = self.config.x_monitor_user_mapping.get(username, [])
+        event_time = tweet.parse_created_at_utc()
+        channels = dispatcher.channel_service
+        epochs = {
+            name: state.epoch
+            for name, state in channels.snapshot_all().items()
+            if state.available
+        }
+        auto_groups, auto_users, queued = channels.partition_targets(
+            groups, users, event_time, event_time_reliable=event_time is not None
+        )
+        auto_targets = {("group", gid) for gid in auto_groups} | {
+            ("user", uid) for uid in auto_users
+        }
+        targets = [PlannedTarget("group", gid) for gid in groups] + [
+            PlannedTarget("user", uid) for uid in users
+        ]
+        reason = _select_enqueue_reason([r for _, r in queued])
+        pending = self._pending_tweet_delivery.get(username)
+        if pending:
+            if pending[0] != tweet.id:
+                return "retry"
+            legacy = build_request_from_legacy_x_pending(
+                username,
+                tweet_id=tweet.id,
+                fingerprint=pending[1],
+                group_entries=pending[2],
+                user_entries=pending[3],
+                at_all_configured=bool(
+                    self.config.x_at_all.get(username, False)
+                    and pending[1].removeprefix(ROSTER_PREFIX)
+                ),
+            )
+            targets = [
+                t
+                for t in legacy.targets
+                if t.target_id in (groups if t.target_type == "group" else users)
+            ]
+            auto_targets.clear()
+            reason = REASON_LEGACY_PENDING
+        elif not targets:
+            return "retry"
 
-        logger.info("发现新推文: {} (@{})", tweet.name or username, username)
-        if not self.sender:
-            return False
+        if not tweet.media_items and tweet.media_urls:
+            tweet.media_items = [
+                TweetMediaItem(kind="image", url=url) for url in tweet.media_urls
+            ]
+        entries = [
+            {"kind": media.kind, "url": media.url, "media_ref": None}
+            for media in tweet.media_items
+        ]
+        request = build_x_enqueue_request(
+            username=username,
+            tweet=tweet,
+            targets=targets,
+            enqueue_reason=reason,
+            event_time=event_time,
+            event_time_reliable=event_time is not None,
+            observed_at=self._now(),
+            at_all_configured=bool(self.config.x_at_all.get(username, False)),
+            media_entries=entries,
+            media_status=MEDIA_STATUS_DEFERRED if entries else MEDIA_STATUS_NONE,
+        )
+        interval, auto_limit = self._get_rate_limit_settings()
+        staged: StagedEvent | None = None
+        try:
+            async with self._state_store._persist_locks[username]:
+                if not self._check_still_valid(username, generation):
+                    return "retry"
+                if tweet_id_as_int(tweet.id) <= tweet_id_as_int(
+                    self.last_tweet_ids.get(username)
+                ):
+                    return "queued"
+                async with dispatcher.session() as db, db.begin():
+                    # Unlike a split legacy handoff, a captured tweet already has its whole roster.
+                    existing = await db.scalar(
+                        select(PushQueueItem.id).where(
+                            PushQueueItem.dedupe_key == request.resolved_dedupe_key()
+                        )
+                    )
+                    if existing is None and any(
+                        t.status in SENDABLE_TARGET_STATUSES for t in targets
+                    ):
+                        staged = await dispatcher.stage_event(
+                            request,
+                            session=db,
+                            auto_targets=auto_targets,
+                            epochs=epochs,
+                            interval_seconds=interval,
+                            auto_rate_limit_enabled=auto_limit,
+                        )
+                    await self._state_store.persist(
+                        username,
+                        last_tweet_ids={username: tweet.id},
+                        initialized_usernames=self.initialized_usernames,
+                        pending_tweet_delivery={},
+                        session=db,
+                    )
+                    if not self._check_still_valid(username, generation):
+                        await db.rollback()
+                        return "retry"
+                if self._check_still_valid(username, generation):
+                    self.last_tweet_ids[username] = tweet.id
+                    self._pending_tweet_delivery.pop(username, None)
+        except Exception:
+            logger.opt(exception=True).error("X 推文 {} 入队失败，保留原游标", tweet.id)
+            return "retry"
+
+        if staged is None:
+            return "queued"
+        if entries and staged.action == "created":
+            self.prepare_media(staged.item_id, tweet)
+        task = dispatcher.start_auto(staged)
+        if task is None:
+            return "queued"
+        self.new_tweets_total += 1
+        self._auto_tasks.add(task)
+        task.add_done_callback(self._auto_tasks.discard)
+        if not wait_for_completion:
+            return "scheduled"
+        await asyncio.shield(task)
+        result = await dispatcher.store.get_item(staged.item_id)
+        if result is not None:
+            if any(t.status == TARGET_STATUS_FAILED for t in result.targets):
+                return "retry"
+            if any(t.status == TARGET_STATUS_SENT for t in result.targets):
+                return "sent"
+        return "queued"
+
+    def prepare_media(self, item_id: int, tweet: TweetItem) -> asyncio.Task:
+        """Share the first download across capture, automatic and manual delivery."""
+        if item_id not in self._media_tasks:
+            task = spawn_background_task(
+                "X 推文媒体",
+                self._save_media(item_id, tweet),
+                tasks=self._delivery_tasks,
+            )
+            self._media_tasks[item_id] = task
+            task.add_done_callback(lambda _: self._media_tasks.pop(item_id, None))
+        return self._media_tasks[item_id]
+
+    async def _save_media(self, item_id: int, tweet: TweetItem) -> None:
+        dispatcher = self._get_dispatcher()
+        async with self._media_slots:
+            item = await dispatcher.store.get_item(item_id)
+            if (
+                item is None
+                or item.media_status != MEDIA_STATUS_DEFERRED
+                or item.status not in ACTIVE_QUEUE_STATUSES
+                or item.event_id != tweet.id
+            ):
+                return
+            downloaded = []
+            try:
+                if self.session is not None:
+                    try:
+                        directory = ensure_shared_media_dir(
+                            get_config_service()
+                            .get_snapshot()
+                            .link_parser_shared_media_dir
+                        )
+                        downloaded = await materialize_tweet_media(
+                            self.session, tweet, directory
+                        )
+                    except Exception:
+                        logger.opt(exception=True).warning(
+                            "X 推文 {} 媒体下载失败，保留可用内容", tweet.id
+                        )
+                entries, status, note = await asyncio.to_thread(
+                    persist_tweet_media_to_push_store, tweet
+                )
+            finally:
+                cleanup_media_files(downloaded)
+            payload = json.loads(item.payload_json)
+            payload["media"] = entries
+            # The roster can change ownership while downloading. Only fill this exact manifest once.
+            async with dispatcher.session() as db, db.begin():
+                await db.execute(
+                    update(PushQueueItem)
+                    .where(
+                        PushQueueItem.id == item.id,
+                        PushQueueItem.dedupe_key == item.dedupe_key,
+                        PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
+                        PushQueueItem.media_status == MEDIA_STATUS_DEFERRED,
+                        PushQueueItem.payload_json == item.payload_json,
+                    )
+                    .values(
+                        payload_json=json.dumps(payload, ensure_ascii=False),
+                        media_status=status,
+                        media_note=note,
+                        updated_at=utcnow(),
+                        version=PushQueueItem.version + 1,
+                    )
+                )
+
+    async def _send_tweet_notification(
+        self, username: str, tweet: TweetItem, *, check_generation: int | None = None
+    ) -> bool:
+        if getattr(self, "_dispatcher", None) is not None:
+            outcome = await self._process_tweet_notification(
+                username,
+                tweet,
+                check_generation=check_generation,
+                wait_for_completion=False,
+            )
+        else:
+            outcome = await self._send_legacy_notification(
+                username, tweet, check_generation
+            )
+        return outcome != "retry"
+
+    async def _send_legacy_notification(
+        self,
+        username: str,
+        tweet: TweetItem,
+        check_generation: int | None,
+    ) -> Literal["sent", "queued", "retry"]:
+        """Compatibility for standalone callers without an initialized push dispatcher."""
+        if not self.sender or (
+            check_generation is not None
+            and not self._check_still_valid(username, check_generation)
+        ):
+            return "retry"
+        at_all_enabled = bool(self.config.x_at_all.get(username, False))
+        configured_groups = list(self.config.x_monitor_mapping.get(username, []))
+        configured_users = list(self.config.x_monitor_user_mapping.get(username, []))
+        group_starts: dict[str, int] = {}
+        user_starts: dict[str, int] = {}
+        expected_fp = ""
+        roster_prefix = ROSTER_PREFIX
+        pending = self._pending_tweet_delivery.get(username)
+        completed_groups: set[str] = set()
+        completed_users: set[str] = set()
+        queued_groups: set[str] = set()
+        queued_users: set[str] = set()
+
+        if pending and pending[0] == tweet.id:
+            if not pending[1].startswith(ROSTER_PREFIX):
+                roster_prefix = ""
+            expected_fp = pending[1].removeprefix(ROSTER_PREFIX)
+            group_starts = dict(pending[2])
+            user_starts = dict(pending[3])
+            completed_groups = {
+                gid
+                for gid, start in pending[2]
+                if start == COMPLETED_TARGET and gid in configured_groups
+            }
+            completed_users = {
+                uid
+                for uid, start in pending[3]
+                if start == COMPLETED_TARGET and uid in configured_users
+            }
+            queued_groups = {
+                gid
+                for gid, start in pending[2]
+                if start == QUEUED_TARGET and gid in configured_groups
+            }
+            queued_users = {
+                uid
+                for uid, start in pending[3]
+                if start == QUEUED_TARGET and uid in configured_users
+            }
+            # 旧快照可能只保存失败目标。名单再小也不能将后来新增的订阅带入旧帖。
+            group_ids = [gid for gid in configured_groups if gid in group_starts]
+            user_ids = [uid for uid in configured_users if uid in user_starts]
+        else:
+            if pending:
+                self._pending_tweet_delivery.pop(username, None)
+            group_ids = list(configured_groups)
+            user_ids = list(configured_users)
+
+        if not group_ids and not user_ids and not (pending and pending[0] == tweet.id):
+            logger.warning("X 博主 {} 没有配置推送目标", username)
+            return "retry"
+        if not group_ids and not user_ids:
+            self._pending_tweet_delivery.pop(username, None)
+            if tweet_id_as_int(tweet.id) > tweet_id_as_int(
+                self.last_tweet_ids.get(username, "0")
+            ):
+                self.last_tweet_ids[username] = tweet.id
+            await self._persist_state(username, check_generation=check_generation)
+            return "sent"
+
+        group_ids = [
+            gid
+            for gid in group_ids
+            if gid not in completed_groups and gid not in queued_groups
+        ]
+        user_ids = [
+            uid
+            for uid in user_ids
+            if uid not in completed_users and uid not in queued_users
+        ]
+        if not group_ids and not user_ids:
+            if check_generation is not None and not self._check_still_valid(
+                username, check_generation
+            ):
+                return "retry"
+            self._pending_tweet_delivery.pop(username, None)
+            if tweet_id_as_int(tweet.id) > tweet_id_as_int(
+                self.last_tweet_ids.get(username, "0")
+            ):
+                self.last_tweet_ids[username] = tweet.id
+            await self._persist_state(username, check_generation=check_generation)
+            return "sent" if (completed_groups or completed_users) else "queued"
 
         downloaded: list[Path] = []
         try:
@@ -602,134 +1080,64 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 )
                 for path in downloaded:
                     chmod_shared_media_file(path)
-                missing = [
-                    item
-                    for item in tweet.media_items
-                    if item.url and item.file_path is None
-                ]
-                if missing:
-                    if self._failure_expired(username, tweet.id):
-                        return await self._give_up_tweet(
-                            username, tweet, "媒体下载不完整", check_generation
-                        )
-                    logger.warning(
-                        "X 推文媒体未全部下载 username={} tweet_id={} missing={}/{}，保留待重试",
-                        username,
+
+            missing = [
+                item
+                for item in tweet.media_items
+                if item.url and item.file_path is None
+            ]
+            if missing and self.session:
+                if self._failure_expired(username, tweet.id):
+                    await self._give_up_tweet(
+                        username, tweet, "媒体下载持续失败", check_generation
+                    )
+                    return "sent"
+                logger.warning(
+                    "X 推文媒体未全部下载 username={} tweet_id={} missing={}/{}，保留待重试",
+                    username,
+                    tweet.id,
+                    len(missing),
+                    len([i for i in tweet.media_items if i.url]),
+                )
+                if pending and pending[0] == tweet.id:
+                    await self._persist_state(
+                        username, check_generation=check_generation
+                    )
+                elif configured_groups or configured_users:
+                    self._pending_tweet_delivery[username] = (
                         tweet.id,
-                        len(missing),
-                        len([i for i in tweet.media_items if i.url]),
+                        ROSTER_PREFIX,
+                        [(gid, 0) for gid in configured_groups],
+                        [(uid, 0) for uid in configured_users],
                     )
-                    configured_groups = self.config.x_monitor_mapping.get(username, [])
-                    configured_users = self.config.x_monitor_user_mapping.get(
-                        username, []
+                    await self._persist_state(
+                        username, check_generation=check_generation
                     )
-                    pending = self._pending_tweet_delivery.get(username)
-                    if pending and pending[0] == tweet.id:
-                        # 保留已有续传进度与指纹
-                        await self._persist_state(
-                            username, check_generation=check_generation
-                        )
-                    elif configured_groups or configured_users:
-                        self._pending_tweet_delivery[username] = (
-                            tweet.id,
-                            ROSTER_PREFIX,
-                            [(gid, 0) for gid in configured_groups],
-                            [(uid, 0) for uid in configured_users],
-                        )
-                        await self._persist_state(
-                            username, check_generation=check_generation
-                        )
-                    return False
+                return "retry"
 
             message = self.sender.build_tweet_message(tweet)
-            at_all_enabled = self.config.x_at_all.get(username, False)
             plan_fp = self.sender.plan_fingerprint(
                 message, at_all_enabled=at_all_enabled
             )
-            configured_groups = self.config.x_monitor_mapping.get(username, [])
-            configured_users = self.config.x_monitor_user_mapping.get(username, [])
-            group_starts: dict[str, int] = {}
-            user_starts: dict[str, int] = {}
-            expected_fp = ""
-            full_roster = True
-            pending = self._pending_tweet_delivery.get(username)
-            completed_groups: set[str] = set()
-            completed_users: set[str] = set()
-            if pending and pending[0] == tweet.id:
-                full_roster = pending[1].startswith(ROSTER_PREFIX)
-                expected_fp = pending[1].removeprefix(ROSTER_PREFIX)
-                group_starts = dict(pending[2])
-                user_starts = dict(pending[3])
-                completed_groups = {
-                    gid
-                    for gid, start in pending[2]
-                    if start == COMPLETED_TARGET and gid in configured_groups
-                }
-                completed_users = {
-                    uid
-                    for uid, start in pending[3]
-                    if start == COMPLETED_TARGET and uid in configured_users
-                }
-                retained_groups = [
-                    gid for gid in configured_groups if gid in group_starts
-                ]
-                retained_users = [uid for uid in configured_users if uid in user_starts]
-                if (
-                    not full_roster
-                    and not any(
-                        group_starts[gid] != COMPLETED_TARGET for gid in retained_groups
-                    )
-                    and not any(
-                        user_starts[uid] != COMPLETED_TARGET for uid in retained_users
-                    )
-                ):
-                    # shortcut: old states omit successful recipients; replacement prefers a possible duplicate to a missed tweet.
-                    full_roster = True
-                group_ids = list(configured_groups) if full_roster else retained_groups
-                user_ids = list(configured_users) if full_roster else retained_users
-            else:
-                if pending:
-                    self._pending_tweet_delivery.pop(username, None)
-                group_ids = list(configured_groups)
-                user_ids = list(configured_users)
-
-            if (
-                not group_ids
-                and not user_ids
-                and not (pending and pending[0] == tweet.id)
-            ):
-                logger.warning("X 博主 {} 没有配置推送目标", username)
-                return False
-            if not group_ids and not user_ids:
-                self._pending_tweet_delivery.pop(username, None)
-                if tweet_id_as_int(tweet.id) > tweet_id_as_int(
-                    self.last_tweet_ids.get(username, "0")
-                ):
-                    self.last_tweet_ids[username] = tweet.id
-                await self._persist_state(username, check_generation=check_generation)
-                return True
-            group_ids = [gid for gid in group_ids if gid not in completed_groups]
-            user_ids = [uid for uid in user_ids if uid not in completed_users]
-
             if check_generation is not None and not self._check_still_valid(
                 username, check_generation
             ):
-                return False
+                return "retry"
 
-            # 旧指纹未记录群前缀策略，无法确认下标含义，按新计划从头重试。
             if expected_fp != plan_fp:
                 group_starts = {}
                 user_starts = {}
                 expected_fp = ""
-            progress_fp = (ROSTER_PREFIX if full_roster else "") + (
-                expected_fp or plan_fp
-            )
+            progress_fp = roster_prefix + (expected_fp or plan_fp)
+
             self._pending_tweet_delivery[username] = (
                 tweet.id,
                 progress_fp,
                 [(gid, COMPLETED_TARGET) for gid in sorted(completed_groups)]
+                + [(gid, QUEUED_TARGET) for gid in sorted(queued_groups)]
                 + [(gid, group_starts.get(gid, 0)) for gid in group_ids],
                 [(uid, COMPLETED_TARGET) for uid in sorted(completed_users)]
+                + [(uid, QUEUED_TARGET) for uid in sorted(queued_users)]
                 + [(uid, user_starts.get(uid, 0)) for uid in user_ids],
             )
             await self._persist_state(username, check_generation=check_generation)
@@ -771,7 +1179,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             if check_generation is not None and not self._check_still_valid(
                 username, check_generation
             ):
-                return False
+                return "retry"
             group_ids = [
                 target
                 for target in group_ids
@@ -796,8 +1204,10 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 tweet.id,
                 progress_fp,
                 [(gid, COMPLETED_TARGET) for gid in sorted(completed_groups)]
+                + [(gid, QUEUED_TARGET) for gid in sorted(queued_groups)]
                 + [(target, group_starts.get(target, 0)) for target in group_ids],
                 [(uid, COMPLETED_TARGET) for uid in sorted(completed_users)]
+                + [(uid, QUEUED_TARGET) for uid in sorted(queued_users)]
                 + [(target, user_starts.get(target, 0)) for target in user_ids],
             )
             if group_ids or user_ids:
@@ -817,7 +1227,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             if check_generation is not None and not self._check_still_valid(
                 username, check_generation
             ):
-                return False
+                return "retry"
+
             failed_groups, failed_users = failed_targets_with_resume(delivery)
             failed_groups = [
                 pair for pair in failed_groups if is_target_active("group", pair[0])
@@ -825,27 +1236,38 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             failed_users = [
                 pair for pair in failed_users if is_target_active("user", pair[0])
             ]
-            if full_roster:
-                known_groups = completed_groups | {
-                    target.target_id
-                    for target in delivery.targets
-                    if target.target_type == "group"
-                }
-                known_users = completed_users | {
-                    target.target_id
-                    for target in delivery.targets
-                    if target.target_type == "user"
-                }
-                failed_groups.extend(
-                    (gid, 0)
-                    for gid in self.config.x_monitor_mapping.get(username, [])
-                    if gid not in known_groups
+            # 发送中暂时移除又恢复的原目标沿用上次已确认偏移。
+            attempted = {(t.target_type, t.target_id) for t in delivery.targets}
+            failed_groups.extend(
+                (gid, group_starts.get(gid, 0))
+                for gid in group_ids
+                if ("group", gid) not in attempted and is_target_active("group", gid)
+            )
+            failed_users.extend(
+                (uid, user_starts.get(uid, 0))
+                for uid in user_ids
+                if ("user", uid) not in attempted and is_target_active("user", uid)
+            )
+
+            if (failed_groups or failed_users) and self._failure_expired(
+                username, tweet.id
+            ):
+                await self._give_up_tweet(
+                    username, tweet, "目标投递持续失败", check_generation
                 )
-                failed_users.extend(
-                    (uid, 0)
-                    for uid in self.config.x_monitor_user_mapping.get(username, [])
-                    if uid not in known_users
-                )
+                return "sent"
+            rejected_groups, rejected_users = set(), set()
+            for target in delivery.targets:
+                error = str(target.error or "")
+                if error.startswith("resume_from:"):
+                    error = error.split(":", 2)[-1]
+                if not target.success and is_terminal_qq_error_text(error):
+                    rejected = (
+                        rejected_groups
+                        if target.target_type == "group"
+                        else rejected_users
+                    )
+                    rejected.add(target.target_id)
             if not failed_groups and not failed_users:
                 self._pending_tweet_delivery.pop(username, None)
                 if tweet_id_as_int(tweet.id) > tweet_id_as_int(
@@ -860,42 +1282,35 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     len(group_ids),
                     len(user_ids),
                 )
-                return True
-
-            if self._failure_expired(username, tweet.id):
-                return await self._give_up_tweet(
-                    username,
-                    tweet,
-                    "目标持续发送失败: "
-                    + ",".join(
-                        f"{target.target_type}:{target.target_id}"
-                        for target in delivery.targets
-                        if not target.success
-                    ),
-                    check_generation,
-                )
+                return "sent"
 
             retrying = {("group", tid) for tid, _ in failed_groups} | {
                 ("user", tid) for tid, _ in failed_users
             }
+            skipped_groups = queued_groups | rejected_groups
+            skipped_users = queued_users | rejected_users
+            done_groups = completed_groups | {
+                target.target_id
+                for target in delivery.targets
+                if target.target_type == "group"
+                and ("group", target.target_id) not in retrying
+                and target.target_id not in skipped_groups
+            }
+            done_users = completed_users | {
+                target.target_id
+                for target in delivery.targets
+                if target.target_type == "user"
+                and ("user", target.target_id) not in retrying
+                and target.target_id not in skipped_users
+            }
             self._pending_tweet_delivery[username] = (
                 tweet.id,
                 progress_fp,
-                [(gid, COMPLETED_TARGET) for gid in sorted(completed_groups)]
-                + [
-                    (target.target_id, COMPLETED_TARGET)
-                    for target in delivery.targets
-                    if target.target_type == "group"
-                    and ("group", target.target_id) not in retrying
-                ]
+                [(gid, COMPLETED_TARGET) for gid in sorted(done_groups)]
+                + [(gid, QUEUED_TARGET) for gid in sorted(skipped_groups - done_groups)]
                 + failed_groups,
-                [(uid, COMPLETED_TARGET) for uid in sorted(completed_users)]
-                + [
-                    (target.target_id, COMPLETED_TARGET)
-                    for target in delivery.targets
-                    if target.target_type == "user"
-                    and ("user", target.target_id) not in retrying
-                ]
+                [(uid, COMPLETED_TARGET) for uid in sorted(done_users)]
+                + [(uid, QUEUED_TARGET) for uid in sorted(skipped_users - done_users)]
                 + failed_users,
             )
             await self._persist_state(username, check_generation=check_generation)
@@ -910,7 +1325,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 tweet.id,
                 failed_targets,
             )
-            return False
+            return "retry"
         finally:
             cleanup_media_files(downloaded)
 
@@ -930,6 +1345,7 @@ async def start_x_monitor():
 
         config = Config.from_service()
         if not config.x_monitor_mapping:
+            get_push_dispatcher().register_handler(PLUGIN_X_MONITOR, XPushHandler(None))
             logger.warning("未配置任何 X 监控目标，跳过启动")
             return
 
@@ -944,12 +1360,16 @@ async def start_x_monitor():
         )
 
         try:
-            x_monitor_instance = XMonitor(config)
+            x_monitor_instance = XMonitor(config, dispatcher=get_push_dispatcher())
             await x_monitor_instance.start_monitoring()
             logger.info("X 监控已启动")
         except Exception:
             logger.opt(exception=True).error("启动 X 监控失败")
+            if x_monitor_instance is not None:
+                x_monitor_instance._unregister_push_handler()
+                await x_monitor_instance._cleanup_resources()
             x_monitor_instance = None
+            get_push_dispatcher().register_handler(PLUGIN_X_MONITOR, XPushHandler(None))
 
 
 async def stop_x_monitor():
@@ -968,3 +1388,4 @@ async def stop_x_monitor():
         except Exception:
             logger.opt(exception=True).error("停止 X 监控时出错")
             x_monitor_instance = None
+            get_push_dispatcher().register_handler(PLUGIN_X_MONITOR, XPushHandler(None))

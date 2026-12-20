@@ -7,6 +7,9 @@ from shared.notify.delivery import DeliveryResult
 
 # A completed target remains in the pending roster so replacements cannot resend it.
 COMPLETED_TARGET = -1
+# A target already handed off to PushQueueItem (or terminal-rejected) must be skipped
+# on subsequent online retries without being misclassified as TARGET_STATUS_SENT.
+QUEUED_TARGET = -2
 ROSTER_PREFIX = "roster:"
 
 
@@ -139,6 +142,8 @@ def encode_pending_targets(targets: list[tuple[str, int]]) -> str:
         parts.append(
             f"{tid}@done"
             if start == COMPLETED_TARGET
+            else f"{tid}@queued"
+            if start == QUEUED_TARGET
             else f"{tid}@{idx}"
             if idx
             else tid
@@ -158,7 +163,11 @@ def decode_pending_targets(raw: str | None) -> list[tuple[str, int]]:
                 result.append(
                     (
                         tid,
-                        COMPLETED_TARGET if idx_raw == "done" else max(0, int(idx_raw)),
+                        COMPLETED_TARGET
+                        if idx_raw == "done"
+                        else QUEUED_TARGET
+                        if idx_raw == "queued"
+                        else max(0, int(idx_raw)),
                     )
                 )
             except ValueError:
