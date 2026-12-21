@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { abortPushBatch } from '../../api/client'
+import { abortPushBatch, getPushBatch } from '../../api/client'
 import type { PushBatch } from '../../api/types'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
 import { batchStatusMeta } from './pushHelpers'
+import { isStopping } from './queries'
 
 interface ActiveBatchBannerProps {
   batches: PushBatch[]
@@ -16,6 +17,8 @@ export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatc
   const { showToast } = useToast()
   const [abortingIds, setAbortingIds] = useState<Set<number>>(() => new Set())
   const abortingRef = useRef<Set<number>>(new Set())
+  const latest = useRef(batches)
+  useEffect(() => { latest.current = batches }, [batches])
 
   const mounted = useRef(true)
   useEffect(() => {
@@ -34,10 +37,11 @@ export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatc
     let batch: PushBatch | undefined
     try {
       const res = await abortPushBatch(batchId)
-      batch = res.batch
       if (!mounted.current) return
+      if (res.batch.status === 'running' && !latest.current.some(b => b.id === batchId)) return
+      batch = res.batch
       if (batch.status === 'running') {
-        showToast('info', batch.abort_requested
+        showToast('info', isStopping(batch)
           ? `批次 #${batchId} 正在中止，等待在途投递结束`
           : `批次 #${batchId} 仍在运行，请刷新后核实中止结果`)
       } else if (batch.status === 'aborted') {
@@ -56,7 +60,13 @@ export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatc
         batch = undefined
       }
     } catch (err) {
-      if (mounted.current) showToast('error', formatApiError(err, '中止结果未知，请刷新后核实'))
+      const current = latest.current.find(b => b.id === batchId)
+      if (!mounted.current || !current || isStopping(current)) return
+      showToast('error', formatApiError(err, '中止结果未知，请刷新后核实'))
+      // 单批次复核独立于列表轮询；即使复核也卡住，仍允许手动重试。
+      void getPushBatch(batchId).then(checked => {
+        if (mounted.current && (checked.status !== 'running' || isStopping(checked))) void onUpdated(checked)
+      }, () => { /* 列表继续轮询 */ })
     } finally {
       abortingRef.current.delete(batchId)
       if (mounted.current) setAbortingIds((prev) => {
@@ -75,7 +85,8 @@ export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatc
         const done = batch.completed_items + batch.failed_items + batch.aborted_items
         const percent = batch.total_items > 0 ? Math.min(100, Math.round((done / batch.total_items) * 100)) : 0
         const status = batchStatusMeta(batch.status, batch.execution_phase)
-        const isAborting = abortingIds.has(batch.id) || batch.abort_requested || batch.execution_phase === 'stopping'
+        const stopping = isStopping(batch)
+        const submitting = abortingIds.has(batch.id)
         return (
           <div key={batch.id} className="card border-primary/30 bg-brand-50/40 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -97,10 +108,10 @@ export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatc
               <button
                 type="button"
                 className="btn-danger px-3 py-1.5 text-xs"
-                disabled={isAborting}
+                disabled={stopping || submitting}
                 onClick={() => void handleAbort(batch.id)}
               >
-                {isAborting ? '正在中止…' : '中止批次'}
+                {stopping ? '正在中止…' : submitting ? '提交中止请求…' : '中止批次'}
               </button>
             </div>
             <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">

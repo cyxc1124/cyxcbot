@@ -60,8 +60,14 @@ export function PushRecordsPage() {
   }, [])
   useEffect(() => cancelDetail, [triggerMode, outcome, category, appliedSearch, page, cancelDetail])
 
+  const refreshRecords = () => {
+    cancelDetail()
+    void refresh()
+  }
+
   const handleSearch = (event: React.FormEvent) => {
     event.preventDefault()
+    cancelDetail()
     setAppliedSearch(searchInput.trim())
     setPage(1)
   }
@@ -74,6 +80,11 @@ export function PushRecordsPage() {
     try {
       const item = await getPushQueueItem(id, request.signal)
       if (request.signal.aborted) return
+      if (item.release_blocked_reason) {
+        showToast('error', item.release_blocked_reason)
+        refreshRecords()
+        return
+      }
       if (item.status !== 'pending' || item.handler_available === false) {
         showToast('error', item.handler_available === false
           ? '来源处理器未就绪，暂不能再次放行'
@@ -121,7 +132,7 @@ export function PushRecordsPage() {
             区分自动推送与人工补发，追踪每条消息的送达、部分完成、失败、中止、忽略及失效原因。
           </p>
         </div>
-        <button type="button" className="btn-secondary" onClick={() => void refresh()}>
+        <button type="button" className="btn-secondary" onClick={refreshRecords}>
           刷新记录
         </button>
       </div>
@@ -163,7 +174,7 @@ export function PushRecordsPage() {
         </section>
       )}
 
-      {error && <LoadErrorBanner message={error} onRetry={() => void refresh()} />}
+      {error && <LoadErrorBanner message={error} onRetry={refreshRecords} />}
 
       <form onSubmit={handleSearch} className="card grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <div>
@@ -259,7 +270,7 @@ export function PushRecordsPage() {
       ) : (
         <div className="space-y-3">
           {records.map((rec) => {
-            const outMeta = outcomeMeta(rec.outcome, rec.action)
+            const outMeta = outcomeMeta(rec.outcome, rec.action, rec.targets_incomplete)
             const ignored = rec.action === 'ignore'
             const isExpired = !ignored && isRecordExpired(rec.outcome, rec.queue_item_status)
             return (
@@ -324,6 +335,11 @@ export function PushRecordsPage() {
                   </div>
                 </div>
 
+                {rec.targets_incomplete && (
+                  <p className="text-xs text-amber-700 dark:text-amber-300">
+                    部分目标明细缺失或无法解析。统计保留原值，请先核实实际送达情况。
+                  </p>
+                )}
                 {rec.summary && (
                   <p className="text-sm text-foreground break-words whitespace-pre-wrap">{rec.summary}</p>
                 )}

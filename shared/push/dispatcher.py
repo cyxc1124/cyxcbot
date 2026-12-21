@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy import and_, event, exists, func, or_, select, update
+from sqlalchemy import and_, case, event, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import with_expression
 from sqlalchemy.util import await_only
@@ -30,7 +30,8 @@ from shared.push.channel_state import (
     ChannelAvailabilityService,
     get_channel_availability_service,
 )
-from shared.push.decisions import _event_key
+from shared.push.decisions import _sources
+from shared.push.ingestion import same_event
 from shared.push.permit import invalidate
 from shared.push.queue_store import (
     PushQueueStore,
@@ -38,8 +39,10 @@ from shared.push.queue_store import (
     select_counted_page,
 )
 from shared.push.rate_limiter import (
+    DispatchAbortedError,
     TargetRateLimiter,
     get_target_rate_limiter,
+    wait_with_abort,
 )
 from shared.push.settings import (
     DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
@@ -54,6 +57,7 @@ from shared.push.types import (
     EVENT_TYPE_PINNED,
     KNOWN_CHANNELS,
     QUEUE_STATUS_IGNORED,
+    QUEUE_STATUS_PENDING,
     REASON_ONLINE_TIMEOUT,
     SENDABLE_TARGET_STATUSES,
     TRIGGER_MODE_AUTO,
@@ -96,29 +100,20 @@ async def _item_records(session: AsyncSession, item_id: int, event_id: str | Non
     ):
         return linked
 
-    def same_event(model):
-        return and_(
-            model.source_plugin == item.source_plugin,
-            model.source_key == item.source_key,
-            model.platform == item.platform,
-            model.event_type == item.event_type,
-            model.event_id == item.event_id,
-        )
-
     # After cleanup a sibling no longer appears in the queue and its linked
     # records have a NULL foreign key. Its recipient decisions survive.
     sibling = (
         exists()
-        .where(same_event(PushQueueItem), PushQueueItem.id != item_id)
+        .where(same_event(PushQueueItem, item), PushQueueItem.id != item_id)
         .correlate(None)
     )
-    decision_key = _event_key(
+    decision_keys = _sources(
         item.platform, item.event_type, item.source_key, item.event_id
     )
     recipient = PushQueueTarget.target_type + ":" + PushQueueTarget.target_id
     own_targets = select(recipient).where(PushQueueTarget.item_id == item_id)
     foreign_decision = exists().where(
-        PushDecision.event_key == decision_key,
+        PushDecision.event_key.in_(decision_keys),
         PushDecision.target_key.not_in(own_targets),
         ~and_(
             PushDecision.target_key == "*",
@@ -132,7 +127,7 @@ async def _item_records(session: AsyncSession, item_id: int, event_id: str | Non
     candidates = await session.execute(
         select(record.id, record.targets_json, record.target_total).where(
             record.queue_item_id.is_(None),
-            same_event(record),
+            same_event(record, item),
             record.batch_id.is_(None),
             record.action.not_in((ACTION_IGNORE, ACTION_EXPIRE)),
             or_(record.summary == "", record.summary == item.summary),
@@ -160,7 +155,7 @@ async def _item_records(session: AsyncSession, item_id: int, event_id: str | Non
 def _matching_targets(raw, count, recipients):
     try:
         targets = json.loads(raw)
-    except TypeError, ValueError:
+    except TypeError, ValueError, RecursionError:
         return False
     if not isinstance(targets, list) or len(targets) != count:
         return False
@@ -281,6 +276,18 @@ class PushDispatcher:
                 logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
             await asyncio.sleep(3)
 
+    async def restore_deadlines(self, session: AsyncSession) -> None:
+        """Republish committed cutoffs even if the original commit reply was lost."""
+        job = PushDispatchJob
+        rows = await session.execute(
+            select(job.batch_id, job.auto_deadline_at).where(
+                job.run_id == self._run_id,
+                job.phase.in_((outbox.READY, outbox.CLAIMED)),
+                job.auto_deadline_at.is_not(None),
+            )
+        )
+        self.tighten_deadlines({batch_id: deadline for batch_id, deadline in rows})
+
     def _cancel_deadline(self, bid):
         timer = self._deadlines.pop(bid, None)
         if timer:
@@ -318,8 +325,9 @@ class PushDispatcher:
         active = self._active_batches.get(bid)
         if active is not None:
             check_deadline(active)
-            if active.initialized:
-                # The pipeline wakes its own waits and drains transport receipts.
+            if active.claim and active.deadline_reached.is_set():
+                # The owner cancels its initial reads or drains any real receipts.
+                # A second recovery transaction would race that settlement.
                 return
         task = asyncio.create_task(self._recover_due(bid), name=f"push-timeout-{bid}")
         self._reapers.add(task)
@@ -406,10 +414,15 @@ class PushDispatcher:
         config.observe_push_policy(
             snapshot.version, snapshot.dynamic_online_push_timeout_minutes
         )
-        if interval_seconds is None:
-            interval_seconds = snapshot.push_target_interval_seconds
-        if auto_rate_limit_enabled is None:
-            auto_rate_limit_enabled = snapshot.push_auto_rate_limit_enabled
+        interval_seconds, auto_rate_limit_enabled = snapshot.automatic_rate(
+            config.push_effective,
+            interval=self._resolve_interval(
+                snapshot.push_target_interval_seconds
+                if interval_seconds is None
+                else interval_seconds
+            ),
+            enabled=auto_rate_limit_enabled,
+        )
 
         # Source eligibility is an upper bound. A reconnect after polling or a
         # late render must never promote historical posts to automatic delivery.
@@ -450,7 +463,7 @@ class PushDispatcher:
             session=session,
             run_id=self._run_id,
             auto_targets=auto_targets,
-            interval_seconds=self._resolve_interval(interval_seconds),
+            interval_seconds=interval_seconds,
             auto_rate_limit_enabled=auto_rate_limit_enabled,
             auto_deadline_at=deadline,
             reopen_terminal=reopen_terminal,
@@ -607,6 +620,13 @@ class PushDispatcher:
         # Do not hold the writer lock while reading the immutable plan.
         if claim.auto_deadline_at is not None:
             self.tighten_deadlines({bid: claim.auto_deadline_at})
+        return await wait_with_abort(
+            lambda: self._read_plan(active),
+            (active.abort_event, active.deadline_reached),
+        )
+
+    async def _read_plan(self, active):
+        bid = active.batch_id
         async with self.session() as db:
             job = await db.get(PushDispatchJob, bid)
             batch = await db.get(PushBatch, bid)
@@ -657,7 +677,6 @@ class PushDispatcher:
 
     async def _run_batch(self, active, ticket):
         heartbeat = None
-        execution = None
         complete = False
         try:
             params = await finish_handoff(self._claim_plan(active, ticket))
@@ -678,18 +697,26 @@ class PushDispatcher:
                 execution = BatchExecution(self, active, *params)
                 await execution.run()
                 complete = not execution.deferred
+        except DispatchAbortedError:
+            # Initialization was read-only. Recover the entire persisted plan
+            # without repeating the blocked read or auditing a partial target list.
+            pass
         except Exception:
             logger.opt(exception=True).error("推送批次 {} 等待恢复", active.batch_id)
         finally:
-            self._active_batches.pop(active.batch_id, None)
             if active.claim:
                 self._cancel_deadline(active.batch_id)
             if heartbeat:
                 heartbeat.cancel()
-            if not complete and active.claim:
-                await finish_handoff(self._release(active, recover=execution is None))
-            if heartbeat:
-                await asyncio.gather(heartbeat, return_exceptions=True)
+            try:
+                if not complete and active.claim:
+                    await finish_handoff(
+                        self._release(active, recover=not active.initialized)
+                    )
+            finally:
+                self._active_batches.pop(active.batch_id, None)
+                if heartbeat:
+                    await asyncio.gather(heartbeat, return_exceptions=True)
 
     async def abort_batch(
         self, batch_id: int, *, actor="admin", wait_for_completion: bool = True
@@ -891,6 +918,20 @@ class PushDispatcher:
             stmt = stmt.options(
                 with_expression(PushDeliveryRecord.has_available_target, available)
             )
+            if queue_item_id is None:
+                # Detail already has the snapshot. For a history page, capture
+                # pending content in this same read, then check files off-loop.
+                stmt = stmt.options(
+                    with_expression(
+                        PushDeliveryRecord.pending_payload,
+                        case(
+                            (
+                                PushQueueItem.status == QUEUE_STATUS_PENDING,
+                                PushQueueItem.payload_json,
+                            )
+                        ),
+                    )
+                )
             rows = (await db.execute(stmt)).all()
             total = rows[0].total
             result: list[tuple[PushDeliveryRecord, Optional[str]]] = []

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   getPushBatches, getPushQueue, getPushRecords, getPushSettings,
@@ -10,7 +10,7 @@ import { ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, keys, refreshPush } from './
 
 const empty: PushBatch[] = []
 
-function useActivity(hint: boolean) {
+function useActivity(hint: boolean, recent: PushBatch[] = empty) {
   const client = useQueryClient()
   const running = useQuery({
     queryKey: keys.running,
@@ -22,12 +22,15 @@ function useActivity(hint: boolean) {
     queryFn: ({ signal }) => getPushSettings(signal),
     refetchInterval: IDLE_DELAY,
   })
-  const batches = running.data ?? empty
+  // 最近批次与运行列表独立轮询，慢分页尚未结束时也要尊重已知终态。
+  const batches = useMemo(() => (running.data ?? empty).filter(batch =>
+    !recent.some(row => row.id === batch.id && row.status !== 'running')), [running.data, recent])
   const previous = useRef<PushBatch[]>(empty)
   useEffect(() => {
     const prior = previous.current
     previous.current = batches
-    if (prior.some(batch => !batches.some(b => batch.id === b.id))) {
+    const current = new Set(batches.map(b => b.id))
+    if (prior.some(batch => !current.has(batch.id))) {
       // Polls started before settlement can contain the old queue or records.
       for (const key of [keys.queue, keys.summary, keys.records, keys.recent, keys.detail]) {
         refreshPush(client, key)
@@ -76,9 +79,9 @@ export function useRecords(params: Parameters<typeof getPushRecords>[0]) {
   const recent = useQuery({
     queryKey: keys.recent,
     queryFn: ({ signal }) => getPushBatches({ limit: 10 }, signal),
-    refetchInterval: q => q.state.data?.items.some(b => b.status === 'running') ? ACTIVE_DELAY : DISCOVERY_DELAY,
+    refetchInterval: q => q.state.error || q.state.data?.items.some(b => b.status === 'running') ? ACTIVE_DELAY : DISCOVERY_DELAY,
   })
-  const activity = useActivity(!!recent.data?.items.some(b => b.status === 'running'))
+  const activity = useActivity(!!recent.data?.items.some(b => b.status === 'running'), recent.data?.items)
   const records = useQuery({
     queryKey: [...keys.records, params],
     queryFn: ({ signal }) => getPushRecords(params, signal),

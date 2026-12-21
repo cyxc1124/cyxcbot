@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { ApiClientError, getPushSettings, updatePushSettings } from '../../api/client'
+import { ApiClientError, cancelPushSettingsCommand, getPushSettings, updatePushSettings } from '../../api/client'
 import type { PushSettings, PushSettingsValues, PushSettingsUpdate } from '../../api/types'
 import { Layout } from '../../components/Layout'
 import { PushSettingsPage } from './PushSettingsPage'
@@ -8,6 +8,9 @@ import { renderToStaticMarkup } from 'react-dom/server'
 
 const hooks = vi.hoisted(() => ({
   state: [] as unknown[],
+  account: 0,
+  detach: () => {},
+  effects: false,
   index: 0,
   beginRender() { this.index = 0 },
   data: undefined as PushSettings | undefined,
@@ -21,7 +24,8 @@ vi.mock('react', async (original) => ({
   ...await original<typeof import('react')>(),
   useCallback: (callback: unknown) => callback,
   useRef: (current: unknown) => hooks.state[hooks.index++] ??= { current },
-  useEffect: () => {},
+  useEffect: (setup: () => () => void) => { if (hooks.effects) hooks.detach = setup() },
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
   useState(initial: unknown) {
     const state = hooks.state
     const index = hooks.index++
@@ -65,11 +69,12 @@ vi.mock('../../api/client', () => ({
     status: number
     constructor(message: string, status: number) { super(message); this.status = status }
   },
+  cancelPushSettingsCommand: vi.fn(),
   getPushSettings: vi.fn(),
   updatePushSettings: vi.fn(),
 }))
 vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ showToast: hooks.showToast }) }))
-vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ user: { is_admin: true } }) }))
+vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ user: { is_admin: true, username: String(hooks.account) } }) }))
 vi.mock('../../contexts/SidebarContext', () => ({
   useSidebar: () => ({ navCollapsed: false, setNavCollapsed: vi.fn() }),
 }))
@@ -94,12 +99,15 @@ function success(command: PushSettingsUpdate, changes: Partial<PushSettingsValue
   return { ...snapshot(changes, 2), push_applied: true, command_id: command.command_id }
 }
 
+const cancel = vi.mocked(cancelPushSettingsCommand)
 const write = vi.mocked(updatePushSettings)
 const read = vi.mocked(getPushSettings)
 const commandId = expect.stringMatching(/^[a-f0-9]{32}$/)
 
 beforeEach(() => {
   vi.resetAllMocks()
+  hooks.account++
+  hooks.effects = false
   hooks.state = []
   hooks.beginRender()
   hooks.pathname = '/'
@@ -182,22 +190,38 @@ it.each([500, 503, 504])('reuses exactly the same command after %s, even if alre
   expect(hooks.showToast).toHaveBeenCalledWith('success', expect.any(String))
 })
 
-it.each([true, false])('keeps the original toggle after an unknown result, committed=%s', async committed => {
+function resolved(current: PushSettings, cancelled: boolean) {
+  return {
+    ...current,
+    command_id: write.mock.calls[0][0].command_id,
+    command_version: cancelled ? null : 2,
+    cancelled,
+  }
+}
+
+it.each([true, false])('keeps a reverted toggle until a definitive receipt, committed=%s', async committed => {
   write.mockRejectedValueOnce(new Error('504'))
   Form().setRate(true)
   await Form().save()
   Form().setRate(false)
   read.mockRejectedValueOnce(new Error('读取失败'))
-  await Form().save()
+  await Form().verify()
   expect(page()).toContain('上次保存结果尚未核实')
   expect(Form().loadError).toBe('读取失败')
   Form().setTimeout('17')
-  read.mockResolvedValueOnce(snapshot({ [rate]: committed, [interval]: 29 }))
+  const current = snapshot({ [rate]: committed, [interval]: 29 }, 3)
+  read.mockResolvedValueOnce(current)
   await Form().verify()
+  expect(Form().pending).toBeDefined()
+  expect(page()).toContain('撤销未执行的请求并核实')
+  cancel.mockResolvedValueOnce(resolved(current, !committed))
+  await Form().save()
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(write.mock.calls[0][0])
+  expect(Form().pending).toBeUndefined()
   expect(write).toHaveBeenCalledOnce()
   expect(Form().autoRateLimit).toBe(false)
   expect(Form().intervalRaw).toBe('29')
-  expect(Form().conflict).toBe(committed ? 'confirm' : 'unknown')
+  expect(Form().conflict).toBe(committed ? 'confirm' : undefined)
   await Form().save()
   expect(write).toHaveBeenLastCalledWith({
     [timeout]: 17, ...(committed && { [rate]: false }),
@@ -209,20 +233,118 @@ it('keeps late edits and adopts verified fields when the next patch also loses i
   write.mockRejectedValue(new Error('504'))
   Form().setRate(true)
   await Form().save()
-  read.mockResolvedValueOnce(snapshot({ [rate]: true }))
-  const verifying = Form().verify()
+  cancel.mockResolvedValueOnce(resolved(snapshot({ [rate]: true }, 2), false))
+  const verifying = Form().cancel()
   Form().setTimeout('20')
   await verifying
   expect(Form().timeoutRaw).toBe('20')
   expect(Form().pending).toBeUndefined()
   expect(write).toHaveBeenCalledOnce()
   await Form().save()
-  expect(write).toHaveBeenLastCalledWith({ [timeout]: 20, expected: { [timeout]: 90 }, command_id: commandId })
-  read.mockResolvedValueOnce(snapshot({ [rate]: true, [timeout]: 20 }))
+  const second = write.mock.calls[1][0]
+  expect(second).toEqual({ [timeout]: 20, expected: { [timeout]: 90 }, command_id: commandId })
+  cancel.mockResolvedValueOnce({ ...snapshot({ [rate]: true, [timeout]: 20 }, 3),
+    command_id: second.command_id, command_version: 3, cancelled: false })
   Form().setRate(false)
   await Form().save()
   await Form().save()
   expect(write).toHaveBeenLastCalledWith({ [rate]: false, expected: { [rate]: true }, command_id: commandId })
+})
+
+it.each([409, 504])('retains the original command on cancellation error %s or misleading reads', async status => {
+  write.mockRejectedValueOnce(new Error('504'))
+  Form().setTimeout('0')
+  await Form().save()
+  const original = write.mock.calls[0][0]
+  Form().setTimeout('90')
+  Form().setInterval('8')
+  cancel.mockRejectedValueOnce(new ApiClientError('撤销失败', status))
+  await Form().save()
+  expect(page()).toContain('重试撤销并核实')
+  read.mockResolvedValueOnce(snapshot({ [timeout]: 0 }, 2))
+  await Form().verify()
+  await Form().verify()
+  Form().discard()
+  expect(Form().pending).toBe(original)
+  expect(Form().intervalRaw).toBe('8')
+  expect(Form().timeoutRaw).toBe('90')
+  cancel.mockResolvedValueOnce({ ...resolved(snapshot(), true), command_id: 'other' })
+  await Form().save()
+  expect(Form().pending).toBe(original)
+  cancel.mockResolvedValueOnce(resolved(snapshot(), true))
+  await Form().save()
+  expect(Form().pending).toBeUndefined()
+  expect(cancel.mock.calls.map(call => call[0])).toEqual([original, original, original])
+  expect(write).toHaveBeenCalledOnce()
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [interval]: 8, expected: { [interval]: 2 }, command_id: commandId })
+  expect(write.mock.calls[1][0].command_id).not.toBe(original.command_id)
+  expect(Form().timeoutRaw).toBe('90')
+})
+
+it('keeps an unresolved identity after a rejected retry and requires confirmation for a concurrent edit', async () => {
+  write.mockRejectedValueOnce(new Error('504')).mockRejectedValueOnce(new ApiClientError('冲突', 409))
+  Form().setTimeout('0')
+  await Form().save()
+  await Form().save()
+  expect(Form().pending).toBe(write.mock.calls[0][0])
+  Form().setTimeout('90')
+  Form().setInterval('8')
+  cancel.mockResolvedValueOnce(resolved(snapshot({ [interval]: 3 }, 2), true))
+  await Form().save()
+  expect(Form().conflict).toBe('confirm')
+  expect(Form().intervalRaw).toBe('8')
+  expect(write).toHaveBeenCalledTimes(2)
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [interval]: 8, expected: { [interval]: 3 }, command_id: commandId })
+})
+
+it.each([false, true])('isolates remounted drafts from a detached PATCH, older response=%s', async older => {
+  let finish!: (value: PushSettings) => void
+  write.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  Form().setInterval('8')
+  hooks.effects = true
+  const first = Form().save()
+  hooks.detach()
+  hooks.state = []
+  hooks.isPending = false
+  const current = older ? snapshot({ [timeout]: 0, [interval]: 8 }, 3) : snapshot()
+  hooks.data = current
+  Form().setTimeout('5')
+  expect(Form().pending).toBe(write.mock.calls[0][0])
+  finish(success(write.mock.calls[0][0], { [timeout]: older ? 90 : 0, [interval]: 8 }))
+  await first
+  expect(Form().saved).toBe(current)
+  expect(Form().pending).toBeUndefined()
+  expect(Form().timeoutRaw).toBe('5')
+  expect(hooks.showToast).not.toHaveBeenCalled()
+  if (!older) write.mockRejectedValueOnce(new ApiClientError('冲突', 409))
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [timeout]: 5, expected: { [timeout]: current[timeout] }, command_id: commandId })
+  expect(Form().conflict).toBe(older ? undefined : 'read')
+})
+
+it('keeps a remounted cancellation retry isolated from a late write response', async () => {
+  let finish!: (value: PushSettings) => void
+  write.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  Form().setTimeout('0')
+  hooks.effects = true
+  const first = Form().save()
+  hooks.detach()
+  hooks.state = []
+  hooks.isPending = false
+  Form().setInterval('8')
+  cancel.mockRejectedValueOnce(new Error('504'))
+  await Form().save()
+  finish(success(write.mock.calls[0][0], { [timeout]: 0 }))
+  await first
+  expect(Form().cancelling).toBe(true)
+  cancel.mockResolvedValueOnce(resolved(snapshot({ [timeout]: 0 }, 2), false))
+  await Form().save()
+  expect(Form().pending).toBeUndefined()
+  expect(Form().intervalRaw).toBe('8')
+  expect(Form().timeoutRaw).toBe('0')
+  expect(hooks.showToast).not.toHaveBeenCalledWith('success', expect.any(String))
 })
 
 it('does not verify a failed or incomplete reload against the old in-memory value', async () => {
@@ -230,12 +352,12 @@ it('does not verify a failed or incomplete reload against the old in-memory valu
   Form().setTimeout('0')
   await Form().save()
   Form().setTimeout('90')
-  read.mockResolvedValueOnce({ ...snapshot({ [timeout]: 0 }, 2), push_effective: initial, push_effective_version: 1, push_synced: false })
+  cancel.mockResolvedValueOnce(resolved({ ...snapshot({ [timeout]: 0 }, 2), push_effective: initial, push_effective_version: 1, push_synced: false }, false))
   await Form().save()
   expect(page()).toContain('已保存设置尚未同步')
   expect(page()).toContain('确认覆盖并保存')
   expect(Form().timeoutRaw).toBe('90')
-  expect(hooks.showToast).not.toHaveBeenCalled()
+  expect(hooks.showToast).not.toHaveBeenCalledWith('success', expect.any(String))
   await Form().save()
   expect(write).toHaveBeenLastCalledWith({ [timeout]: 90, expected: { [timeout]: 0 }, command_id: commandId })
   expect(write.mock.calls[1][0].command_id).not.toBe(write.mock.calls[0][0].command_id)
@@ -248,7 +370,7 @@ it('allows reverting after a 200 response that still reports an incomplete reloa
   Form().setTimeout('0')
   await Form().save()
   Form().setTimeout('90')
-  read.mockResolvedValueOnce({ ...snapshot({ [timeout]: 0 }, 2), push_synced: false })
+  cancel.mockResolvedValueOnce(resolved({ ...snapshot({ [timeout]: 0 }, 2), push_synced: false }, false))
   await Form().save()
   expect(Form().conflict).toBe('confirm')
   await Form().save()
@@ -341,4 +463,48 @@ it('closes the mobile menu when the dashboard navigates to the queue without a s
   layout()
   expect(layout().overlay).toBeFalsy()
   expect(layout().menu['aria-expanded']).toBe(false)
+})
+
+it('does not silently drop an explicit revert during a detached save of the same field', async () => {
+  let finish!: (value: PushSettings) => void
+  write.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  Form().setTimeout('0')
+  hooks.effects = true
+  const first = Form().save()
+  hooks.detach()
+  hooks.state = []
+  hooks.isPending = false
+  Form().setTimeout('90')
+  Form().setInterval('8')
+  finish(success(write.mock.calls[0][0], { [timeout]: 0 }))
+  await first
+  expect(Form().conflict).toBe('read')
+  await Form().save()
+  expect(write).toHaveBeenCalledOnce()
+  read.mockResolvedValueOnce(snapshot({ [timeout]: 0 }, 2))
+  await Form().verify()
+  expect(Form().conflict).toBe('confirm')
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({
+    [timeout]: 90, [interval]: 8, expected: { [timeout]: 0, [interval]: 2 }, command_id: commandId,
+  })
+})
+
+it('recovers a lost cancellation receipt in the same tab for the issuing administrator only', async () => {
+  const command = { [timeout]: 0, expected: { [timeout]: 90 }, command_id: 'b'.repeat(32) }
+  const key = 'cyxcbot_push_settings_' + hooks.account
+  const removeItem = vi.fn()
+  vi.stubGlobal('sessionStorage', {
+    getItem: (name: string) => name === key ? JSON.stringify({ command, cancelling: true }) : null,
+    setItem: vi.fn(), removeItem,
+  })
+  expect(Form().cancelling).toBe(true)
+  hooks.account += 100
+  expect(Form().pending).toBeUndefined()
+  hooks.account -= 100
+  cancel.mockResolvedValueOnce({ ...snapshot(), command_id: command.command_id, command_version: null, cancelled: true })
+  await Form().save()
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(command)
+  expect(write).not.toHaveBeenCalled()
+  expect(removeItem).toHaveBeenCalledWith(key)
 })

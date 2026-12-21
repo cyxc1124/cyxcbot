@@ -10,6 +10,7 @@ import {
   isRecordExpired,
   outcomeMeta,
   reconcileSelection,
+  removedSelectionCount,
   releaseFeedback,
   selectAllVisible,
   summarizeSelection,
@@ -253,4 +254,17 @@ it('separates the action from the resulting status when only some recipients are
   expect(outcomeMeta('partial', 'ignore').label).toBe('已忽略剩余待处理目标')
   expect(outcomeMeta('ignored', 'ignore').label).toBe('已忽略整条消息')
   expect(outcomeMeta('partial', 'release').label).toBe('部分完成')
+})
+
+it('notifies only for selected rows that leave the page', () => {
+  const previous = new Map<number, number | 'changed'>([[1, 3], [2, 1], [3, 'changed']])
+  const next = reconcileSelection(previous, [{ id: 1, version: 4, status: 'pending' } as PushQueueItem])
+  expect(removedSelectionCount(previous, next)).toBe(1)
+  expect(next.get(1)).toBe('changed')
+  expect(removedSelectionCount(next, new Map())).toBe(0)
+})
+
+it('qualifies legacy success when recipient evidence is incomplete', () => {
+  expect(outcomeMeta('success', 'push', true).label).toContain('目标未核实')
+  expect(outcomeMeta('success', 'push', false).label).toBe('成功')
 })

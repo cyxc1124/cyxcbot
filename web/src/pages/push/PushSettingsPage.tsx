@@ -19,9 +19,11 @@ export function PushSettingsPage() {
 
   const synced = isSynced(saved)
   const canReload = !synced && !pending && !conflict && !loadError
+  const cancelLabel = editor.cancelling ? '重试撤销并核实' : '撤销未执行的请求并核实'
   const saveLabel = editor.retry
     ? editor.reloading ? '重试重新加载' : '重试原请求'
-    : pending ? '先核实服务器设置' : conflict ? '确认覆盖并保存' : '保存设置'
+    : pending ? cancelLabel : conflict === 'confirm' ? '确认覆盖并保存' : '保存设置'
+  const saveDisabled = busy || (!(pending && !editor.retry) && (conflict === 'read' || !!loadError))
 
   return (
     <div className="max-w-2xl space-y-6">
@@ -54,6 +56,11 @@ export function PushSettingsPage() {
           <button type="button" className="btn-ghost" disabled={busy} onClick={editor.verify}>
             核实服务器设置
           </button>
+          {editor.retry && (
+            <button type="button" className="btn-secondary" disabled={busy} onClick={editor.cancel}>
+              {cancelLabel}
+            </button>
+          )}
           {canReload && (
             <button type="button" className="btn-secondary" disabled={busy} onClick={editor.reload}>
               重新加载已保存设置
@@ -125,11 +132,9 @@ export function PushSettingsPage() {
         </div>
 
         {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
-        {conflict && (
+        {!pending && conflict && (
           <p role="alert" className="text-sm text-amber-700 dark:text-amber-300">
-            {conflict === 'unknown'
-              ? '上次请求可能仍在处理，请稍后再次核实。'
-              : '设置冲突。已保留你的输入。'}
+            设置冲突。已保留你的输入。
             {conflict === 'read'
               ? '请先核实服务器设置，再决定是否覆盖。'
               : '请对照上方已保存值，确认后只会覆盖你修改的字段。'}
@@ -137,19 +142,21 @@ export function PushSettingsPage() {
         )}
         {pending && (
           <p className="text-sm text-muted-foreground">
-            {editor.retry
-              ? '重试将使用原请求。服务器已处理过的请求不会重复写入。'
-              : '输入已改变。请先核实服务器设置，再决定是否提交新修改。'}
+            {editor.cancelling
+              ? '尚未收到撤销回执。请重试撤销，确认后再保存新修改。'
+              : editor.retry
+                ? '重试将使用原请求。服务器已处理过的请求不会重复写入。'
+                : '请先撤销未执行的请求。已写入的设置不会自动回滚，新修改需要另行保存。'}
           </p>
         )}
 
         <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
-          {conflict && conflict !== 'read' && (
+          {!pending && conflict && conflict !== 'read' && (
             <button type="button" className="btn-ghost" disabled={busy || !!loadError} onClick={editor.discard}>
               采用已保存值
             </button>
           )}
-          <button type="submit" className="btn-primary" disabled={busy || conflict === 'read' || !!loadError}>
+          <button type="submit" className="btn-primary" disabled={saveDisabled}>
             {busy ? '处理中…' : saveLabel}
           </button>
         </div>

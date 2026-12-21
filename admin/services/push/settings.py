@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 
-from admin.schemas.push import PushSettingsUpdateRequest
+from admin.schemas.push import PushSettingsCancelRequest, PushSettingsUpdateRequest
 from shared.config.service import ConfigService
 from shared.push.command_store import CommandConflict
 from shared.push.policy import FIELDS, PolicyConflict, PolicyUpdate
@@ -27,6 +27,48 @@ async def get_push_settings(service: ConfigService) -> dict:
     }
 
 
+def _policy_update(body: PushSettingsUpdateRequest, actor: str) -> PolicyUpdate:
+    return PolicyUpdate(
+        actor=actor,
+        command_id=body.command_id,
+        expected_version=body.expected_version,
+        expected=body.expected.model_dump(exclude_none=True) if body.expected else None,
+        payload=body.model_dump(mode="json", exclude_none=True)
+        if body.command_id
+        else {},
+    )
+
+
+async def cancel_push_settings(
+    service: ConfigService, body: PushSettingsCancelRequest, actor: str
+) -> dict:
+    changes = body.model_dump(include=set(FIELDS), exclude_none=True)
+    if not changes:
+        raise HTTPException(status_code=400, detail="请提供原推送设置请求")
+    command = _policy_update(body, actor)
+    if command.expected is not None and command.expected.keys() != changes.keys():
+        raise HTTPException(
+            status_code=400, detail="请仅提供本次修改的全部推送字段的原值"
+        )
+    try:
+        version, replayed = await service.cancel_push_command(command)
+    except CommandConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    # Never run a reload or undo a committed command on a cancellation request.
+    result = await get_push_settings(service)
+    result.update(
+        command_id=body.command_id,
+        command_version=version,
+        replayed=replayed,
+        cancelled=version is None,
+        push_applied=version is not None
+        and result["push_synced"]
+        and all(result[key] == value for key, value in changes.items()),
+    )
+    return result
+
+
 async def update_push_settings(
     service: ConfigService,
     body: PushSettingsUpdateRequest,
@@ -41,17 +83,7 @@ async def update_push_settings(
     }
     command = None
     if changes:
-        command = PolicyUpdate(
-            actor=actor,
-            command_id=body.command_id,
-            expected_version=body.expected_version,
-            expected=body.expected.model_dump(exclude_none=True)
-            if body.expected
-            else None,
-            payload=body.model_dump(mode="json", exclude_none=True)
-            if body.command_id
-            else {},
-        )
+        command = _policy_update(body, actor)
     elif (
         body.expected is not None
         or body.expected_version is not None

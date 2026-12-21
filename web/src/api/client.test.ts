@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  getRunningPushBatches, getPushBatches, releasePushItems, ApiClientError,
+  cancelPushSettingsCommand, getRunningPushBatches, getPushBatches, getPushBatch, abortPushBatch, releasePushItems, ApiClientError,
   getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken,
   getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin,
   pollDouyinQrcodeLogin, putPassword, streamLogs,
@@ -318,7 +318,44 @@ it('cancels a slow read of the next batch page on navigation', async () => {
   await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
   controller.abort()
   await finished
-  expect(fetchMock.mock.calls.every(([, options]) => options.signal === controller.signal)).toBe(true)
+  expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true)
+})
+
+describe('push batch deadlines', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  it('gives each cursor its own timeout, including when the full read exceeds the deadline', async () => {
+    const reading = getRunningPushBatches()
+    await vi.advanceTimersByTimeAsync(6500)
+    replies[0]({ items: [{ id: 8 }], next_before_id: 8 })
+    await vi.advanceTimersByTimeAsync(6500)
+    replies[1]({ items: [{ id: 2 }], next_before_id: null })
+    expect((await reading).map(b => b.id)).toEqual([8, 2])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([
+    ['running', () => getRunningPushBatches()],
+    ['recent', () => getPushBatches({ limit: 10 })],
+    ['detail', () => getPushBatch(5)],
+    ['abort', () => abortPushBatch(5)],
+  ] as const)('bounds a stalled %s request and cancels the transport', async (kind, read) => {
+    const timedOut = expect(read()).rejects.toThrow(kind === 'abort' ? '结果未确认' : '读取批次超时')
+    await vi.advanceTimersByTimeAsync(8000)
+    await timedOut
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true)
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('allows a new read if a response body never settles after cancellation', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(new ReadableStream()))
+    const timedOut = expect(getRunningPushBatches()).rejects.toThrow('读取批次超时')
+    await vi.advanceTimersByTimeAsync(8000)
+    await timedOut
+    fetchMock.mockResolvedValueOnce(Response.json({ items: [{ id: 9 }], next_before_id: null }))
+    expect(await getRunningPushBatches()).toEqual([{ id: 9 }])
+  })
 })
 
 it('rejects a repeating batch cursor without requesting the same page indefinitely', async () => {
@@ -326,4 +363,20 @@ it('rejects a repeating batch cursor without requesting the same page indefinite
     .mockResolvedValueOnce(Response.json({ items: [{ id: 8 }], next_before_id: 8 }))
   await expect(getRunningPushBatches()).rejects.toThrow('批次分页位置无效')
   expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+it('cancels the exact settings command, including its original field preconditions', async () => {
+  const command = {
+    command_id: 'a'.repeat(32),
+    dynamic_online_push_timeout_minutes: 0,
+    expected: { dynamic_online_push_timeout_minutes: 90 },
+  }
+  const result = cancelPushSettingsCommand(command)
+  const [url, options] = fetchMock.mock.calls[0]
+  expect(url).toBe('/api/v1/push/settings/commands/cancel')
+  expect(options.method).toBe('POST')
+  expect(options.signal).toBeInstanceOf(AbortSignal)
+  expect(JSON.parse(options.body)).toEqual(command)
+  replies[0]({ command_id: command.command_id, cancelled: true, command_version: null })
+  await expect(result).resolves.toMatchObject({ command_id: command.command_id, cancelled: true })
 })

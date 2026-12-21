@@ -1,6 +1,7 @@
 """Regression coverage for queue and delivery history reads."""
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import timedelta
 from urllib.parse import urlencode
@@ -13,7 +14,7 @@ from test_push_admin_api import api_env as api_env
 from test_push_admin_contract import _api, _selection
 
 from shared.db.defaults import utcnow
-from shared.db.models import PushAttempt
+from shared.db.models import PushAttempt, PushDeliveryRecord
 from shared.push import (
     EVENT_TYPE_PINNED,
     DeliveryRecordInput,
@@ -102,6 +103,91 @@ async def test_event_only_legacy_records_require_an_unambiguous_non_pin(api_env)
     for item in (first, second, pinned):
         assert not (await _api(api_env, f"queue/{item.item_id}"))["records"]
     assert (await _api(api_env, "records"))["total"] == 2
+
+
+@pytest.mark.parametrize("alias", ["video", "live_session", "live_source"])
+async def test_legacy_event_aliases_need_a_single_snapshot_even_after_cleanup(
+    api_env, alias
+):
+    store = api_env["store"]
+    if alias == "video":
+        request = replace(_claim_request("1001"), summary="A")
+        other = replace(_claim_request("1002"), summary="B", event_type="video")
+    else:
+
+        def live(room, event, group):
+            return build_request_from_legacy_live_entry(
+                room,
+                "start",
+                {
+                    "groups": [group],
+                    "message": [{"type": "text", "data": {"text": group}}],
+                },
+                session_id=event,
+            )
+
+        request = live("777", "777:1234", "1001")
+        other = live("0777" if alias == "live_source" else "777", "0777:1234", "1002")
+    first = await store.enqueue(request)
+    path = f"queue/{first.item_id}"
+    direct = await _legacy_record(store, request, item_id=first.item_id)
+    await _legacy_record(store, request)
+    historical = await _legacy_record(store, other)
+    assert [r["id"] for r in (await _api(api_env, path))["records"]][0] == historical
+    second = await store.enqueue(other)
+    assert first.item_id != second.item_id
+    assert [r["id"] for r in (await _api(api_env, path))["records"]] == [direct]
+    peer = await _api(api_env, f"queue/{second.item_id}")
+    assert not peer["records"]
+    await _api(api_env, "queue/ignore", {"items": [_selection(peer)]})
+    async with api_env["dispatcher"].session() as db, db.begin():
+        deleted, _ = await store.cleanup_terminal_items(
+            now=utcnow() + timedelta(days=31), session=db
+        )
+    assert deleted == 1
+    assert [r["id"] for r in (await _api(api_env, path))["records"]] == [direct]
+
+
+async def test_corrupt_targets_do_not_hide_other_records_or_invent_receipts(api_env):
+    store = api_env["store"]
+    request = _claim_request("1001")
+    pk = (await store.enqueue(request)).item_id
+    valid = TargetRecordSnapshot("onebot", "group", "1001", "uncertain").to_dict()
+    bad_targets = [
+        None,
+        {**valid, "part_progress": None},
+        {**valid, "target_id": 1001},
+        {**valid, "status": None},
+        {**valid, "error": "\ud800"},
+    ]
+    raw = [
+        ("[]", 0),
+        ("not json", 1),
+        ("null", 0),
+        (json.dumps([valid]), 2),
+        (json.dumps([*bad_targets, valid]), len(bad_targets) + 1),
+        (json.dumps([valid]), 1),
+    ]
+    ids = [await _legacy_record(store, request, item_id=pk) for _ in raw]
+    async with api_env["dispatcher"].session() as db, db.begin():
+        for key, (payload, total) in zip(ids, raw, strict=True):
+            await db.execute(
+                update(PushDeliveryRecord)
+                .where(PushDeliveryRecord.id == key)
+                .values(
+                    target_total=total,
+                    targets_json=payload,
+                    outcome="failed" if key == ids[-1] else "success",
+                )
+            )
+    page = await _api(api_env, "records")
+    detail = await _api(api_env, f"queue/{pk}")
+    assert page["total"] == len(raw)
+    assert page["items"] == detail["records"]
+    for index, row in enumerate(reversed(page["items"])):
+        assert row["targets_incomplete"] is (index != len(raw) - 1)
+        assert row["target_total"] == raw[index][1] and row["target_succeeded"] == 0
+        assert row["targets"] == ([] if index < 3 else [valid])
 
 
 async def test_literal_keyword_in_queue_and_history(api_env):

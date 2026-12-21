@@ -23,6 +23,7 @@ import {
   platformLabel,
   type QueueSelection,
   reconcileSelection,
+  removedSelectionCount,
   releaseFeedback,
   selectAllVisible,
   summarizeSelection,
@@ -52,7 +53,12 @@ export function PushQueuePage() {
   const [appliedEndTime, setAppliedEndTime] = useState('')
   const [page, setPage] = useState(1)
 
-  const [selection, setSelection] = useState<QueueSelection>(() => new Map())
+  const [selection, replaceSelection] = useState<QueueSelection>(() => new Map())
+  const [removedCount, setRemovedCount] = useState(0)
+  const setSelection: typeof replaceSelection = (next) => {
+    setRemovedCount(0)
+    replaceSelection(next)
+  }
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
 
   // 后台轮询可能改变分页，展示与提交都使用打开确认框时的选择和版本。
@@ -79,12 +85,11 @@ export function PushQueuePage() {
   if (queue && queue !== previous) {
     setPrevious(queue)
     const last = Math.max(1, Math.ceil(queue.total / PAGE_SIZE))
-    if (page > last && !queue.items.length) {
-      setPage(last)
-      setSelection(new Map())
-    } else {
-      setSelection(reconcileSelection(selection, queue.items))
-    }
+    const next = reconcileSelection(selection, queue.items)
+    const removed = removedSelectionCount(selection, next)
+    if (removed) setRemovedCount(removedCount + removed)
+    replaceSelection(next)
+    if (page > last && !queue.items.length) setPage(last)
   }
   const items = queue?.items ?? []
   const selectedItems = items.filter((item) => selection.get(item.id) === item.version)
@@ -225,6 +230,12 @@ export function PushQueuePage() {
         </div>
       )}
 
+      {removedCount > 0 && (
+        <p role="status" className="rounded-xl bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
+          列表更新后，{removedCount} 条消息已不在当前页，已取消勾选。请核对剩余选择。
+        </p>
+      )}
+
       <ActiveBatchBanner batches={runningBatches} onUpdated={finishWrite} />
 
       {error && <LoadErrorBanner message={error} onRetry={() => void refresh()} />}
@@ -332,7 +343,7 @@ export function PushQueuePage() {
             <button
               type="button"
               className="btn-primary px-3.5 py-1.5 text-xs"
-              disabled={!settings || !selectedItems.length || submitting || selectedItems.some((item) => item.handler_available === false)}
+              disabled={!settings || !selectedItems.length || submitting || selectedItems.some((item) => item.handler_available === false || !!item.release_blocked_reason)}
               onClick={() => setReleaseSelection(selectedItems)}
             >
               批量放行 ({selectedItems.length})
@@ -416,7 +427,7 @@ export function PushQueuePage() {
                     <button
                       type="button"
                       className="btn-primary min-h-9 px-3 py-1.5 text-xs"
-                      disabled={!settings || submitting || item.handler_available === false}
+                      disabled={!settings || submitting || item.handler_available === false || !!item.release_blocked_reason}
                       onClick={() => setReleaseSelection([item])}
                     >
                       放行
@@ -457,6 +468,9 @@ export function PushQueuePage() {
                   </p>
                 )}
 
+                {item.release_blocked_reason && item.release_blocked_reason !== item.media_note && (
+                  <p className="text-sm text-amber-700 dark:text-amber-300">{item.release_blocked_reason}</p>
+                )}
                 {item.media_note && (
                   <div className="ml-7 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
                     媒体提示：{item.media_note}

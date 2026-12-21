@@ -15,15 +15,17 @@ from sqlalchemy import select
 
 from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
-from shared.db.models import PushAttempt, PushBatch, PushDeliveryRecord, PushDispatchJob
+from shared.db.models import PushBatch, PushDeliveryRecord, PushDispatchJob
 from shared.notify.delivery import DeliveryCancelledError
 from shared.push import outbox
 from shared.push.lifecycle import TIMEOUT_REASON
 from shared.push.live_sources import route_live_item
+from shared.push.media import EMPTY_MEDIA_NOTE, empty_materialized_body
 from shared.push.permit import SubmissionPermit
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
 from shared.push.receipts import interrupt_attempts
-from shared.push.recovery import _audit_result
+from shared.push.recovery import _audit_result, _expired_receipts
+from shared.push.settings import is_dynamic_post
 from shared.push.settlement import (
     counted_outcome,
     interrupt_target,
@@ -51,6 +53,7 @@ from shared.push.types import (
     TARGET_STATUS_UNSUBSCRIBED,
     TRIGGER_MODE_AUTO,
     TRIGGER_MODE_MANUAL,
+    ensure_utc,
 )
 
 from .contracts import (
@@ -148,43 +151,47 @@ class BatchExecution:
         self.finish_lock = asyncio.Lock()
         self.completed_count = self.failed_count = self.aborted_count = 0
 
+    async def _initialize(self):
+        self.epochs = await self.store.plan_epochs(self.batch_id)
+        if self.active.automatic:
+            async with self.dispatcher.session() as db:
+                deadline = await db.scalar(
+                    select(PushDispatchJob.auto_deadline_at).where(
+                        PushDispatchJob.batch_id == self.batch_id
+                    )
+                )
+            if deadline is not None:
+                self.dispatcher.tighten_deadlines({self.batch_id: deadline})
+        pipelines = defaultdict(list)
+        for item_id in self.ids:
+            item = await self.store.get_item(item_id)
+            if item is None:
+                continue
+            if item.source_plugin == PLUGIN_LIVE_MONITOR:
+                async with self.dispatcher.session() as db:
+                    if not await route_live_item(db, item):
+                        self.reasons[item_id].append("同号直播间存在冲突记录，等待核实")
+                        continue
+            # A message can have other pending recipients and even other active plans.
+            item.current_batch_id = self.batch_id
+            for t in item.targets:
+                if (
+                    t.id in self.epochs
+                    and t.owner_batch_id == self.batch_id
+                    and self._sendable(t)
+                ):
+                    pipelines[
+                        t.channel, t.target_type, normalize_target_id(t.target_id)
+                    ].append((item, t))
+                    self.remaining[item_id] += 1
+        return pipelines
+
     async def run(self):
+        pipelines = await wait_with_abort(
+            self._initialize, (self.active.abort_event, self.deadline_reached)
+        )
         tasks = []
         try:
-            self.epochs = await self.store.plan_epochs(self.batch_id)
-            if self.active.automatic:
-                async with self.dispatcher.session() as db:
-                    deadline = await db.scalar(
-                        select(PushDispatchJob.auto_deadline_at).where(
-                            PushDispatchJob.batch_id == self.batch_id
-                        )
-                    )
-                if deadline is not None:
-                    self.dispatcher.tighten_deadlines({self.batch_id: deadline})
-            pipelines = defaultdict(list)
-            for item_id in self.ids:
-                item = await self.store.get_item(item_id)
-                if item is None:
-                    continue
-                if item.source_plugin == PLUGIN_LIVE_MONITOR:
-                    async with self.dispatcher.session() as db:
-                        if not await route_live_item(db, item):
-                            self.reasons[item_id].append(
-                                "同号直播间存在冲突记录，等待核实"
-                            )
-                            continue
-                # A message can have other pending recipients and even other active plans.
-                item.current_batch_id = self.batch_id
-                for t in item.targets:
-                    if (
-                        t.id in self.epochs
-                        and t.owner_batch_id == self.batch_id
-                        and self._sendable(t)
-                    ):
-                        pipelines[
-                            t.channel, t.target_type, normalize_target_id(t.target_id)
-                        ].append((item, t))
-                        self.remaining[item_id] += 1
             self.active.initialized = True
             check_deadline(self.active)
             for work in pipelines.values():
@@ -313,12 +320,31 @@ class BatchExecution:
                 late = [t for t in item.targets if t.owner_batch_id == self.batch_id]
                 if not late:
                     return OUTCOME_EXPIRED
-                outcome, counted, reason = await self._settle_expired(db, batch, late)
+                result = await self._settle_expired(db, batch, late)
+                if result is None:
+                    return OUTCOME_EXPIRED
+                outcome, counted, reason = result
             else:
                 _, outcome = res
                 counted = outcome == OUTCOME_ABORTED or (
                     aborted and outcome == OUTCOME_PARTIAL
                 )
+                # can_submit can reject an expired DB plan before an in-memory
+                # deadline notification. Record the actual reason under the job lock.
+                if (
+                    self.active.automatic
+                    and outcome != OUTCOME_SUCCESS
+                    and not self.deadline_reached.is_set()
+                ):
+                    cutoff = ensure_utc(
+                        await db.scalar(
+                            select(PushDispatchJob.auto_deadline_at).where(
+                                PushDispatchJob.batch_id == self.batch_id
+                            )
+                        )
+                    )
+                    if cutoff is not None and cutoff <= utcnow():
+                        self.deadline_reached.set()
                 if (
                     self.active.automatic
                     and item.status == QUEUE_STATUS_PENDING
@@ -367,25 +393,11 @@ class BatchExecution:
             for target in pending:
                 interrupt_target(target, batch, intervals)
             await restore_interrupted_clocks(db, utcnow(), intervals)
-        confirmed = set(
-            await db.scalars(
-                select(PushAttempt.target_pk).where(
-                    PushAttempt.batch_id == batch.id,
-                    PushAttempt.target_pk.in_([t.id for t in late]),
-                    PushAttempt.status == "confirmed",
-                    PushAttempt.part_key.like("body:%"),
-                )
-            )
-        )
-        outcome, counted = _audit_result(late, batch, True, unknown, None, confirmed)
+        receipts = await _expired_receipts(db, [late[0].item_id])
+        result = _audit_result(late, batch, True, unknown, None, receipts)
         for target in late:
             target.owner_batch_id = None
-        reason = (
-            "事件失效前已发出的请求送达情况待核实，不能重发"
-            if unknown or any(t.status == TARGET_STATUS_UNCERTAIN for t in late)
-            else "事件失效前已发出的请求收到回执"
-        )
-        return outcome, counted, reason
+        return result
 
     def _sendable(self, target):
         return target.status in SENDABLE_TARGET_STATUSES and not (
@@ -530,6 +542,20 @@ class BatchExecution:
         await wait_with_abort(lambda: stack.enter_async_context(network), events)
         return False
 
+    async def _check_render_deadline(self, item) -> bool:
+        if not self.active.automatic or not is_dynamic_post(item):
+            return True
+        async with self.dispatcher.session() as db:
+            deadline = await db.scalar(
+                select(PushDispatchJob.auto_deadline_at).where(
+                    PushDispatchJob.batch_id == self.batch_id
+                )
+            )
+        if deadline is not None:
+            self.dispatcher.tighten_deadlines({self.batch_id: deadline})
+        check_deadline(self.active)
+        return not self.deadline_reached.is_set()
+
     async def _prepare(self, item, registration):
 
         # Last-waiter cancellation must let a local SQLite write finish before
@@ -554,7 +580,7 @@ class BatchExecution:
             def ready():
                 return any(self._can_send(item, registration, t) for t in eligible)
 
-            if not ready():
+            if not await self._check_render_deadline(item) or not ready():
                 return None
             token = _prepare_check.set(ready)
             try:
@@ -721,7 +747,7 @@ class BatchExecution:
                 prepared.payload, fingerprint, snapshot=snapshot, previous=previous
             )
             if actual is None:
-                self.reasons[item.id].append("媒体缺失，没有可发送的正文")
+                self.reasons[item.id].append(EMPTY_MEDIA_NOTE)
                 return False
             if actual != fingerprint or previous.startswith("ob:"):
                 # Renderer aliases never prove equality of two omitted-media bodies.
@@ -751,6 +777,11 @@ class BatchExecution:
                 if mismatch:
                     restored_from = previous
                 fingerprint = actual
+        elif not target.part_progress and empty_materialized_body(prepared.payload):
+            # Prevent a standalone @all. Preserve the existing missing-part
+            # checkpoints for official QQ plans that have already started.
+            self.reasons[item.id].append(EMPTY_MEDIA_NOTE)
+            return False
         if target.part_progress and not (
             (
                 target.plan_fingerprint
@@ -975,6 +1006,13 @@ class _PartGuard:
             if not self():
                 raise DeliveryCancelledError("推送目标已取消")
             yield
+
+    async def wait_for_calling_hook(self, hook: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await wait_with_abort(hook, self.lease.abort_events)
+        except DispatchAbortedError:
+            # NoneBot 会捕获钩子异常，交由紧随其后的 before_part 拒绝提交。
+            return
 
     async def wait_for_lock(self, lock: asyncio.Lock) -> bool:
         """Wait for a passive reply without reserving a network slot or a part."""

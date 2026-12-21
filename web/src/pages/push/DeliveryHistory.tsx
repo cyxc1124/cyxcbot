@@ -43,12 +43,13 @@ export function DeliveryHistory({ item }: { item: PushQueueItem }) {
         </div>
       )}
       {records.slice(0, 5).map((rec) => {
-        const meta = outcomeMeta(rec.outcome, rec.action)
+        const meta = outcomeMeta(rec.outcome, rec.action, rec.targets_incomplete)
         return (
           <div key={rec.id} className="flex flex-wrap items-center gap-2 text-muted-foreground">
             <span className={meta.className}>{meta.label}</span>
             <span>{formatDateTime(rec.created_at)}</span>
             <span>操作人：{rec.actor || '系统'}</span>
+            {rec.targets_incomplete && <span>目标明细不完整，请核实送达情况</span>}
             {rec.reason && <span className="break-words">· {rec.reason}</span>}
           </div>
         )

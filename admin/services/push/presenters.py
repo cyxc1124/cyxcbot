@@ -6,10 +6,14 @@ import asyncio
 import json
 from typing import Any, Dict, Optional
 
+from pydantic import ValidationError
+
+from admin.schemas.push import PushRecordTargetResponse
 from shared.push import (
     ACTION_EXPIRE,
     ACTION_IGNORE,
     OUTCOME_EXPIRED,
+    OUTCOME_SUCCESS,
     QUEUE_STATUS_PENDING,
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_FAILED,
@@ -22,7 +26,7 @@ from shared.push import (
     get_push_dispatcher,
 )
 from shared.push.media import inspect_snapshot_media
-from shared.push.types import TARGET_STATUS_SKIPPED
+from shared.push.types import MEDIA_STATUS_NONE, TARGET_STATUS_SKIPPED
 
 
 def _inspect_queue_media(snapshots):
@@ -107,8 +111,9 @@ def _serialize_queue_item(item, dispatcher, channels, media) -> Dict[str, Any]:
         "last_attempt_at": item.last_attempt_at,
         "summary": item.summary,
         "source_url": item.source_url,
-        "media_status": media[0],
-        "media_note": media[1],
+        "media_status": media.status,
+        "media_note": media.note,
+        "release_blocked_reason": media.release_blocked_reason,
         "at_all_configured": item.at_all_configured,
         "current_batch_id": item.current_batch_id,
         "version": item.version,
@@ -141,7 +146,22 @@ def _serialize_batch(batch, phase) -> Dict[str, Any]:
     }
 
 
-def _serialize_records(rows):
+async def _serialize_record_page(rows):
+    snapshots = {
+        rec.queue_item_id: (rec.pending_payload, MEDIA_STATUS_NONE, None)
+        for rec, _ in rows
+        if rec.pending_payload
+    }
+    blocked = {}
+    if snapshots:
+        media = await asyncio.to_thread(_inspect_queue_media, snapshots.values())
+        for item_id, snapshot in zip(snapshots, media, strict=True):
+            if snapshot.release_blocked_reason:
+                blocked[item_id] = snapshot.release_blocked_reason
+    return _serialize_records(rows, blocked)
+
+
+def _serialize_records(rows, blocked_by_item):
     """A successful batch can still leave other, previously offline targets pending."""
     dispatcher = get_push_dispatcher()
     result = []
@@ -154,7 +174,9 @@ def _serialize_records(rows):
         )
         blocked = None
         if pending:
-            if dispatcher.get_handler(rec.source_plugin) is None:
+            if rec.queue_item_id in blocked_by_item:
+                blocked = blocked_by_item[rec.queue_item_id]
+            elif dispatcher.get_handler(rec.source_plugin) is None:
                 blocked = "来源处理器未就绪"
             elif not rec.has_available_target:
                 blocked = "暂无在线且可放行的目标"
@@ -162,15 +184,38 @@ def _serialize_records(rows):
     return result
 
 
+def _record_targets(record) -> tuple[list[PushRecordTargetResponse], bool]:
+    """Keep the stored counts separate from the readable target evidence."""
+    try:
+        raw_targets = json.loads(record.targets_json)
+    except TypeError, ValueError, RecursionError:
+        return [], True
+    if not isinstance(raw_targets, list):
+        return [], True
+    targets = []
+    incomplete = len(raw_targets) != record.target_total
+    for raw in raw_targets:
+        try:
+            target = PushRecordTargetResponse.model_validate(raw, strict=True)
+            if target.error:
+                # JSON permits lone surrogate escapes that HTTP cannot encode.
+                target.error.encode("utf-8")
+        except ValidationError, UnicodeEncodeError:
+            incomplete = True
+            continue
+        targets.append(target)
+    sent = sum(target.status == TARGET_STATUS_SENT for target in targets)
+    if sent != record.target_succeeded or (
+        record.outcome == OUTCOME_SUCCESS and not sent
+    ):
+        incomplete = True
+    return targets, incomplete
+
+
 def _serialize_delivery_record(
     record, queue_item_status: Optional[str], pending: bool, blocked: str | None
 ) -> Dict[str, Any]:
-    try:
-        raw_targets = json.loads(record.targets_json or "[]")
-        if not isinstance(raw_targets, list):
-            raw_targets = []
-    except json.JSONDecodeError:
-        raw_targets = []
+    targets, incomplete = _record_targets(record)
     return {
         "id": record.id,
         "queue_item_id": record.queue_item_id,
@@ -193,7 +238,8 @@ def _serialize_delivery_record(
         "target_failed": record.target_failed,
         "target_rejected": record.target_rejected,
         "target_skipped": record.target_skipped,
-        "targets": raw_targets,
+        "targets": targets,
+        "targets_incomplete": incomplete,
         "reason": record.reason,
         "created_at": record.created_at,
         "queue_item_status": queue_item_status,

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Children, isValidElement, type ReactNode } from 'react'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
-import { abortPushBatch } from '../../api/client'
+import { abortPushBatch, getPushBatch } from '../../api/client'
 import type { PushBatch } from '../../api/types'
 const hooks = vi.hoisted(() => ({
   values: [] as unknown[],
@@ -27,6 +27,7 @@ vi.mock('react', async (original) => ({
 vi.mock('../../api/client', () => ({
   ApiClientError: class extends Error {},
   abortPushBatch: vi.fn(),
+  getPushBatch: vi.fn(),
 }))
 
 const showToast = vi.hoisted(() => vi.fn())
@@ -73,15 +74,30 @@ it.each([
 
 it('allows abort retry immediately after a failed POST while page reconciliation is pending', async () => {
   vi.mocked(abortPushBatch).mockRejectedValue(new Error('503'))
+  vi.mocked(getPushBatch).mockReturnValue(new Promise(() => {}))
   const onUpdated = vi.fn(() => new Promise<void>(() => {}))
   const click = abortButton(ActiveBatchBanner({ batches: [batch], onUpdated }))!
   click()
   click()
   await vi.advanceTimersByTimeAsync(0)
   expect(abortPushBatch).toHaveBeenCalledOnce()
+  expect(getPushBatch).toHaveBeenCalledWith(batch.id)
   expect(onUpdated).toHaveBeenCalledWith(undefined)
   expect(showToast).toHaveBeenCalledWith('error', '503')
   click()
   await vi.advanceTimersByTimeAsync(0)
   expect(abortPushBatch).toHaveBeenCalledTimes(2)
+})
+
+it.each([
+  { ...batch, abort_requested: true },
+  { ...batch, status: 'completed' },
+])('applies a confirmed batch after an ambiguous POST without waiting for the list', async checked => {
+  vi.mocked(abortPushBatch).mockRejectedValue(new Error('结果未确认'))
+  vi.mocked(getPushBatch).mockResolvedValue(checked)
+  const onUpdated = vi.fn(() => new Promise<void>(() => {}))
+  abortButton(ActiveBatchBanner({ batches: [batch], onUpdated }))!()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(onUpdated).toHaveBeenLastCalledWith(checked)
+  expect(abortPushBatch).toHaveBeenCalledOnce()
 })

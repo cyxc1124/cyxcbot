@@ -5,14 +5,18 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from shared.db.dispatch_schema import (
+    ATTEMPT,
+    DECISION,
+    DECISIONS,
+    JOB,
+    pending_dispatch_ddl,
+)
+
 revision = "6cf18ad7e0f9"
 down_revision = "c8b41d3a070e"
 branch_labels = None
 depends_on = None
-
-JOB = "shared_db_pushdispatchjob"
-ATTEMPT = "shared_db_pushattempt"
-DECISION = "shared_db_pushdecision"
 
 
 def _event_key(row) -> str | None:
@@ -115,77 +119,10 @@ def upgrade(name: str = "") -> None:
     if name:
         return
     # 旧批次只允许恢复和结算，不能在升级时补发执行权。
-    op.create_table(
-        JOB,
-        sa.Column(
-            "batch_id",
-            sa.Integer(),
-            sa.ForeignKey("shared_db_pushbatch.id", ondelete="CASCADE"),
-            primary_key=True,
-            autoincrement=False,
-        ),
-        sa.Column("run_id", sa.String(64), nullable=False),
-        sa.Column("phase", sa.String(16), nullable=False, server_default="ready"),
-        sa.Column("owner_id", sa.String(64)),
-        sa.Column("claim_token", sa.String(64)),
-        sa.Column("expires_at", sa.DateTime(timezone=True)),
-        sa.Column(
-            "auto_rate_limit_enabled",
-            sa.Boolean(),
-            nullable=False,
-            server_default=sa.false(),
-        ),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-    )
-    op.create_index(
-        "ix_pushdispatchjob_phase_run_batch", JOB, ["phase", "run_id", "batch_id"]
-    )
-    op.create_index("ix_pushdispatchjob_phase_expires", JOB, ["phase", "expires_at"])
-    op.create_table(
-        ATTEMPT,
-        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
-        sa.Column(
-            "target_pk",
-            sa.Integer(),
-            sa.ForeignKey("shared_db_pushqueuetarget.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-        sa.Column("batch_id", sa.Integer(), nullable=False),
-        sa.Column("claim_token", sa.String(64)),
-        sa.Column("part_key", sa.String(128), nullable=False),
-        sa.Column("status", sa.String(24), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-        sqlite_autoincrement=True,
-    )
-    op.create_index(
-        "ix_pushattempt_target_part_id", ATTEMPT, ["target_pk", "part_key", "id"]
-    )
-    op.create_index("ix_pushattempt_batch_status", ATTEMPT, ["batch_id", "status"])
-    decisions = op.create_table(
-        DECISION,
-        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
-        sa.Column("event_key", sa.String(255), nullable=False),
-        sa.Column("target_key", sa.String(160), nullable=False),
-        sa.Column(
-            "subscription_id",
-            sa.String(32),
-            nullable=False,
-            server_default=sa.text("''"),
-        ),
-        sa.Column("decision", sa.String(24), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.UniqueConstraint(
-            "event_key",
-            "target_key",
-            "subscription_id",
-            "decision",
-            name="uq_pushdecision_event_target_subscription_decision",
-        ),
-        sqlite_autoincrement=True,
-    )
-    _restore_decisions(op.get_bind(), decisions)
+    db = op.get_bind()
+    for obj in pending_dispatch_ddl(sa.inspect(db)):
+        obj.create(db)
+    _restore_decisions(db, DECISIONS)
 
 
 def downgrade(name: str = "") -> None:

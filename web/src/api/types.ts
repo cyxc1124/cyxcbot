@@ -980,6 +980,7 @@ export interface PushTargetCounts {
 }
 
 export interface PushQueueItem {
+  release_blocked_reason?: string | null
   handler_available?: boolean
   id: number
   platform: string
@@ -1095,6 +1096,7 @@ export interface PushRecordTarget {
 }
 
 export interface PushDeliveryRecord {
+  targets_incomplete?: boolean
   id: number
   queue_item_id: number | null
   batch_id: number | null
@@ -1152,6 +1154,12 @@ export type PushSettingsUpdate = Partial<PushSettingsValues> & {
   command_id?: string
   expected_version?: number
   expected?: Partial<PushSettingsValues>
+}
+
+export type PushSettingsCommand = PushSettingsUpdate & { command_id: string }
+
+export interface PushSettingsCancellation extends PushSettings {
+  cancelled: boolean
 }
 
 export type PushCategory = 'all' | 'bilibili_dynamic' | 'bilibili_live' | 'x_tweet'

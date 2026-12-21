@@ -6,7 +6,14 @@ from playwright.sync_api import Page, Route, expect, sync_playwright
 from push_confirmation import DIST, message
 
 
-def check_page(page: Page, action: str, *, opened: bool = False, fail: bool = False):
+def check_page(
+    page: Page,
+    action: str,
+    *,
+    opened: bool = False,
+    fail: bool = False,
+    refresh: bool = False,
+):
     records = action == "retry"
     ignore = action == "ignore"
     confirm = "确认忽略" if ignore else "确认放行"
@@ -23,6 +30,7 @@ def check_page(page: Page, action: str, *, opened: bool = False, fail: bool = Fa
     )
     writes = []
     details = []
+    held_settings = []
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
 
@@ -42,7 +50,8 @@ def check_page(page: Page, action: str, *, opened: bool = False, fail: bool = Fa
                 route.fulfill(json=dict(results=[], accepted_ids=[], ignored_ids=[]))
             return
         if endpoint == "push/settings" and fail and writes:
-            # Keep the post-write refresh pending until the page closes.
+            # Keep the post-write refresh pending through the assertions.
+            held_settings.append(route)
             return
         if endpoint.startswith("push/queue/"):
             details.append(route)
@@ -80,10 +89,39 @@ def check_page(page: Page, action: str, *, opened: bool = False, fail: bool = Fa
         expect(page.get_by_role("button", name="读取中…")).to_be_disabled()
         expect(retry.last).to_be_disabled()
         assert len(details) == 1
+        if refresh:
+            page.get_by_text("刷新记录", exact=True).click()
+            expect(retry.first).to_be_enabled()
+            details[0].fulfill(json=first)
+            with page.expect_request("**/push/queue/202"):
+                retry.last.click()
+            details[1].fulfill(json=items[1])
+            expect(dialog).to_contain_text("消息 202")
+            assert not writes and not errors
+            page.wait_for_load_state("networkidle", timeout=4000)
+            page.unroute_all(behavior="wait")
+            page.close()
+            return
         details[0].fulfill(json=first)
         expect(dialog).to_contain_text("消息 201")
     else:
         page.get_by_label("全选本页").check()
+        if refresh:
+            items.pop(0)
+            page.clock.fast_forward(2200)
+            expect(
+                page.get_by_text("已不在当前页，已取消勾选", exact=False)
+            ).to_be_visible()
+            expect(page.get_by_label("选择消息 作者 202")).to_be_checked()
+            page.get_by_text(f"{bulk} (1)", exact=True).click()
+            dialog.get_by_text(confirm, exact=True).click()
+            expect(dialog).not_to_be_visible()
+            assert len(writes) == 1 and not errors
+            assert writes[0][1]["items"] == [dict(id=202, version=1)]
+            page.wait_for_load_state("networkidle", timeout=4000)
+            page.unroute_all(behavior="wait")
+            page.close()
+            return
         if opened or fail:
             page.get_by_text(f"{bulk} (2)", exact=True).click()
         if not fail:
@@ -127,6 +165,9 @@ def check_page(page: Page, action: str, *, opened: bool = False, fail: bool = Fa
         page.get_by_text(f"{bulk} (2)", exact=True).click()
         expect(dialog).to_contain_text("2 个群或好友，共 3 次待投递")
     assert not errors, errors
+    for route in held_settings:
+        route.abort()
+    page.unroute_all(behavior="wait")
     page.close()
 
 
@@ -138,4 +179,5 @@ if __name__ == "__main__":
                 check_page(browser.new_page(), action, opened=opened)
         for action in ["release", "ignore", "retry"]:
             check_page(browser.new_page(), action, fail=True)
+            check_page(browser.new_page(), action, refresh=True)
         browser.close()

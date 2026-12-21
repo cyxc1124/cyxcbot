@@ -27,7 +27,7 @@ function ReleaseConfirmation({ selection, intervalSeconds, submitting, error, re
   const uncertain = recipients.filter(({ target }) => target.status === 'uncertain')
   const offline = recipients.filter(({ target }) => target.channel_available === false)
   const disabled = uniqueTargetCount === 0 || offline.length === recipients.length ||
-    selection.some((item) => item.handler_available === false) || (uncertain.length > 0 && !confirmed)
+    selection.some((item) => item.handler_available === false || !!item.release_blocked_reason) || (uncertain.length > 0 && !confirmed)
 
   return (
     <ConfirmDialog

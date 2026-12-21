@@ -103,6 +103,11 @@ async def test_claimed_initialization_does_not_hold_an_expired_plan(
     monkeypatch.setattr(d.store, "plan_epochs", blocked)
     req = _claim_request("10001")
     if not missed_wakeup:
+        # A claimed worker must stop its own read even if the sweeper is delayed.
+        async def delayed_reaper(*args, **kwargs):
+            await resume.wait()
+
+        monkeypatch.setattr(d, "_recover_due", delayed_reaper)
         req = replace(req, event_time=utcnow() - timedelta(seconds=59))
     plan = await _stage(api_env, req)
     task = d.start_auto(plan)

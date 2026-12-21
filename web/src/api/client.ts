@@ -64,6 +64,8 @@ import type {
   PushRecordListResponse,
   PushReleaseResponse,
   PushSettings,
+  PushSettingsCancellation,
+  PushSettingsCommand,
   PushSettingsUpdate,
   PushSummary,
   VisionBalanceResult,
@@ -911,8 +913,28 @@ export const ignorePushItems = (selection: PushSelection[], reason = '', command
     body: JSON.stringify({ items: selection.map(({ id, version }) => ({ id, version })), reason, command_id: commandId }),
   })
 
+// 限制每次请求（含响应体）的等待时间，翻页时重新计时。
+async function batchRequest<T>(path: string, { signal: parent, method = 'GET' }: RequestInit = {}): Promise<T> {
+  const controller = new AbortController()
+  const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(method === 'POST'
+        ? '中止请求超时，结果未确认，请核实后重试'
+        : '读取批次超时，请稍后重试'))
+      controller.abort()
+    }, 8000)
+  })
+  try {
+    return await Promise.race([request<T>(path, { signal, method }), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export const getPushBatches = (params: { status?: string; limit?: number; before_id?: number } = {}, signal?: AbortSignal) =>
-  request<PushBatchListResponse>(
+  batchRequest<PushBatchListResponse>(
     `/push/batches${buildQuery(params as Record<string, string | number | undefined>)}`,
     { signal },
   )
@@ -933,12 +955,10 @@ export async function getRunningPushBatches(signal?: AbortSignal): Promise<PushB
 }
 
 export const getPushBatch = (batchId: number) =>
-  request<PushBatch>(`/push/batches/${batchId}`)
+  batchRequest<PushBatch>(`/push/batches/${batchId}`)
 
 export const abortPushBatch = (batchId: number) =>
-  request<PushBatchAbortResponse>(`/push/batches/${batchId}/abort`, {
-    method: 'POST',
-  })
+  batchRequest<PushBatchAbortResponse>(`/push/batches/${batchId}/abort`, { method: 'POST' })
 
 export const getPushRecords = (params: {
   trigger_mode?: string
@@ -963,7 +983,15 @@ export const getPushSettings = (signal?: AbortSignal) => request<PushSettings>('
 export const updatePushSettings = (data: PushSettingsUpdate) =>
   request<PushSettings>('/push/settings', {
     method: 'PATCH',
+    signal: AbortSignal.timeout(15000),
     body: JSON.stringify(data),
+  })
+
+export const cancelPushSettingsCommand = (command: PushSettingsCommand) =>
+  request<PushSettingsCancellation>('/push/settings/commands/cancel', {
+    method: 'POST',
+    body: JSON.stringify(command),
+    signal: AbortSignal.timeout(15000),
   })
 
 export const getRecentLogs = (

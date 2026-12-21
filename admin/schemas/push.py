@@ -93,6 +93,7 @@ class PushQueueItemResponse(BaseModel):
     source_url: str
     media_status: str
     media_note: Optional[str] = None
+    release_blocked_reason: str | None = None
     at_all_configured: bool = False
     current_batch_id: Optional[int] = None
     version: int = 1
@@ -221,12 +222,12 @@ class PushBatchAbortResponse(BaseModel):
 
 
 class PushRecordTargetResponse(BaseModel):
-    channel: str = ""
-    target_type: str = ""
-    target_id: str = ""
-    status: str = ""
-    part_progress: int = 0
-    total_parts: Optional[int] = None
+    channel: str = Field(pattern=r"\S")
+    target_type: str = Field(pattern=r"\S")
+    target_id: str = Field(pattern=r"\S")
+    status: str = Field(pattern=r"\S")
+    part_progress: int = Field(default=0, ge=0)
+    total_parts: Optional[int] = Field(default=None, ge=0)
     error: Optional[str] = None
 
 
@@ -253,6 +254,7 @@ class PushDeliveryRecordResponse(BaseModel):
     target_rejected: int
     target_skipped: int
     targets: list[PushRecordTargetResponse] = Field(default_factory=list)
+    targets_incomplete: bool = False
     reason: Optional[str] = None
     created_at: datetime
     queue_item_status: Optional[str] = None
@@ -286,6 +288,10 @@ class PushSettingsResponse(PushSettingsValues):
     replayed: bool = False
 
 
+class PushSettingsCancelResponse(PushSettingsResponse):
+    cancelled: bool
+
+
 class PushSettingsFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -302,9 +308,16 @@ class PushSettingsFields(BaseModel):
     )
 
 
+SettingsCommandId = Annotated[
+    str, Field(min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$")
+]
+
+
 class PushSettingsUpdateRequest(PushSettingsFields):
     expected: PushSettingsFields | None = None
     expected_version: StrictInt | None = Field(default=None, ge=0)
-    command_id: str | None = Field(
-        default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$"
-    )
+    command_id: SettingsCommandId | None = None
+
+
+class PushSettingsCancelRequest(PushSettingsUpdateRequest):
+    command_id: SettingsCommandId = Field(...)

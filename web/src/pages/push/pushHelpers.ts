@@ -65,6 +65,14 @@ export function selectAllVisible(items: PushQueueItem[]): QueueSelection {
   return new Map(items.filter((item) => item.status === 'pending').map(({ id, version }) => [id, version]))
 }
 
+export function removedSelectionCount(previous: QueueSelection, current: QueueSelection) {
+  let count = 0
+  for (const [id, version] of previous) {
+    if (version !== 'changed' && !current.has(id)) count++
+  }
+  return count
+}
+
 export function reconcileSelection(selected: QueueSelection, items: PushQueueItem[]): QueueSelection {
   const next: QueueSelection = new Map()
   for (const { id, version, status } of items) {
@@ -251,7 +259,10 @@ export function targetStatusMeta(status: string): { label: string; className: st
   }
 }
 
-export function outcomeMeta(outcome: string, action?: string): { label: string; className: string } {
+export function outcomeMeta(outcome: string, action?: string, incomplete = false): { label: string; className: string } {
+  if (incomplete && outcome === 'success') {
+    return { label: '原记录成功，目标未核实', className: 'badge-warning' }
+  }
   if (action === 'ignore') {
     return outcome === 'partial'
       ? { label: '已忽略剩余待处理目标', className: 'badge-warning' }

@@ -27,6 +27,24 @@ describe('push query isolation', () => {
     cache.clear()
   })
 
+  it('ignores a late 202 after a completed poll removed the batch, even without recent history', () => {
+    const cache = createPushClient()
+    cache.setQueryData(keys.running, [two])
+    refreshPush(cache, keys.root, { ...one, abort_requested: true })
+    expect(cache.getQueryData(keys.running)).toEqual([two])
+    cache.clear()
+  })
+
+  it('preserves a terminal recent status while the running read is behind', () => {
+    const cache = createPushClient()
+    const stopped = { ...one, status: 'completed' }
+    cache.setQueryData(keys.running, [one, two])
+    cache.setQueryData(keys.recent, { items: [stopped, two] })
+    refreshPush(cache, keys.root, { ...one, abort_requested: true })
+    expect(cache.getQueryData(keys.recent)).toEqual({ items: [stopped, two] })
+    cache.clear()
+  })
+
   it.each([keys.running, keys.detail, keys.settings, keys.records, keys.summary, keys.queue])(
     'manual refresh replaces a stalled first read of %s/%s', async (...key) => {
       const cache = createPushClient()

@@ -11,10 +11,13 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 import httpx
+from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter
+from nonebot.adapters.onebot.v11 import Bot as OneBot
 from nonebot.adapters.onebot.v11.exception import ActionFailed as OneBotActionFailed
 from nonebot.adapters.onebot.v11.message import Message
 from nonebot.adapters.qq import Bot as QQBot
@@ -205,18 +208,113 @@ async def _before_part(can_send: Callable[[], bool] | None) -> None:
         raise DeliveryCancelledError("推送目标已取消")
 
 
+class _OneBotPostAdapter:
+    """单次推送使用的 SDK 视图。调用钩子和其他消息仍使用在线 Bot。"""
+
+    def __init__(self, bot: OneBot, guard: Any) -> None:
+        self.bot = bot
+        self.guard = guard
+        self.submitted = False
+        self.receipt = None
+        self.error = None
+
+    async def _calling(self, hook, _, api, data):
+        call = partial(hook, self.bot, api, data)
+        wait = getattr(self.guard, "wait_for_calling_hook", None)
+        await (wait(call) if wait else call())
+
+    async def _called(self, hook, _, *args):
+        await hook(self.bot, *args)
+
+    async def invoke(self, api: str, params: dict[str, Any]) -> Any:
+        if not self.guard():
+            raise DeliveryCancelledError("推送目标已取消")
+        view = OneBot(self, self.bot.self_id)
+        view._calling_api_hook = {
+            partial(self._calling, hook) for hook in self.bot._calling_api_hook
+        }
+        view._called_api_hook = {
+            partial(self._called, hook) for hook in self.bot._called_api_hook
+        }
+        if view._calling_api_hook and hasattr(self.guard, "release_network"):
+            await self.guard.release_network()
+        self.target_key = "group_id" if api == "send_group_msg" else "user_id"
+        self.target_id = params[self.target_key]
+        await view.call_api(api, **params)
+        # MockApiException 可以跳过请求或覆盖结果，均不能替代真实的投递回执。
+        if self.error is not None:
+            raise self.error
+        if not self.submitted:
+            raise DeliveryCancelledError("OneBot 调用钩子阻止了消息提交")
+        return self.receipt
+
+    def _take(self) -> None:
+        if not self.guard.take_permit():
+            raise DeliveryCancelledError("发送许可已失效")
+        self.submitted = True
+
+    async def _send(self, socket, data: str) -> None:
+        self._take()
+        await socket.send(data)
+
+    async def _call_api(self, bot, api, **data):
+        try:
+            if data.get(self.target_key) != self.target_id:
+                raise DeliveryCancelledError("OneBot 调用钩子更改了推送目标")
+            await _before_part(self.guard)
+            adapter = self.bot.adapter
+            native = (
+                getattr(adapter._call_api, "__func__", None) is OneBotAdapter._call_api
+            )
+            if native and (socket := adapter.connections.get(self.bot.self_id)):
+                # SDK 先序列化，再在这次调用的 WebSocket.send 入口消费许可。
+                view = SimpleNamespace(
+                    connections={
+                        bot.self_id: SimpleNamespace(send=partial(self._send, socket))
+                    },
+                    config=adapter.config,
+                    _result_store=adapter._result_store,
+                )
+                result = await OneBotAdapter._call_api(view, self.bot, api, **data)
+            else:
+                # HTTP 由 SDK 构造带凭据的请求，进入 driver.request 前没有异步等待。
+                self._take()
+                result = await adapter._call_api(self.bot, api, **data)
+            self.receipt = result.copy() if isinstance(result, dict) else result
+            return result
+        except Exception as exc:
+            self.error = exc
+            raise
+        finally:
+            if not self.submitted and self.guard.in_flight:
+                await self.guard.not_sent()
+            if bot._called_api_hook and hasattr(self.guard, "release_network"):
+                await self.guard.release_network()
+
+
 async def _send_onebot_part(
     can_send: Callable[[], bool] | None,
-    send: Callable[..., Awaitable[Any]],
+    bot: Any,
+    api: str,
     **params: Any,
 ) -> None:
-    await _before_part(can_send)
+    send = getattr(bot, api)
     take = getattr(can_send, "take_permit", None)
-    if take is not None and not take():
-        await can_send.not_sent()
-        raise DeliveryCancelledError("发送许可已失效")
     try:
-        receipt = await send(**params)
+        if (
+            take is not None
+            and isinstance(bot, OneBot)
+            and isinstance(send, partial)
+            and getattr(send.func, "__func__", None) is OneBot.call_api
+            and send.args == (api,)
+        ):
+            receipt = await _OneBotPostAdapter(bot, can_send).invoke(api, params)
+        else:
+            await _before_part(can_send)
+            if take is not None and not take():
+                await can_send.not_sent()
+                raise DeliveryCancelledError("发送许可已失效")
+            receipt = await send(**params)
     except OneBotActionFailed as exc:
         if getattr(can_send, "in_flight", False) and exc.info.get("status") == "failed":
             await can_send.not_sent(attempted=True)
@@ -779,7 +877,7 @@ async def send_group(
                     )
                     payload = prefix + message
                 await _send_onebot_part(
-                    can_send, bot.send_group_msg, group_id=int(gid), message=payload
+                    can_send, bot, "send_group_msg", group_id=int(gid), message=payload
                 )
             except DeliveryCancelledError:
                 raise
@@ -837,7 +935,7 @@ async def send_user(
         for bot in bots:
             try:
                 await _send_onebot_part(
-                    can_send, bot.send_private_msg, user_id=int(uid), message=message
+                    can_send, bot, "send_private_msg", user_id=int(uid), message=message
                 )
             except DeliveryCancelledError:
                 raise

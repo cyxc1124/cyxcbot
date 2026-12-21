@@ -20,9 +20,8 @@ def before_deadline(now: datetime):
     return or_(Job.auto_deadline_at.is_(None), Job.auto_deadline_at > now)
 
 
-def recovery_deadline(job=Job):
-    """Recover overdue work independently of handoff and worker lease extensions."""
-    pending_receipt = (
+def pending_receipt(job=Job):
+    return exists(
         select(PushQueueTarget.id)
         .where(
             PushQueueTarget.owner_batch_id == job.batch_id,
@@ -30,13 +29,17 @@ def recovery_deadline(job=Job):
         )
         .correlate(job)
     )
+
+
+def recovery_deadline(job=Job):
+    """Recover overdue work independently of handoff and worker lease extensions."""
     return case(
         (
             and_(
                 job.auto_deadline_at < job.expires_at,
                 or_(
                     job.phase == READY,
-                    and_(job.phase == CLAIMED, ~exists(pending_receipt)),
+                    and_(job.phase == CLAIMED, ~pending_receipt(job)),
                 ),
             ),
             job.auto_deadline_at,

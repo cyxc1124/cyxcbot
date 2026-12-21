@@ -8,7 +8,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import exists, or_, select, update
+from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -90,11 +90,8 @@ def _matches(item: PushQueueItem, request: PushEnqueueRequest, signature: str) -
     return bool(saved.get("segments")) and saved.get("_rendered_from") == signature
 
 
-async def _event_rows(
-    db: AsyncSession, request: PushEnqueueRequest
-) -> list[PushQueueItem]:
-    # Older databases have used several spellings of the dedupe key. The
-    # archived prefix is only used for an explicitly superseded pin cycle.
+def same_event(model, request: PushEnqueueRequest | PushQueueItem):
+    """Match an event across legacy spellings in both the queue and its audit log."""
     kinds = (EVENT_TYPE_DYNAMIC, EVENT_TYPE_VIDEO)
     source = str(request.source_key)
     sources = [source]
@@ -102,17 +99,26 @@ async def _event_rows(
     if request.source_plugin == PLUGIN_LIVE_MONITOR:
         sources = live_room_variants(source)
         events = _event_ids(source, str(request.event_id))
+    return and_(
+        model.source_plugin == request.source_plugin,
+        model.source_key.in_(sources),
+        model.event_id.in_(events),
+        model.platform == request.platform,
+        model.event_type.in_(
+            kinds if request.event_type in kinds else (request.event_type,)
+        ),
+    )
+
+
+async def _event_rows(
+    db: AsyncSession, request: PushEnqueueRequest
+) -> list[PushQueueItem]:
+    # The archived prefix is only used for an explicitly superseded pin cycle.
     rows = await db.scalars(
         select(PushQueueItem)
         .options(selectinload(PushQueueItem.targets))
         .where(
-            PushQueueItem.source_plugin == request.source_plugin,
-            PushQueueItem.source_key.in_(sources),
-            PushQueueItem.event_id.in_(events),
-            PushQueueItem.platform == request.platform,
-            PushQueueItem.event_type.in_(
-                kinds if request.event_type in kinds else (request.event_type,)
-            ),
+            same_event(PushQueueItem, request),
             ~PushQueueItem.dedupe_key.startswith("archived:"),
         )
         .order_by(PushQueueItem.id)
