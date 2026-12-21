@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { PushQueueItem } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
-import { channelLabel, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
+import { createCommandId, channelLabel, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
 
 type ReleaseDialogProps = {
   selection: PushQueueItem[]
@@ -11,11 +11,6 @@ type ReleaseDialogProps = {
   retry?: boolean
   onCancel: () => void
   onConfirm: (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => Promise<void>
-}
-
-// 在同一个确认框内重试网络请求时沿用操作 ID。
-function createCommandId() {
-  return Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16).padStart(8, '0')).join('')
 }
 
 export function ReleaseDialog(props: ReleaseDialogProps) {

@@ -1003,6 +1003,7 @@ export interface PushQueueItem {
   at_all_configured: boolean
   current_batch_id: number | null
   version: number
+  progress_version?: number
   created_at: string
   updated_at: string
   target_counts: PushTargetCounts
@@ -1130,12 +1131,27 @@ export interface PushRecordListResponse {
   page_size: number
 }
 
-export interface PushSettings {
+export interface PushSettingsValues {
   push_target_interval_seconds: number
   push_auto_rate_limit_enabled: boolean
   dynamic_online_push_timeout_minutes: number
 }
 
-export type PushSettingsUpdate = Partial<PushSettings>
+export interface PushSettings extends PushSettingsValues {
+  push_version: number
+  push_effective_version: number | null
+  push_effective: PushSettingsValues
+  push_synced: boolean
+  push_applied?: boolean | null
+  command_id?: string | null
+  command_version?: number | null
+  replayed?: boolean
+}
+
+export type PushSettingsUpdate = Partial<PushSettingsValues> & {
+  command_id?: string
+  expected_version?: number
+  expected?: Partial<PushSettingsValues>
+}
 
 export type PushCategory = 'all' | 'bilibili_dynamic' | 'bilibili_live' | 'x_tweet'

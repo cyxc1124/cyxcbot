@@ -905,10 +905,10 @@ export const releasePushItems = (
     }),
   })
 
-export const ignorePushItems = (selection: PushSelection[], reason = '') =>
+export const ignorePushItems = (selection: PushSelection[], reason = '', commandId?: string) =>
   request<PushIgnoreResponse>('/push/queue/ignore', {
     method: 'POST',
-    body: JSON.stringify({ items: selection.map(({ id, version }) => ({ id, version })), reason }),
+    body: JSON.stringify({ items: selection.map(({ id, version }) => ({ id, version })), reason, command_id: commandId }),
   })
 
 export const getPushBatches = (params: { status?: string; limit?: number; before_id?: number } = {}, signal?: AbortSignal) =>
