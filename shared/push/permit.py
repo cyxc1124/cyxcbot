@@ -104,6 +104,10 @@ class SubmissionPermit:
         self._generation = None
         self._attempt_id = attempt_id
 
+    @property
+    def waiting(self) -> bool:
+        return any(gate.writers for gate in self._gates)
+
     async def begin(self) -> None:
         """Start a new DB read only after competing writers have left."""
         while True:

@@ -110,3 +110,43 @@ async def test_revocation_after_last_db_read_blocks_first_transport(
     assert [r["status"] for r in detail["delivery_attempts"]] == [
         "confirmed" if submitted else "not_sent"
     ]
+
+
+async def test_waiting_for_revocation_yields_the_last_network_slot(
+    api_env, monkeypatch
+):
+    from dataclasses import replace
+
+    d = api_env["dispatcher"]
+    d._network = asyncio.Semaphore(1)
+    sent = []
+
+    async def send(*, group_id, message):
+        sent.append(group_id)
+        return {"message_id": len(sent)}
+
+    _onebot(api_env, monkeypatch, send)
+    waiting = asyncio.Event()
+    begin = SubmissionPermit.begin
+
+    async def observe(self):
+        if self.waiting:
+            waiting.set()
+        return await begin(self)
+
+    monkeypatch.setattr(SubmissionPermit, "begin", observe)
+    first = await d.store.enqueue(_claim_request("10001"))
+    second = await d.store.enqueue(replace(_claim_request("10002"), event_id="202"))
+    async with d.session() as session:
+        tx = await session.begin()
+        invalidate(session, item_id=first.item_id)
+        try:
+            a = await d.release_items([first.item_id])
+            await asyncio.wait_for(waiting.wait(), 3)
+            b = await d.release_items([second.item_id])
+            await asyncio.wait_for(d.wait_for_batch(b.batch_id), 3)
+            assert sent == [10002]
+        finally:
+            await tx.rollback()
+    await asyncio.wait_for(d.wait_for_batch(a.batch_id), 3)
+    assert sent == [10002, 10001]

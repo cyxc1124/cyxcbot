@@ -839,6 +839,10 @@ class BatchExecution:
             )
         except _HandlerChanged:
             raise
+        except DeliveryCancelledError as exc:
+            result = TargetSendResult(
+                success=False, error=str(exc), actually_attempted=False
+            )
         except Exception as exc:
             logger.opt(exception=True).error("发送消息 {} 失败", item.id)
             result = TargetSendResult(success=False, error=str(exc))
@@ -1054,6 +1058,13 @@ class _PartGuard:
                     self.attempt_id,
                     watch_policy=run.active.automatic and is_dynamic_post(self.item),
                 )
+                if self.permit.waiting:
+                    # A slow writer must not occupy all transport slots. Discard
+                    # the unused reservation and validate again after waking.
+                    await self.release_network()
+                    await wait_with_abort(self.permit.begin, self.lease.abort_events)
+                    await self.not_sent()
+                    continue
                 await self.permit.begin()
                 current = await run.store.get_claimed_target(
                     self.item.id, run.batch_id, self.target.id, self.attempt_id
