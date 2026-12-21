@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
 from shared.db.models import PushSubscriptionState
+from shared.push.permit import invalidate
 from shared.push.types import ensure_utc
 
 
@@ -77,6 +78,11 @@ async def update_subscriptions(
         else:
             members[name] = uuid4().hex
             joined[name] = now
+    if fresh:
+        invalidate(db, source=(plugin, key))
+    else:
+        for name in old.keys() - members.keys():
+            invalidate(db, membership=(plugin, key, name))
     row.joined_at = joined
     row.members = members
     await db.flush()

@@ -211,6 +211,10 @@ async def _send_onebot_part(
     **params: Any,
 ) -> None:
     await _before_part(can_send)
+    take = getattr(can_send, "take_permit", None)
+    if take is not None and not take():
+        await can_send.not_sent()
+        raise DeliveryCancelledError("发送许可已失效")
     try:
         receipt = await send(**params)
     except OneBotActionFailed as exc:
@@ -293,8 +297,8 @@ async def _official_request(
         try:
             if (
                 _official_last_sent.get(target) == last
-                and can_send.ready_to_submit()
                 and (expires_at is None or can_send.monotonic() < expires_at)
+                and getattr(can_send, "take_permit", can_send.ready_to_submit)()
             ):
                 try:
                     yield

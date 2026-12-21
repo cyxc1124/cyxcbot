@@ -51,6 +51,7 @@ from shared.push.live_sources import (
     removable_live_items,
 )
 from shared.push.media import collect_referenced_media_names, prune_unreferenced_media
+from shared.push.permit import invalidate
 from shared.push.pin_origins import (
     load_pin_facts,
     preserve_pin_origins,
@@ -1000,6 +1001,7 @@ class PushQueueStore:
             ):
                 return False
 
+            invalidate(db, item_id=item_id)
             row_version = int(row.version)
             entry = self._item_record(
                 row,
@@ -1125,6 +1127,7 @@ class PushQueueStore:
                     keep is None or (target.target_type, target.target_id) not in keep
                 ):
                     changed.add(target.item_id)
+                    invalidate(session, target_pk=target.id)
                     removed.append(target.id)
             for chunk in batched(removed, _MAINTENANCE_PAGE):
                 res = await session.execute(

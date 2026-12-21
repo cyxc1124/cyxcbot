@@ -29,6 +29,7 @@ from shared.push.channel_state import (
     get_channel_availability_service,
 )
 from shared.push.decisions import _event_key
+from shared.push.permit import invalidate
 from shared.push.queue_store import (
     PushQueueStore,
     get_push_queue_store,
@@ -571,6 +572,7 @@ class PushDispatcher:
         async def request():
             async with self._lock:
                 async with self.session() as db, db.begin():
+                    invalidate(db, batch_id=batch_id)
                     changed = await db.execute(
                         update(PushBatch)
                         .where(

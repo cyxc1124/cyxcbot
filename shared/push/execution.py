@@ -19,6 +19,7 @@ from shared.db.models import PushAttempt, PushBatch, PushDeliveryRecord
 from shared.notify.delivery import DeliveryCancelledError
 from shared.push import outbox
 from shared.push.live_sources import route_live_item
+from shared.push.permit import SubmissionPermit
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
 from shared.push.receipts import interrupt_attempts
 from shared.push.recovery import _audit_result
@@ -900,6 +901,7 @@ class _PartGuard:
         self.offset = self.next_part = target.part_progress
         self.total: int | None = None
         self.attempt_id: int | None = None
+        self.permit: SubmissionPermit | None = None
         self.completed = False
         self.blocked = False
         self.unsubscribed = False
@@ -983,7 +985,15 @@ class _PartGuard:
         return self()
 
     def ready_to_submit(self) -> bool:
-        return self.in_flight and self() and self.lease.remaining_wait() <= 0
+        return (
+            self.permit is not None
+            and self.permit.valid(self.attempt_id)
+            and self()
+            and self.lease.remaining_wait() <= 0
+        )
+
+    def take_permit(self) -> bool:
+        return self.ready_to_submit() and self.permit.take(self.attempt_id)
 
     async def wait_before_part(self, delay: float = 0.0) -> bool:
         self.track_requests()
@@ -1037,6 +1047,14 @@ class _PartGuard:
                 self.unsubscribed = not await run._subscribed(
                     self.registration, self.item, self.target
                 )
+                self.permit = SubmissionPermit(
+                    run.batch_id,
+                    self.item,
+                    self.target,
+                    self.attempt_id,
+                    watch_policy=run.active.automatic and is_dynamic_post(self.item),
+                )
+                await self.permit.begin()
                 current = await run.store.get_claimed_target(
                     self.item.id, run.batch_id, self.target.id, self.attempt_id
                 )
