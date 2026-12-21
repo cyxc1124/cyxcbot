@@ -398,7 +398,7 @@ class TargetRateLimiter:
             )
             acquired = True
 
-            await lease.restore()
+            await wait_with_abort(lease.restore, abort_events)
             await lease.wait()
             yield lease
         finally:

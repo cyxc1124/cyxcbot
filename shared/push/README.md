@@ -119,3 +119,15 @@
 删除或停用订阅时，同一事务内撤销对应的未发送目标。重新添加相同群或好友不会使旧投递计划恢复有效。
 
 使用操作标识时，即使所有目标离线导致本次未受理，重试仍返回同一冲突结果。恢复连接后需重新确认。已撤销订阅的在途请求即使回执未知，也不会恢复为可放行目标。
+
+### 推送策略的保存与核实
+
+通用设置与推送设置共用 `shared/push/policy.py`。GET 返回持久化的三个配置字段和 `push_version`，另有最近完成重载的 `push_effective`、`push_effective_version` 和 `push_synced`。两端不同步时不能依据内存旧值宣称保存成功。新自动提交受限，受影响的消息保留给管理员处理。
+
+PATCH 只提交改动字段，`expected` 传相同字段的原值，支持不同管理员并行编辑不同字段。同字段冲突或 `expected_version` 不匹配时返回 409。附 `command_id` 后可使用原参数核实超时操作。`command_version` 指原申请，`push_applied` 只有在已同步且字段与本次修改匹配时为真。重试已保存的操作可补做重载，不重复写入或覆盖新值。
+
+```json
+{"push_target_interval_seconds":30,"expected":{"push_target_interval_seconds":15},"command_id":"shift-42"}
+```
+
+运行中的推送状态由 `admin/services/push/queries.py` 读出，`presenters.py` 负责展示。操作提交使用消息 `version`。分段展示另看 `progress_version`，不要用它批准发送。旧回执没有可靠消息关联时，若已知内容、接收人或保留决定与当前快照冲突，仅在全局记录展示。缺失素材后只有能验证为原始快照、无进度及未知结果且能确认未送达时，重新批准才允许用恢复的原图重新绑定分段。

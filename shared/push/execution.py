@@ -656,8 +656,11 @@ class BatchExecution:
                 raise DispatchAbortedError("通道已变化")
             if not await self._valid(item, registration, target):
                 return
-            current = await self.store.get_claimed_target(
-                item.id, self.batch_id, target.id
+            current = await wait_with_abort(
+                lambda: self.store.get_claimed_target(
+                    item.id, self.batch_id, target.id
+                ),
+                self._stop_events(target),
             )
             if current is None or not self._sendable(current):
                 return
@@ -686,7 +689,10 @@ class BatchExecution:
         return targets
 
     async def _subscribed(self, registration, item, target):
-        groups, users = await self._active_targets(item, registration)
+        groups, users = await wait_with_abort(
+            lambda: self._active_targets(item, registration),
+            self._stop_events(target),
+        )
         return target.target_id in (groups if target.target_type == "group" else users)
 
     async def _unsubscribe(self, item, target, registration):
@@ -1044,9 +1050,8 @@ class _PartGuard:
             if self.attempt_id is None:
                 return False
             try:
-                self.unsubscribed = not await wait_with_abort(
-                    lambda: run._subscribed(self.registration, self.item, self.target),
-                    self.lease.abort_events,
+                self.unsubscribed = not await run._subscribed(
+                    self.registration, self.item, self.target
                 )
                 self.permit = SubmissionPermit(
                     run.batch_id,

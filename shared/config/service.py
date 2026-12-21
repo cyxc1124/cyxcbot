@@ -633,8 +633,14 @@ class ConfigService:
         async with get_session() as session:
             async with session.begin():
                 if values.keys() & set(policy.FIELDS):
+                    current = await policy.read_policy(session, lock=True)
+                    # A prior writer may have lost its COMMIT acknowledgement.
+                    # Observe its restrictions before replacing them under this lock.
+                    self.observe_push_policy(
+                        current.version, current.dynamic_online_push_timeout_minutes
+                    )
                     receipt = await policy.prepare_policy_update(
-                        session, values, push_command
+                        session, values, push_command, current=current
                     )
                     if receipt.replayed:
                         return receipt

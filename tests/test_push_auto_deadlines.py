@@ -158,7 +158,10 @@ async def test_predecessor_can_only_extend_ready_until_utc_limit(api_env, monkey
     await _pending(api_env, second.item_id)
 
 
-async def test_unsubmitted_reservation_is_cancellable_at_deadline(api_env, monkeypatch):
+@pytest.mark.parametrize("reserved", [False, True])
+async def test_unsubmitted_wait_is_cancellable_at_deadline(
+    api_env, monkeypatch, reserved
+):
     await _online(api_env)
     await _settings(api_env, 0, limited=False)
     d = api_env["dispatcher"]
@@ -168,7 +171,7 @@ async def test_unsubmitted_reservation_is_cancellable_at_deadline(api_env, monke
 
     async def hold(item_id, batch_id, target_id, attempt_id=None):
         result = await original(item_id, batch_id, target_id, attempt_id)
-        if attempt_id:
+        if bool(attempt_id) == reserved and not entered.is_set():
             entered.set()
             await release.wait()
         return result
@@ -191,9 +194,13 @@ async def test_unsubmitted_reservation_is_cancellable_at_deadline(api_env, monke
         await _settings(api_env, 1, limited=False)
         await _settings(api_env, 0, limited=False)
         row = await _pending(api_env, event.item_id)
-        assert not calls and [a["status"] for a in row["delivery_attempts"]] == [
-            "not_sent"
-        ]
+        assert not calls and [a["status"] for a in row["delivery_attempts"]] == (
+            ["not_sent"] if reserved else []
+        )
+        await asyncio.wait_for(asyncio.shield(task), 3)
+        decision = await _api(api_env, "queue/release", {"items": [_selection(row)]})
+        await asyncio.wait_for(d.wait_for_batch(decision["batch"]["id"]), 3)
+        assert calls == [10001]
     finally:
         release.set()
         await task

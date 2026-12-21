@@ -146,9 +146,10 @@ async def prepare_policy_update(
     session: AsyncSession,
     values: dict[str, str],
     command: PolicyUpdate | None,
+    *,
+    current: Policy,
 ) -> PolicyReceipt:
     """Apply preconditions and tighten existing jobs in the caller's transaction."""
-    current = await read_policy(session, lock=True)
     entry = None
     if command:
         if command.command_id:
