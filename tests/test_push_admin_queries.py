@@ -406,3 +406,116 @@ async def test_attempt_progress_is_independent_of_approval_version(api_env):
                 new_status or attempt.status
             )
             seen.add(current["progress_version"])
+
+
+@pytest.mark.parametrize("offset", [0, -1])
+async def test_legacy_x_remaining(api_env, offset):
+    from shared.push import CHANNEL_OFFICIAL_QQ, build_request_from_legacy_x_pending
+
+    env = api_env
+    dispatcher = env["dispatcher"]
+    store = env["store"]
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    class Held(_SimpleHandler):
+        async def prepare_message(self, *args, **kwargs):
+            started.set()
+            await resume.wait()
+            return await super().prepare_message(*args, **kwargs)
+
+    handler = Held({"alice": {"1001", "OPEN_B"}})
+    dispatcher.register_handler("x_monitor", handler)
+    await env["ch_svc"].record_channel_disconnected(
+        CHANNEL_OFFICIAL_QQ, still_connected=False
+    )
+
+    def legacy(n):
+        return build_request_from_legacy_x_pending(
+            "alice",
+            tweet_id="201",
+            fingerprint="roster:aaa",
+            group_entries=[("1001", 0), ("OPEN_B", n)],
+            user_entries=[],
+        )
+
+    item = await store.enqueue(legacy(0))
+    path = "queue/" + str(item.item_id)
+    prev = await _api(env, path)
+    release = await _api(env, "queue/release", {"items": [_selection(prev)]})
+    bid = release["batch"]["id"]
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        merge = await store.enqueue(legacy(offset))
+        assert merge.item_id == item.item_id
+        detail = await _api(env, path)
+        summary = await _api(env, "summary")
+        queue = await _api(env, "queue")
+        if offset == -1:
+            ignored = await _api(env, "queue/ignore", {"items": [_selection(detail)]})
+            assert (
+                queue["total"] == summary["pending_count"] == 0
+                and ignored["ignored_ids"] == []
+            )
+        else:
+            assert queue["total"] == summary["pending_count"] == 1
+    finally:
+        resume.set()
+        await dispatcher.wait_for_batch(bid)
+
+
+@pytest.mark.parametrize("change", ["none", "offline", "handler"])
+async def test_detail_during_media(api_env, change, monkeypatch):
+    from shared.push import CHANNEL_OFFICIAL_QQ
+
+    env = api_env
+    dispatcher = env["dispatcher"]
+    store = env["store"]
+    dispatcher.register_handler(
+        "dynamic_monitor", _SimpleHandler({"100": {"1001", "OPEN_B"}})
+    )
+    await env["ch_svc"].record_channel_disconnected(
+        CHANNEL_OFFICIAL_QQ, still_connected=False
+    )
+    req = _claim_request("1001", "OPEN_B")
+    item = await store.enqueue(req)
+    path = f"queue/{item.item_id}"
+    prev = await _api(env, path)
+    release = await _api(env, "queue/release", {"items": [_selection(prev)]})
+    await dispatcher.wait_for_batch(release["batch"]["id"])
+    await env["ch_svc"].record_channel_connected(CHANNEL_OFFICIAL_QQ)
+    before = await _api(env, path)
+    from admin.services.push import presenters
+
+    orig = asyncio.to_thread
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def block_media(fn, *args, **kwargs):
+        if fn is presenters._inspect_queue_media:
+            entered.set()
+            await resume.wait()
+        return await orig(fn, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(asyncio, "to_thread", block_media)
+        read = asyncio.create_task(_api(env, path))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            if change == "handler":
+                dispatcher.unregister_handler("dynamic_monitor")
+            elif change == "offline":
+                await env["ch_svc"].record_channel_disconnected(
+                    CHANNEL_OFFICIAL_QQ, still_connected=False
+                )
+        finally:
+            resume.set()
+            during = await read
+    after = await _api(env, path)
+
+    def view(item):
+        return (
+            item["handler_available"],
+            item["targets"][1]["channel_available"],
+            item["records"][0]["can_re_release"],
+        )
+
+    assert during in (before, after)

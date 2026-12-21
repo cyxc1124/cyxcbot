@@ -55,7 +55,7 @@
 
 ## Web Admin 管理接口（`/api/v1/push`）
 
-所有接口均沿用管理员鉴权（`RequireSetup` + `AdminUser`），并经 `admin/services/monitor_bridge.py` 桥接调用，不在接口层直接导入 `plugins.*`；请求体严格禁止自定义接收人字段：
+所有接口均沿用管理员鉴权（`RequireSetup` + `AdminUser`），由 `admin/services/push/` 处理命令、配置和查询，监控插件调用仍经 `admin/services/monitor_bridge.py` 桥接，不在接口层直接导入 `plugins.*`；请求体严格禁止自定义接收人字段：
 
 - `GET /api/v1/push/summary`：轻量级待发送总数（`pending_count`）、按平台/类型计数、运行中批次计数及双通道可用状态，与未筛选待发送列表口径一致。
 - `GET /api/v1/push/queue` / `GET /api/v1/push/queue/{item_id}`：分页筛选（状态、分类、平台、事件类型、作者/房间、关键词、时间范围）及只读目标与分段进度详情。

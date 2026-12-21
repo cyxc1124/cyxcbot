@@ -936,6 +936,7 @@ class PushQueueTarget(Model):
     pin_body_fact: Mapped[Optional[str]] = query_expression()
     execution_phase: Mapped[Optional[str]] = query_expression()
     progress_version: Mapped[Optional[int]] = query_expression()
+    submission_deadline: Mapped[Optional[datetime]] = query_expression()
     item: Mapped["PushQueueItem"] = relationship(back_populates="targets")
 
 

@@ -16,7 +16,7 @@ from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushPlanTarget, PushQueueItem, PushQueueTarget
 from shared.push.decisions import preserve_observation, read_decisions
 from shared.push.live_sources import _event_ids, live_room_variants
-from shared.push.plan_store import can_submit
+from shared.push.plan_store import active_status, can_submit
 from shared.push.subscriptions import capture_subscriptions
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
@@ -236,6 +236,8 @@ async def _merge(
             item.status_reason = None
             item.last_outcome = None
             item.enqueue_reason = request.enqueue_reason
+    elif previous == QUEUE_STATUS_PENDING and (active := active_status(item.targets)):
+        item.status = active
     elif previous != QUEUE_STATUS_COMPLETED and all(
         t.status not in SENDABLE_TARGET_STATUSES and t.owner_batch_id is None
         for t in item.targets

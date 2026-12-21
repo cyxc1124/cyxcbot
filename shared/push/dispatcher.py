@@ -327,7 +327,11 @@ class PushDispatcher:
 
     async def _recover_due(self, bid, *, shutdown=False):
         try:
-            await self._finalize_orphaned_aborted_batch(bid, staged_only=shutdown)
+            # Recovery revokes the old worker, which can cancel its own last
+            # read. Finish the local settlement transaction before propagating it.
+            await finish_handoff(
+                self._finalize_orphaned_aborted_batch(bid, staged_only=shutdown)
+            )
         except Exception:
             logger.opt(exception=True).warning(
                 "回收推送批次 {} 失败，保留待后续恢复", bid

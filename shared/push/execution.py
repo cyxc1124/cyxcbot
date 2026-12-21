@@ -1076,8 +1076,15 @@ class _PartGuard:
                     ),
                     self.lease.abort_events,
                 )
-                if current is not None and current.status == TARGET_STATUS_UNCERTAIN:
-                    self.target.status = current.status
+                if current is not None:
+                    if current.status == TARGET_STATUS_UNCERTAIN:
+                        self.target.status = current.status
+                    # A lost COMMIT reply may have suppressed the timer notification.
+                    # Recheck the persisted limit at handoff, after the final await.
+                    if run.active.automatic and current.submission_deadline is not None:
+                        run.dispatcher.tighten_deadlines(
+                            {run.batch_id: current.submission_deadline}
+                        )
                 ready = (
                     not self.unsubscribed
                     and current is not None

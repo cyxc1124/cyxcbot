@@ -26,6 +26,7 @@ from shared.push import (
     PLATFORM_BILIBILI,
     PLATFORM_X,
     QUEUE_STATUS_PENDING,
+    SENDABLE_TARGET_STATUSES,
     TRIGGER_MODE_MANUAL,
     get_channel_availability_service,
     get_push_dispatcher,
@@ -221,12 +222,22 @@ async def get_push_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
             event_id=item.event_id,
             session=session,
         )
-        records = _serialize_records(records_rows)
         session.expunge_all()
     # Do not hold the database snapshot open during filesystem access.
     (detail,) = await _serialize_queue_items([item])
     detail["delivery_attempts"] = history
-    detail["records"] = records
+    # Media verification can yield across a reconnect. Reuse the snapshot of
+    # the actual recipients just projected above for this item's history.
+    available = any(
+        t["status"] in SENDABLE_TARGET_STATUSES
+        and t["owner_batch_id"] is None
+        and t["channel_available"]
+        for t in detail["targets"]
+    )
+    for rec, _ in records_rows:
+        if rec.queue_item_id == item.id:
+            rec.has_available_target = available
+    detail["records"] = _serialize_records(records_rows)
     return detail
 
 

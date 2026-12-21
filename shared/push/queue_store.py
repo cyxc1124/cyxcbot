@@ -26,7 +26,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer, joinedload, selectinload
+from sqlalchemy.orm import defer, joinedload, selectinload, with_expression
 
 from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
@@ -35,6 +35,7 @@ from shared.db.models import (
     PushBatch,
     PushChannelState,
     PushDeliveryRecord,
+    PushDispatchJob,
     PushPlanTarget,
     PushQueueItem,
     PushQueueTarget,
@@ -660,6 +661,15 @@ class PushQueueStore:
                     )
                     .join(PushQueueItem, PushQueueItem.id == PushQueueTarget.item_id)
                     .outerjoin(PushSubscriptionState, _subscription_join())
+                    .options(
+                        with_expression(
+                            PushQueueTarget.submission_deadline,
+                            select(PushDispatchJob.auto_deadline_at)
+                            .where(PushDispatchJob.batch_id == batch_id)
+                            .correlate(None)
+                            .scalar_subquery(),
+                        )
+                    )
                     .where(*filters)
                 )
             ).one_or_none()
@@ -912,7 +922,9 @@ class PushQueueStore:
                             )
                         )
                         continue
-                    if row.status != QUEUE_STATUS_PENDING:
+                    if row.status != QUEUE_STATUS_PENDING or not any(
+                        pending_for_admin(t) for t in row.targets
+                    ):
                         results.append(
                             ItemActionResult(
                                 item_id=item_id,

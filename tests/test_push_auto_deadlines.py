@@ -204,3 +204,40 @@ async def test_unsubmitted_wait_is_cancellable_at_deadline(
     finally:
         release.set()
         await task
+
+
+async def test_last_read_carries_deadline_even_if_notification_lost(
+    api_env, monkeypatch
+):
+    from shared.push import execution
+
+    await _settings(api_env, 0, limited=False)
+    d = api_env["dispatcher"]
+    handler = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    request = _claim_request("10001")
+    event = await _stage(api_env, request)
+    now = request.event_time
+    deadline = now + timedelta(minutes=1)
+    monkeypatch.setattr(execution, "utcnow", lambda: now)
+    original = d.store.get_claimed_target
+    touched = False
+
+    async def delay(item_id, batch_id, target_id, attempt_id=None):
+        nonlocal touched, now
+        if not touched:
+            touched = True
+            with monkeypatch.context() as m:
+                m.setattr(d, "tighten_deadlines", lambda deadlines: None)
+                await _settings(api_env, 1, limited=False)
+                await _settings(api_env, 0, limited=False)
+        row = await original(item_id, batch_id, target_id, attempt_id)
+        if attempt_id and row:
+            assert ensure_utc(row.submission_deadline) == deadline
+            now = deadline
+        return row
+
+    monkeypatch.setattr(d.store, "get_claimed_target", delay)
+    await d.start_auto(event)
+    assert touched and not handler.sent
+    await _pending(api_env, event.item_id)
