@@ -1,42 +1,25 @@
-import { useCallback, useEffect, useState } from 'react'
-import {
-  ApiClientError,
-  getPushQueue,
-  getPushQueueItem,
-  getPushSettings,
-  getPushSummary,
-  ignorePushItems,
-  releasePushItems,
-} from '../../api/client'
-import type {
-  PushBatch,
-  PushCategory,
-  PushQueueDetailResponse,
-  PushQueueItem,
-  PushQueueListResponse,
-  PushSettings,
-  PushSummary,
-} from '../../api/types'
+import { useState } from 'react'
+import { ApiClientError } from '../../api/client'
+import type { PushCategory, PushQueueItem, PushQueueListResponse } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { Pagination } from '../../components/Pagination'
 import { useToast } from '../../contexts/ToastContext'
-import { usePushPolling } from './usePushPolling'
+import { useQueue } from './usePushQueries'
 import { formatApiError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
 import { ReleaseDialog } from './ReleaseDialog'
+import { DeliveryHistory } from './DeliveryHistory'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
 import {
   CATEGORY_OPTIONS,
+  createCommandId,
   actionStatusSummary,
-  attemptStatusLabel,
   channelLabel,
   enqueueReasonLabel,
   eventTypeLabel,
   mediaStatusMeta,
-  outcomeMeta,
-  partLabel,
   platformLabel,
   type QueueSelection,
   reconcileSelection,
@@ -57,59 +40,6 @@ function toIsoParam(localDatetime: string): string | undefined {
   return date.toISOString()
 }
 
-function DeliveryHistory({ item }: { item: PushQueueItem }) {
-  const [detail, setDetail] = useState<PushQueueDetailResponse | null>(null)
-  const [error, setError] = useState('')
-  useEffect(() => {
-    const request = new AbortController()
-    void getPushQueueItem(item.id, request.signal)
-      .then((response) => {
-        if (request.signal.aborted) return
-        if (response.version === item.version) setDetail(response)
-        else setError('消息状态已变化，请刷新列表以查看最新记录')
-      })
-      .catch((err) => {
-        if (!request.signal.aborted) setError(formatApiError(err, '读取历史记录失败'))
-      })
-    return () => request.abort()
-  }, [item.id, item.version])
-
-  if (error) return <p className="text-xs text-muted-foreground" role="alert">{error}</p>
-  if (!detail) return <p className="text-xs text-muted-foreground">正在读取投递记录…</p>
-  const { records, delivery_attempts: attempts = [] } = detail
-  if (!records.length && !attempts.length) return null
-  return (
-    <div className="rounded-xl border border-border bg-background/40 px-3 py-2 text-xs space-y-1">
-      <div className="font-medium text-foreground">历史尝试记录</div>
-      {attempts.length > 0 && (
-        <div className="max-h-48 divide-y divide-border overflow-auto" aria-label="最近分段投递记录">
-          {attempts.map((attempt, index) => (
-            <div key={index} className="flex flex-wrap items-center gap-2 py-1.5">
-              <span>{formatDateTime(attempt.updated_at)} · 批次 #{attempt.batch_id}</span>
-              <span className="break-all">
-                [{channelLabel(attempt.channel)}] {targetTypeLabel(attempt.target_type)} {attempt.target_id}
-              </span>
-              <span>{partLabel(attempt.part_key)}</span>
-              <span className="font-medium">{attemptStatusLabel(attempt.status)}</span>
-            </div>
-          ))}
-        </div>
-      )}
-      {records.slice(0, 5).map((rec) => {
-        const meta = outcomeMeta(rec.outcome, rec.action)
-        return (
-          <div key={rec.id} className="flex flex-wrap items-center gap-2 text-muted-foreground">
-            <span className={meta.className}>{meta.label}</span>
-            <span>{formatDateTime(rec.created_at)}</span>
-            <span>操作人：{rec.actor || '系统'}</span>
-            {rec.reason && <span className="break-words">· {rec.reason}</span>}
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
 export function PushQueuePage() {
   const { showToast } = useToast()
 
@@ -122,54 +52,40 @@ export function PushQueuePage() {
   const [appliedEndTime, setAppliedEndTime] = useState('')
   const [page, setPage] = useState(1)
 
-  const [snapshot, setQueue] = useState<PushQueueListResponse | null>(null)
-  const [summary, setSummary] = useState<PushSummary | null>(null)
-  const [settings, setSettings] = useState<PushSettings | null>(null)
-
   const [selection, setSelection] = useState<QueueSelection>(() => new Map())
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
 
   // 后台轮询可能改变分页，展示与提交都使用打开确认框时的选择和版本。
   const [releaseSelection, setReleaseSelection] = useState<PushQueueItem[] | null>(null)
-  const [ignoreSelection, setIgnoreSelection] = useState<PushQueueItem[] | null>(null)
-  const [submitting, setSubmitting] = useState(false)
+  const [ignoreRequest, setIgnoreRequest] = useState<{ items: PushQueueItem[]; id: string } | null>(null)
+  const ignoreSelection = ignoreRequest?.items
+  const setIgnoreSelection = (items: PushQueueItem[] | null) =>
+    setIgnoreRequest(items ? { items, id: createCommandId() } : null)
   const [submitError, setSubmitError] = useState('')
   const ignoreSummary = summarizeSelection(ignoreSelection ?? [])
 
-  const readPage = useCallback(async (signal: AbortSignal) => {
-    // 列表和批次状态可以先更新，设置读取不应延迟中止结果。
-    const pageData = Promise.all([
-      getPushQueue({
-        status: 'pending',
-        category,
-        q: appliedSearch || undefined,
-        start_time: toIsoParam(appliedStartTime),
-        end_time: toIsoParam(appliedEndTime),
-        page,
-        page_size: PAGE_SIZE,
-      }, signal),
-      getPushSummary(signal),
-    ]).then(([queueRes, summaryRes]) => {
-      if (signal.aborted) return
-      const lastPage = Math.max(1, Math.ceil(queueRes.total / PAGE_SIZE))
-      if (queueRes.items.length === 0 && page > lastPage) {
-        setSelection(new Map())
-        setPage(lastPage)
-        return
-      }
-      setQueue(queueRes)
-      setSummary(summaryRes)
-      setSelection((prev) => reconcileSelection(prev, queueRes.items))
-      return summaryRes.active_batches > 0
+  const { queue, summary, settings, runningBatches, loading, error, refresh, finishWrite, release, ignore } =
+    useQueue({
+      status: 'pending',
+      category,
+      q: appliedSearch || undefined,
+      start_time: toIsoParam(appliedStartTime),
+      end_time: toIsoParam(appliedEndTime),
+      page,
+      page_size: PAGE_SIZE,
     })
-    const [running, settingsRes] = await Promise.all([pageData, getPushSettings(signal)])
-    if (!signal.aborted) setSettings(settingsRes)
-    return running
-  }, [appliedEndTime, appliedSearch, appliedStartTime, category, page])
-
-  const { runningBatches, loading, hasPage, error, refresh, beginWrite, finishWrite } =
-    usePushPolling(readPage, '加载待发送队列失败')
-  const queue = hasPage ? snapshot : null
+  const submitting = release.isPending || ignore.isPending
+  const [previous, setPrevious] = useState<PushQueueListResponse>()
+  if (queue && queue !== previous) {
+    setPrevious(queue)
+    const last = Math.max(1, Math.ceil(queue.total / PAGE_SIZE))
+    if (page > last && !queue.items.length) {
+      setPage(last)
+      setSelection(new Map())
+    } else {
+      setSelection(reconcileSelection(selection, queue.items))
+    }
+  }
   const items = queue?.items ?? []
   const selectedItems = items.filter((item) => selection.get(item.id) === item.version)
 
@@ -218,12 +134,8 @@ export function PushQueuePage() {
   const confirmRelease = async (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => {
     if (submitting || !releaseSelection?.length) return
     setSubmitError('')
-    setSubmitting(true)
-    beginWrite()
-    let batch: PushBatch | null = null
     try {
-      const res = await releasePushItems(releaseSelection, commandId, allowUncertain, expectedIntervalSeconds)
-      batch = res.batch
+      const res = await release.mutateAsync([releaseSelection, commandId, allowUncertain, expectedIntervalSeconds])
       setReleaseSelection(null)
       setSelection(new Map())
       showToast(...releaseFeedback(res))
@@ -236,19 +148,14 @@ export function PushQueuePage() {
       } else {
         setSubmitError(message)
       }
-    } finally {
-      setSubmitting(false)
-      void finishWrite(batch)
     }
   }
 
   const confirmIgnore = async () => {
-    if (submitting || !ignoreSelection?.length) return
+    if (submitting || !ignoreRequest?.items.length) return
     setSubmitError('')
-    setSubmitting(true)
-    beginWrite()
     try {
-      const res = await ignorePushItems(ignoreSelection)
+      const res = await ignore.mutateAsync([ignoreRequest.items, '', ignoreRequest.id])
       setIgnoreSelection(null)
       setSelection(new Map())
       const conflicts = res.results.filter((r) => r.status !== 'ignored')
@@ -260,7 +167,7 @@ export function PushQueuePage() {
           `已忽略 ${res.ignored_ids.length} 条消息的待处理目标${actionStatusSummary(res.results)}。${conflicts.length} 条状态已变化（${conflicts[0].message}）`,
         )
       } else {
-        showToast('error', conflicts[0]?.message || '所选消息已被其他管理员处理')
+        showToast('error', conflicts[0]?.message || '所选消息已处理，请核对发送记录')
       }
     } catch (err) {
       const message = formatApiError(err, '忽略操作失败')
@@ -271,9 +178,6 @@ export function PushQueuePage() {
       } else {
         setSubmitError(message)
       }
-    } finally {
-      setSubmitting(false)
-      void finishWrite()
     }
   }
 
@@ -321,7 +225,7 @@ export function PushQueuePage() {
         </div>
       )}
 
-      <ActiveBatchBanner batches={runningBatches} onUpdating={beginWrite} onUpdated={finishWrite} />
+      <ActiveBatchBanner batches={runningBatches} onUpdated={finishWrite} />
 
       {error && <LoadErrorBanner message={error} onRetry={() => void refresh()} />}
 
@@ -428,7 +332,7 @@ export function PushQueuePage() {
             <button
               type="button"
               className="btn-primary px-3.5 py-1.5 text-xs"
-              disabled={!selectedItems.length || submitting || selectedItems.some((item) => item.handler_available === false)}
+              disabled={!settings || !selectedItems.length || submitting || selectedItems.some((item) => item.handler_available === false)}
               onClick={() => setReleaseSelection(selectedItems)}
             >
               批量放行 ({selectedItems.length})
@@ -512,7 +416,7 @@ export function PushQueuePage() {
                     <button
                       type="button"
                       className="btn-primary min-h-9 px-3 py-1.5 text-xs"
-                      disabled={submitting || item.handler_available === false}
+                      disabled={!settings || submitting || item.handler_available === false}
                       onClick={() => setReleaseSelection([item])}
                     >
                       放行
@@ -622,7 +526,7 @@ export function PushQueuePage() {
                           )
                         })}
                       </div>
-                      <DeliveryHistory key={item.version} item={item} />
+                      <DeliveryHistory item={item} />
                     </div>
                   )}
                 </div>

@@ -1,0 +1,86 @@
+import { QueryObserver } from '@tanstack/react-query'
+import { describe, expect, it, vi } from 'vitest'
+import type { PushBatch } from '../../api/types'
+import { createPushClient, keys, mergeBatch, refreshPush } from './queries'
+
+const one = { id: 1, status: 'running' } as PushBatch
+const two = { ...one, id: 2 }
+
+describe('push query isolation', () => {
+  it.each(['aborted', 'failed', 'partial', 'completed'])('removes only the %s batch', status => {
+    expect(mergeBatch([one, two], { ...one, status })).toEqual([two])
+  })
+
+  it('keeps a stopping batch visible and independent of other batch controls', () => {
+    const stopping = { ...one, abort_requested: true }
+    expect(mergeBatch([two, one], stopping)).toEqual([stopping, two])
+  })
+
+  it('projects the acknowledged status even if the next read fails', () => {
+    const cache = createPushClient()
+    cache.setQueryData(keys.running, [one, two])
+    cache.setQueryData(keys.recent, { items: [one, two] })
+    const aborted = { ...one, status: 'aborted' }
+    refreshPush(cache, keys.root, aborted)
+    expect(cache.getQueryData(keys.running)).toEqual([two])
+    expect(cache.getQueryData(keys.recent)).toEqual({ items: [aborted, two] })
+    cache.clear()
+  })
+
+  it.each([keys.running, keys.detail, keys.settings, keys.records, keys.summary, keys.queue])(
+    'manual refresh replaces a stalled first read of %s/%s', async (...key) => {
+      const cache = createPushClient()
+      const signals: AbortSignal[] = []
+      const query = new QueryObserver(cache, {
+        queryKey: key, queryFn: ({ signal }) => {
+          signals.push(signal)
+          return signals.length === 1 ? new Promise<string>(() => {}) : Promise.resolve('new')
+        },
+      })
+      const stop = query.subscribe(() => {})
+      refreshPush(cache)
+      await vi.waitFor(() => expect(query.getCurrentResult().data).toBe('new'))
+      expect(signals).toHaveLength(2)
+      expect(signals[0].aborted).toBe(true)
+      expect(signals[1].aborted).toBe(false)
+      stop()
+      cache.clear()
+    },
+  )
+
+  it('ignores an old filter response after changing filters', async () => {
+    const cache = createPushClient()
+    let finish!: (s: string) => void
+    let old!: AbortSignal
+    const query = new QueryObserver(cache, {
+      queryKey: [...keys.queue, 'all'],
+      queryFn: ({ signal }) => {
+        old = signal
+        return new Promise<string>(resolve => { finish = resolve })
+      },
+    })
+    const stop = query.subscribe(() => {})
+    query.setOptions({ queryKey: [...keys.queue, 'x'], queryFn: async () => 'x' })
+    expect(old.aborted).toBe(true)
+    finish('all')
+    await vi.waitFor(() => expect(query.getCurrentResult().data).toBe('x'))
+    stop()
+    cache.clear()
+  })
+
+  it('a stalled settings read does not block other queries or commands', async () => {
+    const cache = createPushClient()
+    const stall = new QueryObserver(cache, {
+      queryKey: keys.settings,
+      queryFn: ({ signal }) => new Promise<void>(resolve => signal.addEventListener('abort', () => resolve())),
+    })
+    const stop = stall.subscribe(() => {})
+    const active = await cache.fetchQuery({ queryKey: keys.running, queryFn: async () => [one, two] })
+    expect(active).toHaveLength(2)
+    refreshPush(cache, keys.running, { ...one, status: 'aborted' })
+    expect(cache.getQueryData(keys.running)).toEqual([two])
+    expect(stall.getCurrentResult().isFetching).toBe(true)
+    stop()
+    cache.clear()
+  })
+})

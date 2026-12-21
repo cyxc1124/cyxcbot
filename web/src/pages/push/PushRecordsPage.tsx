@@ -1,19 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  ApiClientError,
-  getPushBatches,
-  getPushRecords,
-  getPushQueueItem,
-  getPushSettings,
-  releasePushItems,
-} from '../../api/client'
-import type {
-  PushBatch,
-  PushCategory,
-  PushQueueItem,
-  PushRecordListResponse,
-  PushSettings,
-} from '../../api/types'
+import { ApiClientError, getPushQueueItem } from '../../api/client'
+import type { PushCategory, PushQueueItem } from '../../api/types'
 import { ReleaseDialog } from './ReleaseDialog'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
@@ -21,7 +8,7 @@ import { Pagination } from '../../components/Pagination'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
-import { usePushPolling } from './usePushPolling'
+import { useRecords } from './usePushQueries'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
 import {
   CATEGORY_OPTIONS,
@@ -48,53 +35,30 @@ export function PushRecordsPage() {
   const [appliedSearch, setAppliedSearch] = useState('')
   const [page, setPage] = useState(1)
 
-  const [snapshot, setData] = useState<PushRecordListResponse | null>(null)
-  const [batches, setBatches] = useState<PushBatch[]>([])
-  const [settings, setSettings] = useState<PushSettings | null>(null)
-
   const [reReleaseRecord, setReReleaseRecord] = useState<PushQueueItem | null>(null)
-  const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState('')
   const [loadingRecordId, setLoadingRecordId] = useState<number | null>(null)
 
-  const readPage = useCallback(async (signal: AbortSignal) => {
-    // 列表和批次状态可以先更新，设置读取不应延迟中止结果。
-    const pageData = Promise.all([
-      getPushRecords({
-        trigger_mode: triggerMode || undefined,
-        outcome: outcome || undefined,
-        category,
-        q: appliedSearch || undefined,
-        page,
-        page_size: PAGE_SIZE,
-      }, signal),
-      getPushBatches({ limit: 10 }, signal),
-    ]).then(([recRes, batchRes]) => {
-      if (signal.aborted) return
-      const lastPage = Math.max(1, Math.ceil(recRes.total / PAGE_SIZE))
-      if (!recRes.items.length && page > lastPage) {
-        setPage(lastPage)
-        return
-      }
-      setData(recRes)
-      setBatches(batchRes.items)
-      return batchRes.items.some((batch) => batch.status === 'running')
+  const { data, batches, settings, runningBatches, loading, error, refresh, finishWrite, release } =
+    useRecords({
+      trigger_mode: triggerMode || undefined,
+      outcome: outcome || undefined,
+      category,
+      q: appliedSearch || undefined,
+      page,
+      page_size: PAGE_SIZE,
     })
-    const [running, settingsRes] = await Promise.all([pageData, getPushSettings(signal)])
-    if (!signal.aborted) setSettings(settingsRes)
-    return running
-  }, [appliedSearch, category, outcome, page, triggerMode])
-
-  const { runningBatches, loading, hasPage, error, refresh, beginWrite, finishWrite } =
-    usePushPolling(readPage, '加载发送记录失败')
-  const data = hasPage ? snapshot : null
+  const submitting = release.isPending
+  if (data && !data.items.length && page > Math.max(1, Math.ceil(data.total / PAGE_SIZE))) {
+    setPage(Math.max(1, Math.ceil(data.total / PAGE_SIZE)))
+  }
   const detailRequest = useRef<AbortController | null>(null)
   const cancelDetail = useCallback(() => {
     detailRequest.current?.abort()
     detailRequest.current = null
     setLoadingRecordId(null)
   }, [])
-  useEffect(() => cancelDetail, [readPage, cancelDetail])
+  useEffect(() => cancelDetail, [triggerMode, outcome, category, appliedSearch, page, cancelDetail])
 
   const handleSearch = (event: React.FormEvent) => {
     event.preventDefault()
@@ -131,12 +95,8 @@ export function PushRecordsPage() {
   const handleConfirmReRelease = async (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => {
     if (submitting || !reReleaseRecord) return
     setSubmitError('')
-    setSubmitting(true)
-    beginWrite()
-    let batch: PushBatch | null = null
     try {
-      const res = await releasePushItems([reReleaseRecord], commandId, allowUncertain, expectedIntervalSeconds)
-      batch = res.batch
+      const res = await release.mutateAsync([[reReleaseRecord], commandId, allowUncertain, expectedIntervalSeconds])
       setReReleaseRecord(null)
       showToast(...releaseFeedback(res))
     } catch (err) {
@@ -147,9 +107,6 @@ export function PushRecordsPage() {
       } else {
         setSubmitError(message)
       }
-    } finally {
-      setSubmitting(false)
-      void finishWrite(batch)
     }
   }
 
@@ -171,14 +128,8 @@ export function PushRecordsPage() {
 
       <ActiveBatchBanner
         batches={runningBatches}
-        onUpdating={() => {
-          cancelDetail()
-          beginWrite()
-        }}
-        onUpdated={(batch) => {
-          if (batch) setBatches((prev) => prev.map((b) => b.id === batch.id ? batch : b))
-          return finishWrite(batch)
-        }}
+        onUpdating={cancelDetail}
+        onUpdated={finishWrite}
       />
 
       {batches.length > 0 && (
@@ -359,7 +310,7 @@ export function PushRecordsPage() {
                       <button
                         type="button"
                         className="btn-primary min-h-9 px-3 py-1.5 text-xs"
-                        disabled={submitting || loadingRecordId !== null}
+                        disabled={!settings || submitting || loadingRecordId !== null}
                         aria-busy={loadingRecordId === rec.id}
                         onClick={() => void openReRelease(rec.id, rec.queue_item_id)}
                       >

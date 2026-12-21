@@ -171,9 +171,11 @@ def check_actions(page: Page) -> None:
     expect(dialog).to_contain_text("中止批次")
     page.get_by_text("确认忽略", exact=True).click()
     expect(dialog).not_to_be_visible()
+    ignore_id = writes[-1][1]["command_id"]
+    assert ignore_id and ignore_id != first_id
     assert writes[-1] == (
         "push/queue/ignore",
-        dict(items=[dict(id=3, version=1)], reason=""),
+        dict(items=[dict(id=3, version=1)], reason="", command_id=ignore_id),
     )
     with page.expect_response("**/push/batches/7/abort"):
         page.get_by_text("中止批次", exact=True).click()
