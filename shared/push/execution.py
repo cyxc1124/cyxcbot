@@ -24,7 +24,6 @@ from shared.push.permit import SubmissionPermit
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
 from shared.push.receipts import interrupt_attempts
 from shared.push.recovery import _audit_result
-from shared.push.settings import is_dynamic_post
 from shared.push.settlement import (
     counted_outcome,
     interrupt_target,
@@ -1019,15 +1018,16 @@ class _PartGuard:
             if self.attempt_id is None:
                 return False
             try:
-                self.unsubscribed = not await run._subscribed(
-                    self.registration, self.item, self.target
+                self.unsubscribed = not await wait_with_abort(
+                    lambda: run._subscribed(self.registration, self.item, self.target),
+                    self.lease.abort_events,
                 )
                 self.permit = SubmissionPermit(
                     run.batch_id,
                     self.item,
                     self.target,
                     self.attempt_id,
-                    watch_policy=run.active.automatic and is_dynamic_post(self.item),
+                    watch_policy=run.active.automatic,
                 )
                 if self.permit.waiting:
                     # A slow writer must not occupy all transport slots. Discard
@@ -1037,8 +1037,13 @@ class _PartGuard:
                     await self.not_sent()
                     continue
                 await self.permit.begin()
-                current = await run.store.get_claimed_target(
-                    self.item.id, run.batch_id, self.target.id, self.attempt_id
+                # Only the pre-transport reservation is cancellable. Once take_permit
+                # hands off the request, the transport owns the real receipt.
+                current = await wait_with_abort(
+                    lambda: run.store.get_claimed_target(
+                        self.item.id, run.batch_id, self.target.id, self.attempt_id
+                    ),
+                    self.lease.abort_events,
                 )
                 if current is not None and current.status == TARGET_STATUS_UNCERTAIN:
                     self.target.status = current.status

@@ -156,3 +156,44 @@ async def test_predecessor_can_only_extend_ready_until_utc_limit(api_env, monkey
         )
     await d.reconcile()
     await _pending(api_env, second.item_id)
+
+
+async def test_unsubmitted_reservation_is_cancellable_at_deadline(api_env, monkeypatch):
+    await _online(api_env)
+    await _settings(api_env, 0, limited=False)
+    d = api_env["dispatcher"]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original = d.store.get_claimed_target
+
+    async def hold(item_id, batch_id, target_id, attempt_id=None):
+        result = await original(item_id, batch_id, target_id, attempt_id)
+        if attempt_id:
+            entered.set()
+            await release.wait()
+        return result
+
+    calls = []
+
+    async def submit(**kw):
+        calls.append(kw["group_id"])
+        return {"message_id": 1}
+
+    _onebot(api_env, monkeypatch, submit)
+    monkeypatch.setattr(d.store, "get_claimed_target", hold)
+    request = replace(
+        _claim_request("10001"), event_time=utcnow() - timedelta(minutes=2)
+    )
+    event = await _stage(api_env, request)
+    task = d.start_auto(event)
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await _settings(api_env, 1, limited=False)
+        await _settings(api_env, 0, limited=False)
+        row = await _pending(api_env, event.item_id)
+        assert not calls and [a["status"] for a in row["delivery_attempts"]] == [
+            "not_sent"
+        ]
+    finally:
+        release.set()
+        await task

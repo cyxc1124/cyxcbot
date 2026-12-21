@@ -357,9 +357,14 @@ class PushDispatcher:
         reopen_terminal=False,
         epochs=None,
     ) -> StagedEvent:
+        from shared.config.service import get_config_service
         from shared.push.policy import read_policy, stricter_timeout
 
         snapshot = await read_policy(session, lock=bool(auto_targets))
+        config = get_config_service()
+        config.observe_push_policy(
+            snapshot.version, snapshot.dynamic_online_push_timeout_minutes
+        )
         if interval_seconds is None:
             interval_seconds = snapshot.push_target_interval_seconds
         if auto_rate_limit_enabled is None:
@@ -385,12 +390,10 @@ class PushDispatcher:
                 elif not reason:
                     reason = decision.reason
             if approved:
-                from shared.config.service import get_config_service
-
                 # Committed limits apply immediately. A relaxation also requires
                 # a successful reload, even if a callback failed after load().
                 minutes = stricter_timeout(
-                    get_config_service().push_active_timeout,
+                    config.push_active_timeout,
                     snapshot.dynamic_online_push_timeout_minutes,
                 )
                 deadline = online_deadline(request, minutes)

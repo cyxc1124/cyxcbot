@@ -25,7 +25,7 @@ GENERAL = "/api/v1/settings"
 async def _patch(env, body, path=PUSH, *, status=200):
     response = await env["client"].patch(path, headers=env["admin_headers"], json=body)
     assert response.status_code == status, response.text
-    return response.json()
+    return response.json() if status == 200 else None
 
 
 async def _read(env, path=PUSH):
@@ -309,3 +309,55 @@ async def test_pending_update_blocks_automatic_submission_until_applied(
     await dispatcher.start_auto(newer)
     assert handler.sent == [("202", "10001")]
     assert (await _api(env, "summary"))["pending_count"] == 1
+
+
+@pytest.mark.parametrize("path", [PUSH, GENERAL])
+async def test_commit_without_driver_reply_cannot_authorize_new_sends(
+    api_env, monkeypatch, path
+):
+    import aiosqlite
+    from test_push_admin_api import _SimpleHandler
+    from test_push_admin_contract import _api
+
+    env = api_env
+    d = env["dispatcher"]
+    handler = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    await _patch(env, {RATE: True})
+    async with d.session() as db:
+        if db.get_bind().dialect.name != "sqlite":
+            pytest.skip("aiosqlite COMMIT driver fault")
+        engine = db.get_bind().engine
+    writers = []
+
+    def changed(conn, cursor, stmt, *_):
+        if "INSERT INTO shared_db_systemsetting" in stmt and "DO UPDATE" in stmt:
+            writers.append(conn.connection.driver_connection)
+
+    commit = aiosqlite.Connection.commit
+
+    async def no_reply(conn):
+        await commit(conn)
+        if writers and writers[0] is conn:
+            writers.clear()
+            raise OSError("lost reply after commit")
+
+    command = {RATE: False, "command_id": "relax"}
+    event.listen(engine, "after_cursor_execute", changed)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(aiosqlite.Connection, "commit", no_reply)
+            mp.setattr(env["client"]._transport, "raise_app_exceptions", False)
+            await _patch(env, command, path, status=500)
+    finally:
+        event.remove(engine, "after_cursor_execute", changed)
+    staged = await _stage(env, _claim_request("10001"))
+    await d.start_auto(staged)
+    row = await _api(env, f"queue/{staged.item_id}")
+    assert row["status"] == "pending" and not handler.sent
+    saved = await _read(env)
+    assert (
+        not saved["push_synced"] and saved["push_effective"][RATE] and not saved[RATE]
+    )
+    ack = await _patch(env, command, path)
+    assert ack["push_applied"] and ack["replayed"] and ack["push_version"] == 2

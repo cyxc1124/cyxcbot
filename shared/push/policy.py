@@ -177,6 +177,9 @@ async def prepare_policy_update(
             ):
                 raise PolicyConflict("所修改的推送设置已变化，请刷新后重新确认")
 
+    from shared.push.permit import invalidate
+
+    invalidate(session, policy=True)
     version = current.version + 1
     if entry is not None:
         entry.result = {"version": version}
@@ -191,9 +194,7 @@ async def prepare_policy_update(
 
 async def _tighten_jobs(session: AsyncSession, minutes: int) -> None:
     from shared.push.dispatcher import get_push_dispatcher
-    from shared.push.permit import invalidate
 
-    invalidate(session, policy=True)
     # Each automatic batch approves one event. Use its immutable plan, not the
     # mutable current_batch_id, and fetch only one target even for large groups.
     first_target = (

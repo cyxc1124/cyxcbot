@@ -14,6 +14,7 @@ from shared.db.models import (
     PushPlanTarget,
     PushQueueItem,
     PushQueueTarget,
+    SystemSetting,
 )
 from shared.push.outbox import active_claim, claim_is_current
 from shared.push.types import (
@@ -124,6 +125,17 @@ async def freeze_members(
 def can_submit(batch_id: int, epoch: int | None = None):
     """Re-read the same rights on reservation and at the last pre-transport check."""
     t = PushQueueTarget
+    from shared.config.service import get_config_service
+    from shared.push.policy import VERSION_KEY
+
+    # The DB may have committed a setting that the driver never acknowledged.
+    # The final SELECT must fence even previously claimed plans in that case.
+    effective = get_config_service().push_effective_version or 0
+    unapplied = (
+        exists()
+        .where(SystemSetting.key == VERSION_KEY, SystemSetting.value != str(effective))
+        .correlate(None)
+    )
     plan = PushPlanTarget
     member = (
         select(plan.target_pk)
@@ -139,6 +151,7 @@ def can_submit(batch_id: int, epoch: int | None = None):
             PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),
             PushBatch.status == BATCH_STATUS_RUNNING,
             PushBatch.abort_requested.is_(False),
+            or_(PushBatch.trigger_mode != TRIGGER_MODE_AUTO, ~unapplied),
             or_(
                 PushBatch.trigger_mode != TRIGGER_MODE_AUTO,
                 t.status != TARGET_STATUS_UNCERTAIN,

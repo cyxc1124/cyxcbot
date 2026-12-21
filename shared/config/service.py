@@ -555,6 +555,16 @@ class ConfigService:
         self.push_reload_complete = True
         self.push_active_timeout = self._snapshot.dynamic_online_push_timeout_minutes
 
+    def observe_push_policy(self, version: int, minutes: int) -> None:
+        """Also called on DB reads: a successful COMMIT can lose its reply."""
+        if version <= (self.push_effective_version or 0):
+            return
+        self._push_write_version = max(self._push_write_version, version)
+        self.push_reload_complete = False
+        self.push_active_timeout = policy.stricter_timeout(
+            self.push_active_timeout, minutes
+        )
+
     @property
     def push_policy_pending(self) -> bool:
         return self._push_write_version > (self.push_effective_version or 0)
@@ -633,12 +643,8 @@ class ConfigService:
                     # Retain even a short-lived restriction across coalesced or
                     # failed reloads. Only a fresh successful load can relax it.
                     def committed(_):
-                        self._push_write_version = max(
-                            self._push_write_version, receipt.version
-                        )
-                        self.push_reload_complete = False
-                        self.push_active_timeout = policy.stricter_timeout(
-                            self.push_active_timeout, receipt.timeout_minutes
+                        self.observe_push_policy(
+                            receipt.version, receipt.timeout_minutes
                         )
 
                     event.listen(
