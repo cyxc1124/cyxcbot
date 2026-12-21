@@ -8,7 +8,7 @@ from typing import Awaitable, Callable, List, Optional, TypeAlias
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -109,13 +109,11 @@ from shared.db.models import (
     XTimelineCapture,
 )
 from shared.logging.levels import default_log_levels, normalize_log_level
+from shared.push import policy
 from shared.push.settings import (
     DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
     DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED,
     DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
-    MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
-    MAX_PUSH_TARGET_INTERVAL_SECONDS,
-    MIN_PUSH_TARGET_INTERVAL_SECONDS,
 )
 from shared.security.crypto import decrypt_value, encrypt_value
 
@@ -183,15 +181,6 @@ SETTING_KEYS = {
     "official_qq_app_secret_encrypted": ("", str),
     "official_qq_is_sandbox": ("false", bool),
     "official_qq_use_websocket": ("false", bool),
-    "push_target_interval_seconds": (str(DEFAULT_PUSH_TARGET_INTERVAL_SECONDS), int),
-    "push_auto_rate_limit_enabled": (
-        str(DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED).lower(),
-        bool,
-    ),
-    "dynamic_online_push_timeout_minutes": (
-        str(DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES),
-        int,
-    ),
 }
 
 for key, default in MESSAGE_TEMPLATE_KEYS.items():
@@ -209,6 +198,12 @@ class ConfigService:
 
     def __init__(self) -> None:
         self._snapshot = AppConfigSnapshot()
+        self.push_effective_version: int | None = None
+        self.push_effective = policy.parse_policy({}).values()
+        self._push_loaded_version: int | None = None
+        self.push_active_timeout = DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES
+        self._push_write_version = 0
+        self.push_reload_complete = False
         self._reload_callbacks: List[ReloadCallback] = []
         self._reload_lock = asyncio.Lock()
         self._reload_task: asyncio.Task[AppConfigSnapshot] | None = None
@@ -532,6 +527,8 @@ class ConfigService:
                 DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
             ),
         )
+        self._push_loaded_version = settings[policy.VERSION_KEY]
+        self.push_reload_complete = False
         bilibili_account_pool.configure(bilibili_accounts)
         apply_nonebot_superusers(self._snapshot.nonebot_superusers)
         warn_rust_rcon_command_alias_conflicts(
@@ -543,7 +540,24 @@ class ConfigService:
             len(live_mapping),
             len(x_mapping),
         )
+        if asyncio.current_task() is not self._reload_task:
+            self._push_reload_succeeded()
         return self._snapshot
+
+    def _push_reload_succeeded(self) -> None:
+        if (
+            self._push_loaded_version is None
+            or self._push_loaded_version < self._push_write_version
+        ):
+            return
+        self.push_effective_version = self._push_loaded_version
+        self.push_effective = {k: getattr(self._snapshot, k) for k in policy.FIELDS}
+        self.push_reload_complete = True
+        self.push_active_timeout = self._snapshot.dynamic_online_push_timeout_minutes
+
+    @property
+    def push_policy_pending(self) -> bool:
+        return self._push_write_version > (self.push_effective_version or 0)
 
     async def reload(self) -> AppConfigSnapshot:
         """Reload config and notify registered monitors (single-flight)."""
@@ -567,6 +581,7 @@ class ConfigService:
     async def _do_reload(self) -> AppConfigSnapshot:
         logger.info("正在从数据库热重载配置…")
         snapshot = await self.load()
+        succeeded = True
         for callback in list(self._reload_callbacks):
             # A callback may handle cancellation internally. Never invoke the
             # remainder of the captured callback list after shutdown.
@@ -577,9 +592,13 @@ class ConfigService:
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise
+                succeeded = False
                 logger.warning("配置热重载回调已取消")
             except Exception:
+                succeeded = False
                 logger.opt(exception=True).error("配置热重载回调执行失败")
+        if succeeded and not self._reload_closed:
+            self._push_reload_succeeded()
         logger.info("配置热重载完成")
         return snapshot
 
@@ -589,11 +608,42 @@ class ConfigService:
                 row = await session.get(SystemSetting, key)
                 return row.value if row else None
 
-    async def set_settings(self, values: dict[str, str]) -> None:
+    async def read_push_policy(self) -> policy.Policy:
+        async with get_session() as session:
+            return await policy.read_policy(session)
+
+    async def set_settings(
+        self, values: dict[str, str], *, push_command: policy.PolicyUpdate | None = None
+    ) -> policy.PolicyReceipt | None:
+        if policy.VERSION_KEY in values:
+            raise ValueError("推送设置版本由系统维护")
         if not values:
-            return
+            return None
+        receipt = None
         async with get_session() as session:
             async with session.begin():
+                if values.keys() & set(policy.FIELDS):
+                    receipt = await policy.prepare_policy_update(
+                        session, values, push_command
+                    )
+                    if receipt.replayed:
+                        return receipt
+                    values = {**values, policy.VERSION_KEY: str(receipt.version)}
+
+                    # Retain even a short-lived restriction across coalesced or
+                    # failed reloads. Only a fresh successful load can relax it.
+                    def committed(_):
+                        self._push_write_version = max(
+                            self._push_write_version, receipt.version
+                        )
+                        self.push_reload_complete = False
+                        self.push_active_timeout = policy.stricter_timeout(
+                            self.push_active_timeout, receipt.timeout_minutes
+                        )
+
+                    event.listen(
+                        session.sync_session, "after_commit", committed, once=True
+                    )
                 # 并发首次保存由数据库按主键裁决，多键写入按固定顺序取锁。
                 rows = [{"key": k, "value": v} for k, v in sorted(values.items())]
                 dialect = session.get_bind(mapper=SystemSetting).dialect.name
@@ -614,6 +664,7 @@ class ConfigService:
                         where=SystemSetting.value != stmt.excluded.value,
                     )
                 await session.execute(stmt)
+        return receipt
 
     async def _read_bilibili_accounts(self) -> tuple[BilibiliAccount, ...]:
         return load_accounts(
@@ -711,7 +762,9 @@ class ConfigService:
             await self.set_settings({PROXIES_KEY: stored})
         await self.reload()
 
-    async def set_settings_with_proxy_check(self, values: dict[str, str]) -> None:
+    async def set_settings_with_proxy_check(
+        self, values: dict[str, str], *, push_command: policy.PolicyUpdate | None = None
+    ) -> policy.PolicyReceipt | None:
         """Write settings; feature proxy ids in ``values`` must exist when written."""
         async with self._proxy_lock:
             known = proxy_ids(await self.get_setting(PROXIES_KEY))
@@ -720,12 +773,13 @@ class ConfigService:
                 for key in FEATURE_PROXY_KEYS
             ):
                 raise ValueError("所选代理不存在，请刷新页面后重新选择")
-            await self.set_settings(values)
+            return await self.set_settings(values, push_command=push_command)
 
     async def _load_settings(self, session) -> dict:
-        result: dict = {}
         rows = (await session.scalars(select(SystemSetting))).all()
         raw = {row.key: row.value for row in rows}
+        push = policy.parse_policy(raw)
+        result: dict = {**push.values(), policy.VERSION_KEY: push.version}
 
         for key, (default, typ) in SETTING_KEYS.items():
             value = raw.get(key, default)
@@ -736,15 +790,6 @@ class ConfigService:
                     parsed = int(default)
                 if "retention" in key:
                     result[key] = max(0, min(3650, parsed))
-                elif key == "push_target_interval_seconds":
-                    result[key] = max(
-                        MIN_PUSH_TARGET_INTERVAL_SECONDS,
-                        min(MAX_PUSH_TARGET_INTERVAL_SECONDS, parsed),
-                    )
-                elif key == "dynamic_online_push_timeout_minutes":
-                    result[key] = max(
-                        0, min(MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES, parsed)
-                    )
                 elif key.startswith("dynamic") or key.startswith("x_"):
                     result[key] = max(10, min(3600, parsed))
                 elif key == "group_special_title_daily_limit":

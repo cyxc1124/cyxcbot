@@ -265,7 +265,7 @@ class PushRecordListResponse(BaseModel):
     page_size: int
 
 
-class PushSettingsResponse(BaseModel):
+class PushSettingsValues(BaseModel):
     push_target_interval_seconds: int = DEFAULT_PUSH_TARGET_INTERVAL_SECONDS
     push_auto_rate_limit_enabled: bool = DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED
     dynamic_online_push_timeout_minutes: int = (
@@ -273,7 +273,18 @@ class PushSettingsResponse(BaseModel):
     )
 
 
-class PushSettingsUpdateRequest(BaseModel):
+class PushSettingsResponse(PushSettingsValues):
+    push_version: int
+    push_effective_version: int | None
+    push_effective: PushSettingsValues
+    push_synced: bool
+    push_applied: bool | None = None
+    command_id: str | None = None
+    command_version: int | None = None
+    replayed: bool = False
+
+
+class PushSettingsFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     push_target_interval_seconds: Optional[StrictInt] = Field(
@@ -286,4 +297,12 @@ class PushSettingsUpdateRequest(BaseModel):
         default=None,
         ge=MIN_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
         le=MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    )
+
+
+class PushSettingsUpdateRequest(PushSettingsFields):
+    expected: PushSettingsFields | None = None
+    expected_version: StrictInt | None = Field(default=None, ge=0)
+    command_id: str | None = Field(
+        default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$"
     )

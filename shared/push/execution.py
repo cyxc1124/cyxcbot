@@ -15,15 +15,16 @@ from sqlalchemy import select
 
 from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
-from shared.db.models import PushAttempt, PushBatch, PushDeliveryRecord
+from shared.db.models import PushAttempt, PushBatch, PushDeliveryRecord, PushDispatchJob
 from shared.notify.delivery import DeliveryCancelledError
 from shared.push import outbox
+from shared.push.lifecycle import TIMEOUT_REASON
 from shared.push.live_sources import route_live_item
 from shared.push.permit import SubmissionPermit
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
 from shared.push.receipts import interrupt_attempts
 from shared.push.recovery import _audit_result
-from shared.push.settings import is_dynamic_post, online_deadline
+from shared.push.settings import is_dynamic_post
 from shared.push.settlement import (
     counted_outcome,
     interrupt_target,
@@ -104,6 +105,12 @@ class _PartBudget:
     denied_accounts: set[str] = field(default_factory=set)
 
 
+def check_deadline(active: _ActiveBatchState) -> None:
+    deadline = active.auto_deadline_at
+    if deadline is not None and deadline <= utcnow():
+        active.deadline_reached.set()
+
+
 class BatchExecution:
     """One committed plan. Every pipeline is keyed by recipient, never by plugin."""
 
@@ -135,64 +142,31 @@ class BatchExecution:
         self.reasons: dict[int, list[str]] = defaultdict(list)
         self.aborted: set[int] = set()
         self.disconnected: set[int] = set()
-        self.deadline_reached = asyncio.Event()
-        self.deadline_timer: asyncio.TimerHandle | None = None
+        self.deadline_reached = active.deadline_reached
         self.finished: dict[int, str] = {}
         self.deferred: set[int] = set()
         self.budgets: dict[int, _PartBudget] = defaultdict(_PartBudget)
         self.finish_lock = asyncio.Lock()
         self.completed_count = self.failed_count = self.aborted_count = 0
 
-    def _tighten_deadline(self, item, minutes):
-        limit = online_deadline(item, minutes)
-        deadline = self.active.auto_deadline_at
-        if limit is not None and (deadline is None or limit < deadline):
-            self.active.auto_deadline_at = deadline = limit
-            if self.deadline_timer:
-                self.deadline_timer.cancel()
-                self.deadline_timer = None
-        self._check_deadline()
-
-    def _check_deadline(self):
-        deadline = self.active.auto_deadline_at
-        if deadline is None or self.deadline_reached.is_set():
-            return
-        remaining = (deadline - utcnow()).total_seconds()
-        if remaining <= 0:
-            self.deadline_reached.set()
-        elif self.deadline_timer is None:
-            # Wake queued render/slot waits, never cancel an already submitted request.
-            self.deadline_timer = asyncio.get_running_loop().call_later(
-                max(remaining, 0.01), self._deadline_wakeup
-            )
-
-    def _deadline_wakeup(self):
-        # Timer handles use a monotonic clock. Confirm wall time before closing.
-        self.deadline_timer = None
-        self._check_deadline()
-
     async def run(self):
         tasks = []
-        unsubscribe = None
         try:
             self.epochs = await self.store.plan_epochs(self.batch_id)
+            if self.active.automatic:
+                async with self.dispatcher.session() as db:
+                    deadline = await db.scalar(
+                        select(PushDispatchJob.auto_deadline_at).where(
+                            PushDispatchJob.batch_id == self.batch_id
+                        )
+                    )
+                if deadline is not None:
+                    self.dispatcher.tighten_deadlines({self.batch_id: deadline})
             pipelines = defaultdict(list)
             for item_id in self.ids:
                 item = await self.store.get_item(item_id)
                 if item is None:
                     continue
-                if self.active.automatic and is_dynamic_post(item):
-                    from shared.config.service import get_config_service
-
-                    # Automatic plans contain exactly one original event.
-                    async def on_reload(snapshot, post=item):
-                        self._tighten_deadline(
-                            post, snapshot.dynamic_online_push_timeout_minutes
-                        )
-
-                    config = get_config_service()
-                    unsubscribe = config.register_reload_callback(on_reload)
-                    await on_reload(config.get_snapshot())
                 if item.source_plugin == PLUGIN_LIVE_MONITOR:
                     async with self.dispatcher.session() as db:
                         if not await route_live_item(db, item):
@@ -212,6 +186,8 @@ class BatchExecution:
                             t.channel, t.target_type, normalize_target_id(t.target_id)
                         ].append((item, t))
                         self.remaining[item_id] += 1
+            self.active.initialized = True
+            check_deadline(self.active)
             for work in pipelines.values():
                 tasks.append(asyncio.create_task(self._pipeline(work)))
             await asyncio.gather(*tasks)
@@ -224,10 +200,6 @@ class BatchExecution:
                 raise
             logger.opt(exception=True).error("批次 {} 执行异常", self.batch_id)
         finally:
-            if unsubscribe:
-                unsubscribe()
-            if self.deadline_timer:
-                self.deadline_timer.cancel()
             for item_id in list(self.prepared):
                 await self._release_prepared(item_id)
             await self.finish()
@@ -358,9 +330,8 @@ class BatchExecution:
                     elif item_id in self.disconnected:
                         item.enqueue_reason = REASON_CHANNEL_OFFLINE
                 if self.deadline_reached.is_set() and outcome != OUTCOME_SUCCESS:
-                    timeout = "已达到在线自动推送时限，剩余目标等待管理员处理"
                     reason = item.status_reason = (
-                        f"{timeout}；{reason}" if reason else timeout
+                        f"{TIMEOUT_REASON}；{reason}" if reason else TIMEOUT_REASON
                     )
                 if aborted and not reason and outcome != OUTCOME_SUCCESS:
                     reason = item.status_reason = (
@@ -461,15 +432,15 @@ class BatchExecution:
             return False
         if not self.active.automatic:
             return True
-        if is_dynamic_post(item):
-            from shared.config.service import get_config_service
+        check_deadline(self.active)
+        if self.deadline_reached.is_set():
+            return False
+        from shared.config.service import get_config_service
 
-            self._tighten_deadline(
-                item,
-                get_config_service().get_snapshot().dynamic_online_push_timeout_minutes,
-            )
-            if self.deadline_reached.is_set():
-                return False
+        if get_config_service().push_policy_pending:
+            if not self.reasons[item.id]:
+                self.reasons[item.id].append("推送设置尚未完成热重载，等待管理员确认")
+            return False
         check = getattr(registration.handler, "can_auto_send", None)
         return check is None or check(item, target)
 
@@ -839,7 +810,7 @@ class BatchExecution:
             )
         except _HandlerChanged:
             raise
-        except DeliveryCancelledError as exc:
+        except (DeliveryCancelledError, DispatchAbortedError) as exc:
             result = TargetSendResult(
                 success=False, error=str(exc), actually_attempted=False
             )

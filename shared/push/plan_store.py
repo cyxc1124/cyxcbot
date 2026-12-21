@@ -160,7 +160,7 @@ def can_submit(batch_id: int, epoch: int | None = None):
                 PushAttempt.status == "unknown",
             )
         ),
-        claim_is_current(batch_id),
+        claim_is_current(batch_id, for_submission=True),
     )
 
 

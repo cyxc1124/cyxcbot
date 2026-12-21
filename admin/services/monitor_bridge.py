@@ -50,8 +50,6 @@ from shared.push import (
     get_channel_availability_service,
     get_push_dispatcher,
     get_push_queue_store,
-    validate_dynamic_online_push_timeout,
-    validate_push_target_interval,
 )
 from shared.push.media import inspect_snapshot_media
 from shared.push.outbox import CLAIMED, READY
@@ -1018,39 +1016,3 @@ async def list_push_records(
         "page": page,
         "page_size": page_size,
     }
-
-
-def get_push_settings() -> Dict[str, Any]:
-    snap = get_config_service().get_snapshot()
-    return {
-        "push_target_interval_seconds": snap.push_target_interval_seconds,
-        "push_auto_rate_limit_enabled": snap.push_auto_rate_limit_enabled,
-        "dynamic_online_push_timeout_minutes": snap.dynamic_online_push_timeout_minutes,
-    }
-
-
-async def update_push_settings(
-    *,
-    push_target_interval_seconds: Optional[int] = None,
-    push_auto_rate_limit_enabled: Optional[bool] = None,
-    dynamic_online_push_timeout_minutes: Optional[int] = None,
-) -> Dict[str, Any]:
-    updates: dict[str, str] = {}
-    if push_target_interval_seconds is not None:
-        validated = validate_push_target_interval(push_target_interval_seconds)
-        updates["push_target_interval_seconds"] = str(validated)
-    if push_auto_rate_limit_enabled is not None:
-        updates["push_auto_rate_limit_enabled"] = str(
-            bool(push_auto_rate_limit_enabled)
-        ).lower()
-    if dynamic_online_push_timeout_minutes is not None:
-        validated_timeout = validate_dynamic_online_push_timeout(
-            dynamic_online_push_timeout_minutes
-        )
-        updates["dynamic_online_push_timeout_minutes"] = str(validated_timeout)
-
-    svc = get_config_service()
-    if updates:
-        await svc.set_settings(updates)
-        await svc.reload()
-    return get_push_settings()

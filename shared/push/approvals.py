@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from shared.db.defaults import utcnow
 from shared.db.models import PushBatch, PushDispatchJob
 from shared.push import outbox
+from shared.push.policy import read_policy
 from shared.push.queue_store import PushQueueStore
 from shared.push.types import (
     BATCH_STATUS_COMPLETED,
@@ -197,15 +198,18 @@ async def approve_release(
             if prior is not None:
                 return prior
 
-    interval = resolve_interval(interval_seconds)
     if closing():
-        return closed_result(ids, interval, at_all)
-    if expected_interval_seconds is not None and expected_interval_seconds != interval:
-        raise ValueError(f"同一目标发送间隔已变更为 {interval} 秒，请重新确认放行")
+        return closed_result(ids, resolve_interval(interval_seconds), at_all)
 
     attempted = None
     try:
         async with session_factory() as session:
+            if interval_seconds is None:
+                interval = (
+                    await read_policy(session, lock=True)
+                ).push_target_interval_seconds
+            else:
+                interval = resolve_interval(interval_seconds)
             batch = PushBatch(
                 command_key=key,
                 request_signature=signature,
@@ -214,7 +218,15 @@ async def approve_release(
                 at_all=bool(at_all),
             )
             session.add(batch)
+            # Resolve a racing retry by its unique key before comparing the new policy.
             await session.flush()
+            if (
+                expected_interval_seconds is not None
+                and expected_interval_seconds != interval
+            ):
+                raise ValueError(
+                    f"同一目标发送间隔已变更为 {interval} 秒，请重新确认放行"
+                )
             accepted, results = await store.claim_for_release(
                 ids,
                 batch_id=batch.id,

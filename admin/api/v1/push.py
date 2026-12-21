@@ -27,15 +27,15 @@ from admin.services.monitor_bridge import (
     abort_push_batch,
     get_push_batch,
     get_push_queue_item,
-    get_push_settings,
     get_push_summary,
     ignore_push_items,
     list_push_batches,
     list_push_queue,
     list_push_records,
     release_push_items,
-    update_push_settings,
 )
+from admin.services.push.settings import get_push_settings, update_push_settings
+from shared.config.service import get_config_service
 from shared.push.types import (
     EVENT_TYPE_DYNAMIC,
     EVENT_TYPE_LIVE_END,
@@ -242,19 +242,10 @@ async def push_records_list(
 
 @router.get("/settings", response_model=PushSettingsResponse)
 async def push_settings_get(_: AdminUser):
-    return PushSettingsResponse(**get_push_settings())
+    return PushSettingsResponse(**await get_push_settings(get_config_service()))
 
 
 @router.patch("/settings", response_model=PushSettingsResponse)
-async def push_settings_update(body: PushSettingsUpdateRequest, _: AdminUser):
-    try:
-        data = await update_push_settings(
-            push_target_interval_seconds=body.push_target_interval_seconds,
-            push_auto_rate_limit_enabled=body.push_auto_rate_limit_enabled,
-            dynamic_online_push_timeout_minutes=(
-                body.dynamic_online_push_timeout_minutes
-            ),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
+async def push_settings_update(body: PushSettingsUpdateRequest, admin: AdminUser):
+    data = await update_push_settings(get_config_service(), body, admin.username)
     return PushSettingsResponse(**data)

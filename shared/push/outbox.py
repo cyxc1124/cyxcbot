@@ -23,13 +23,17 @@ from shared.db.models import (
 from shared.db.models import (
     PushDispatchJob as Job,
 )
+from shared.push.lifecycle import (
+    CLAIMED,
+    CLOSED,
+    READY,
+    SETTLING,
+    before_deadline,
+    recovery_deadline,
+)
 from shared.push.types import BATCH_STATUS_RUNNING, TRIGGER_MODE_AUTO, ensure_utc
 
 # A task which has lost its worker can only be reconciled, never redelivered.
-READY = "ready"
-CLAIMED = "claimed"
-SETTLING = "settling"
-CLOSED = "closed"
 LEASE = timedelta(seconds=45)
 HANDOFF = timedelta(seconds=15)
 
@@ -41,10 +45,16 @@ class Claim:
     owner_id: str
     phase: str
     expires_at: datetime
+    auto_deadline_at: datetime | None = None
 
     def permits_send(self) -> bool:
         # Called after the last await, before handing the packet to transport.
-        return self.phase == CLAIMED and utcnow() < self.expires_at
+        now = utcnow()
+        return (
+            self.phase == CLAIMED
+            and now < self.expires_at
+            and (self.auto_deadline_at is None or now < self.auto_deadline_at)
+        )
 
 
 _current: ContextVar[Claim | None] = ContextVar("push_claim", default=None)
@@ -82,13 +92,16 @@ def claim_is_current(
     *,
     phase: str = CLAIMED,
     allow_legacy: bool = True,
+    for_submission: bool = False,
 ):
     """A closed job stays present so a stale worker can never fall back to legacy mode."""
     token = token or active_claim(batch_id)
     if token:
-        return exists(
-            select(Job.batch_id).where(_owned(batch_id, token, phase, utcnow()))
-        )
+        now = utcnow()
+        stmt = select(Job.batch_id).where(_owned(batch_id, token, phase, now))
+        if for_submission:
+            stmt = stmt.where(before_deadline(now))
+        return exists(stmt)
     return (
         ~exists(select(Job.batch_id).where(Job.batch_id == batch_id))
         if allow_legacy
@@ -96,19 +109,23 @@ def claim_is_current(
     )
 
 
-async def _lock_job(db: AsyncSession, batch_id: int) -> None:
+async def _lock_job(db: AsyncSession, batch_id: int) -> datetime | None:
     """Take the write lock before sampling the deadline, including on SQLite."""
     if db.get_bind().dialect.name == "sqlite":
-        await db.execute(
+        deadline = await db.scalar(
             update(Job)
             .where(Job.batch_id == batch_id)
             .values(updated_at=Job.updated_at)
+            .returning(Job.auto_deadline_at)
             .execution_options(synchronize_session=False)
         )
     else:
-        await db.scalar(
-            select(Job.batch_id).where(Job.batch_id == batch_id).with_for_update()
+        deadline = await db.scalar(
+            select(Job.auto_deadline_at)
+            .where(Job.batch_id == batch_id)
+            .with_for_update()
         )
+    return ensure_utc(deadline)
 
 
 async def lock_claim(
@@ -146,13 +163,15 @@ def stage_job(
 ) -> str:
     """Stage once in the same transaction as the approval, members and optional cursor."""
     ticket = uuid4().hex
+    handoff = utcnow() + HANDOFF
+    auto_deadline_at = ensure_utc(auto_deadline_at)
     db.add(
         Job(
             batch_id=batch_id,
             run_id=run_id,
             phase=READY,
             claim_token=ticket,
-            expires_at=utcnow() + HANDOFF,
+            expires_at=min(handoff, auto_deadline_at) if auto_deadline_at else handoff,
             auto_rate_limit_enabled=auto_rate_limit_enabled,
             auto_deadline_at=auto_deadline_at,
         )
@@ -196,6 +215,7 @@ def predecessor_query(bid, now: datetime, *, run_id: str | None = None):
         .where(
             Job.batch_id == bid,
             Job.phase == READY,
+            before_deadline(now),
             Job.expires_at <= now,
             batch.trigger_mode == TRIGGER_MODE_AUTO,
             batch.abort_requested.is_(False),
@@ -204,7 +224,7 @@ def predecessor_query(bid, now: datetime, *, run_id: str | None = None):
             predecessor.trigger_mode == TRIGGER_MODE_AUTO,
             predecessor.started_at.is_not(None),
             or_(
-                and_(parent.phase == CLAIMED, parent.expires_at > now),
+                and_(parent.phase == CLAIMED, recovery_deadline(parent) > now),
                 and_(
                     parent.phase == CLOSED,
                     predecessor.finished_at >= Job.created_at,
@@ -234,8 +254,18 @@ async def _awaiting_predecessor(
     until = (ensure_utc(row[0]) or now) + HANDOFF
     result = await db.execute(
         update(Job)
-        .where(Job.batch_id == bid, Job.phase == READY, Job.expires_at <= now)
-        .values(expires_at=until, updated_at=now)
+        .where(
+            Job.batch_id == bid,
+            Job.phase == READY,
+            Job.expires_at <= now,
+            before_deadline(now),
+        )
+        .values(
+            expires_at=case(
+                (Job.auto_deadline_at < until, Job.auto_deadline_at), else_=until
+            ),
+            updated_at=now,
+        )
         .execution_options(synchronize_session=False)
     )
     return result.rowcount == 1
@@ -250,13 +280,14 @@ async def take_job(
     ticket: str | None = None,
 ) -> Claim | None:
     """Only an unstarted job from this process can become sendable."""
-    await _lock_job(db, batch_id)
+    deadline = await _lock_job(db, batch_id)
     now = utcnow()
-    claim = Claim(batch_id, uuid4().hex, owner_id, CLAIMED, now + LEASE)
+    claim = Claim(batch_id, uuid4().hex, owner_id, CLAIMED, now + LEASE, deadline)
     filters = [
         Job.batch_id == batch_id,
         Job.run_id == run_id,
         Job.phase == READY,
+        before_deadline(now),
         Job.expires_at > now,
         _running(allow_abort=False),
     ]
@@ -299,18 +330,23 @@ async def take_job(
 
 async def renew(db: AsyncSession, claim: Claim) -> Claim | None:
     """Publish the new local deadline only after the caller commits."""
-    await _lock_job(db, claim.batch_id)
+    deadline = await _lock_job(db, claim.batch_id)
     now = utcnow()
     result = await db.execute(
         update(Job)
         .where(
             _owned(claim.batch_id, claim.token, claim.phase, now),
+            recovery_deadline() > now,
             Job.owner_id == claim.owner_id,
         )
         .values(expires_at=now + LEASE, updated_at=now)
         .execution_options(synchronize_session=False)
     )
-    return replace(claim, expires_at=now + LEASE) if result.rowcount == 1 else None
+    return (
+        replace(claim, expires_at=now + LEASE, auto_deadline_at=deadline)
+        if result.rowcount == 1
+        else None
+    )
 
 
 async def retire_claim(db: AsyncSession, claim: Claim) -> None:
@@ -343,7 +379,7 @@ async def take_for_recovery(
         db, batch_id, now, run_id=run_id
     ):
         return None
-    allowed = [Job.expires_at <= now]
+    allowed = [recovery_deadline() <= now]
     if cancel_ready:
         ready = Job.phase == READY
         if run_id is not None:
@@ -393,7 +429,7 @@ async def due_jobs(
     after_id: int = 0,
 ) -> list[int]:
     """Inspect the bounded, indexed recovery queue. No timeout grants a new send."""
-    due = [Job.expires_at <= utcnow()]
+    due = [recovery_deadline() <= utcnow()]
     if shutdown:
         due.append(and_(Job.phase == READY, Job.run_id == run_id))
     return list(

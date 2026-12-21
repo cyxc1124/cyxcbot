@@ -1,0 +1,158 @@
+"""Persisted automatic limits apply before handoff, initialization and transport."""
+
+import asyncio
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+from test_push_admin_api import _claim_request, _SimpleHandler
+from test_push_admin_api import api_env as _api_env
+from test_push_admin_auto import _settings, _stage
+from test_push_admin_contract import _api, _onebot, _selection
+
+from shared.db.defaults import utcnow
+from shared.db.models import PushDispatchJob
+from shared.push import CHANNEL_ONEBOT, outbox
+from shared.push.types import ensure_utc
+
+api_env = _api_env
+
+
+async def _online(env):
+    channel = env["ch_svc"]
+    await channel.record_channel_disconnected(
+        CHANNEL_ONEBOT, still_connected=False, at=utcnow() - timedelta(minutes=10)
+    )
+    await channel.record_channel_connected(
+        CHANNEL_ONEBOT, at=utcnow() - timedelta(minutes=9)
+    )
+    await _settings(env, 1, limited=False)
+
+
+async def _pending(env, item_id):
+    async with asyncio.timeout(3):
+        while (await env["store"].get_item(item_id)).status != "pending":
+            await asyncio.sleep(0.02)
+    row = await _api(env, f"queue/{item_id}")
+    assert row["enqueue_reason"] == "online_timeout"
+    assert len(row["records"]) == 1
+    assert "时限" in row["records"][0]["reason"]
+    return row
+
+
+async def test_ready_expires_without_waiting_for_predecessor_receipt(
+    api_env, monkeypatch
+):
+    await _online(api_env)
+    d = api_env["dispatcher"]
+    submitted, resume = asyncio.Event(), asyncio.Event()
+    sends = []
+
+    async def send(*, group_id, message):
+        sends.append(str(message))
+        submitted.set()
+        await resume.wait()
+        return {"message_id": len(sends)}
+
+    _onebot(api_env, monkeypatch, send)
+    post = replace(_claim_request("10001"), event_time=utcnow() - timedelta(seconds=59))
+    first = await _stage(api_env, post)
+    task = d.start_auto(first)
+    try:
+        await asyncio.wait_for(submitted.wait(), 2)
+        second = await _stage(
+            api_env, replace(post, event_type="video", event_id="202")
+        )
+        assert second.ticket
+        # No polling sweep: the READY plan must wake up by itself.
+        row = await _pending(api_env, second.item_id)
+        await d.reconcile()
+        assert (await d.get_batch(first.batch_id)).status == "running"
+        async with d.session() as db, db.begin():
+            lease = await outbox.renew(db, d._active_batches[first.batch_id].claim)
+            assert lease and not lease.permits_send()
+            assert not await outbox.take_for_recovery(db, first.batch_id, "reaper")
+        await d.start_auto(second)
+        assert sends == ["201"]
+    finally:
+        resume.set()
+        await task
+    first_row = await _api(api_env, f"queue/{first.item_id}")
+    assert first_row["status"] == "completed" and not first_row["enqueue_reason"]
+    result = await _api(api_env, "queue/release", {"items": [_selection(row)]})
+    await d.wait_for_batch(result["batch"]["id"])
+    assert sends == ["201", "202"]
+
+
+@pytest.mark.parametrize("missed_wakeup", [False, True])
+async def test_claimed_initialization_does_not_hold_an_expired_plan(
+    api_env, monkeypatch, missed_wakeup
+):
+    await _online(api_env)
+    d = api_env["dispatcher"]
+    handler = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    read = d.store.plan_epochs
+
+    async def blocked(bid):
+        entered.set()
+        await resume.wait()
+        return await read(bid)
+
+    monkeypatch.setattr(d.store, "plan_epochs", blocked)
+    req = _claim_request("10001")
+    if not missed_wakeup:
+        req = replace(req, event_time=utcnow() - timedelta(seconds=59))
+    plan = await _stage(api_env, req)
+    task = d.start_auto(plan)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if missed_wakeup:
+            async with d.session() as db, db.begin():
+                job = await db.get(PushDispatchJob, plan.batch_id)
+                job.auto_deadline_at = utcnow()
+            async with d.session() as db, db.begin():
+                assert not await outbox.renew(
+                    db, d._active_batches[plan.batch_id].claim
+                )
+            await d.reconcile()
+        await _pending(api_env, plan.item_id)
+    finally:
+        resume.set()
+        await task
+    assert not handler.sent
+    await _pending(api_env, plan.item_id)
+
+
+async def test_predecessor_can_only_extend_ready_until_utc_limit(api_env, monkeypatch):
+    await _online(api_env)
+    d = api_env["dispatcher"]
+    now = utcnow()
+    monkeypatch.setattr(outbox, "utcnow", lambda: now)
+    first = await _stage(api_env, _claim_request("10001"))
+    async with d.session() as db, db.begin():
+        assert await outbox.take_job(
+            db, first.batch_id, d._run_id, "worker", ticket=first.ticket
+        )
+    post = replace(
+        _claim_request("10001"), event_id="202", event_time=now - timedelta(seconds=35)
+    )
+    second = await _stage(api_env, post)
+    now += timedelta(seconds=16)
+    await d.reconcile()
+    async with d.session() as db:
+        job = await db.get(PushDispatchJob, second.batch_id)
+        assert job.phase == outbox.READY
+        assert (
+            ensure_utc(job.expires_at)
+            == ensure_utc(job.auto_deadline_at)
+            == post.event_time + timedelta(minutes=1)
+        )
+    now += timedelta(seconds=9)
+    async with d.session() as db, db.begin():
+        assert not await outbox.take_job(
+            db, second.batch_id, d._run_id, "late", ticket=second.ticket
+        )
+    await d.reconcile()
+    await _pending(api_env, second.item_id)

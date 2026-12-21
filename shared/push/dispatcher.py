@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Optional
 from uuid import uuid4
@@ -67,7 +67,7 @@ from .contracts import PushPluginHandler as PushPluginHandler
 from .contracts import ReleaseValidationResult as ReleaseValidationResult
 from .contracts import TargetSendResult as TargetSendResult
 from .contracts import resolve_effective_start as resolve_effective_start
-from .execution import BatchExecution
+from .execution import BatchExecution, check_deadline
 from .tasks import finish_handoff
 
 _STAGED_AUTO = "push.staged_auto"
@@ -146,6 +146,8 @@ class _ActiveBatchState:
     automatic: bool = False
     auto_rate_limit_enabled: bool = False
     auto_deadline_at: datetime | None = None
+    deadline_reached: asyncio.Event = field(default_factory=asyncio.Event)
+    initialized: bool = False
 
 
 class PushDispatcher:
@@ -165,6 +167,8 @@ class PushDispatcher:
         self._active_batches: dict[int, _ActiveBatchState] = {}
         self._run_id = uuid4().hex
         self._sweeper: asyncio.Task | None = None
+        self._deadlines: dict[int, tuple[datetime, asyncio.TimerHandle]] = {}
+        self._reapers: set[asyncio.Task] = set()
         self._validation_slots = asyncio.Semaphore(16)
         self._preparation_slots = asyncio.Semaphore(16)
         self._check_waiters: dict[asyncio.Task, int] = {}
@@ -240,6 +244,58 @@ class PushDispatcher:
                 logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
             await asyncio.sleep(3)
 
+    def _cancel_deadline(self, bid):
+        timer = self._deadlines.pop(bid, None)
+        if timer:
+            timer[1].cancel()
+
+    def tighten_deadlines(self, deadlines: dict[int, datetime]) -> None:
+        """Publish committed limits before another submission can run."""
+        if self._closing:
+            return
+        for bid, deadline in deadlines.items():
+            deadline = ensure_utc(deadline)
+            if deadline is None:
+                continue
+            active = self._active_batches.get(bid)
+            if active is not None:
+                if active.auto_deadline_at is not None:
+                    deadline = min(deadline, active.auto_deadline_at)
+                active.auto_deadline_at = deadline
+                check_deadline(active)
+            current = self._deadlines.get(bid)
+            if current and current[0] <= deadline:
+                continue
+            self._cancel_deadline(bid)
+            timer = asyncio.get_running_loop().call_later(
+                max(0, (deadline - utcnow()).total_seconds()), self._deadline_due, bid
+            )
+            self._deadlines[bid] = deadline, timer
+
+    def _deadline_due(self, bid):
+        deadline, _ = self._deadlines.pop(bid)
+        if deadline > utcnow():
+            # Event-loop timers are monotonic. Check wall time again on wake.
+            self.tighten_deadlines({bid: deadline})
+            return
+        active = self._active_batches.get(bid)
+        if active is not None:
+            check_deadline(active)
+            if active.initialized:
+                # The pipeline wakes its own waits and drains transport receipts.
+                return
+        task = asyncio.create_task(self._recover_due(bid), name=f"push-timeout-{bid}")
+        self._reapers.add(task)
+        task.add_done_callback(self._reapers.discard)
+
+    async def _recover_due(self, bid, *, shutdown=False):
+        try:
+            await self._finalize_orphaned_aborted_batch(bid, staged_only=shutdown)
+        except Exception:
+            logger.opt(exception=True).warning(
+                "回收推送批次 {} 失败，保留待后续恢复", bid
+            )
+
     def awaiting_predecessor(self, now: datetime):
         """Read-only SQL predicate for the current run's ordered handoffs."""
         return (
@@ -266,14 +322,7 @@ class PushDispatcher:
             for bid in due:
                 if bid > last:
                     return
-                try:
-                    await self._finalize_orphaned_aborted_batch(
-                        bid, staged_only=shutdown
-                    )
-                except Exception:
-                    logger.opt(exception=True).warning(
-                        "回收推送批次 {} 失败，保留待后续恢复", bid
-                    )
+                await self._recover_due(bid, shutdown=shutdown)
             after = due[-1]
 
     async def _finalize_orphaned_aborted_batch(
@@ -294,6 +343,8 @@ class PushDispatcher:
                 await self.store.recover_interrupted_items(
                     session=db, batch_id=batch_id, claim_token=claim.token
                 )
+        if claim is not None:
+            self._cancel_deadline(batch_id)
 
     async def stage_event(
         self,
@@ -306,9 +357,11 @@ class PushDispatcher:
         reopen_terminal=False,
         epochs=None,
     ) -> StagedEvent:
-        from shared.config.service import get_config_service
+        from shared.push.policy import read_policy, stricter_timeout
 
-        snapshot = get_config_service().get_snapshot()
+        snapshot = await read_policy(session, lock=bool(auto_targets))
+        if interval_seconds is None:
+            interval_seconds = snapshot.push_target_interval_seconds
         if auto_rate_limit_enabled is None:
             auto_rate_limit_enabled = snapshot.push_auto_rate_limit_enabled
 
@@ -332,9 +385,15 @@ class PushDispatcher:
                 elif not reason:
                     reason = decision.reason
             if approved:
-                deadline = online_deadline(
-                    request, snapshot.dynamic_online_push_timeout_minutes
+                from shared.config.service import get_config_service
+
+                # Committed limits apply immediately. A relaxation also requires
+                # a successful reload, even if a callback failed after load().
+                minutes = stricter_timeout(
+                    get_config_service().push_active_timeout,
+                    snapshot.dynamic_online_push_timeout_minutes,
                 )
+                deadline = online_deadline(request, minutes)
             if deadline is not None and utcnow() >= deadline:
                 approved.clear()
                 reason = reason or REASON_ONLINE_TIMEOUT
@@ -359,7 +418,7 @@ class PushDispatcher:
             if not event.contains(db, "after_transaction_end", self._cursor_ended):
                 event.listen(db, "after_transaction_end", self._cursor_ended)
             db.info.setdefault(_STAGED_AUTO, []).append(
-                (self, staged.ticket, staged.batch_id, asyncio.current_task())
+                (self, staged.ticket, staged.batch_id, asyncio.current_task(), deadline)
             )
         return staged
 
@@ -369,11 +428,14 @@ class PushDispatcher:
             return
         # Fast path only. A killed caller is also covered by the persisted deadline.
         waiting = db.info.pop(_STAGED_AUTO, ())
-        late = [
-            (d, bid, ticket)
-            for d, ticket, bid, caller in waiting
-            if d._closing or caller.cancelling()
-        ]
+        late = []
+        for d, ticket, bid, caller, deadline in waiting:
+            if d._closing or caller.cancelling():
+                late.append((d, bid, ticket))
+            elif deadline is not None:
+                # A rollback can reuse a numeric id. Only the database can
+                # authorize recovery, and claiming re-reads the actual limit.
+                d.tighten_deadlines({bid: deadline})
         if late:
             await_only(finish_handoff(PushDispatcher._return_unstarted(late)))
 
@@ -486,8 +548,22 @@ class PushDispatcher:
                 db, bid, self._run_id, self._run_id, ticket=ticket
             )
             if not claim:
+                if active.automatic and await db.scalar(
+                    select(PushDispatchJob.batch_id).where(
+                        PushDispatchJob.batch_id == bid,
+                        PushDispatchJob.phase == outbox.READY,
+                        PushDispatchJob.run_id == self._run_id,
+                        PushDispatchJob.claim_token == ticket,
+                        PushDispatchJob.auto_deadline_at <= outbox.utcnow(),
+                    )
+                ):
+                    active.deadline_reached.set()
                 return None
             active.claim = claim
+        # Do not hold the writer lock while reading the immutable plan.
+        if claim.auto_deadline_at is not None:
+            self.tighten_deadlines({bid: claim.auto_deadline_at})
+        async with self.session() as db:
             job = await db.get(PushDispatchJob, bid)
             batch = await db.get(PushBatch, bid)
             ids = await outbox.plan_items(db, bid)
@@ -495,7 +571,8 @@ class PushDispatcher:
                 raise RuntimeError("投递计划成员不完整")
             active.automatic = batch.trigger_mode == TRIGGER_MODE_AUTO
             active.auto_rate_limit_enabled = job.auto_rate_limit_enabled
-            active.auto_deadline_at = ensure_utc(job.auto_deadline_at)
+            if job.auto_deadline_at is not None:
+                self.tighten_deadlines({bid: job.auto_deadline_at})
             return ids, batch.created_by, batch.at_all, batch.interval_seconds
 
     async def _heartbeat(self, active):
@@ -511,6 +588,8 @@ class PushDispatcher:
                     )
                 if live:
                     active.claim = live
+                    if live.auto_deadline_at is not None:
+                        self.tighten_deadlines({active.batch_id: live.auto_deadline_at})
                     if abort:
                         # Stop new submissions while retaining ownership of actual
                         # requests until their receipt or shutdown timeout.
@@ -543,6 +622,8 @@ class PushDispatcher:
                     await self._finalize_orphaned_aborted_batch(
                         active.batch_id, staged_only=True
                     )
+                elif active.deadline_reached.is_set():
+                    await self._recover_due(active.batch_id)
                 return
             if self._closing:
                 active.abort_event.set()
@@ -557,6 +638,8 @@ class PushDispatcher:
             logger.opt(exception=True).error("推送批次 {} 等待恢复", active.batch_id)
         finally:
             self._active_batches.pop(active.batch_id, None)
+            if active.claim:
+                self._cancel_deadline(active.batch_id)
             if heartbeat:
                 heartbeat.cancel()
             if not complete and active.claim:
@@ -620,6 +703,10 @@ class PushDispatcher:
 
     async def shutdown(self, *, timeout: float = 5.0) -> None:
         self._closing = True
+        for bid in list(self._deadlines):
+            self._cancel_deadline(bid)
+        if self._reapers:
+            await asyncio.gather(*self._reapers, return_exceptions=True)
         if self._sweeper:
             self._sweeper.cancel()
             await asyncio.gather(self._sweeper, return_exceptions=True)

@@ -1,0 +1,96 @@
+"""Both settings APIs expose the committed policy and the process snapshot."""
+
+from __future__ import annotations
+
+from fastapi import HTTPException
+
+from admin.schemas.push import PushSettingsUpdateRequest
+from shared.config.service import ConfigService
+from shared.push.command_store import CommandConflict
+from shared.push.policy import FIELDS, PolicyConflict, PolicyUpdate
+
+
+async def get_push_settings(service: ConfigService) -> dict:
+    saved = await service.read_push_policy()
+    effective = service.push_effective
+    version = service.push_effective_version
+    return {
+        **saved.values(),
+        "push_version": saved.version,
+        "push_effective_version": version,
+        "push_effective": effective,
+        "push_synced": (
+            service.push_reload_complete
+            and saved.version == version
+            and saved.values() == effective
+        ),
+    }
+
+
+async def update_push_settings(
+    service: ConfigService,
+    body: PushSettingsUpdateRequest,
+    actor: str,
+    *,
+    other_settings: dict[str, str] | None = None,
+) -> dict:
+    changes = body.model_dump(include=set(FIELDS), exclude_none=True)
+    updates = {
+        **(other_settings or {}),
+        **{k: str(v).lower() for k, v in changes.items()},
+    }
+    command = None
+    if changes:
+        command = PolicyUpdate(
+            actor=actor,
+            command_id=body.command_id,
+            expected_version=body.expected_version,
+            expected=body.expected.model_dump(exclude_none=True)
+            if body.expected
+            else None,
+            payload=body.model_dump(mode="json", exclude_none=True)
+            if body.command_id
+            else {},
+        )
+    elif (
+        body.expected is not None
+        or body.expected_version is not None
+        or body.command_id
+    ):
+        raise HTTPException(status_code=400, detail="请提供要保存的推送设置")
+    if not updates:
+        return await get_push_settings(service)
+
+    try:
+        receipt = await service.set_settings_with_proxy_check(
+            updates, push_command=command
+        )
+    except (PolicyConflict, CommandConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    # Retrying a committed command may finish a failed reload, never rewrite
+    # or roll back changes made by another administrator in the meantime.
+    result = None
+    if receipt and receipt.replayed:
+        result = await get_push_settings(service)
+    if result is None or (
+        not result["push_synced"] and result["push_version"] == receipt.version
+    ):
+        try:
+            await service.reload()
+        except Exception:
+            raise HTTPException(
+                status_code=503, detail="设置已写入数据库，热重载失败，请刷新后核实"
+            ) from None
+        result = await get_push_settings(service)
+    if receipt:
+        result.update(
+            command_id=body.command_id,
+            command_version=receipt.version,
+            replayed=receipt.replayed,
+            push_applied=result["push_synced"]
+            and all(result[key] == value for key, value in changes.items()),
+        )
+    return result

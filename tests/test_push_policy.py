@@ -1,0 +1,311 @@
+"""Persisted push policy, command replays and automatic admission."""
+
+import asyncio
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import event
+from test_push_admin_api import _claim_request
+from test_push_admin_api import api_env as _api_env
+from test_push_admin_auto import _stage
+
+from shared.db.models import PushDispatchJob
+from shared.push import policy
+from shared.push.types import ensure_utc
+
+api_env = _api_env
+TIMEOUT = policy.TIMEOUT_KEY
+INTERVAL = "push_target_interval_seconds"
+RATE = "push_auto_rate_limit_enabled"
+PUSH = "/api/v1/push/settings"
+GENERAL = "/api/v1/settings"
+
+
+async def _patch(env, body, path=PUSH, *, status=200):
+    response = await env["client"].patch(path, headers=env["admin_headers"], json=body)
+    assert response.status_code == status, response.text
+    return response.json()
+
+
+async def _read(env, path=PUSH):
+    response = await env["client"].get(path, headers=env["admin_headers"])
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.parametrize("path", [GENERAL, PUSH])
+async def test_failed_reload_and_idempotent_retry(api_env, monkeypatch, path):
+    env = api_env
+    original = await _patch(env, {TIMEOUT: 90})
+    cfg = env["cfg"]
+    body = {
+        TIMEOUT: 0,
+        "expected_version": original["push_version"],
+        "command_id": "save_1",
+    }
+
+    async def fail():
+        raise RuntimeError("reload failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cfg, "load", fail)
+        await _patch(env, body, path, status=503)
+    for endpoint in (PUSH, GENERAL):
+        row = await _read(env, endpoint)
+        assert row[TIMEOUT] == 0 and row["push_effective"][TIMEOUT] == 90
+        assert row["push_version"] == 2 and row["push_effective_version"] == 1
+        assert not row["push_synced"]
+    replay = await _patch(env, body, path)
+    assert replay["push_applied"] and replay["replayed"]
+    assert replay["command_version"] == replay["push_effective_version"] == 2
+    await _patch(env, {**body, TIMEOUT: 1}, path, status=409)
+    await _patch(env, {TIMEOUT: 5}, GENERAL)
+    replay = await _patch(env, body, path)
+    assert replay["replayed"] and not replay["push_applied"]
+    assert replay["push_version"] == 3 and replay[TIMEOUT] == 5
+    assert replay["command_id"] == "save_1" and replay["command_version"] == 2
+
+
+async def test_expected_values_apply_only_to_changed_fields(api_env):
+    env = api_env
+    await _patch(env, {INTERVAL: 9, "expected_version": 0})
+    await _patch(env, {RATE: True, "expected_version": 0}, GENERAL, status=409)
+    result = await _patch(env, {RATE: True, "expected": {RATE: False}}, GENERAL)
+    assert result[INTERVAL] == 9 and result[RATE] is True
+    await _patch(env, {INTERVAL: 6, "expected": {INTERVAL: 15}}, status=409)
+    await _patch(env, {TIMEOUT: 5, "expected": {RATE: True}}, status=400)
+    assert (await _read(env))["push_version"] == 2
+
+
+async def test_slow_reload_does_not_confirm_stale_values(api_env, monkeypatch):
+    env = api_env
+    entered, resume, overwritten = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cfg = env["cfg"]
+    load = cfg.load
+    original = cfg.set_settings
+
+    async def wait():
+        entered.set()
+        await resume.wait()
+        return await load()
+
+    async def save(values, **kwargs):
+        result = await original(values, **kwargs)
+        if values.get(TIMEOUT) == "0":
+            overwritten.set()
+        return result
+
+    monkeypatch.setattr(cfg, "load", wait)
+    monkeypatch.setattr(cfg, "set_settings", save)
+    first = asyncio.create_task(_patch(env, {TIMEOUT: 5}))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        saved = await _read(env)
+        assert saved[TIMEOUT] == 5 and saved["push_effective"][TIMEOUT] == 0
+        assert not saved["push_synced"]
+        second = asyncio.create_task(_patch(env, {TIMEOUT: 0}, GENERAL))
+        await asyncio.wait_for(overwritten.wait(), 3)
+        # Both values are now zero but the intermediate reload hasn't finished.
+        pending = await _read(env)
+        assert pending[TIMEOUT] == pending["push_effective"][TIMEOUT] == 0
+        assert not pending["push_synced"]
+    finally:
+        resume.set()
+    old, current = await asyncio.gather(first, second)
+    assert not old["push_applied"] and old["command_version"] == 1
+    assert current["push_applied"] and current["command_version"] == 2
+
+
+async def test_delayed_callback_does_not_claim_sync(api_env):
+    env = api_env
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def callback(_):
+        entered.set()
+        await resume.wait()
+
+    env["cfg"].register_reload_callback(callback)
+    patch = asyncio.create_task(_patch(env, {TIMEOUT: 3}))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        saved = await _read(env)
+        assert saved[TIMEOUT] == 3 and saved["push_effective"][TIMEOUT] == 0
+        assert saved["push_effective_version"] == 0
+        assert not saved["push_synced"]
+    finally:
+        resume.set()
+    assert (await patch)["push_synced"]
+
+
+@pytest.mark.parametrize("path", [GENERAL, PUSH])
+async def test_approval_uses_committed_values_and_retains_earliest_cutoff(
+    api_env, monkeypatch, path
+):
+    env = api_env
+    cfg, dispatcher = env["cfg"], env["dispatcher"]
+    await cfg.set_settings({RATE: "true", INTERVAL: "21"})
+    request = replace(_claim_request("10001", "10002"), event_type="video")
+    staged = await _stage(env, request)
+    assert staged.auto_rate_limit_enabled and staged.interval_seconds == 21
+    assert not cfg.get_snapshot().push_auto_rate_limit_enabled
+    second = await _stage(env, replace(request, event_id="202", event_type="dynamic"))
+    entered, resume = asyncio.Event(), asyncio.Event()
+    original = dispatcher.store.plan_epochs
+
+    async def pause(*args):
+        entered.set()
+        await resume.wait()
+        return await original(*args)
+
+    monkeypatch.setattr(dispatcher.store, "plan_epochs", pause)
+    task = dispatcher.start_auto(staged)
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await _patch(env, {TIMEOUT: 1}, path)
+        await _patch(env, {TIMEOUT: 0}, path)
+        async with dispatcher.session() as session:
+            for item, phase in ((staged, "claimed"), (second, "ready")):
+                job = await session.get(PushDispatchJob, item.batch_id)
+                assert job.phase == phase
+                assert ensure_utc(
+                    job.auto_deadline_at
+                ) == request.event_time + timedelta(minutes=1)
+    finally:
+        resume.set()
+        await task
+        await dispatcher.shutdown()
+
+
+async def test_rollback_preserves_policy_and_job(api_env):
+    env = api_env
+    dispatcher = env["dispatcher"]
+    staged = await _stage(env, _claim_request("10001"))
+    async with dispatcher.session() as session:
+        engine = session.bind.sync_engine
+
+    def fail(_, __, statement, *args):
+        if (
+            statement.startswith("INSERT INTO shared_db_systemsetting")
+            and "DO UPDATE" in statement
+        ):
+            raise RuntimeError("settings write failed")
+
+    event.listen(engine, "before_cursor_execute", fail)
+    try:
+        with pytest.raises(RuntimeError, match="settings write failed"):
+            await env["cfg"].set_settings({TIMEOUT: "1"})
+    finally:
+        event.remove(engine, "before_cursor_execute", fail)
+    assert (await _read(env))["push_version"] == 0
+    async with dispatcher.session() as session:
+        assert (
+            await session.get(PushDispatchJob, staged.batch_id)
+        ).auto_deadline_at is None
+    await dispatcher.shutdown()
+
+
+@pytest.mark.parametrize("path", [PUSH, GENERAL])
+async def test_relaxation_requires_successful_reload(api_env, monkeypatch, path):
+    env = api_env
+    cfg, dispatcher = env["cfg"], env["dispatcher"]
+    await _patch(env, {TIMEOUT: 1})
+    request = _claim_request("10001")
+
+    async def fail():
+        raise RuntimeError("reload failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cfg, "load", fail)
+        await _patch(env, {TIMEOUT: 0}, path, status=503)
+    staged = await _stage(env, request)
+    async with dispatcher.session() as session:
+        job = await session.get(PushDispatchJob, staged.batch_id)
+        assert ensure_utc(job.auto_deadline_at) == request.event_time + timedelta(
+            minutes=1
+        )
+    await cfg.reload()
+    second = await _stage(env, replace(request, event_id="202"))
+    async with dispatcher.session() as session:
+        assert (
+            await session.get(PushDispatchJob, second.batch_id)
+        ).auto_deadline_at is None
+    await dispatcher.shutdown()
+
+
+async def test_pending_relaxation_cannot_erase_failed_tightening(api_env, monkeypatch):
+    env = api_env
+    cfg, dispatcher = env["cfg"], env["dispatcher"]
+
+    async def fail():
+        raise RuntimeError("reload failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cfg, "load", fail)
+        await _patch(env, {TIMEOUT: 1}, status=503)
+        await _patch(env, {TIMEOUT: 0}, status=503)
+    request = _claim_request("10001")
+    item = await _stage(env, request)
+    async with dispatcher.session() as session:
+        job = await session.get(PushDispatchJob, item.batch_id)
+        assert ensure_utc(job.auto_deadline_at) == request.event_time + timedelta(
+            minutes=1
+        )
+    await dispatcher.shutdown()
+
+
+async def test_approval_and_tightening_serialize(api_env, monkeypatch):
+    env = api_env
+    dispatcher = env["dispatcher"]
+    request = _claim_request("10001")
+    started = asyncio.Event()
+    original = policy.read_policy
+
+    async def observe(*args, **kwargs):
+        started.set()
+        return await original(*args, **kwargs)
+
+    async with dispatcher.session() as session, session.begin():
+        staged = await dispatcher.stage_event(
+            request, session=session, auto_targets={("group", "10001")}
+        )
+        monkeypatch.setattr(policy, "read_policy", observe)
+        patch = asyncio.create_task(_patch(env, {TIMEOUT: 1}))
+        await asyncio.wait_for(started.wait(), 3)
+        assert not patch.done()
+    assert (await patch)["push_applied"]
+    async with dispatcher.session() as session:
+        job = await session.get(PushDispatchJob, staged.batch_id)
+        assert ensure_utc(job.auto_deadline_at) == request.event_time + timedelta(
+            minutes=1
+        )
+    await dispatcher.shutdown()
+
+
+async def test_pending_update_blocks_automatic_submission_until_applied(
+    api_env, monkeypatch
+):
+    from test_push_admin_api import _SimpleHandler
+    from test_push_admin_contract import _api
+
+    env = api_env
+    cfg, dispatcher = env["cfg"], env["dispatcher"]
+    handler = _SimpleHandler({"100": {"10001"}})
+    dispatcher.register_handler("dynamic_monitor", handler)
+
+    async def fail():
+        raise RuntimeError("reload failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cfg, "load", fail)
+        await _patch(env, {RATE: True}, status=503)
+    original = await _stage(env, _claim_request("10001"))
+    await dispatcher.start_auto(original)
+    row = await _api(env, f"queue/{original.item_id}")
+    assert row["status"] == "pending" and not handler.sent
+    assert "热重载" in row["status_reason"]
+    await cfg.reload()
+    newer = await _stage(env, replace(_claim_request("10001"), event_id="202"))
+    await dispatcher.start_auto(newer)
+    assert handler.sent == [("202", "10001")]
+    assert (await _api(env, "summary"))["pending_count"] == 1
