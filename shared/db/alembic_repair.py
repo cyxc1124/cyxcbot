@@ -19,6 +19,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from shared.db.command_schema import has_push_command
+from shared.db.deadline_schema import has_auto_deadline
 from shared.security.database_url import mask_database_url
 
 _SYNC_URL_PREFIXES = (
@@ -124,6 +126,11 @@ def infer_alembic_revision(probe: SchemaProbe) -> str:
         and probe.table_exists("shared_db_pushdecision")
     ):
         if probe.column_exists("shared_db_pushdispatchjob", "auto_deadline_at"):
+            if probe.table_exists("shared_db_pushcommand") and all(
+                probe.column_exists("shared_db_pushcommand", col)
+                for col in ("command_key", "request_signature", "result", "created_at")
+            ):
+                return "7a941ec40f63"
             return "73f05d0a29e4"
         return "6cf18ad7e0f9"
     if probe.column_exists("shared_db_pushdeliveryrecord", "counted_as_aborted"):
@@ -222,6 +229,9 @@ def _run_repair_on_connection(conn: Connection) -> None:
             )
         )
 
+    if probe.table_exists("shared_db_pushdispatchjob"):
+        has_auto_deadline(inspect(conn))
+    has_push_command(inspect(conn))
     inferred = infer_alembic_revision(probe)
     conn.execute(
         text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),

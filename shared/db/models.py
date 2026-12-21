@@ -688,6 +688,19 @@ class PushChannelState(Model):
     )
 
 
+class PushCommand(Model):
+    """忽略与策略更新的首次决定，独立于队列正文和目标保留。"""
+
+    __tablename__ = "shared_db_pushcommand"
+
+    command_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_signature: Mapped[str] = mapped_column(String(64), nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
 class PushBatch(Model):
     """管理员人工放行批次状态与进度。"""
 

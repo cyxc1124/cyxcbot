@@ -50,6 +50,8 @@ SQLALCHEMY_DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/cyxcbo
 
 默认依赖内置 SQLite 支持；使用 PostgreSQL 时需另外安装连接串指定的驱动。数据库在 `bot.py` 启动时通过 Alembic `upgrade` 应用迁移，升级前请备份数据库；不要用启动机器人来做无副作用的配置检查。
 
+推送任务的截止时间迁移仅在默认数据库绑定执行。如果 SQLite 在加列后、记录版本前中断，重新启动会先核对已有列。若提示 `shared_db_pushdispatchjob.auto_deadline_at` 定义不符，请保留备份并检查同名列的结构，勿手动跳过迁移。
+
 ## 日志
 
 | 变量 | 默认值 | 说明 |
