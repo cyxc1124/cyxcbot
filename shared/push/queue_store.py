@@ -59,6 +59,7 @@ from shared.push.pin_origins import (
 )
 from shared.push.plan_store import (
     active_status,
+    can_restore_onebot,
     can_submit,
     freeze_members,
     owns_item,
@@ -144,6 +145,27 @@ def select_counted_page(model, conditions, order_by, page: int, page_size: int):
     )
 
 
+def _target_loader(strategy, phase):
+    loader = strategy(PushQueueItem.targets)
+    if phase is None:
+        return loader
+    # A reservation contributes one step. It can settle exactly once, and a
+    # retry appends another attempt. No wall clock or approval version needed.
+    progress = (
+        select(
+            func.coalesce(
+                func.sum(case((PushAttempt.status == "reserved", 1), else_=2)), 0
+            )
+        )
+        .where(PushAttempt.target_pk == PushQueueTarget.id)
+        .correlate(PushQueueTarget)
+        .scalar_subquery()
+    )
+    return loader.with_expression(
+        PushQueueTarget.execution_phase, phase
+    ).with_expression(PushQueueTarget.progress_version, progress)
+
+
 def _subscription_join():
     return and_(
         PushSubscriptionState.source_plugin == PushQueueItem.source_plugin,
@@ -198,31 +220,41 @@ class PushQueueStore:
         self, *, session: Optional[AsyncSession] = None
     ) -> dict[str, Any]:
         """Lightweight summary for Dashboard modal & queue header."""
+        groups = (
+            select(
+                PushQueueItem.platform,
+                PushQueueItem.event_type,
+                func.count(PushQueueItem.id).label("pending"),
+            )
+            .where(PushQueueItem.status == QUEUE_STATUS_PENDING)
+            .group_by(PushQueueItem.platform, PushQueueItem.event_type)
+            .subquery()
+        )
+        active = (
+            select(func.count().label("running"))
+            .select_from(PushBatch)
+            .where(
+                PushBatch.status == BATCH_STATUS_RUNNING,
+                PushBatch.trigger_mode == TRIGGER_MODE_MANUAL,
+            )
+            .subquery()
+        )
+        # Keep the active count even when the last pending message just left.
         async with _use_session(session) as db:
             rows = (
                 await db.execute(
-                    select(
-                        PushQueueItem.platform,
-                        PushQueueItem.event_type,
-                        func.count(PushQueueItem.id),
-                    )
-                    .where(PushQueueItem.status == QUEUE_STATUS_PENDING)
-                    .group_by(PushQueueItem.platform, PushQueueItem.event_type)
+                    select(active.c.running, groups)
+                    .select_from(active)
+                    .outerjoin(groups, true())
                 )
             ).all()
-            active_batches = await db.scalar(
-                select(func.count())
-                .select_from(PushBatch)
-                .where(
-                    PushBatch.status == BATCH_STATUS_RUNNING,
-                    PushBatch.trigger_mode == TRIGGER_MODE_MANUAL,
-                )
-            )
 
         total = 0
         by_platform: dict[str, int] = {}
         by_event_type: dict[str, int] = {}
-        for platform, event_type, cnt in rows:
+        for _, platform, event_type, cnt in rows:
+            if cnt is None:
+                continue
             n = int(cnt or 0)
             total += n
             by_platform[platform] = by_platform.get(platform, 0) + n
@@ -230,18 +262,18 @@ class PushQueueStore:
 
         return {
             "pending_count": total,
-            "active_batches": int(active_batches or 0),
+            "active_batches": int(rows[0].running),
             "by_platform": by_platform,
             "by_event_type": by_event_type,
         }
 
     async def get_item(
-        self, item_id: int, *, session: Optional[AsyncSession] = None
+        self, item_id: int, *, target_phase=None, session: Optional[AsyncSession] = None
     ) -> Optional[PushQueueItem]:
         async with _use_session(session) as db:
             row = await db.scalar(
                 select(PushQueueItem)
-                .options(selectinload(PushQueueItem.targets))
+                .options(_target_loader(selectinload, target_phase))
                 .where(PushQueueItem.id == item_id)
             )
             if row is not None:
@@ -282,6 +314,7 @@ class PushQueueStore:
         page_size: int = 20,
         order_asc: bool = True,
         include_pending_total: bool = False,
+        target_phase=None,
         session: Optional[AsyncSession] = None,
     ) -> tuple[list[PushQueueItem], int] | tuple[list[PushQueueItem], int, int]:
         """Return the page, filtered total and optionally the global pending count."""
@@ -342,7 +375,7 @@ class PushQueueStore:
         async with _use_session(session) as db:
             stmt = select_counted_page(
                 PushQueueItem, conditions, order_clauses, page, page_size
-            ).options(joinedload(PushQueueItem.targets))
+            ).options(_target_loader(joinedload, target_phase))
             pending_only = (
                 not statuses and status == QUEUE_STATUS_PENDING and len(conditions) == 1
             )
@@ -556,6 +589,7 @@ class PushQueueStore:
         fingerprint: str,
         *,
         compatible_fingerprints: frozenset[str] = frozenset(),
+        restored_from: str | None = None,
         total_parts: int | None = None,
     ) -> bool:
         """Bind the prepared body before the first packet, even if the process dies mid-send."""
@@ -566,7 +600,11 @@ class PushQueueStore:
                 .where(
                     t.id == target_pk,
                     can_submit(batch_id),
-                    t.plan_fingerprint.in_(("", fingerprint, *compatible_fingerprints)),
+                    can_restore_onebot(batch_id, restored_from)
+                    if restored_from is not None
+                    else t.plan_fingerprint.in_(
+                        ("", fingerprint, *compatible_fingerprints)
+                    ),
                     t.part_progress == offset,
                     t.in_flight_part.is_(None),
                 )
@@ -1475,7 +1513,7 @@ def _status_conflict_message(status: str) -> str:
         QUEUE_STATUS_QUEUED: "该消息已加入放行批次，请勿重复操作",
         QUEUE_STATUS_SENDING: "该消息正在发送中",
         QUEUE_STATUS_COMPLETED: "该消息已发送完成",
-        QUEUE_STATUS_IGNORED: "该消息已被其他管理员忽略",
+        QUEUE_STATUS_IGNORED: "该消息已忽略",
         QUEUE_STATUS_EXPIRED: "该消息已失效",
     }
     return messages.get(status, f"当前状态（{status}）不允许此操作")

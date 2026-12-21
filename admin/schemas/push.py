@@ -96,6 +96,7 @@ class PushQueueItemResponse(BaseModel):
     at_all_configured: bool = False
     current_batch_id: Optional[int] = None
     version: int = 1
+    progress_version: int = 0
     created_at: datetime
     updated_at: datetime
     target_counts: PushTargetCountsResponse
@@ -140,6 +141,10 @@ class PushActionRequest(BaseModel):
 
     items: list[PushSelection] = Field(min_length=1, max_length=200)
 
+    command_id: str | None = Field(
+        default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+
     @field_validator("items")
     @classmethod
     def unique_items(cls, items: list[PushSelection]) -> list[PushSelection]:
@@ -157,9 +162,6 @@ class PushReleaseRequest(PushActionRequest):
         default=None,
         ge=MIN_PUSH_TARGET_INTERVAL_SECONDS,
         le=MAX_PUSH_TARGET_INTERVAL_SECONDS,
-    )
-    command_id: str | None = Field(
-        default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$"
     )
     allow_uncertain: StrictBool = False
     at_all: StrictBool = False

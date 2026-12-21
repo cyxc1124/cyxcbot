@@ -14,7 +14,7 @@ import os
 import re
 import time
 import uuid
-from base64 import b64decode, b64encode
+from base64 import b64decode, b64encode, urlsafe_b64encode
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -262,21 +262,89 @@ def materialize_push_segments(
     return result, missing
 
 
-def onebot_body_fingerprint(payload: Any, fingerprint: str) -> str:
-    """OneBot removes placeholders before posting the remaining body as one message."""
+def _has_body(kind: str | None, data: dict[str, Any]) -> bool:
+    if not kind or kind == MISSING_PENDING_MEDIA or not isinstance(data, dict):
+        return False
+    if kind == "text":
+        return bool(str(data.get("text") or "").strip())
+    return kind != "at" or data.get("qq") != "all"
+
+
+def only_missing_media(segments: list[dict[str, Any]]) -> bool:
+    return any(
+        isinstance(seg, dict) and seg.get("type") == MISSING_PENDING_MEDIA
+        for seg in segments
+    ) and not any(
+        isinstance(seg, dict) and _has_body(seg.get("type"), seg.get("data") or {})
+        for seg in segments
+    )
+
+
+EMPTY_MEDIA_NOTE = "历史快照中的媒体已缺失，除占位外没有可发送的正文"
+
+
+def _snapshot_token(snapshot: str, fingerprint: str) -> str:
+    # Leave room in the 128-character plan field for the original omission digest.
+    digest = hashlib.sha256(snapshot.encode())
+    digest.update(b"\0")
+    digest.update(fingerprint.encode())
+    return urlsafe_b64encode(digest.digest()).decode()
+
+
+def _omission_fingerprint(fingerprint: str, missing: list[int]) -> str:
+    return "ob:" + hashlib.sha256(f"{fingerprint}:{missing}".encode()).hexdigest()
+
+
+def onebot_body_fingerprint(
+    payload: Any, fingerprint: str, *, snapshot: str | None = None, previous: str = ""
+) -> str | None:
+    """Keep both the exact omission pattern and its immutable source identity."""
     if not isinstance(payload, Message):
         return fingerprint
     missing = [
         i for i, segment in enumerate(payload) if segment.type == MISSING_PENDING_MEDIA
     ]
-    if not missing or not any(
-        segment.type != MISSING_PENDING_MEDIA
-        and (segment.type != "text" or str(segment.data.get("text", "")).strip())
-        for segment in payload
-    ):
-        # A media-only snapshot must remain restorable before its first submission.
+    if not missing:
         return fingerprint
-    return "ob:" + hashlib.sha256(f"{fingerprint}:{missing}".encode()).hexdigest()
+    if not any(_has_body(seg.type, seg.data) for seg in payload):
+        return None
+    degraded = _omission_fingerprint(fingerprint, missing)
+    # Unresolved plans written before source tokens still require the exact body.
+    if not snapshot or previous == degraded:
+        return degraded
+    return degraded + ":" + _snapshot_token(snapshot, fingerprint)
+
+
+def restored_onebot_body(
+    payload: Message, fingerprint: str, snapshot: str, previous: str
+) -> bool:
+    """Only a complete restoration of the original segments may replace a degraded plan."""
+    if not isinstance(payload, Message):
+        return False
+    try:
+        segments = json.loads(snapshot)["segments"]
+        if not isinstance(segments, list) or not segments:
+            return False
+        if not previous.endswith(":" + _snapshot_token(snapshot, fingerprint)):
+            # A pre-token plan is provable if it hashed the entire stored snapshot
+            # and omitted every local asset. Never guess subsets of missing files.
+            if fingerprint != hashlib.sha256(snapshot.encode()).hexdigest():
+                return False
+            local = [
+                i
+                for i, segment in enumerate(segments)
+                if str(segment.get("data", {}).get("file", "")).startswith(
+                    (PUSH_MEDIA_PREFIX, _PENDING_REF_PREFIX)
+                )
+            ]
+            if not local or previous != _omission_fingerprint(fingerprint, local):
+                return False
+        expected, missing = materialize_push_segments(segments)
+    except ValueError, KeyError, TypeError, AttributeError, RecursionError:
+        return False
+    return not missing and expected == [
+        {"type": part.type, "data": part.data} for part in payload
+    ]
 
 
 def inspect_media_refs(
@@ -351,6 +419,8 @@ def inspect_snapshot_media(
             else:
                 add_ref(attachment)
     if not refs:
+        if isinstance(segments, list) and only_missing_media(segments):
+            return MEDIA_STATUS_MISSING, EMPTY_MEDIA_NOTE
         return status, note
     current = inspect_media_refs(list(refs), verified=verified)
     # 历史快照已丢失的占位段不会因剩余文件校验成功而恢复。

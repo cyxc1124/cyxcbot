@@ -702,25 +702,49 @@ class BatchExecution:
             )
 
     async def _send(self, item, target, registration, prepared, guard, lease):
-        from shared.push.media import onebot_body_fingerprint
+        from shared.push.media import onebot_body_fingerprint, restored_onebot_body
 
         start, _ = resolve_effective_start(target, at_all=self.at_all)
         fingerprint = prepared.body_fingerprint()
         compatible = prepared.compatible_fingerprints
+        restored_from = None
         if target.channel == CHANNEL_ONEBOT:
-            actual = onebot_body_fingerprint(prepared.payload, fingerprint)
-            if actual != fingerprint:
-                # A degraded post can only settle an identical earlier degradation.
-                if (
-                    target.status == TARGET_STATUS_UNCERTAIN
-                    and target.plan_fingerprint != actual
+            previous = target.plan_fingerprint
+            snapshot = item.payload_json if prepared.frozen_segments else None
+            actual = onebot_body_fingerprint(
+                prepared.payload, fingerprint, snapshot=snapshot, previous=previous
+            )
+            if actual is None:
+                self.reasons[item.id].append("媒体缺失，没有可发送的正文")
+                return False
+            if actual != fingerprint or previous.startswith("ob:"):
+                # Renderer aliases never prove equality of two omitted-media bodies.
+                compatible = frozenset()
+                mismatch = previous != actual and (
+                    previous or target.status == TARGET_STATUS_UNCERTAIN
+                )
+                if mismatch and not (
+                    not self.active.automatic
+                    and not target.part_progress
+                    and target.status != TARGET_STATUS_UNCERTAIN
+                    and previous.startswith("ob:")
+                    and actual == fingerprint
+                    and snapshot
+                    and await asyncio.to_thread(
+                        restored_onebot_body,
+                        prepared.payload,
+                        fingerprint,
+                        snapshot,
+                        previous,
+                    )
                 ):
                     self.reasons[item.id].append(
-                        "待核实消息的媒体已变化，请恢复原文件后再放行"
+                        "正文或媒体与原分段计划不一致，不能安全续发，请核实原快照及回执"
                     )
                     return False
+                if mismatch:
+                    restored_from = previous
                 fingerprint = actual
-                compatible = frozenset()
         if target.part_progress and not (
             (
                 target.plan_fingerprint
@@ -753,8 +777,10 @@ class BatchExecution:
             target.part_progress,
             fingerprint,
             compatible_fingerprints=compatible,
+            restored_from=restored_from,
             total_parts=total,
         ):
+            self.reasons[item.id].append("无法核实原分段计划或投递回执，已停止发送")
             return False
 
         async def checkpoint(next_part: int):

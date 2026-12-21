@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -13,6 +14,7 @@ from nonebot.log import logger
 from nonebot_plugin_orm import get_session
 from sqlalchemy import and_, event, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import with_expression
 from sqlalchemy.util import await_only
 
 from shared.db.defaults import utcnow
@@ -53,6 +55,7 @@ from shared.push.types import (
     KNOWN_CHANNELS,
     QUEUE_STATUS_IGNORED,
     REASON_ONLINE_TIMEOUT,
+    SENDABLE_TARGET_STATUSES,
     TRIGGER_MODE_AUTO,
     TRIGGER_MODE_MANUAL,
     PushEnqueueRequest,
@@ -123,17 +126,51 @@ async def _item_records(session: AsyncSession, item_id: int, event_id: str | Non
             item.status == QUEUE_STATUS_IGNORED,
         ),
     )
-    return or_(
-        linked,
-        and_(
+    # Legacy rows have no snapshot key. Require all evidence they carry to
+    # agree, before pagination, so a conflicting record cannot crowd out a
+    # valid one. Decode the text column consistently on SQLite and PostgreSQL.
+    candidates = await session.execute(
+        select(record.id, record.targets_json, record.target_total).where(
             record.queue_item_id.is_(None),
             same_event(record),
             record.batch_id.is_(None),
             record.action.not_in((ACTION_IGNORE, ACTION_EXPIRE)),
+            or_(record.summary == "", record.summary == item.summary),
             ~sibling,
             ~foreign_decision,
-        ),
+        )
     )
+    rows = candidates.all()
+    if not rows:
+        return linked
+    target = PushQueueTarget
+    recipients = set(
+        await session.execute(
+            select(target.channel, target.target_type, target.target_id).where(
+                target.item_id == item_id
+            )
+        )
+    )
+    matches = [
+        key for key, raw, count in rows if _matching_targets(raw, count, recipients)
+    ]
+    return or_(linked, record.id.in_(matches))
+
+
+def _matching_targets(raw, count, recipients):
+    try:
+        targets = json.loads(raw)
+    except TypeError, ValueError:
+        return False
+    if not isinstance(targets, list) or len(targets) != count:
+        return False
+    for target in targets:
+        if not isinstance(target, dict):
+            return False
+        key = tuple(target.get(k) for k in ("channel", "target_type", "target_id"))
+        if not all(isinstance(k, str) for k in key) or key not in recipients:
+            return False
+    return True
 
 
 @dataclass
@@ -650,15 +687,33 @@ class PushDispatcher:
             if heartbeat:
                 await asyncio.gather(heartbeat, return_exceptions=True)
 
-    async def abort_batch(self, batch_id: int, *, actor="admin") -> Optional[PushBatch]:
+    async def abort_batch(
+        self, batch_id: int, *, actor="admin", wait_for_completion: bool = True
+    ) -> Optional[PushBatch]:
+        """Stop submission durably. Only local callers normally wait for receipts."""
         local = self._active_batches.get(batch_id)
-        if local is not None and local.claim is None:
+        if wait_for_completion and local is not None and local.claim is None:
             local.abort_event.set()
 
         async def request():
             async with self._lock:
                 async with self.session() as db, db.begin():
                     invalidate(db, batch_id=batch_id)
+                    # Take locks in claim order. An unclaimed job can be swept
+                    # immediately. Never shorten the lease of a live receipt owner.
+                    await db.execute(
+                        update(PushDispatchJob)
+                        .where(
+                            PushDispatchJob.batch_id == batch_id,
+                            PushDispatchJob.phase == outbox.READY,
+                            exists().where(
+                                PushBatch.id == batch_id,
+                                PushBatch.status == BATCH_STATUS_RUNNING,
+                                PushBatch.abort_requested.is_(False),
+                            ),
+                        )
+                        .values(expires_at=utcnow())
+                    )
                     changed = await db.execute(
                         update(PushBatch)
                         .where(
@@ -692,7 +747,7 @@ class PushDispatcher:
                     active.abort_event.set()
                 return True
 
-        if await finish_handoff(request()):
+        if await finish_handoff(request()) and wait_for_completion:
             await self.wait_for_batch(batch_id)
             await self._finalize_orphaned_aborted_batch(
                 batch_id, staged_only=True, local_only=False
@@ -815,6 +870,22 @@ class PushDispatcher:
                     PushQueueItem,
                     PushDeliveryRecord.queue_item_id == PushQueueItem.id,
                 )
+            )
+            online = [
+                key
+                for key, state in self.channel_service.snapshot_all().items()
+                if state.available
+            ]
+            target = PushQueueTarget
+            available = exists().where(
+                target.item_id == PushQueueItem.id,
+                target.channel.in_(online),
+                target.status.in_(SENDABLE_TARGET_STATUSES),
+                target.owner_batch_id.is_(None),
+                target.in_flight_part.is_(None),
+            )
+            stmt = stmt.options(
+                with_expression(PushDeliveryRecord.has_available_target, available)
             )
             rows = (await db.execute(stmt)).all()
             total = rows[0].total

@@ -1,22 +1,25 @@
 """Regression coverage for queue and delivery history reads."""
 
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 from urllib.parse import urlencode
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from test_push_admin_api import _claim_request, _SimpleHandler
 from test_push_admin_api import api_env as api_env
 from test_push_admin_contract import _api, _selection
 
 from shared.db.defaults import utcnow
+from shared.db.models import PushAttempt
 from shared.push import (
     EVENT_TYPE_PINNED,
     DeliveryRecordInput,
     build_request_from_legacy_live_entry,
 )
+from shared.push.types import TargetRecordSnapshot
 
 
 async def _legacy_record(store, request, *, item_id=None):
@@ -228,3 +231,178 @@ async def test_detail_reads_targets_attempts_and_records_from_one_snapshot(
     assert after["status"] == "completed"
     assert after["delivery_attempts"][0]["status"] == "confirmed"
     assert after["records"][0]["outcome"] == "success"
+
+
+async def test_unlinked_history_requires_consistent_summary_and_every_target(api_env):
+    store = api_env["store"]
+    req = build_request_from_legacy_live_entry(
+        "777",
+        "start",
+        {
+            "message": [{"type": "text", "data": {"text": "B"}}],
+            "groups": ["1002"],
+        },
+        session_id="777:123",
+    )
+    target = TargetRecordSnapshot("onebot", "group", "1002", "sent", 1, 1)
+    record = DeliveryRecordInput(
+        trigger_mode="auto",
+        action="auto_push",
+        outcome="success",
+        platform=req.platform,
+        source_plugin=req.source_plugin,
+        event_type=req.event_type,
+        source_key=req.source_key,
+        event_id=req.event_id,
+        summary=req.summary,
+        targets=(target,),
+    )
+    matching = await store.record_delivery(record)
+    # More conflicting records than fit on a page. Filter before LIMIT.
+    for n in range(20):
+        await store.record_delivery(replace(record, summary=f"other {n}"))
+    for targets in (
+        (replace(target, channel="official_qq"),),
+        (replace(target, target_type="user"),),
+        (replace(target, target_id="1001"),),
+        (target, replace(target, target_id="1001")),
+    ):
+        await store.record_delivery(replace(record, targets=targets))
+    current = await store.enqueue(req)
+    detail = await _api(api_env, f"queue/{current.item_id}")
+    assert [r["id"] for r in detail["records"]] == [matching]
+    assert (await _api(api_env, "records"))["total"] == 25
+
+
+async def test_record_and_release_eligibility_survive_concurrent_ignore(
+    api_env, monkeypatch
+):
+    store, dispatcher = api_env["store"], api_env["dispatcher"]
+    request = _claim_request("1001")
+    item = await store.enqueue(request)
+    dispatcher.register_handler("dynamic_monitor", _SimpleHandler({"100": {"1001"}}))
+    await _legacy_record(store, request, item_id=item.item_id)
+    detail = await _api(api_env, f"queue/{item.item_id}")
+    before = await _api(api_env, "records")
+    assert before["items"][0]["can_re_release"]
+    original = dispatcher.list_records
+
+    async def commit_between(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        ignored = await _api(api_env, "queue/ignore", {"items": [_selection(detail)]})
+        assert ignored["ignored_ids"] == [item.item_id]
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatcher, "list_records", commit_between)
+        assert await _api(api_env, "records") == before
+    after = await _api(api_env, "records")
+    assert after["total"] == 2
+    assert not after["items"][-1]["can_re_release"]
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["queue?status=active", "batches", "batches/{bid}"]
+)
+async def test_summary_and_running_phases_are_atomic(api_env, monkeypatch, endpoint):
+    dispatcher = api_env["dispatcher"]
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    class Handler(_SimpleHandler):
+        async def send_to_target(self, *args, **kwargs):
+            entered.set()
+            await resume.wait()
+            return await super().send_to_target(*args, **kwargs)
+
+    dispatcher.register_handler("dynamic_monitor", Handler({"100": {"1001"}}))
+    item = await api_env["store"].enqueue(_claim_request("1001"))
+    row = await _api(api_env, f"queue/{item.item_id}")
+    original = AsyncSession.execute
+    reader = asyncio.current_task()
+    bid = None
+    settled = False
+
+    async def advance_after_read(db, stmt, *args, **kwargs):
+        nonlocal bid, settled
+        result = await original(db, stmt, *args, **kwargs)
+        if asyncio.current_task() is not reader:
+            return result
+        sql = str(stmt)
+        if bid is None and "pushqueueitem" in sql and "GROUP BY" in sql:
+            release = await _api(api_env, "queue/release", {"items": [_selection(row)]})
+            bid = release["batch"]["id"]
+            await asyncio.wait_for(entered.wait(), 5)
+        elif bid is not None and not settled and "pushbatch" in sql:
+            settled = True
+            resume.set()
+            await dispatcher.wait_for_batch(bid)
+        return result
+
+    try:
+        before = await _api(api_env, "summary")
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "execute", advance_after_read)
+            assert await _api(api_env, "summary") == before
+        assert bid is not None
+        running = await _api(api_env, "summary")
+        assert (running["pending_count"], running["active_batches"]) == (0, 1)
+        endpoint = endpoint.format(bid=bid)
+        before = await _api(api_env, endpoint)
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "execute", advance_after_read)
+            assert await _api(api_env, endpoint) == before
+        assert settled
+        assert await _api(api_env, endpoint) != before
+    finally:
+        resume.set()
+        if bid is not None:
+            await dispatcher.wait_for_batch(bid)
+
+
+async def test_attempt_progress_is_independent_of_approval_version(api_env):
+    item = await api_env["store"].enqueue(_claim_request("1001", "1002"))
+    dispatcher = api_env["dispatcher"]
+
+    async def read():
+        detail = await _api(api_env, f"queue/{item.item_id}")
+        (row,) = (await _api(api_env, "queue"))["items"]
+        assert row["progress_version"] == detail["progress_version"]
+        return detail
+
+    initial = await read()
+    target = initial["targets"][0]["id"]
+    seen = {initial["progress_version"]}
+    # A frozen clock and unchanged target cursor must not hide a receipt.
+    now = utcnow()
+    for state in (
+        "confirmed",
+        "rejected",
+        "not_sent",
+        "unknown",
+        "missing",
+        "legacy_unknown",
+    ):
+        async with dispatcher.session() as db, db.begin():
+            attempt = PushAttempt(
+                target_pk=target,
+                batch_id=1,
+                part_key="body:0",
+                status=state if state in ("missing", "legacy_unknown") else "reserved",
+                updated_at=now,
+            )
+            db.add(attempt)
+        for new_status in [None, state] if attempt.status == "reserved" else [None]:
+            if new_status:
+                async with dispatcher.session() as db, db.begin():
+                    await db.execute(
+                        update(PushAttempt)
+                        .where(PushAttempt.id == attempt.id)
+                        .values(status=new_status, updated_at=now)
+                    )
+            current = await read()
+            assert current["version"] == initial["version"]
+            assert current["progress_version"] not in seen
+            assert current["delivery_attempts"][0]["status"] == (
+                new_status or attempt.status
+            )
+            seen.add(current["progress_version"])

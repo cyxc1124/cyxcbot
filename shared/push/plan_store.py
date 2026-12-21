@@ -20,12 +20,15 @@ from shared.push.outbox import active_claim, claim_is_current
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
     BATCH_STATUS_RUNNING,
+    CHANNEL_ONEBOT,
+    PLUGIN_X_MONITOR,
     QUEUE_STATUS_PENDING,
     QUEUE_STATUS_QUEUED,
     QUEUE_STATUS_SENDING,
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_UNCERTAIN,
     TRIGGER_MODE_AUTO,
+    TRIGGER_MODE_MANUAL,
 )
 
 
@@ -84,7 +87,9 @@ async def freeze_members(
     legacy = {
         t.id
         for t in selected
-        if t.plan_fingerprint
+        if item.source_plugin == PLUGIN_X_MONITOR
+        and t.plan_fingerprint
+        and not t.plan_fingerprint.startswith("ob:")
         and not t.part_progress
         and t.status != TARGET_STATUS_UNCERTAIN
     }
@@ -120,6 +125,40 @@ async def freeze_members(
     owners = {t.owner_batch_id for t in item.targets if t.owner_batch_id is not None}
     item.current_batch_id = batch_id if len(owners) == 1 else None
     return True
+
+
+def can_restore_onebot(batch_id: int, previous: str):
+    """Only a new manual plan can replace a never-delivered OneBot body."""
+    t = PushQueueTarget
+    return and_(
+        t.channel == CHANNEL_ONEBOT,
+        t.plan_fingerprint == previous,
+        t.status != TARGET_STATUS_UNCERTAIN,
+        t.part_progress == 0,
+        t.sent_at.is_(None),
+        exists(
+            select(PushBatch.id).where(
+                PushBatch.id == batch_id, PushBatch.trigger_mode == TRIGGER_MODE_MANUAL
+            )
+        ),
+        exists(
+            select(PushPlanTarget.target_pk).where(
+                PushPlanTarget.target_pk == t.id,
+                PushPlanTarget.batch_id != batch_id,
+                PushPlanTarget.plan_fingerprint == previous,
+                PushPlanTarget.start_part == 0,
+            )
+        ),
+        ~exists(
+            select(PushAttempt.id).where(
+                PushAttempt.target_pk == t.id,
+                or_(
+                    PushAttempt.batch_id == batch_id,
+                    PushAttempt.status.not_in(("not_sent", "rejected")),
+                ),
+            )
+        ),
+    )
 
 
 def can_submit(batch_id: int, epoch: int | None = None):

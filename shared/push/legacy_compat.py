@@ -16,7 +16,12 @@ from datetime import datetime
 from typing import Any, Optional
 
 from shared.adapter.ids import normalize_target_id, normalize_target_ids
-from shared.push.media import inspect_media_refs, promote_pending_segments
+from shared.push.media import (
+    EMPTY_MEDIA_NOTE,
+    inspect_media_refs,
+    only_missing_media,
+    promote_pending_segments,
+)
 from shared.push.types import (
     CHANNEL_OFFICIAL_QQ,
     CHANNEL_ONEBOT,
@@ -27,6 +32,7 @@ from shared.push.types import (
     EVENT_TYPE_TWEET,
     MEDIA_STATUS_AVAILABLE,
     MEDIA_STATUS_DEGRADED,
+    MEDIA_STATUS_MISSING,
     MEDIA_STATUS_NONE,
     PLATFORM_BILIBILI,
     PLATFORM_X,
@@ -90,7 +96,10 @@ def build_request_from_legacy_pending_delivery(
         raw_segments
     )
 
-    if stored_refs and missing_refs:
+    if missing_refs and only_missing_media(promoted_segments):
+        media_status = MEDIA_STATUS_MISSING
+        media_note = EMPTY_MEDIA_NOTE
+    elif stored_refs and missing_refs:
         media_status = MEDIA_STATUS_DEGRADED
         media_note = (
             f"历史快照中有 {len(missing_refs)} 项媒体已缺失，放行时将跳过缺失媒体段"

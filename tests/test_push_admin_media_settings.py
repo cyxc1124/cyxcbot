@@ -149,3 +149,36 @@ def test_preserve_degradation_and_unrendered_snapshot_notes(monkeypatch, tmp_pat
     deferred = ("deferred", "等待重新获取")
     for raw in ["{}", "null", "{broken", '{"media_refs":[42],"segments":[null]}']:
         assert media.inspect_snapshot_media(raw, *deferred, {}) == deferred
+
+
+async def test_legacy_placeholder_requires_remaining_body(
+    api_env, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(media, "PUSH_MEDIA_DIR", tmp_path / "push")
+    monkeypatch.setattr(pending_media, "PENDING_MEDIA_DIR", tmp_path / "legacy")
+    for index, (scheme, caption, expected) in enumerate(
+        [
+            ("pending-media", "", "missing"),
+            ("push-media", "  ", "missing"),
+            ("pending-media", "剩余正文", "degraded"),
+        ]
+    ):
+        segments = [{"type": "image", "data": {"file": scheme + "://" + "7" * 64}}]
+        if caption:
+            segments.append({"type": "text", "data": {"text": caption}})
+        request = build_request_from_legacy_live_entry(
+            "777",
+            "start",
+            {"groups": ["1001"], "message": segments},
+            session_id=f"777:{index + 1}",
+        )
+        assert request.media_status == expected
+        # Rows already imported by an earlier version carry a stale degraded flag.
+        request.media_status = "degraded"
+        pk = (await api_env["store"].enqueue(request)).item_id
+        detail = await _api(api_env, f"queue/{pk}")
+        row = next(i for i in (await _api(api_env, "queue"))["items"] if i["id"] == pk)
+        for item in (row, detail):
+            assert item["media_status"] == expected
+            if expected == "missing":
+                assert "没有可发送的正文" in item["media_note"]

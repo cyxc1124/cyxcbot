@@ -459,11 +459,15 @@ async def test_concurrent_admin_actions_and_abort_plus_offline_channel(api_env) 
         while (await dispatcher.get_batch(batch_id)).completed_items != 1:
             await asyncio.sleep(0.01)
 
-    abort_resp = (
-        await client.post(
-            f"/api/v1/push/batches/{batch_id}/abort", headers=admin_headers
-        )
-    ).json()
+    abort_url = f"/api/v1/push/batches/{batch_id}/abort"
+    response = await client.post(abort_url, headers=admin_headers)
+    assert response.status_code in (200, 202)
+    if response.status_code == 202:
+        assert response.json()["batch"]["execution_phase"] == "stopping"
+    await asyncio.wait_for(dispatcher.wait_for_batch(batch_id), 5)
+    final = await client.post(abort_url, headers=admin_headers)
+    assert final.status_code == 200
+    abort_resp = final.json()
     assert abort_resp["batch"]["status"] == "aborted"
     assert abort_resp["pending_count"] == 1  # o3 returned to pending!
 

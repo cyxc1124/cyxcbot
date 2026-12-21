@@ -934,6 +934,8 @@ class PushQueueTarget(Model):
     )
 
     pin_body_fact: Mapped[Optional[str]] = query_expression()
+    execution_phase: Mapped[Optional[str]] = query_expression()
+    progress_version: Mapped[Optional[int]] = query_expression()
     item: Mapped["PushQueueItem"] = relationship(back_populates="targets")
 
 
@@ -1044,6 +1046,7 @@ class PushDeliveryRecord(Model):
     trigger_mode: Mapped[str] = mapped_column(String(32), nullable=False)
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     counted_as_aborted: Mapped[Optional[bool]] = mapped_column(Boolean)
+    has_available_target: Mapped[Optional[bool]] = query_expression()
     outcome: Mapped[str] = mapped_column(String(32), nullable=False)
     platform: Mapped[str] = mapped_column(String(32), nullable=False)
     source_plugin: Mapped[str] = mapped_column(String(32), nullable=False)
