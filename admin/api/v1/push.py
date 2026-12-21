@@ -19,6 +19,8 @@ from admin.schemas.push import (
     PushRecordListResponse,
     PushReleaseRequest,
     PushReleaseResponse,
+    PushSettingsCancelRequest,
+    PushSettingsCancelResponse,
     PushSettingsResponse,
     PushSettingsUpdateRequest,
     PushSummaryResponse,
@@ -36,7 +38,11 @@ from admin.services.push.queries import (
     list_push_queue,
     list_push_records,
 )
-from admin.services.push.settings import get_push_settings, update_push_settings
+from admin.services.push.settings import (
+    cancel_push_settings,
+    get_push_settings,
+    update_push_settings,
+)
 from shared.config.service import get_config_service
 from shared.push.command_store import CommandConflict
 from shared.push.types import (
@@ -269,3 +275,9 @@ async def push_settings_get(_: AdminUser):
 async def push_settings_update(body: PushSettingsUpdateRequest, admin: AdminUser):
     data = await update_push_settings(get_config_service(), body, admin.username)
     return PushSettingsResponse(**data)
+
+
+@router.post("/settings/commands/cancel", response_model=PushSettingsCancelResponse)
+async def push_settings_cancel(body: PushSettingsCancelRequest, admin: AdminUser):
+    data = await cancel_push_settings(get_config_service(), body, admin.username)
+    return PushSettingsCancelResponse(**data)

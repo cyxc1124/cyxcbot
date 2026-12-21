@@ -88,6 +88,56 @@ async def test_only_one_worker_and_no_takeover_by_timeout(isolated_push_db):
         )
 
 
+@pytest.mark.parametrize("receipt", [None, "confirmed", "unknown"])
+async def test_aborted_lease_only_renews_until_receipt_is_saved(
+    isolated_push_db, receipt
+):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    async with session() as db, db.begin():
+        item_id, bid, ticket = await stage(db, store)
+        claim = await outbox.take_job(db, bid, "first", "worker", ticket=ticket)
+    with outbox.executing(claim):
+        if receipt:
+            target = (await store.get_item(item_id)).targets[0]
+            attempt = await store.reserve_part(
+                bid, target.id, 0, (await store.plan_epochs(bid))[target.id]
+            )
+            assert attempt
+        async with session() as db, db.begin():
+            (await db.get(PushBatch, bid)).abort_requested = True
+        if receipt:
+            async with session() as db, db.begin():
+                assert await outbox.renew(db, claim)
+                assert not await outbox.take_for_recovery(db, bid, "sweep")
+            if receipt == "confirmed":
+                await store.update_target_progress(
+                    item_id,
+                    "group",
+                    "10001",
+                    batch_id=bid,
+                    attempt_id=attempt,
+                    part_progress=1,
+                    total_parts=1,
+                    receipt=receipt,
+                    part_key="body:0",
+                )
+            else:
+                await store.mark_target_outcome(
+                    item_id,
+                    "group",
+                    "10001",
+                    batch_id=bid,
+                    attempt_id=attempt,
+                    status="uncertain",
+                )
+            target = (await store.get_item(item_id)).targets[0]
+            assert target.status == ("sent" if receipt == "confirmed" else "uncertain")
+        async with session() as db, db.begin():
+            assert not await outbox.renew(db, claim)
+            assert await outbox.lock_claim(db, bid)
+
+
 async def test_abort_persisted_before_claim_is_binding(isolated_push_db):
     session, _ = isolated_push_db
     store = PushQueueStore()

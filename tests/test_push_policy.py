@@ -361,3 +361,94 @@ async def test_commit_without_driver_reply_cannot_authorize_new_sends(
     )
     ack = await _patch(env, command, path)
     assert ack["push_applied"] and ack["replayed"] and ack["push_version"] == 2
+
+
+@pytest.mark.parametrize("change", [{RATE: False}, {INTERVAL: 1}, {INTERVAL: 4}])
+@pytest.mark.parametrize("first,second", [(PUSH, GENERAL), (GENERAL, PUSH)])
+async def test_unapplied_rate_cannot_weaken_an_approved_plan(
+    api_env, monkeypatch, first, second, change
+):
+    from shared.db.models import PushBatch
+
+    await _patch(api_env, {RATE: True, INTERVAL: 2}, first)
+
+    async def fail():
+        raise RuntimeError("reload failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api_env["cfg"], "load", fail)
+        await _patch(api_env, change, second, status=503)
+    saved = await _read(api_env)
+    assert not saved["push_synced"] and saved["push_effective"][RATE]
+    assert saved["push_effective"][INTERVAL] == 2
+    staged = await _stage(api_env, _claim_request("10001"))
+    restored = await _patch(api_env, {RATE: True, INTERVAL: 2}, first)
+    assert restored["push_synced"]
+    async with api_env["dispatcher"].session() as db:
+        job = await db.get(PushDispatchJob, staged.batch_id)
+        batch = await db.get(PushBatch, staged.batch_id)
+        assert job.auto_rate_limit_enabled and staged.auto_rate_limit_enabled
+        assert (
+            batch.interval_seconds
+            == staged.interval_seconds
+            == max(2, change.get(INTERVAL, 0))
+        )
+    fresh = await _patch(api_env, {RATE: False, INTERVAL: 1}, second)
+    assert fresh["push_applied"]
+    new = await _stage(api_env, replace(_claim_request("10001"), event_id="202"))
+    assert not new.auto_rate_limit_enabled and new.interval_seconds == 1
+
+
+async def test_lost_deadline_notification_before_render_is_recovered(
+    api_env, monkeypatch
+):
+    from test_push_admin_api import _SimpleHandler
+    from test_push_admin_contract import _api
+
+    from shared.db.defaults import utcnow
+    from shared.push import CHANNEL_ONEBOT
+
+    d = api_env["dispatcher"]
+    await d.channel_service.record_channel_disconnected(
+        CHANNEL_ONEBOT, still_connected=False, at=utcnow() - timedelta(minutes=10)
+    )
+    await d.channel_service.record_channel_connected(
+        CHANNEL_ONEBOT, at=utcnow() - timedelta(minutes=9)
+    )
+    handler = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    started, resume = asyncio.Event(), asyncio.Event()
+    rendered = []
+    validate, prepare = handler.validate_before_release, handler.prepare_message
+
+    async def blocked(item):
+        started.set()
+        await resume.wait()
+        return await validate(item)
+
+    async def render(item, *, at_all):
+        rendered.append(item.id)
+        return await prepare(item, at_all=at_all)
+
+    monkeypatch.setattr(handler, "validate_before_release", blocked)
+    monkeypatch.setattr(handler, "prepare_message", render)
+    stale = replace(
+        _claim_request("10001"), event_time=utcnow() - timedelta(seconds=100)
+    )
+    staged = await _stage(api_env, stale)
+    task = d.start_auto(staged)
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        # Drop both fast notifications, including the one during reload. The
+        # worker must independently read the original stored limit after validation.
+        with monkeypatch.context() as patch:
+            patch.setattr(d, "tighten_deadlines", lambda _deadlines: None)
+            await _patch(api_env, {TIMEOUT: 1}, GENERAL)
+            await _patch(api_env, {TIMEOUT: 0}, PUSH)
+    finally:
+        resume.set()
+        await asyncio.wait_for(task, 4)
+    row = await _api(api_env, f"queue/{staged.item_id}")
+    assert not handler.sent and not rendered
+    assert row["status"] == "pending" and row["enqueue_reason"] == "online_timeout"
+    assert "时限" in row["status_reason"] and "时限" in row["records"][0]["reason"]

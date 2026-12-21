@@ -262,6 +262,12 @@ class ConfigService:
         async with get_session() as session:
             async with session.begin():
                 settings = await self._load_settings(session)
+                if settings[policy.VERSION_KEY] != (self.push_effective_version or 0):
+                    # Never publish a later relaxation before recovering missed
+                    # notifications for ready and running jobs.
+                    from shared.push.dispatcher import get_push_dispatcher
+
+                    await get_push_dispatcher().restore_deadlines(session)
                 (
                     dynamic_mapping,
                     dynamic_user_mapping,
@@ -621,6 +627,22 @@ class ConfigService:
     async def read_push_policy(self) -> policy.Policy:
         async with get_session() as session:
             return await policy.read_policy(session)
+
+    async def cancel_push_command(
+        self, command: policy.PolicyUpdate
+    ) -> tuple[int | None, bool]:
+        """Return the original write version (None if cancelled) and replay flag."""
+        async with get_session() as session, session.begin():
+            # Take the same locks in the same order as both PATCH endpoints.
+            # A late write must see a decision even if it never reached the DB.
+            await policy.read_policy(session, lock=True)
+            entry = await command.reserve(session)
+            if entry.result is None:
+                entry.result = {"cancelled": True}
+                return None, False
+            if entry.result.get("cancelled"):
+                return None, True
+            return entry.result["version"], True
 
     async def set_settings(
         self, values: dict[str, str], *, push_command: policy.PolicyUpdate | None = None

@@ -17,7 +17,7 @@ import uuid
 from base64 import b64decode, b64encode, urlsafe_b64encode
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from nonebot.adapters.onebot.v11.message import Message
 from nonebot.log import logger
@@ -270,17 +270,35 @@ def _has_body(kind: str | None, data: dict[str, Any]) -> bool:
     return kind != "at" or data.get("qq") != "all"
 
 
-def only_missing_media(segments: list[dict[str, Any]]) -> bool:
-    return any(
-        isinstance(seg, dict) and seg.get("type") == MISSING_PENDING_MEDIA
-        for seg in segments
-    ) and not any(
-        isinstance(seg, dict) and _has_body(seg.get("type"), seg.get("data") or {})
-        for seg in segments
+def only_missing_media(
+    segments: list[dict[str, Any]], verified: dict[str, bool] | None = None
+) -> bool:
+    """Treat broken local references exactly like materialized placeholders."""
+    missing = False
+    for segment in segments:
+        if not isinstance(segment, dict):
+            continue
+        kind = segment.get("type")
+        data = segment.get("data") or {}
+        ref = data.get("file") if isinstance(data, dict) else None
+        if kind == MISSING_PENDING_MEDIA or (
+            verified and isinstance(ref, str) and verified.get(ref) is False
+        ):
+            missing = True
+        elif _has_body(kind, data):
+            return False
+    return missing
+
+
+EMPTY_MEDIA_NOTE = "快照中的媒体缺失或损坏，没有可发送的正文"
+
+
+def empty_materialized_body(payload: Any) -> bool:
+    return (
+        isinstance(payload, Message)
+        and any(seg.type == MISSING_PENDING_MEDIA for seg in payload)
+        and not any(_has_body(seg.type, seg.data) for seg in payload)
     )
-
-
-EMPTY_MEDIA_NOTE = "历史快照中的媒体已缺失，除占位外没有可发送的正文"
 
 
 def _snapshot_token(snapshot: str, fingerprint: str) -> str:
@@ -379,19 +397,25 @@ def inspect_media_refs(
     )
 
 
+class SnapshotMedia(NamedTuple):
+    status: str
+    note: str | None
+    release_blocked_reason: str | None = None
+
+
 def inspect_snapshot_media(
     payload_json: str,
     status: str,
     note: str | None,
     verified: dict[str, bool],
-) -> tuple[str, str | None]:
+) -> SnapshotMedia:
     """Recheck local snapshot assets without treating message text as a file."""
     try:
         payload = json.loads(payload_json)
-    except ValueError, RecursionError:
-        return status, note
+    except TypeError, ValueError, RecursionError:
+        return SnapshotMedia(status, note)
     if not isinstance(payload, dict):
-        return status, note
+        return SnapshotMedia(status, note)
 
     refs = set()
 
@@ -418,15 +442,19 @@ def inspect_snapshot_media(
                     add_ref(value)
             else:
                 add_ref(attachment)
-    if not refs:
-        if isinstance(segments, list) and only_missing_media(segments):
-            return MEDIA_STATUS_MISSING, EMPTY_MEDIA_NOTE
-        return status, note
     current = inspect_media_refs(list(refs), verified=verified)
+    if isinstance(segments, list) and only_missing_media(segments, verified):
+        if only_missing_media(segments):
+            reason = f"{EMPTY_MEDIA_NOTE}。仅保留占位，无法通过恢复文件补发"
+        else:
+            reason = f"{EMPTY_MEDIA_NOTE}。请恢复原始媒体并刷新后再核实放行"
+        return SnapshotMedia(MEDIA_STATUS_MISSING, EMPTY_MEDIA_NOTE, reason)
+    if not refs:
+        return SnapshotMedia(status, note)
     # 历史快照已丢失的占位段不会因剩余文件校验成功而恢复。
     if current[0] == MEDIA_STATUS_AVAILABLE and status == MEDIA_STATUS_DEGRADED:
-        return status, note
-    return current
+        return SnapshotMedia(status, note)
+    return SnapshotMedia(*current)
 
 
 def collect_referenced_media_names(payload_jsons: Iterable[str]) -> set[str]:

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from shared.db.defaults import utcnow
 from shared.db.models import (
     PushBatch,
+    PushCommand,
     PushPlanTarget,
     PushQueueItem,
     PushQueueTarget,
@@ -56,6 +57,25 @@ class Policy:
     def values(self) -> dict[str, int | bool]:
         return {key: getattr(self, key) for key in FIELDS}
 
+    def automatic_rate(
+        self,
+        effective: Mapping[str, int | bool],
+        *,
+        interval: int,
+        enabled: bool | None,
+    ) -> tuple[int, bool]:
+        """Freeze the strictest enabled rate, including the last applied policy."""
+        # A transient DB update may never become effective. No later successful
+        # reload can repair a more permissive rate already frozen into a job.
+        limits = []
+        if self.push_auto_rate_limit_enabled:
+            limits.append(self.push_target_interval_seconds)
+        if effective["push_auto_rate_limit_enabled"]:
+            limits.append(int(effective["push_target_interval_seconds"]))
+        if enabled or (enabled is None and self.push_auto_rate_limit_enabled):
+            limits.append(interval)
+        return max(limits, default=interval), bool(limits)
+
 
 @dataclass(frozen=True)
 class PolicyUpdate:
@@ -64,6 +84,20 @@ class PolicyUpdate:
     expected_version: int | None
     expected: dict[str, int | bool] | None
     payload: dict
+
+    async def reserve(self, session: AsyncSession) -> PushCommand:
+        from shared.push.command_store import reserve_command
+
+        entry = await reserve_command(
+            session,
+            action="settings",
+            actor=self.actor,
+            command_id=self.command_id,
+            payload=self.payload,
+        )
+        if entry is None:
+            raise ValueError("请提供推送设置操作标识")
+        return entry
 
 
 @dataclass(frozen=True)
@@ -153,16 +187,10 @@ async def prepare_policy_update(
     entry = None
     if command:
         if command.command_id:
-            from shared.push.command_store import reserve_command
-
-            entry = await reserve_command(
-                session,
-                action="settings",
-                actor=command.actor,
-                command_id=command.command_id,
-                payload=command.payload,
-            )
+            entry = await command.reserve(session)
             if entry.result is not None:
+                if entry.result.get("cancelled"):
+                    raise PolicyConflict("该推送设置请求已撤销，请使用新的操作标识")
                 return PolicyReceipt(entry.result["version"], replayed=True)
         if (
             command.expected_version is not None

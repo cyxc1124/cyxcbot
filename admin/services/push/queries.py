@@ -35,7 +35,12 @@ from shared.push import (
 from shared.push.lifecycle import recovery_deadline
 from shared.push.outbox import CLAIMED, READY
 
-from .presenters import _serialize_batch, _serialize_queue_items, _serialize_records
+from .presenters import (
+    _serialize_batch,
+    _serialize_queue_items,
+    _serialize_record_page,
+    _serialize_records,
+)
 
 
 def _execution_phase():
@@ -215,9 +220,6 @@ async def get_push_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
         )
         history = [dict(row) for row in attempts.mappings()]
         records_rows, _ = await dispatcher.list_records(
-            source_key=item.source_key,
-            platform=item.platform,
-            event_types=[item.event_type],
             queue_item_id=item.id,
             event_id=item.event_id,
             session=session,
@@ -237,7 +239,10 @@ async def get_push_queue_item(item_id: int) -> Optional[Dict[str, Any]]:
     for rec, _ in records_rows:
         if rec.queue_item_id == item.id:
             rec.has_available_target = available
-    detail["records"] = _serialize_records(records_rows)
+    reason = detail["release_blocked_reason"]
+    detail["records"] = _serialize_records(
+        records_rows, {item.id: reason} if reason else {}
+    )
     return detail
 
 
@@ -324,7 +329,7 @@ async def list_push_records(
         page_size=page_size,
     )
     return {
-        "items": _serialize_records(rows),
+        "items": await _serialize_record_page(rows),
         "total": total,
         "page": page,
         "page_size": page_size,

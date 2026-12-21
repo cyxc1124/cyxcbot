@@ -12,9 +12,56 @@ from test_push_admin_contract import _api, _onebot, _selection
 from admin.services.push import queries
 from shared.db.defaults import utcnow
 from shared.db.models import PushDispatchJob
-from shared.push import outbox
+from shared.push import execution, outbox
 
 api_env = _api_env
+
+
+@pytest.mark.parametrize(
+    "step", ["plan_items", "plan_epochs", "get_item", "route_live_item"]
+)
+async def test_abort_cancels_initial_reads_before_any_submission(
+    api_env, monkeypatch, step
+):
+    dispatcher = api_env["dispatcher"]
+    store = dispatcher.store
+    handler = _SimpleHandler({"100": {"10001"}})
+    dispatcher.register_handler("live_monitor", handler)
+    request = replace(
+        _claim_request("10001"),
+        source_plugin="live_monitor",
+        event_type="live_start",
+        event_id="100:201",
+    )
+    iid = (await store.enqueue(request)).item_id
+    entered, resume = asyncio.Event(), asyncio.Event()
+    source = {"plan_items": outbox, "route_live_item": execution}.get(step, store)
+    original = getattr(source, step)
+
+    async def pause(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(source, step, pause)
+        bid = (await dispatcher.release_items([iid])).batch_id
+        try:
+            async with asyncio.timeout(3):
+                await entered.wait()
+                await _api(api_env, f"batches/{bid}/abort", {}, status=202)
+                await dispatcher.wait_for_batch(bid)
+                async with dispatcher.session() as db:
+                    assert (await db.get(PushDispatchJob, bid)).phase == outbox.CLOSED
+        finally:
+            resume.set()
+            await dispatcher.wait_for_batch(bid)
+    row = await _api(api_env, f"queue/{iid}")
+    assert not handler.sent and not row["delivery_attempts"]
+    assert row["status"] == "pending" and row["targets"][0]["owner_batch_id"] is None
+    (audit,) = row["records"]
+    assert audit["outcome"] == "aborted" and "管理员请求中止" in audit["reason"]
+    assert [t["target_id"] for t in audit["targets"]] == ["10001"]
 
 
 @pytest.mark.parametrize("additional", [False, True])

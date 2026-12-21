@@ -29,6 +29,7 @@ from shared.push.lifecycle import (
     READY,
     SETTLING,
     before_deadline,
+    pending_receipt,
     recovery_deadline,
 )
 from shared.push.types import BATCH_STATUS_RUNNING, TRIGGER_MODE_AUTO, ensure_utc
@@ -337,6 +338,8 @@ async def renew(db: AsyncSession, claim: Claim) -> Claim | None:
         .where(
             _owned(claim.batch_id, claim.token, claim.phase, now),
             recovery_deadline() > now,
+            # A stopped worker may only extend the lease to drain a reservation.
+            or_(_running(allow_abort=False), pending_receipt()),
             Job.owner_id == claim.owner_id,
         )
         .values(expires_at=now + LEASE, updated_at=now)

@@ -77,9 +77,11 @@ async def _prepare(item, **kwargs):
 
 
 @pytest.mark.parametrize("scope", ["group", "user"])
-@pytest.mark.parametrize("degraded", [False, True])
+@pytest.mark.parametrize(
+    "degraded, caption", [(False, True), (True, True), (False, False)]
+)
 async def test_onebot_unknown_requires_identical_media(
-    dispatcher_env, monkeypatch, scope, degraded
+    dispatcher_env, monkeypatch, scope, degraded, caption
 ):
     store, dispatcher, _, _, clock = dispatcher_env
     address = "10001"
@@ -93,6 +95,8 @@ async def test_onebot_unknown_requires_identical_media(
             {"type": "image", "data": {"file": second}},
         ]
     }
+    if not caption:
+        request.payload["segments"].pop(0)
 
     async def send(item, prepared, target, *, can_send, on_part_sent, **kwargs):
         deliver = outbound.send_group if scope == "group" else outbound.send_user
@@ -134,6 +138,15 @@ async def test_onebot_unknown_requires_identical_media(
     assert original.status == "uncertain"
     assert len(posts) == 1 and posts[0].count("[CQ:image") == (1 if degraded else 2)
     assert not (await dispatcher.release_items([pk])).accepted_ids
+
+    if not caption:
+        media.resolve_media_path(first).unlink()
+        media.resolve_media_path(second).unlink()
+        waiting = await release(allow_uncertain=True)
+        assert waiting.status == "uncertain" and waiting.part_progress == 0
+        assert waiting.plan_fingerprint == original.plan_fingerprint
+        assert len(posts) == 1
+        media.store_bytes(b"B")
 
     # The number of images can stay the same even when the omitted image changes.
     media.store_bytes(b"A")

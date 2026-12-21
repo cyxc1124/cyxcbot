@@ -102,6 +102,33 @@ async def _load_batches(db: AsyncSession, batch_id: int | None):
     return batches, outcomes
 
 
+async def _expired_receipts(
+    db: AsyncSession, item_ids: list[int]
+) -> dict[int, set[str]]:
+    """Only the current owner's transport facts can supplement an expiration audit."""
+    facts = defaultdict(set)
+    attempts = await db.execute(
+        select(
+            PushAttempt.target_pk,
+            PushAttempt.status,
+            PushAttempt.part_key.like("body:%"),
+        )
+        .join(PushQueueTarget, PushQueueTarget.id == PushAttempt.target_pk)
+        .where(
+            PushQueueTarget.item_id.in_(item_ids),
+            PushAttempt.batch_id == PushQueueTarget.owner_batch_id,
+            PushAttempt.status.in_(("confirmed", "rejected", "unknown")),
+        )
+        .distinct()
+    )
+    for target_id, status, body in attempts:
+        # A confirmed mention can advance the cursor but is not a body receipt.
+        facts[target_id].add(
+            "confirmed_body" if body and status == "confirmed" else status
+        )
+    return facts
+
+
 async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
     # Expiration can release non-flight members before their batch is audited.
     plans = (
@@ -151,22 +178,8 @@ async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
         last_id = items[-1].id
         membership = defaultdict(set)
         expired = [r.id for r in items if r.status == QUEUE_STATUS_EXPIRED]
-        confirmed = set()
+        receipts = await _expired_receipts(db, expired) if expired else {}
         if expired:
-            # Missing media and a confirmed @all prefix can also advance the cursor.
-            confirmed.update(
-                await db.scalars(
-                    select(PushAttempt.target_pk)
-                    .join(PushQueueTarget, PushQueueTarget.id == PushAttempt.target_pk)
-                    .where(
-                        PushQueueTarget.item_id.in_(expired),
-                        PushAttempt.batch_id == PushQueueTarget.owner_batch_id,
-                        PushAttempt.status == "confirmed",
-                        PushAttempt.part_key.like("body:%"),
-                    )
-                    .distinct()
-                )
-            )
             for target_pk, bid in await db.execute(
                 plans.where(PushQueueTarget.item_id.in_(expired))
             ):
@@ -182,7 +195,7 @@ async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
                     pending[owner].append(target.id)
         for bid, target_ids in pending.items():
             await interrupt_attempts(db, bid, target_ids)
-        yield items, membership, confirmed
+        yield items, membership, receipts
 
 
 def _audit_result(
@@ -191,17 +204,31 @@ def _audit_result(
     terminal: bool,
     in_flight: bool,
     prior: str | None,
-    confirmed: set[int],
+    receipts: dict[int, set[str]],
     *,
     timed_out: bool = False,
-) -> tuple[str, bool] | None:
+) -> tuple[str, bool, str | None] | None:
     """Return the delivery facts and the durable classification for batch counters."""
-    late = terminal and any(
-        t.owner_batch_id == batch.id
-        and (t.status == TARGET_STATUS_SENT or t.id in confirmed)
-        for t in members
-    )
-    if prior is not None and not (prior == OUTCOME_EXPIRED and (in_flight or late)):
+    late = False
+    reason = None
+    if terminal:
+        facts = set()
+        for target in members:
+            if target.owner_batch_id == batch.id:
+                facts.update(receipts.get(target.id, ()))
+                if target.status == TARGET_STATUS_SENT:
+                    facts.add("confirmed_body")
+        if not in_flight and not facts:
+            # Expiration already has its own record. Releasing an unsubmitted
+            # reservation affects batch counters only.
+            return None
+        late = "confirmed_body" in facts
+        reason = (
+            "事件失效前已发出的请求送达情况待核实，不能重发"
+            if in_flight or "unknown" in facts
+            else "事件失效前已发出的请求收到回执"
+        )
+    if prior is not None and not (terminal and prior == OUTCOME_EXPIRED):
         return None
     unfinished = in_flight or (
         not timed_out
@@ -220,7 +247,7 @@ def _audit_result(
         or outcome == OUTCOME_ABORTED
         or (outcome == OUTCOME_PARTIAL and not terminal and batch.abort_requested)
     )
-    return outcome, counted
+    return outcome, counted, reason
 
 
 async def recover_interrupted(
@@ -255,9 +282,11 @@ async def recover_interrupted(
         cause = "进程重启"
 
     batches, outcomes = await _load_batches(db, batch_id)
+    if batch_id in batches and batches[batch_id].abort_requested:
+        cause = "管理员请求中止"
     reverted = 0
     intervals = {}
-    async for items, membership, confirmed in _item_pages(db, batch_id, page_size):
+    async for items, membership, receipts in _item_pages(db, batch_id, page_size):
         history = []
         for row in items:
             terminal = row.status in TERMINAL_QUEUE_STATUSES
@@ -298,12 +327,14 @@ async def recover_interrupted(
                     terminal,
                     bid in in_flight,
                     outcomes[bid].get(row.id),
-                    confirmed,
+                    receipts,
                     timed_out=timed_out,
                 )
                 if result is None:
+                    if terminal:
+                        outcomes[bid].setdefault(row.id, OUTCOME_EXPIRED)
                     continue
-                outcome, counted = result
+                outcome, counted, reason = result
                 item_outcomes.append(outcome)
                 entry = store._item_record(
                     row,
@@ -316,11 +347,12 @@ async def recover_interrupted(
                     counted_as_aborted=counted,
                     actor=batch.created_by or "system",
                     batch_id=bid,
-                    reason=TIMEOUT_REASON
-                    if timed_out
-                    else f"{cause}，提醒已失效，不能重发"
-                    if terminal
-                    else f"{cause}，按已确认的投递进度结算",
+                    reason=reason
+                    or (
+                        TIMEOUT_REASON
+                        if timed_out
+                        else f"{cause}，按已确认的投递进度结算"
+                    ),
                 )
                 history.append(store._record_values(entry, now))
                 outcomes[bid][row.id] = counted_outcome(outcome, counted)
