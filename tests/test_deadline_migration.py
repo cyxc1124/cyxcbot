@@ -149,3 +149,38 @@ def test_deadline_rejects_conflicting_column(upgraded_dispatch_db, definition):
         repair_alembic_version_if_needed(str(engine.url))
     with engine.connect() as db:
         assert not db.exec_driver_sql("SELECT version_num FROM alembic_version").first()
+
+
+@pytest.mark.parametrize(
+    "url,sqltype",
+    [("sqlite://", "DATETIME"), ("postgresql://", "TIMESTAMP WITH TIME ZONE")],
+)
+@pytest.mark.parametrize("name", ["", "secondary"])
+def test_deadline_offline_sql_for_both_directions(tmp_path, url, sqltype, name):
+    from io import StringIO
+
+    cfg, _ = _config(tmp_path)
+    cfg.set_main_option("sqlalchemy.url", url)
+    (tmp_path / "alembic/env.py").write_text(
+        f"""
+from alembic import context
+context.configure(url=context.config.get_main_option("sqlalchemy.url"))
+with context.begin_transaction():
+    context.run_migrations(name={name!r})
+""",
+        encoding="utf-8",
+    )
+    for migrate, versions, ddl in (
+        (
+            command.upgrade,
+            f"{_PREVIOUS}:{_DEADLINE}",
+            f"ADD COLUMN auto_deadline_at {sqltype}",
+        ),
+        (command.downgrade, f"{_DEADLINE}:{_PREVIOUS}", "DROP COLUMN auto_deadline_at"),
+    ):
+        cfg.output_buffer = StringIO()
+        migrate(cfg, versions, sql=True)
+        sql = cfg.output_buffer.getvalue()
+        assert (f"ALTER TABLE {_TABLE} {ddl}" in sql) == (not name)
+        if name:
+            assert _TABLE not in sql

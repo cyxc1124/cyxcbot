@@ -20,7 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from shared.db.command_schema import has_push_command
-from shared.db.deadline_schema import has_auto_deadline
+from shared.db.dispatch_schema import pending_dispatch_ddl
 from shared.security.database_url import mask_database_url
 
 _SYNC_URL_PREFIXES = (
@@ -229,10 +229,28 @@ def _run_repair_on_connection(conn: Connection) -> None:
             )
         )
 
-    if probe.table_exists("shared_db_pushdispatchjob"):
-        has_auto_deadline(inspect(conn))
-    has_push_command(inspect(conn))
+    inspector = inspect(conn)
+    pending = pending_dispatch_ddl(inspector)
+    has_push_command(inspector)
     inferred = infer_alembic_revision(probe)
+    # 三表建完也可能尚未回填决定。空标记且仍有回填来源时，让 Alembic
+    # 重放幂等迁移，避免仅凭表名跳过数据恢复。
+    if (
+        inferred == "6cf18ad7e0f9"
+        and conn.execute(
+            text("""
+        SELECT 1 FROM shared_db_pushqueueitem WHERE status='ignored'
+        UNION ALL SELECT 1 FROM shared_db_pushqueuetarget WHERE status IN ('sent', 'skipped')
+        UNION ALL SELECT 1 FROM shared_db_pushdeliveryrecord WHERE action='ignore' AND outcome='ignored'
+        LIMIT 1
+    """)
+        ).first()
+    ):
+        inferred = "c8b41d3a070e"
+    if pending and probe.column_exists(
+        "shared_db_pushdeliveryrecord", "counted_as_aborted"
+    ):
+        inferred = "c8b41d3a070e"
     conn.execute(
         text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
         {"revision": inferred},

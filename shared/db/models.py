@@ -1048,6 +1048,7 @@ class PushDeliveryRecord(Model):
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     counted_as_aborted: Mapped[Optional[bool]] = mapped_column(Boolean)
     has_available_target: Mapped[Optional[bool]] = query_expression()
+    pending_payload: Mapped[Optional[str]] = query_expression()
     outcome: Mapped[str] = mapped_column(String(32), nullable=False)
     platform: Mapped[str] = mapped_column(String(32), nullable=False)
     source_plugin: Mapped[str] = mapped_column(String(32), nullable=False)
