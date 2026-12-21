@@ -84,7 +84,7 @@ def _onebot(env, monkeypatch, send_group_msg):
     )
 
 
-async def test_abort_waits_for_inflight_receipt_and_stops_next_item(
+async def test_abort_returns_before_inflight_receipt_and_stops_next_item(
     api_env, monkeypatch
 ):
     entered, resume = asyncio.Event(), asyncio.Event()
@@ -114,25 +114,26 @@ async def test_abort_waits_for_inflight_receipt_and_stops_next_item(
     assert release["accepted_ids"] == [first, second]
     bid = release["batch"]["id"]
     path = f"batches/{bid}"
-    abort = None
     try:
         async with asyncio.timeout(5):
             await entered.wait()
-            abort = asyncio.create_task(_api(api_env, f"{path}/abort", {}))
-            while not (await _api(api_env, path))["abort_requested"]:
-                await asyncio.sleep(0)
+            for _ in range(2):
+                stopping = await _api(api_env, f"{path}/abort", {}, status=202)
+                assert stopping["batch"]["execution_phase"] == "stopping"
+                assert stopping["batch"]["abort_requested"]
+                assert stopping["batch"]["status"] == "running"
+                assert stopping["pending_count"] == 0
             assert (await _api(api_env, path))["execution_phase"] == "stopping"
             await _pending(api_env, active=1)
             current = await _api(api_env, f"queue/{first}")
             assert current["targets"][0]["owner_batch_id"] == bid
             assert current["target_counts"]["sending"] == 1
-            assert not current["records"] and not abort.done()
+            assert not current["records"]
     finally:
         resume.set()
-        if abort is not None:
-            result = await asyncio.wait_for(abort, 5)
         await api_env["dispatcher"].wait_for_batch(bid)
 
+    result = await _api(api_env, f"{path}/abort", {})
     assert calls == [(10001, "201")]
     assert result["pending_count"] == 1
     batch = await _api(api_env, path)

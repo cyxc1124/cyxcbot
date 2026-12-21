@@ -9,7 +9,7 @@ from test_push_admin_api import _claim_request, _SimpleHandler
 from test_push_admin_api import api_env as _api_env
 from test_push_admin_contract import _api, _onebot, _selection
 
-from admin.services import monitor_bridge
+from admin.services.push import queries
 from shared.db.defaults import utcnow
 from shared.db.models import PushDispatchJob
 from shared.push import outbox
@@ -138,7 +138,7 @@ async def test_automatic_handoff_phase_matches_sweep_without_renewing(
     dispatcher = api_env["dispatcher"]
     now = utcnow()
     monkeypatch.setattr(outbox, "utcnow", lambda: now)
-    monkeypatch.setattr(monitor_bridge, "utcnow", lambda: now)
+    monkeypatch.setattr(queries, "utcnow", lambda: now)
 
     async def stage(key, source):
         async with dispatcher.session() as db, db.begin():

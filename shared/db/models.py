@@ -688,6 +688,19 @@ class PushChannelState(Model):
     )
 
 
+class PushCommand(Model):
+    """忽略与策略更新的首次决定，独立于队列正文和目标保留。"""
+
+    __tablename__ = "shared_db_pushcommand"
+
+    command_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_signature: Mapped[str] = mapped_column(String(64), nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
 class PushBatch(Model):
     """管理员人工放行批次状态与进度。"""
 
@@ -921,6 +934,9 @@ class PushQueueTarget(Model):
     )
 
     pin_body_fact: Mapped[Optional[str]] = query_expression()
+    execution_phase: Mapped[Optional[str]] = query_expression()
+    progress_version: Mapped[Optional[int]] = query_expression()
+    submission_deadline: Mapped[Optional[datetime]] = query_expression()
     item: Mapped["PushQueueItem"] = relationship(back_populates="targets")
 
 
@@ -1031,6 +1047,7 @@ class PushDeliveryRecord(Model):
     trigger_mode: Mapped[str] = mapped_column(String(32), nullable=False)
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     counted_as_aborted: Mapped[Optional[bool]] = mapped_column(Boolean)
+    has_available_target: Mapped[Optional[bool]] = query_expression()
     outcome: Mapped[str] = mapped_column(String(32), nullable=False)
     platform: Mapped[str] = mapped_column(String(32), nullable=False)
     source_plugin: Mapped[str] = mapped_column(String(32), nullable=False)

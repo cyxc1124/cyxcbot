@@ -55,7 +55,7 @@
 
 ## Web Admin 管理接口（`/api/v1/push`）
 
-所有接口均沿用管理员鉴权（`RequireSetup` + `AdminUser`），并经 `admin/services/monitor_bridge.py` 桥接调用，不在接口层直接导入 `plugins.*`；请求体严格禁止自定义接收人字段：
+所有接口均沿用管理员鉴权（`RequireSetup` + `AdminUser`），由 `admin/services/push/` 处理命令、配置和查询，监控插件调用仍经 `admin/services/monitor_bridge.py` 桥接，不在接口层直接导入 `plugins.*`；请求体严格禁止自定义接收人字段：
 
 - `GET /api/v1/push/summary`：轻量级待发送总数（`pending_count`）、按平台/类型计数、运行中批次计数及双通道可用状态，与未筛选待发送列表口径一致。
 - `GET /api/v1/push/queue` / `GET /api/v1/push/queue/{item_id}`：分页筛选（状态、分类、平台、事件类型、作者/房间、关键词、时间范围）及只读目标与分段进度详情。
@@ -65,11 +65,12 @@
 - `GET /api/v1/push/records`：分页查询自动推送、人工补发、忽略和失效记录，并标注哪些记录当前仍可再次放行（`can_re_release`）。
 - `GET /api/v1/push/settings` / `PATCH /api/v1/push/settings`：读写跨插件目标间隔、自动限速开关与 B 站动态在线推送时限，保存后热生效且不放行历史消息。
 
-放行和忽略均提交 `{"items":[{"id":12,"version":3}]}`，版本来自管理员看到的记录。缺少版本、重复 ID 或自定义接收人会被拒绝（HTTP 422）。批量操作逐条返回结果，版本变化的条目返回 `conflict`，请刷新后重新确认。
+放行和忽略均可提交 `{"command_id":"confirm-42","items":[{"id":12,"version":3}]}`，版本来自管理员看到的记录。缺少版本、重复 ID 或自定义接收人会被拒绝（HTTP 422）。批量操作逐条返回结果，版本变化的条目返回 `conflict`，请刷新后重新确认。
 
 ### 管理端与平台的交接
 
-- 单次选择最多 200 条。放行使用 `command_id` 去重，原请求超时后重试须保留原参数和标识。建议同时传入确认时的 `expected_interval_seconds`。同标识改参或发送间隔已变化时返回 HTTP 409，需刷新并重新确认。
+- 单次选择最多 200 条。放行和忽略都支持可选 `command_id`，可含 1–96 个英文字母、数字、短横线或下划线。按操作、管理员和标识去重。请求超时后须保留原参数和标识重试，重复请求返回首次逐项结果。放行响应中的 `batch` 展示当前状态。放行时建议同时传入确认时的 `expected_interval_seconds`。同标识改参或首次批准时发送间隔已变化将返回 HTTP 409，需刷新并重新确认。
+- 中止按批次去重，保留首位操作人。中止提交后停止新发送，在途回执和未完项由后台结算。HTTP 202 表示 `execution_phase=stopping`，此时 `pending_count` 仅含当前已回到待决的消息和其他待决项。可继续操作其他批次并轮询详情。批次结束后再次中止返回 HTTP 200 和实际结果。
 - `handler_available` 表示当前是否有该来源的处理器，`channel_available` 表示目标当前所在通道是否在线。真正批准时还会检查原订阅、目标状态和版本。不可用的目标继续待决，已受理条数不等于成功条数。未获确认的目标只有显式提交 `allow_uncertain=true` 才能再次批准。
 - 人工批次 `execution_phase` 区分已排队、运行中、等待回收、正在中止及已结束，分别为 `queued`、`running`、`recovering`、`stopping` 和 `finished`。终态查看 `status`。按 `next_before_id` 读取后续页，直到空值。无法领取的批次由平台巡检处理，无需重复下发。
 - 队列明细的 `delivery_attempts` 只列当前消息最近 50 次分段记录，包含原目标、批次、分段标识、结果与时间。仅 `confirmed` 表示相应分段收到确认。列表不加载尝试明细，接口不返回执行凭证。
@@ -118,3 +119,15 @@
 删除或停用订阅时，同一事务内撤销对应的未发送目标。重新添加相同群或好友不会使旧投递计划恢复有效。
 
 使用操作标识时，即使所有目标离线导致本次未受理，重试仍返回同一冲突结果。恢复连接后需重新确认。已撤销订阅的在途请求即使回执未知，也不会恢复为可放行目标。
+
+### 推送策略的保存与核实
+
+通用设置与推送设置共用 `shared/push/policy.py`。GET 返回持久化的三个配置字段和 `push_version`，另有最近完成重载的 `push_effective`、`push_effective_version` 和 `push_synced`。两端不同步时不能依据内存旧值宣称保存成功。新自动提交受限，受影响的消息保留给管理员处理。
+
+PATCH 只提交改动字段，`expected` 传相同字段的原值，支持不同管理员并行编辑不同字段。同字段冲突或 `expected_version` 不匹配时返回 409。附 `command_id` 后可使用原参数核实超时操作。`command_version` 指原申请，`push_applied` 只有在已同步且字段与本次修改匹配时为真。重试已保存的操作可补做重载，不重复写入或覆盖新值。
+
+```json
+{"push_target_interval_seconds":30,"expected":{"push_target_interval_seconds":15},"command_id":"shift-42"}
+```
+
+运行中的推送状态由 `admin/services/push/queries.py` 读出，`presenters.py` 负责展示。操作提交使用消息 `version`。分段展示另看 `progress_version`，不要用它批准发送。旧回执没有可靠消息关联时，若已知内容、接收人或保留决定与当前快照冲突，仅在全局记录展示。缺失素材后只有能验证为原始快照、无进度及未知结果且能确认未送达时，重新批准才允许用恢复的原图重新绑定分段。

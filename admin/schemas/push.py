@@ -96,6 +96,7 @@ class PushQueueItemResponse(BaseModel):
     at_all_configured: bool = False
     current_batch_id: Optional[int] = None
     version: int = 1
+    progress_version: int = 0
     created_at: datetime
     updated_at: datetime
     target_counts: PushTargetCountsResponse
@@ -140,6 +141,10 @@ class PushActionRequest(BaseModel):
 
     items: list[PushSelection] = Field(min_length=1, max_length=200)
 
+    command_id: str | None = Field(
+        default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+
     @field_validator("items")
     @classmethod
     def unique_items(cls, items: list[PushSelection]) -> list[PushSelection]:
@@ -157,9 +162,6 @@ class PushReleaseRequest(PushActionRequest):
         default=None,
         ge=MIN_PUSH_TARGET_INTERVAL_SECONDS,
         le=MAX_PUSH_TARGET_INTERVAL_SECONDS,
-    )
-    command_id: str | None = Field(
-        default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$"
     )
     allow_uncertain: StrictBool = False
     at_all: StrictBool = False
@@ -265,7 +267,7 @@ class PushRecordListResponse(BaseModel):
     page_size: int
 
 
-class PushSettingsResponse(BaseModel):
+class PushSettingsValues(BaseModel):
     push_target_interval_seconds: int = DEFAULT_PUSH_TARGET_INTERVAL_SECONDS
     push_auto_rate_limit_enabled: bool = DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED
     dynamic_online_push_timeout_minutes: int = (
@@ -273,7 +275,18 @@ class PushSettingsResponse(BaseModel):
     )
 
 
-class PushSettingsUpdateRequest(BaseModel):
+class PushSettingsResponse(PushSettingsValues):
+    push_version: int
+    push_effective_version: int | None
+    push_effective: PushSettingsValues
+    push_synced: bool
+    push_applied: bool | None = None
+    command_id: str | None = None
+    command_version: int | None = None
+    replayed: bool = False
+
+
+class PushSettingsFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     push_target_interval_seconds: Optional[StrictInt] = Field(
@@ -286,4 +299,12 @@ class PushSettingsUpdateRequest(BaseModel):
         default=None,
         ge=MIN_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
         le=MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    )
+
+
+class PushSettingsUpdateRequest(PushSettingsFields):
+    expected: PushSettingsFields | None = None
+    expected_version: StrictInt | None = Field(default=None, ge=0)
+    command_id: str | None = Field(
+        default=None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_-]+$"
     )

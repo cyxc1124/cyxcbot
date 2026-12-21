@@ -49,15 +49,14 @@ class DispatchAbortedError(RuntimeError):
     """Raised when a queued rate-limit wait is cancelled by batch abort or channel offline."""
 
 
-async def wait_with_abort(
-    wait: Callable[[], Awaitable[object]], abort_events: tuple[asyncio.Event, ...]
-) -> None:
+async def wait_with_abort[T](
+    wait: Callable[[], Awaitable[T]], abort_events: tuple[asyncio.Event, ...]
+) -> T:
     """Race a wait against shutdown and channel loss, including simultaneous wakeups."""
     if any(ev.is_set() for ev in abort_events):
         raise DispatchAbortedError("发送等待已中止")
     if not abort_events:
-        await wait()
-        return
+        return await wait()
     pending = asyncio.ensure_future(wait())
     tasks = [pending, *(asyncio.create_task(ev.wait()) for ev in abort_events)]
     try:
@@ -68,7 +67,7 @@ async def wait_with_abort(
         await asyncio.gather(*tasks, return_exceptions=True)
     if any(ev.is_set() for ev in abort_events):
         raise DispatchAbortedError("发送等待已中止")
-    pending.result()
+    return pending.result()
 
 
 @dataclass
@@ -399,7 +398,7 @@ class TargetRateLimiter:
             )
             acquired = True
 
-            await lease.restore()
+            await wait_with_abort(lease.restore, abort_events)
             await lease.wait()
             yield lease
         finally:

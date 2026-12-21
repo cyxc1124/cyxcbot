@@ -14,10 +14,12 @@ from shared.db.models import (
     PushAttempt,
     PushBatch,
     PushDeliveryRecord,
+    PushDispatchJob,
     PushPlanTarget,
     PushQueueItem,
     PushQueueTarget,
 )
+from shared.push.lifecycle import TIMEOUT_REASON
 from shared.push.outbox import SETTLING, close_jobs, lock_claim
 from shared.push.receipts import interrupt_attempts
 from shared.push.settlement import (
@@ -40,6 +42,7 @@ from shared.push.types import (
     QUEUE_STATUS_PENDING,
     QUEUE_STATUS_QUEUED,
     QUEUE_STATUS_SENDING,
+    REASON_ONLINE_TIMEOUT,
     TARGET_STATUS_PENDING,
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
@@ -189,6 +192,8 @@ def _audit_result(
     in_flight: bool,
     prior: str | None,
     confirmed: set[int],
+    *,
+    timed_out: bool = False,
 ) -> tuple[str, bool] | None:
     """Return the delivery facts and the durable classification for batch counters."""
     late = terminal and any(
@@ -199,7 +204,9 @@ def _audit_result(
     if prior is not None and not (prior == OUTCOME_EXPIRED and (in_flight or late)):
         return None
     unfinished = in_flight or (
-        not terminal and any(t.status == TARGET_STATUS_PENDING for t in members)
+        not timed_out
+        and not terminal
+        and any(t.status == TARGET_STATUS_PENDING for t in members)
     )
     outcome = attempt_outcome(members, aborted=unfinished or batch.abort_requested)
     if late:
@@ -226,11 +233,18 @@ async def recover_interrupted(
     page_size: int,
 ) -> tuple[int, int]:
     """Startup closes every job. A lease reaper must own just the specified settling job."""
+    deadline_reached = False
     if batch_id is not None:
         if not await lock_claim(
             db, batch_id, claim_token, phase=SETTLING, allow_legacy=False
         ):
             return 0, 0
+        # updated_at was sampled under the job lock when taking SETTLING.
+        deadline_reached = await db.scalar(
+            select(
+                PushDispatchJob.auto_deadline_at <= PushDispatchJob.updated_at
+            ).where(PushDispatchJob.batch_id == batch_id)
+        )
         await close_jobs(db, [batch_id])
         cause = "批次执行权已失效"
     else:
@@ -268,8 +282,16 @@ async def recover_interrupted(
                         target.last_error = "提醒已失效，在途请求送达情况未知，不能重发"
 
             item_outcomes = []
+            timed_out = False
             for bid, members in by_batch.items():
                 batch = batches[bid]
+                timed_out = bool(
+                    deadline_reached
+                    and not terminal
+                    and not batch.abort_requested
+                    and batch.trigger_mode == TRIGGER_MODE_AUTO
+                    and any(t.status == TARGET_STATUS_PENDING for t in members)
+                )
                 result = _audit_result(
                     members,
                     batch,
@@ -277,6 +299,7 @@ async def recover_interrupted(
                     bid in in_flight,
                     outcomes[bid].get(row.id),
                     confirmed,
+                    timed_out=timed_out,
                 )
                 if result is None:
                     continue
@@ -293,7 +316,9 @@ async def recover_interrupted(
                     counted_as_aborted=counted,
                     actor=batch.created_by or "system",
                     batch_id=bid,
-                    reason=f"{cause}，提醒已失效，不能重发"
+                    reason=TIMEOUT_REASON
+                    if timed_out
+                    else f"{cause}，提醒已失效，不能重发"
                     if terminal
                     else f"{cause}，按已确认的投递进度结算",
                 )
@@ -313,7 +338,11 @@ async def recover_interrupted(
                 else attempt_outcome(released, aborted=True)
             )
             if row.status == QUEUE_STATUS_PENDING:
-                row.status_reason = f"{cause}，已回到待发送等待人工决定"
+                if timed_out:
+                    row.enqueue_reason = row.enqueue_reason or REASON_ONLINE_TIMEOUT
+                    row.status_reason = TIMEOUT_REASON
+                else:
+                    row.status_reason = f"{cause}，已回到待发送等待人工决定"
                 reverted += 1
             else:
                 row.status_reason = f"{cause}，已结算中断的投递"

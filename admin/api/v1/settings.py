@@ -16,6 +16,7 @@ from admin.services.connection_status import (
     bilibili_status_message,
     get_bilibili_connection_status,
 )
+from admin.services.push.settings import get_push_settings, update_push_settings
 from shared.adapter.ids import is_qq_user_id
 from shared.config.command_aliases import (
     merge_partial_command_aliases,
@@ -40,12 +41,12 @@ router = APIRouter(
 @router.get("", response_model=SettingsResponse)
 async def get_settings(_: AdminUser):
     svc = get_config_service()
-    data = svc.settings_for_api()
-    return SettingsResponse(**data)
+    push = await get_push_settings(svc)
+    return SettingsResponse(**(svc.settings_for_api() | push))
 
 
 @router.patch("", response_model=SettingsResponse)
-async def update_settings(body: SettingsUpdateRequest, _: AdminUser):
+async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
     svc = get_config_service()
     updates: dict[str, str] = {}
 
@@ -181,25 +182,10 @@ async def update_settings(body: SettingsUpdateRequest, _: AdminUser):
         if "\x00" in raw:
             raise HTTPException(status_code=400, detail="共享媒体目录路径无效")
         updates["link_parser_shared_media_dir"] = raw
-    if body.push_target_interval_seconds is not None:
-        updates["push_target_interval_seconds"] = str(body.push_target_interval_seconds)
-    if body.push_auto_rate_limit_enabled is not None:
-        updates["push_auto_rate_limit_enabled"] = str(
-            body.push_auto_rate_limit_enabled
-        ).lower()
-    if body.dynamic_online_push_timeout_minutes is not None:
-        updates["dynamic_online_push_timeout_minutes"] = str(
-            body.dynamic_online_push_timeout_minutes
-        )
-
-    if updates:
-        try:
-            await svc.set_settings_with_proxy_check(updates)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-        await svc.reload()
-
-    return SettingsResponse(**svc.settings_for_api())
+    push = await update_push_settings(
+        svc, body, admin.username if body.command_id else "", other_settings=updates
+    )
+    return SettingsResponse(**(svc.settings_for_api() | push))
 
 
 @router.post("/test-cookie", response_model=CookieTestResultResponse)

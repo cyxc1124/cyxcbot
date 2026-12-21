@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, HTTPException, Path, Query, Response
 
 from admin.deps import AdminUser, RequireSetup
 from admin.schemas.push import (
@@ -23,19 +23,22 @@ from admin.schemas.push import (
     PushSettingsUpdateRequest,
     PushSummaryResponse,
 )
-from admin.services.monitor_bridge import (
+from admin.services.push.commands import (
     abort_push_batch,
+    ignore_push_items,
+    release_push_items,
+)
+from admin.services.push.queries import (
     get_push_batch,
     get_push_queue_item,
-    get_push_settings,
     get_push_summary,
-    ignore_push_items,
     list_push_batches,
     list_push_queue,
     list_push_records,
-    release_push_items,
-    update_push_settings,
 )
+from admin.services.push.settings import get_push_settings, update_push_settings
+from shared.config.service import get_config_service
+from shared.push.command_store import CommandConflict
 from shared.push.types import (
     EVENT_TYPE_DYNAMIC,
     EVENT_TYPE_LIVE_END,
@@ -167,11 +170,15 @@ async def push_queue_release(body: PushReleaseRequest, admin: AdminUser):
 
 @router.post("/queue/ignore", response_model=PushIgnoreResponse)
 async def push_queue_ignore(body: PushIgnoreRequest, admin: AdminUser):
-    data = await ignore_push_items(
-        body.expected_versions,
-        actor=admin.username,
-        reason=body.reason,
-    )
+    try:
+        data = await ignore_push_items(
+            body.expected_versions,
+            actor=admin.username,
+            command_id=body.command_id,
+            reason=body.reason,
+        )
+    except CommandConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return PushIgnoreResponse(**data)
 
 
@@ -196,11 +203,24 @@ async def push_batch_detail(_: AdminUser, batch_id: int = BatchId):
     return PushBatchResponse(**data)
 
 
-@router.post("/batches/{batch_id}/abort", response_model=PushBatchAbortResponse)
-async def push_batch_abort(admin: AdminUser, batch_id: int = BatchId):
+@router.post(
+    "/batches/{batch_id}/abort",
+    response_model=PushBatchAbortResponse,
+    responses={
+        202: {
+            "model": PushBatchAbortResponse,
+            "description": "正在中止，等待在途回执和结算",
+        }
+    },
+)
+async def push_batch_abort(
+    admin: AdminUser, response: Response, batch_id: int = BatchId
+):
     data = await abort_push_batch(batch_id, actor=admin.username)
     if data is None:
         raise HTTPException(status_code=404, detail="推送批次不存在")
+    if data["batch"]["execution_phase"] == "stopping":
+        response.status_code = 202
     return PushBatchAbortResponse(**data)
 
 
@@ -242,19 +262,10 @@ async def push_records_list(
 
 @router.get("/settings", response_model=PushSettingsResponse)
 async def push_settings_get(_: AdminUser):
-    return PushSettingsResponse(**get_push_settings())
+    return PushSettingsResponse(**await get_push_settings(get_config_service()))
 
 
 @router.patch("/settings", response_model=PushSettingsResponse)
-async def push_settings_update(body: PushSettingsUpdateRequest, _: AdminUser):
-    try:
-        data = await update_push_settings(
-            push_target_interval_seconds=body.push_target_interval_seconds,
-            push_auto_rate_limit_enabled=body.push_auto_rate_limit_enabled,
-            dynamic_online_push_timeout_minutes=(
-                body.dynamic_online_push_timeout_minutes
-            ),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
+async def push_settings_update(body: PushSettingsUpdateRequest, admin: AdminUser):
+    data = await update_push_settings(get_config_service(), body, admin.username)
     return PushSettingsResponse(**data)

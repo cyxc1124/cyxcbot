@@ -459,11 +459,15 @@ async def test_concurrent_admin_actions_and_abort_plus_offline_channel(api_env) 
         while (await dispatcher.get_batch(batch_id)).completed_items != 1:
             await asyncio.sleep(0.01)
 
-    abort_resp = (
-        await client.post(
-            f"/api/v1/push/batches/{batch_id}/abort", headers=admin_headers
-        )
-    ).json()
+    abort_url = f"/api/v1/push/batches/{batch_id}/abort"
+    response = await client.post(abort_url, headers=admin_headers)
+    assert response.status_code in (200, 202)
+    if response.status_code == 202:
+        assert response.json()["batch"]["execution_phase"] == "stopping"
+    await asyncio.wait_for(dispatcher.wait_for_batch(batch_id), 5)
+    final = await client.post(abort_url, headers=admin_headers)
+    assert final.status_code == 200
+    abort_resp = final.json()
     assert abort_resp["batch"]["status"] == "aborted"
     assert abort_resp["pending_count"] == 1  # o3 returned to pending!
 
@@ -492,7 +496,9 @@ async def test_push_settings_round_trip_validation_and_no_auto_release(api_env) 
     )
 
     initial = (await client.get("/api/v1/push/settings", headers=admin_headers)).json()
-    assert initial == {
+    assert initial["push_version"] == initial["push_effective_version"] == 0
+    assert initial["push_synced"]
+    assert initial["push_effective"] == {
         "push_target_interval_seconds": 15,
         "push_auto_rate_limit_enabled": False,
         "dynamic_online_push_timeout_minutes": 0,
@@ -526,14 +532,17 @@ async def test_push_settings_round_trip_validation_and_no_auto_release(api_env) 
             },
         )
     ).json()
-    assert updated == {
+    assert updated["push_synced"] and updated["push_applied"]
+    assert updated["push_effective"] == {
         "push_target_interval_seconds": 25,
         "push_auto_rate_limit_enabled": True,
         "dynamic_online_push_timeout_minutes": 240,
     }
 
     reread = (await client.get("/api/v1/push/settings", headers=admin_headers)).json()
-    assert reread == updated
+    assert reread["push_applied"] is None
+    assert reread["push_version"] == updated["command_version"] == 1
+    assert reread == {**updated, "push_applied": None, "command_version": None}
     # Also visible in unified /api/v1/settings!
     all_settings = (await client.get("/api/v1/settings", headers=admin_headers)).json()
     assert all_settings["push_target_interval_seconds"] == 25
