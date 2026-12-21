@@ -1,111 +1,71 @@
-import { useCallback, useState } from 'react'
-import { getPushSettings, updatePushSettings } from '../../api/client'
-import type { PushSettings } from '../../api/types'
+import type { PushSettingsValues } from '../../api/types'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
-import { useToast } from '../../contexts/ToastContext'
-import { useMountAsync } from '../../hooks/useMountAsync'
-import { formatApiError } from '../../utils/apiError'
-import { validatePushSettingsInput } from './pushHelpers'
+import { isSynced, usePushSettingsEditor } from './usePushSettingsEditor'
+
+function describe(values: PushSettingsValues) {
+  const timeout = values.dynamic_online_push_timeout_minutes
+  const rate = values.push_auto_rate_limit_enabled ? '开' : '关'
+  return `间隔 ${values.push_target_interval_seconds} 秒 · 自动限速${rate} · 在线时限${timeout ? ` ${timeout} 分钟` : '关闭（0 分钟）'}`
+}
 
 export function PushSettingsPage() {
-  const { showToast } = useToast()
+  const editor = usePushSettingsEditor()
+  const { saved, busy, conflict, pending, error, loadError } = editor
+  if (!saved) return loadError
+    ? <LoadErrorBanner message={loadError} onRetry={editor.verify} />
+    : <PageLoading />
 
-  const [initial, setInitial] = useState<PushSettings | null>(null)
-  const [intervalRaw, setIntervalRaw] = useState('15')
-  const [autoRateLimit, setAutoRateLimit] = useState(false)
-  const [timeoutRaw, setTimeoutRaw] = useState('0')
-  const [error, setError] = useState('')
-  const [validationError, setValidationError] = useState('')
-  const [saving, setSaving] = useState(false)
-  const [unverified, setUnverified] = useState<(keyof PushSettings)[]>([])
-
-  const load = useCallback(async () => {
-    try {
-      const res = await getPushSettings()
-      setInitial(res)
-      setIntervalRaw(String(res.push_target_interval_seconds))
-      setAutoRateLimit(res.push_auto_rate_limit_enabled)
-      setTimeoutRaw(String(res.dynamic_online_push_timeout_minutes))
-      setError('')
-    } catch (err) {
-      setError(formatApiError(err, '加载推送设置失败'))
-    }
-  }, [])
-
-  useMountAsync(load)
-
-  const formDisabled = !initial
-
-  const handleSave = async (event: React.FormEvent) => {
-    event.preventDefault()
-    if (!initial || saving) return
-    const invalid = validatePushSettingsInput(intervalRaw, timeoutRaw)
-    if (invalid) {
-      setValidationError(invalid)
-      return
-    }
-    setValidationError('')
-    const values: PushSettings = {
-      push_target_interval_seconds: Number(intervalRaw.trim()),
-      push_auto_rate_limit_enabled: autoRateLimit,
-      dynamic_online_push_timeout_minutes: Number(timeoutRaw.trim()),
-    }
-    // 写入可能已生效。即使改回原值，也要将上次提交的字段与服务器重新比较。
-    const edited = (Object.keys(values) as (keyof PushSettings)[])
-      .filter(key => unverified.includes(key) || values[key] !== initial[key])
-    if (!edited.length) {
-      showToast('info', '推送设置没有变化')
-      return
-    }
-    const adopt = (updated: PushSettings, pending: (keyof PushSettings)[]) => {
-      setUnverified(pending)
-      setInitial(updated)
-      if (!pending.includes('push_target_interval_seconds')) {
-        setIntervalRaw(value => value === intervalRaw ? String(updated.push_target_interval_seconds) : value)
-      }
-      if (!pending.includes('push_auto_rate_limit_enabled')) {
-        setAutoRateLimit(value => value === autoRateLimit ? updated.push_auto_rate_limit_enabled : value)
-      }
-      if (!pending.includes('dynamic_online_push_timeout_minutes')) {
-        setTimeoutRaw(value => value === timeoutRaw ? String(updated.dynamic_online_push_timeout_minutes) : value)
-      }
-    }
-
-    setSaving(true)
-    let baseline = initial
-    let pending: (keyof PushSettings)[] = []
-    try {
-      if (unverified.length) baseline = await getPushSettings()
-      pending = edited.filter(key => values[key] !== baseline[key])
-      const changes = Object.fromEntries(pending.map(key => [key, values[key]]))
-      const updated = pending.length ? await updatePushSettings(changes) : baseline
-      adopt(updated, [])
-      if (pending.length) showToast('success', '推送设置已保存并热生效（不会自动放行待发送消息）')
-      else showToast('info', '已核实，推送设置与服务器一致')
-    } catch (err) {
-      if (pending.length) adopt(baseline, pending)
-      showToast('error', formatApiError(err, pending.length ? '保存推送设置失败' : '核实推送设置失败'))
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  if (!initial && !error) return <PageLoading />
+  const synced = isSynced(saved)
+  const canReload = !synced && !pending && !conflict && !loadError
+  const saveLabel = editor.retry
+    ? editor.reloading ? '重试重新加载' : '重试原请求'
+    : pending ? '先核实服务器设置' : conflict ? '确认覆盖并保存' : '保存设置'
 
   return (
-    <div className="space-y-6">
+    <div className="max-w-2xl space-y-6">
       <div>
         <h2 className="text-2xl font-bold text-foreground">推送设置</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          统一控制跨插件发送限速与在线推送时限。修改设置保存后立即生效，不会绕过人工决策放行历史待发送消息。
+          统一控制跨插件发送限速与在线推送时限。修改设置不会自动放行待发送消息。
         </p>
       </div>
+      {loadError && <LoadErrorBanner message={loadError} onRetry={editor.verify} />}
+      <section className="card space-y-3 text-sm" aria-label="服务器设置">
+        {(!synced || pending || loadError) && (
+          <p role="alert" className="text-amber-700 dark:text-amber-300">
+            {pending && '上次保存结果尚未核实。若请求仍在处理，设置可能稍后变化。'}
+            {!synced && '已保存设置尚未同步。请核实当前状态或重新加载已保存设置。'}
+            {(pending || loadError) && '下方显示上次读取的值。'}
+          </p>
+        )}
+        <dl className="space-y-2">
+          <div>
+            <dt className="font-medium">已保存（数据库版本 {saved.push_version}）</dt>
+            <dd className="text-muted-foreground">{describe(saved)}</dd>
+          </div>
+          <div>
+            <dt className="font-medium">当前生效（版本 {saved.push_effective_version ?? '未知'}）</dt>
+            <dd className="text-muted-foreground">{describe(saved.push_effective)}</dd>
+          </div>
+        </dl>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="btn-ghost" disabled={busy} onClick={editor.verify}>
+            核实服务器设置
+          </button>
+          {canReload && (
+            <button type="button" className="btn-secondary" disabled={busy} onClick={editor.reload}>
+              重新加载已保存设置
+            </button>
+          )}
+        </div>
+      </section>
 
-      {error && <LoadErrorBanner message={error} onRetry={() => void load()} />}
-
-      <form noValidate onSubmit={(e) => void handleSave(e)} className="card max-w-2xl space-y-6">
+      <form noValidate onSubmit={event => {
+        event.preventDefault()
+        void editor.save()
+      }} className="card space-y-6">
         <div className="space-y-2">
           <label htmlFor="push-interval-seconds" className="label">
             同一接收目标发送间隔（秒）
@@ -117,9 +77,9 @@ export function PushSettingsPage() {
             max={3600}
             step={1}
             className="input max-w-xs"
-            value={intervalRaw}
-            disabled={formDisabled || saving}
-            onChange={(e) => setIntervalRaw(e.target.value)}
+            value={editor.intervalRaw}
+            disabled={busy}
+            onChange={(e) => editor.setInterval(e.target.value)}
           />
           <p className="text-xs leading-5 text-muted-foreground">
             同一通道内，每个群或好友在 B 站动态、直播和 X 推文之间共用发送间隔（默认 15 秒，范围 1–3600 秒）。人工补发始终限速，每段消息和重试都从上一次消息请求完成后计时，重启后继续等待剩余时间。命令回复不使用人工补发间隔。官方 QQ 同一会话仍有 3 秒协议保护。
@@ -132,13 +92,13 @@ export function PushSettingsPage() {
               自动推送启用同一目标限速
             </span>
             <p className="text-xs leading-5 text-muted-foreground">
-              开启后，日常自动推送也按上方间隔顺序发送到同一目标；关闭时，日常自动推送不额外等待，但在与人工补发交错发送时仍会遵守补发间隔。
+              开启后，日常自动推送也按上方间隔顺序发送到同一目标。关闭时，日常自动推送不额外等待，但在与人工补发交错发送时仍会遵守补发间隔。
             </p>
           </div>
           <ToggleSwitch
-            checked={autoRateLimit}
-            onChange={setAutoRateLimit}
-            disabled={formDisabled || saving}
+            checked={editor.autoRateLimit}
+            onChange={editor.setRate}
+            disabled={busy}
             ariaLabelledBy="push-auto-rate-limit-label"
           />
         </div>
@@ -154,31 +114,43 @@ export function PushSettingsPage() {
             max={10080}
             step={1}
             className="input max-w-xs"
-            value={timeoutRaw}
-            disabled={formDisabled || saving}
-            onChange={(e) => setTimeoutRaw(e.target.value)}
+            value={editor.timeoutRaw}
+            disabled={busy}
+            onChange={(e) => editor.setTimeout(e.target.value)}
           />
           <p className="text-xs leading-5 text-muted-foreground">
             普通动态和新投稿按原始发布时间计算，达到时限时未发送的部分转入「待发送」。放宽或关闭时限不会延长已批准计划的截止时间。
-            <strong className="text-foreground"> 设为 0 表示仅关闭在线推送时限，不会影响离线积压规则；机器草或通道离线期间积压的历史消息无论该项设为 0 还是 240 分钟，始终进入待发送队列等待人工决定。</strong>
+            <strong className="text-foreground"> 设为 0 表示仅关闭在线推送时限，不会影响离线积压规则。机器草或通道离线期间积压的历史消息无论该项设为 0 还是 240 分钟，始终进入待发送队列等待人工决定。</strong>
           </p>
         </div>
 
-        {validationError && (
-          <p role="alert" className="text-sm text-red-600 dark:text-red-400">
-            {validationError}
-          </p>
-        )}
-
-        {unverified.length > 0 && (
+        {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
+        {conflict && (
           <p role="alert" className="text-sm text-amber-700 dark:text-amber-300">
-            上次保存结果尚未核实。已保留你的输入，再次保存时会先读取服务器设置，仅提交仍有差异的修改。
+            {conflict === 'unknown'
+              ? '上次请求可能仍在处理，请稍后再次核实。'
+              : '设置冲突。已保留你的输入。'}
+            {conflict === 'read'
+              ? '请先核实服务器设置，再决定是否覆盖。'
+              : '请对照上方已保存值，确认后只会覆盖你修改的字段。'}
+          </p>
+        )}
+        {pending && (
+          <p className="text-sm text-muted-foreground">
+            {editor.retry
+              ? '重试将使用原请求。服务器已处理过的请求不会重复写入。'
+              : '输入已改变。请先核实服务器设置，再决定是否提交新修改。'}
           </p>
         )}
 
-        <div className="flex justify-end border-t border-border pt-4">
-          <button type="submit" className="btn-primary" disabled={formDisabled || saving}>
-            {saving ? '保存中…' : '保存设置'}
+        <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
+          {conflict && conflict !== 'read' && (
+            <button type="button" className="btn-ghost" disabled={busy || !!loadError} onClick={editor.discard}>
+              采用已保存值
+            </button>
+          )}
+          <button type="submit" className="btn-primary" disabled={busy || conflict === 'read' || !!loadError}>
+            {busy ? '处理中…' : saveLabel}
           </button>
         </div>
       </form>
