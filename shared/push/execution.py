@@ -23,7 +23,7 @@ from shared.push.live_sources import route_live_item
 from shared.push.media import EMPTY_MEDIA_NOTE, empty_materialized_body
 from shared.push.permit import SubmissionPermit, read_current_policy
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
-from shared.push.receipts import interrupt_attempts
+from shared.push.receipts import discard_unsubmitted, interrupt_attempts
 from shared.push.recovery import _audit_result, _expired_receipts
 from shared.push.settings import is_dynamic_post
 from shared.push.settlement import (
@@ -297,6 +297,9 @@ class BatchExecution:
                 session=db,
             )
             item = await self.store.get_item(item_id, session=db)
+            # Expiration releases non-flight recipients, including those
+            # whose responses were already persisted before invalidation.
+            members = [t for t in item.targets if t.id in self.epochs] if item else []
             action = ACTION_PUSH if self.active.automatic else ACTION_RELEASE
             if res is None:
                 # The previous commit may have succeeded despite losing its reply.
@@ -317,12 +320,9 @@ class BatchExecution:
                     return counted_outcome(*record)
                 if item is None or item.status != QUEUE_STATUS_EXPIRED:
                     return None
-                late = [t for t in item.targets if t.owner_batch_id == self.batch_id]
-                if not late:
-                    return OUTCOME_EXPIRED
-                result = await self._settle_expired(db, batch, late)
+                result = await self._settle_expired(db, batch, members)
                 if result is None:
-                    return OUTCOME_EXPIRED
+                    return counted_outcome(OUTCOME_EXPIRED, batch.abort_requested)
                 outcome, counted, reason = result
             else:
                 _, outcome = res
@@ -367,7 +367,7 @@ class BatchExecution:
             await self.store.record_delivery(
                 self.store._item_record(
                     item,
-                    [t for t in item.targets if t.id in self.epochs],
+                    members,
                     trigger_mode=TRIGGER_MODE_AUTO
                     if self.active.automatic
                     else TRIGGER_MODE_MANUAL,
@@ -382,7 +382,10 @@ class BatchExecution:
             )
             return counted_outcome(outcome, counted)
 
-    async def _settle_expired(self, db, batch, late):
+    async def _settle_expired(self, db, batch, members):
+        if not members:
+            return None
+        late = [t for t in members if t.owner_batch_id == batch.id]
         # Expiration can only revoke future submissions. Use the same body
         # evidence and interruption rules as recovery for outstanding requests.
         pending = [t for t in late if t.in_flight_part is not None]
@@ -393,8 +396,8 @@ class BatchExecution:
             for target in pending:
                 interrupt_target(target, batch, intervals)
             await restore_interrupted_clocks(db, utcnow(), intervals)
-        receipts = await _expired_receipts(db, [late[0].item_id])
-        result = _audit_result(late, batch, True, unknown, None, receipts)
+        receipts = await _expired_receipts(db, [members[0].item_id], batch.id)
+        result = _audit_result(members, batch, True, unknown, None, receipts)
         for target in late:
             target.owner_batch_id = None
         return result
@@ -705,9 +708,8 @@ class BatchExecution:
                 guard = _PartGuard(self, registration, item, current, lease, network)
                 # OneBot submits a plain first message without an intervening upload.
                 # Reuse the shared post-slot validation only on that immediate path.
-                if target.channel == CHANNEL_ONEBOT:
-                    immediate = await self._acquire_network(network, target)
-                    guard.initial_check = immediate and not self.at_all
+                if target.channel == CHANNEL_ONEBOT and not self.at_all:
+                    guard.initial_check = await self._acquire_network(network, target)
                 self._require_handler(item, registration)
                 if not guard():
                     self.aborted.add(item.id)
@@ -1015,6 +1017,21 @@ class _PartGuard:
                 raise DeliveryCancelledError("推送目标已取消")
             yield
 
+    async def wait_for_role[T](self, query: Callable[[], Awaitable[T]]) -> T:
+        # A rejected send may have kept its slot while we switch accounts.
+        await self.release_network()
+
+        async def lookup():
+            async with self.execution.dispatcher._role_queries:
+                if not self():
+                    raise DeliveryCancelledError("推送目标已取消")
+                return await query()
+
+        try:
+            return await wait_with_abort(lookup, self.lease.abort_events)
+        except DispatchAbortedError:
+            raise DeliveryCancelledError("推送目标已取消") from None
+
     async def wait_for_calling_hook(self, hook: Callable[[], Awaitable[None]]) -> None:
         try:
             await wait_with_abort(hook, self.lease.abort_events)
@@ -1066,6 +1083,37 @@ class _PartGuard:
             return False
         return self()
 
+    async def _reserve(self) -> int | None:
+        run = self.execution
+        candidate = None
+
+        def remember(attempt_id: int):
+            nonlocal candidate
+            candidate = attempt_id
+
+        async def discard():
+            async with run.dispatcher.session() as db, db.begin():
+                await discard_unsubmitted(db, run.batch_id, self.target, candidate)
+
+        try:
+            return await wait_with_abort(
+                lambda: run.store.reserve_part(
+                    run.batch_id,
+                    self.target.id,
+                    self.offset,
+                    run.epochs[self.target.id],
+                    part_key=self.part_key,
+                    on_reserved=remember,
+                ),
+                self.lease.abort_events,
+            )
+        except Exception, asyncio.CancelledError:
+            # A cancelled COMMIT may already be durable. No permit exists yet.
+            if candidate is not None:
+                await self.release_network()
+                await finish_handoff(_retry_write(discard))
+            raise
+
     async def before_part(self):
         run = self.execution
         while await self.wait_before_part():
@@ -1086,13 +1134,7 @@ class _PartGuard:
             if not await run._subscribed(self.registration, self.item, self.target):
                 self.unsubscribed = True
                 return False
-            self.attempt_id = await run.store.reserve_part(
-                run.batch_id,
-                self.target.id,
-                self.offset,
-                run.epochs[self.target.id],
-                part_key=self.part_key,
-            )
+            self.attempt_id = await self._reserve()
             if self.attempt_id is None:
                 return False
             try:

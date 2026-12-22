@@ -30,7 +30,7 @@ const PAGE_SIZE = 20
 // 只对照当前消息的记录，其他消息的轮询变化不应打断详情读取。
 function recordHistory(data: PushRecordListResponse | undefined, itemId: number) {
   return data?.items.filter(row => row.queue_item_id === itemId)
-    .map(row => [row.id, row.can_re_release, row.queue_item_status, row.outcome].join(':')).join(',')
+    .map(row => [row.id, row.can_re_release, row.queue_item_status, row.queue_item_version, row.outcome].join(':')).join(',')
 }
 
 export function PushRecordsPage() {
@@ -86,6 +86,7 @@ export function PushRecordsPage() {
   const openReRelease = async (recordId: number, id: number | null) => {
     if (!id || action.pending || detailRequest.current) return
     const history = recordHistory(data, id)
+    const listedVersion = data?.items.find(row => row.id === recordId)?.queue_item_version
     const request = {
       controller: new AbortController(),
       current: () => recordHistory(client.getQueryData<PushRecordListResponse>([...keys.records, params]), id) === history,
@@ -95,6 +96,11 @@ export function PushRecordsPage() {
     try {
       const item = await getPushQueueItem(id, request.controller.signal)
       if (request.controller.signal.aborted || !request.current()) return
+      if (listedVersion != null && item.version < listedVersion) {
+        showToast('error', '待发送消息已更新，请刷新后重新核对')
+        refreshRecords()
+        return
+      }
       if (item.release_blocked_reason) {
         showToast('error', item.release_blocked_reason)
         refreshRecords()

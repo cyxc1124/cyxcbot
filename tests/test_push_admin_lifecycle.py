@@ -6,13 +6,16 @@ from datetime import timedelta
 
 import pytest
 from nonebot.adapters.onebot.v11.exception import ActionFailed
+from sqlalchemy import event, select
+from sqlalchemy.orm import Session
+from sqlalchemy.util import await_only
 from test_push_admin_api import _claim_request, _SimpleHandler
 from test_push_admin_api import api_env as _api_env
 from test_push_admin_contract import _api, _onebot, _selection
 
 from admin.services.push import queries
 from shared.db.defaults import utcnow
-from shared.db.models import PushDispatchJob
+from shared.db.models import PushAttempt, PushDispatchJob, PushTargetClock
 from shared.push import execution, outbox
 
 api_env = _api_env
@@ -217,6 +220,90 @@ async def test_aborted_expired_pin_keeps_late_receipt_and_counts_once(
     assert audit["action"] == "release" and expiration["action"] == "expire"
     assert audit["outcome"] == ("partial" if receipt == "confirmed" else "expired")
     assert not (await d.release_items([iid], allow_uncertain=True)).accepted_ids
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+async def test_abort_during_reservation_commit_only_drains_submitted_requests(
+    api_env, monkeypatch, in_flight
+):
+    d = api_env["dispatcher"]
+    d._network = asyncio.Semaphore(2)
+    committed, resume = asyncio.Event(), asyncio.Event()
+    submitted, receipt = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def send(*, group_id, message):
+        calls.append(group_id)
+        submitted.set()
+        await receipt.wait()
+        return {"message_id": 123}
+
+    _onebot(api_env, monkeypatch, send)
+    groups = ["10001", "10002"] if in_flight else ["10001"]
+    iid = (await d.store.enqueue(_claim_request(*groups))).item_id
+    targets = {t.target_id: t.id for t in (await d.store.get_item(iid)).targets}
+
+    def pause(_session):
+        committed.set()
+        await_only(resume.wait())
+
+    def watch(session, *_):
+        if any(
+            isinstance(row, PushAttempt) and row.target_pk == targets["10001"]
+            for row in session.new
+        ):
+            event.listen(session, "after_commit", pause)
+
+    bid = None
+    event.listen(Session, "before_flush", watch)
+    try:
+        bid = (await d.release_items([iid])).batch_id
+        async with asyncio.timeout(5):
+            await committed.wait()
+            if in_flight:
+                await submitted.wait()
+            await _api(api_env, f"batches/{bid}/abort", {}, status=202)
+            if in_flight:
+                # Only the submitted target may still keep the lease alive.
+                while any(
+                    t.target_id == "10001" and t.in_flight_part is not None
+                    for t in (await d.store.get_item(iid)).targets
+                ):
+                    await asyncio.sleep(0.01)
+                async with d.session() as db, db.begin():
+                    assert await outbox.renew(db, d._active_batches[bid].claim)
+                receipt.set()
+            await d.wait_for_batch(bid)
+            await d.reconcile()
+            async with d.session() as db:
+                assert (await db.get(PushDispatchJob, bid)).phase == outbox.CLOSED
+                attempts = await db.execute(
+                    select(PushAttempt.target_pk, PushAttempt.status)
+                )
+                expected = [(targets["10001"], "not_sent")]
+                if in_flight:
+                    expected.append((targets["10002"], "confirmed"))
+                assert sorted(attempts) == sorted(expected)
+                assert (
+                    list(await db.scalars(select(PushTargetClock.target_id)))
+                    == groups[1:]
+                )
+    finally:
+        event.remove(Session, "before_flush", watch)
+        resume.set()
+        receipt.set()
+        if bid is not None:
+            await d.wait_for_batch(bid)
+
+    assert calls == ([10002] if in_flight else [])
+    assert d._network._value == 2
+    row = await _api(api_env, f"queue/{iid}")
+    assert row["status"] == "pending" and row["records"][0]["can_re_release"]
+    assert all(t["owner_batch_id"] is None for t in row["targets"])
+    assert (await d.get_batch(bid)).aborted_items == 1
+    async with asyncio.timeout(3):
+        await d.release_items([iid], wait_for_completion=True)
+    assert calls == ([10002, 10001] if in_flight else [10001])
 
 
 @pytest.mark.parametrize("additional", [False, True])

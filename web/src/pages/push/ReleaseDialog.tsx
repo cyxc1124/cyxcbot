@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { PushQueueItem } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
+import { PushCommandMessages } from './PushCommandMessages'
 import { channelLabel, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
 
 type ReleaseDialogProps = {
@@ -27,9 +28,11 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, error, r
       title={retry ? '确认再次放行该消息' : '确认放行待发送消息'}
       message={
         <div className="space-y-3">
-          {retry && <p className="line-clamp-3 break-words">{selection[0]?.summary || selection[0]?.event_id}</p>}
+          {error ? <PushCommandMessages items={selection} /> : (
+            retry && <p className="line-clamp-3 break-words">{selection[0]?.summary || selection[0]?.event_id}</p>
+          )}
           <p>
-            即将按原始时间从早到晚补发 <strong className="text-foreground">{itemCount}</strong> 条消息，
+            {error ? '原命令' : '即将'}按原始时间从早到晚补发 <strong className="text-foreground">{itemCount}</strong> 条消息，
             涉及 <strong className="text-foreground">{uniqueTargetCount}</strong> 个群或好友，共 <strong className="text-foreground">{recipients.length}</strong> 次待投递。
           </p>
           <p>同一目标跨插件发送间隔为 {intervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。</p>
@@ -59,7 +62,7 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, error, r
             <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
               <p>有 {uncertain.length} 次投递未获得完整回执，消息可能已送达。请先核实，避免重复发送。</p>
               <label className="flex cursor-pointer items-center gap-2">
-                <input type="checkbox" checked={confirmed} disabled={submitting}
+                <input type="checkbox" checked={submitting || confirmed} disabled={submitting}
                   onChange={(event) => setConfirmed(event.target.checked)} />
                 我已核实，确认重发这些消息
               </label>
@@ -76,7 +79,9 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, error, r
       confirmDisabled={disabled}
       onCancel={onCancel}
       onConfirm={() => {
-        if (!disabled && !submitting) onConfirm(confirmed)
+        if (disabled || submitting) return
+        setConfirmed(false)
+        onConfirm(confirmed)
       }}
     />
   )

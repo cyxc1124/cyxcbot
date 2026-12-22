@@ -247,3 +247,106 @@ async def test_expired_audit_only_counts_confirmed_body(isolated_push_db, first_
             )
         )
         assert outcomes.one() == ("partial" if first_part == "confirmed" else "aborted")
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_expired_reaper_uses_only_this_batch_attempts(isolated_push_db, unknown):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    item = (
+        await store.enqueue(request("pin", "1001", "1002", "1003", event_type="pinned"))
+    ).item_id
+    first, second, third = (await store.get_item(item)).targets
+    # A prior approval confirmed part of the same recipient's body.
+    old, _ = await claim(session, store, [item], recipients={("group", "1001")})
+    await reserve(store, old, first)
+    await store.update_target_progress(
+        item,
+        "group",
+        "1001",
+        batch_id=old,
+        part_progress=1,
+        total_parts=2,
+    )
+    await store.finalize_item_after_attempt(item, batch_id=old, aborted=True)
+    async with session() as db, db.begin():
+        (await db.get(PushBatch, old)).status = "aborted"
+
+    current, _ = await claim(
+        session, store, [item], recipients={("group", "1001"), ("group", "1002")}
+    )
+    other, _ = await claim(
+        session, store, [item], recipients={("group", "1003")}, trigger_mode="auto"
+    )
+    worker, active = await _take(session, current), await _take(session, other)
+    if unknown:
+        with executing(worker):
+            attempt = await store.reserve_part(
+                current, second.id, 0, (await store.plan_epochs(current))[second.id]
+            )
+            await store.mark_target_outcome(
+                item,
+                "group",
+                "1002",
+                batch_id=current,
+                attempt_id=attempt,
+                status="uncertain",
+            )
+    with executing(active):
+        late = await store.reserve_part(
+            other, third.id, 0, (await store.plan_epochs(other))[third.id]
+        )
+        assert late is not None
+    async with session() as db, db.begin():
+        (await db.get(PushBatch, current)).abort_requested = True
+        assert await store.expire_item(item, reason="置顶失效", session=db)
+        await retire_claim(db, worker)
+        reaper = await take_for_recovery(db, current, "sweeper")
+    assert await store.recover_interrupted_items(
+        batch_id=current, claim_token=reaper.token
+    ) == (0, 1)
+    row = await store.get_item(item)
+    assert row.status == "expired" and row.targets[0].part_progress == 1
+    assert (row.targets[2].owner_batch_id, row.targets[2].in_flight_part) == (other, 0)
+    async with session() as db:
+        batch = await db.get(PushBatch, current)
+        assert (batch.aborted_items, batch.failed_items) == (1, 0)
+        audits = (
+            await db.scalars(
+                select(PushDeliveryRecord).where(PushDeliveryRecord.batch_id == current)
+            )
+        ).all()
+        assert len(audits) == int(unknown)
+        if unknown:
+            audit = audits[0]
+            assert audit.outcome == "expired" and "待核实" in audit.reason
+            assert audit.counted_as_aborted
+            assert [t["target_id"] for t in json.loads(audit.targets_json)] == [
+                "1001",
+                "1002",
+            ]
+    with executing(active):
+        await store.update_target_progress(
+            item,
+            "group",
+            "1003",
+            batch_id=other,
+            attempt_id=late,
+            receipt="confirmed",
+            part_key="body:0",
+            part_progress=1,
+            total_parts=1,
+        )
+    assert await store.recover_interrupted_items() == (0, 0)
+    async with session() as db:
+        audit = (
+            await db.scalars(
+                select(PushDeliveryRecord).where(PushDeliveryRecord.batch_id == other)
+            )
+        ).one()
+        assert (
+            audit.action,
+            audit.outcome,
+            audit.target_succeeded,
+            audit.target_total,
+        ) == ("push", "partial", 1, 1)

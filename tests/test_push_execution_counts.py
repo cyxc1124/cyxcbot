@@ -50,7 +50,7 @@ async def test_partial_delivery_counters(partial_delivery, stop_after_audit):
     await counts.check_partial_delivery(partial_delivery)
 
 
-@pytest.mark.parametrize("worker", [False, True])
+@pytest.mark.parametrize("worker", ["restart", "finish", "audit_then_restart"])
 @pytest.mark.parametrize(
     "receipt", [None, "not_sent", "confirmed", "rejected", "unknown"]
 )
@@ -92,7 +92,7 @@ async def test_expired_delivery_audits_only_actual_submissions(
                     receipt=receipt,
                     part_key="body:0",
                 )
-        if worker:
+        if worker != "restart":
             execution = BatchExecution(
                 SimpleNamespace(session=session, store=store),
                 _ActiveBatchState(bid, asyncio.Event(), {}, claim=owner),
@@ -102,7 +102,10 @@ async def test_expired_delivery_audits_only_actual_submissions(
                 15,
             )
             execution.epochs = epochs
-            await execution.finish()
+            if worker == "audit_then_restart":
+                assert await execution._settle_item(item, False)
+            else:
+                await execution.finish()
     await store.recover_interrupted_items()
     assert await store.recover_interrupted_items() == (0, 0)
     async with session() as db:
@@ -130,3 +133,90 @@ async def test_expired_delivery_audits_only_actual_submissions(
         ) in audit.reason
     target = (await store.get_item(item)).targets[0]
     assert target.owner_batch_id is target.in_flight_part is None
+
+
+@pytest.mark.parametrize("stop", ["before_audit", "after_audit", "finish"])
+@pytest.mark.parametrize("second", ["preparing", "unknown"])
+async def test_abort_then_expiration_keeps_confirmed_plan_member(
+    isolated_push_db, stop, second
+):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    item = (
+        await store.enqueue(request("pin", "1001", "1002", event_type="pinned"))
+    ).item_id
+    bid, _ = await claim(session, store, [item])
+    owner = await _take(session, bid)
+    with executing(owner):
+        first, other = (await store.get_item(item)).targets
+        epochs = await store.plan_epochs(bid)
+        part = await store.reserve_part(bid, first.id, 0, epochs[first.id])
+        await store.update_target_progress(
+            item,
+            "group",
+            "1001",
+            batch_id=bid,
+            attempt_id=part,
+            receipt="confirmed",
+            part_key="body:0",
+            part_progress=1,
+            total_parts=1,
+        )
+        if second == "unknown":
+            pending = await store.reserve_part(bid, other.id, 0, epochs[other.id])
+        async with session() as db, db.begin():
+            (await db.get(PushBatch, bid)).abort_requested = True
+        assert await store.expire_item(item, reason="置顶已失效")
+        if second == "unknown":
+            await store.mark_target_outcome(
+                item,
+                "group",
+                "1002",
+                batch_id=bid,
+                attempt_id=pending,
+                status="uncertain",
+            )
+
+        execution = BatchExecution(
+            SimpleNamespace(session=session, store=store),
+            _ActiveBatchState(bid, asyncio.Event(), {}, claim=owner),
+            [item],
+            "admin",
+            False,
+            15,
+        )
+        execution.epochs = epochs
+        if stop == "after_audit":
+            assert await execution._settle_item(item, False) == "aborted"
+        elif stop == "finish":
+            await execution.finish()
+            assert execution.finished == {item: "aborted"}
+
+    await store.recover_interrupted_items()
+    assert await store.recover_interrupted_items() == (0, 0)
+    async with session() as db:
+        batch = await db.get(PushBatch, bid)
+        assert (batch.status, batch.aborted_items, batch.failed_items) == (
+            "aborted",
+            1,
+            0,
+        )
+        expire, audit = (
+            await db.scalars(select(PushDeliveryRecord).order_by(PushDeliveryRecord.id))
+        ).all()
+        assert expire.action == "expire" and expire.batch_id is None
+        assert (audit.batch_id, audit.action, audit.outcome) == (
+            bid,
+            "release",
+            "partial",
+        )
+        assert audit.counted_as_aborted and (
+            audit.target_succeeded,
+            audit.target_total,
+        ) == (1, 2)
+        assert ("待核实" in audit.reason) == (second == "unknown")
+    row = await store.get_item(item)
+    assert row.status == "expired"
+    assert all(
+        t.owner_batch_id is None and t.in_flight_part is None for t in row.targets
+    )

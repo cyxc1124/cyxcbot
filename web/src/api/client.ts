@@ -109,7 +109,7 @@ import type {
 import { readLogStream } from './logStream'
 
 const TOKEN_KEY = 'cyxcbot_access_token'
-const AUTH_VERSION_KEY = 'cyxcbot_auth_version'
+export const AUTH_VERSION_KEY = 'cyxcbot_auth_version'
 const API_BASE = '/api/v1'
 let authVersion = 0
 
@@ -150,6 +150,36 @@ function markAuthChanged(): void {
   }
 }
 
+// Never rebind a document to a different user. A detached editor can still
+// invoke a mutation or start a follow-up read long after its route closed.
+let pageOwner: string | undefined
+let adminSession: { username: string; onChange: () => void } | undefined
+
+export function bindAdminSession(username: string, onChange: () => void) {
+  pageOwner ??= username
+  if (pageOwner !== username) {
+    adminSession = undefined
+    window.location.replace('/')
+    return
+  }
+  const session = { username, onChange }
+  adminSession = session
+  return () => {
+    if (adminSession !== session) return
+    adminSession = undefined
+    authVersion++
+  }
+}
+
+export const ADMIN_CHANGED = '管理员身份已变更，请重新登录后核实原操作'
+
+// This is not an ordinary write conflict. The original operator still needs
+// to reconcile the command, even if this particular request was refused.
+class AdminChangedError extends Error {
+  readonly status = 409
+  constructor() { super(ADMIN_CHANGED) }
+}
+
 function buildQuery(params: Record<string, string | number | undefined>): string {
   const search = new URLSearchParams()
   for (const [key, value] of Object.entries(params)) {
@@ -176,8 +206,10 @@ async function requestResponse(
   path: string,
   options: RequestInit = {},
   auth = true,
+  session?: typeof adminSession,
 ): Promise<Response> {
   const headers = new Headers(options.headers)
+  if (session) headers.set('X-Cyxcbot-Expected-Admin', encodeURIComponent(session.username))
   headers.set('X-Cyxcbot-Session', 'cookie')
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json')
@@ -194,6 +226,12 @@ async function requestResponse(
     })
   } catch {
     throw new ApiClientError('后端服务暂不可用，数据暂时无法加载', 0)
+  }
+
+  if (session && session !== adminSession) throw new AdminChangedError()
+  if (session && response.status === 409 && response.headers.get('X-Cyxcbot-Admin-Changed') === '1') {
+    session.onChange()
+    throw new AdminChangedError()
   }
 
   if (response.status === 401 && auth) {
@@ -222,6 +260,7 @@ async function requestResponse(
         // ignore parse errors
       }
     }
+    if (session && session !== adminSession) throw new AdminChangedError()
     throw new ApiClientError(message, response.status)
   }
   return response
@@ -232,6 +271,9 @@ async function request<T>(
   options: RequestInit = {},
   auth = true,
 ): Promise<T> {
+  const guarded = path.startsWith('/push/') || path === '/settings'
+  const session = guarded ? adminSession : undefined
+  if (guarded && !session) throw new AdminChangedError()
   const method = (options.method ?? 'GET').toUpperCase()
   // 独立取消的请求不能共享 Promise，避免取消旧请求时影响新挂载的页面。
   const inflightKey = options.signal ? null : getInflightKey(method, path, auth)
@@ -244,12 +286,10 @@ async function request<T>(
   }
 
   const execute = async (): Promise<T> => {
-    const response = await requestResponse(path, options, auth)
-    if (response.status === 204) {
-      return undefined as T
-    }
-
-    return response.json() as Promise<T>
+    const response = await requestResponse(path, options, auth, session)
+    const data = response.status === 204 ? undefined : await response.json()
+    if (session && session !== adminSession) throw new AdminChangedError()
+    return data as T
   }
 
   if (!inflightKey) {
@@ -297,6 +337,9 @@ export const postLogin = (data: LoginRequest) =>
 export const postLogout = () => changeSession('/auth/logout', { method: 'POST' }, false)
 
 export const getMe = () => request<User>('/auth/me')
+
+// The original tab stays paused while another tab logs out or switches users.
+export const checkSession = (signal: AbortSignal) => request<User>('/auth/me', { signal }, false)
 
 export const putPassword = (data: ChangePasswordRequest) =>
   changeSession('/auth/password', { method: 'PUT', body: JSON.stringify(data) })

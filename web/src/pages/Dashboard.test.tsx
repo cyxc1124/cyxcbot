@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { bindAdminSession } from '../api/client'
 import { PushBacklogModal } from '../components/PushBacklogModal'
 import { DashboardPage } from './Dashboard'
 
@@ -32,7 +33,10 @@ vi.mock('react-router-dom', () => ({
 const summary = vi.fn<(signal: AbortSignal) => Promise<Response>>()
 const monitor = vi.fn<() => Promise<Response>>()
 const fetchMock = vi.fn((path: string, init: RequestInit) => {
-  if (path === '/api/v1/push/summary') return summary(init.signal!)
+  if (path === '/api/v1/push/summary') {
+    expect(new Headers(init.headers).get('X-Cyxcbot-Expected-Admin')).toBe('admin')
+    return summary(init.signal!)
+  }
   if (path === '/api/v1/monitors/status') return monitor()
   if (path === '/api/v1/monitors/system') return Response.json({ process_cpu_percent: 10 })
   return Response.json(null)
@@ -73,6 +77,7 @@ async function poll(next: Response) {
 }
 
 beforeEach(() => {
+  bindAdminSession('admin', vi.fn())
   hooks.admin = true
   vi.clearAllMocks()
   vi.useFakeTimers()

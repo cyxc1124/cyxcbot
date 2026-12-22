@@ -1,5 +1,6 @@
 """Retained routing evidence is independent of both queue bodies and audit details."""
 
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 
@@ -17,7 +18,7 @@ from shared.db.models import (
     PushQueueTarget,
     PushSubscriptionState,
 )
-from shared.push import PlannedTarget, PushEnqueueRequest, PushQueueStore
+from shared.push import PlannedTarget, PushEnqueueRequest, PushQueueStore, decisions
 from shared.push.decisions import read_decisions, sent_receipts
 from shared.push.subscriptions import update_subscriptions
 
@@ -145,6 +146,47 @@ async def test_new_pin_round_is_not_suppressed_by_retired_items(
     assert (await store.cleanup_terminal_items(now=now))[0] == int(not clean_first)
     assert (await store.enqueue(request)).item_id == new.item_id
     assert await store.count_pending() == 1
+
+
+async def test_cleanup_cannot_restore_a_superseded_pin_decision(
+    isolated_push_db, monkeypatch
+):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    pin = plan("pinned", "42", "55")
+    old = await store.enqueue(pin)
+    assert (await store.ignore_items([old.item_id]))[0] == [old.item_id]
+    other = plan("dynamic", "42", "56")
+    assert await store.expire_item((await store.enqueue(other)).item_id, reason="失效")
+
+    read, resume = asyncio.Event(), asyncio.Event()
+    write = decisions._write_decisions
+
+    async def pause(db, entries):
+        read.set()
+        await resume.wait()
+        await write(db, entries)
+
+    monkeypatch.setattr(decisions, "_write_decisions", pause)
+    cleanup = asyncio.create_task(
+        store.cleanup_terminal_items(now=utcnow() + timedelta(days=31))
+    )
+    try:
+        async with asyncio.timeout(3):
+            await read.wait()
+            fresh = await store.enqueue(pin, reopen_terminal=True)
+            assert fresh.item_id != old.item_id
+    finally:
+        resume.set()
+        assert (await cleanup)[0] == 2
+
+    async with session() as db:
+        assert await read_decisions(db, pin) == ({}, None)
+        assert (await read_decisions(db, other))[0] == {"group:1001": "expired"}
+    replay = await store.enqueue(plan("pinned", "42", "55", groups=("1001", "1002")))
+    assert replay.action == "merged" and replay.item_id == fresh.item_id
+    row = await store.get_item(fresh.item_id)
+    assert [t.target_id for t in row.targets] == ["1001", "1002"]
 
 
 async def test_bulk_cleanup_preserves_compact_receipts_and_removes_attempts(

@@ -1,4 +1,5 @@
 import { ConfirmDialog } from '../../components/ConfirmDialog'
+import { PushCommandMessages } from './PushCommandMessages'
 import { ReleaseDialog } from './ReleaseDialog'
 import { summarizeSelection } from './pushHelpers'
 import type { usePushAction } from './usePushAction'
@@ -52,6 +53,7 @@ export function PushActionDialog({ action }: Props) {
       title="确认忽略剩余待处理目标"
       message={
         <div className="space-y-2">
+          {error && <PushCommandMessages items={draft.items} />}
           <p>
             仅忽略所选 {summary.itemCount} 条消息中尚未放行的目标，
             涉及 {summary.uniqueTargetCount} 个群或好友，共 {summary.recipients.length} 次待投递。

@@ -53,6 +53,7 @@ from shared.notify.pending_media import MISSING_PENDING_MEDIA
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _OFFICIAL_MIN_INTERVAL = 3.0
 _CALLED_HOOK_TIMEOUT = 1.0
+_ROLE_QUERY_TIMEOUT = 3.0
 _OFFICIAL_STARTED_AT = time.monotonic()
 OFFICIAL_REPLY_LIMIT = 5
 OFFICIAL_C2C_REPLY_LIMIT = 4
@@ -921,6 +922,21 @@ async def _send_official_to_target(
     raise last_exc or RuntimeError("本段消息没有可用的已授权官方机器人")
 
 
+async def _onebot_prefix(
+    bot: OneBot, gid: str, fallback: str, can_send: Callable[[], bool] | None
+) -> Message:
+    resolve = partial(resolve_at_all_prefix, bot, gid, fallback=fallback)
+    wait = getattr(can_send, "wait_for_role", None)
+    if wait is None:
+        return await resolve(enabled=True)
+    try:
+        # 排队和 SDK 前后置钩子共用查询时限。权限未知时只加文字提醒。
+        async with timeout(_ROLE_QUERY_TIMEOUT):
+            return await wait(partial(resolve, enabled=True))
+    except TimeoutError:
+        return await resolve(enabled=False)
+
+
 async def send_group(
     group_id: str,
     message: Message,
@@ -955,12 +971,7 @@ async def send_group(
             try:
                 payload = message
                 if at_all:
-                    prefix = await resolve_at_all_prefix(
-                        bot,
-                        gid,
-                        enabled=True,
-                        fallback=at_all_fallback,
-                    )
+                    prefix = await _onebot_prefix(bot, gid, at_all_fallback, can_send)
                     payload = prefix + message
                 await _send_onebot_part(
                     can_send,

@@ -38,6 +38,13 @@ export function isStopping(batch: PushBatch) {
   return batch.abort_requested || batch.execution_phase === 'stopping'
 }
 
+// 运行列表、最近批次、写入回执可能乱序到达。中止不可逆，其他进度以更新时间为准。
+function latestRunning(current: PushBatch | undefined, incoming: PushBatch) {
+  if (!current) return incoming
+  if (isStopping(current) !== isStopping(incoming)) return isStopping(current) ? current : incoming
+  return current.updated_at > incoming.updated_at ? current : incoming
+}
+
 export const initialProgress = { cursors: [] as number[], settled: new Set<number>() }
 
 function progress(client: QueryClient) {
@@ -54,8 +61,47 @@ export function markSettled(client: QueryClient, ids: number[]) {
   client.setQueryData<PushBatch[]>(keys.running, rows => rows?.filter(b => !next.has(b.id)))
 }
 
+export function applyRecentPage(client: QueryClient, page: PushBatchListResponse) {
+  markSettled(client, page.items.filter(b => b.status !== 'running').map(b => b.id))
+  const { settled } = progress(client)
+  const rows = new Map(client.getQueryData<PushBatch[]>(keys.running)?.map(b => [b.id, b]))
+  const previous = client.getQueryData<PushBatchListResponse>(keys.recent)
+  const items: PushBatch[] = []
+  for (const batch of page.items) {
+    if (batch.status !== 'running') items.push(batch)
+    else if (settled.has(batch.id)) {
+      const ended = previous?.items.find(b => b.id === batch.id && b.status !== 'running')
+      if (ended) items.push(ended)
+    } else {
+      const active = latestRunning(rows.get(batch.id), batch)
+      rows.set(batch.id, active)
+      items.push(active)
+    }
+  }
+  client.setQueryData(keys.running, [...rows.values()].sort((a, b) => b.id - a.id))
+  return { ...page, items }
+}
+
+function advanceCursors(client: QueryClient, cursors: number[], index: number, next: number | null) {
+  if ((cursors[index] ?? null) === (next ?? null)) return cursors
+  const prefix = cursors.slice(0, index)
+  if (next == null) return prefix
+  // 只跳过已被本页完整覆盖的区间。边界两侧仍可能有独立读取的尾页。
+  const remaining = cursors.slice(index)
+  const overlap = remaining.findLastIndex(id => id >= next)
+  const tail = remaining.slice(Math.max(0, overlap))
+  if (tail[0] === next) return [...prefix, ...tail]
+  if (tail.length) {
+    const first = client.getQueryState([...keys.running, tail[0]])
+    // 每个缺口只保留一个首次读取，持续增减时让慢页读完，失败后再换到最新边界。
+    if (first?.fetchStatus === 'fetching' && !first.dataUpdatedAt) return [...prefix, ...tail]
+    if (tail[0] > next || (first?.status === 'error' && !first.dataUpdatedAt)) tail.shift()
+  }
+  return [...prefix, next, ...tail]
+}
+
 export function applyRunningPage(
-  client: QueryClient, beforeId: number | undefined, page: PushBatchListResponse,
+  client: QueryClient, beforeId: number | undefined, page: PushBatchListResponse, known?: PushBatch[],
 ) {
   const { cursors, settled } = progress(client)
   const index = beforeId == null ? 0 : cursors.indexOf(beforeId) + 1
@@ -63,18 +109,19 @@ export function applyRunningPage(
   const next = page.next_before_id
   const current = client.getQueryData<PushBatch[]>(keys.running) ?? []
   const rows = new Map(page.items.filter(b => b.status === 'running' && !settled.has(b.id)).map(b => [b.id, b]))
+  const startedWith = known && current !== known ? new Set(known.map(b => b.id)) : null
   const ended: number[] = []
   for (const batch of current) {
     const row = rows.get(batch.id)
-    // 成功页只证明 [next_before_id, before_id) 区间。保留尚未读到或读取失败的其他页。
+    // 本次快照无法证明请求发出后才从其他来源发现的批次已结束。
     const covered = (beforeId == null || batch.id < beforeId) && (next == null || batch.id >= next)
-    if (!row && covered) ended.push(batch.id)
-    else if (!row || (isStopping(batch) && !isStopping(row))) rows.set(batch.id, batch)
+    if (!row && covered && (!startedWith || startedWith.has(batch.id))) ended.push(batch.id)
+    else rows.set(batch.id, row ? latestRunning(batch, row) : batch)
   }
-  const changed = (cursors[index] ?? null) !== (next ?? null)
-  if (changed || ended.length) {
+  const updated = advanceCursors(client, cursors, index, next)
+  if (updated !== cursors || ended.length) {
     client.setQueryData(keys.progress, {
-      cursors: changed ? [...cursors.slice(0, index), ...(next == null ? [] : [next])] : cursors,
+      cursors: updated,
       settled: ended.length ? new Set([...settled, ...ended]) : settled,
     })
   }
@@ -88,10 +135,7 @@ export function reconcileRelease(client: QueryClient, result: PushReleaseRespons
   if (recent && recent.status !== 'running') return { ...result, batch: recent }
   if (progress(client).settled.has(batch.id)) return { ...result, batch: null }
   const active = client.getQueryData<PushBatch[]>(keys.running)?.find(b => b.id === batch.id)
-  if (active && !isStopping(batch) && (isStopping(active) || active.updated_at > batch.updated_at)) {
-    return { ...result, batch: active }
-  }
-  return result
+  return { ...result, batch: latestRunning(active, batch) }
 }
 
 // Explicit retries must replace even a stuck initial read. Signal cancellation
@@ -101,7 +145,7 @@ export function refreshPush(client: QueryClient, scope: QueryKey = keys.root, ba
     const active = client.getQueryData<PushBatch[]>(keys.running)?.find(b => b.id === batch.id)
     const recent = client.getQueryData<PushBatchListResponse>(keys.recent)?.items.find(b => b.id === batch.id)
     if (progress(client).settled.has(batch.id) || (recent && recent.status !== 'running')) return
-    if ((!active && isStopping(batch)) || (active && isStopping(active) && !isStopping(batch))) return
+    if ((!active && isStopping(batch)) || latestRunning(active, batch) !== batch) return
   }
   void client.cancelQueries({ queryKey: scope })
   if (batch) {

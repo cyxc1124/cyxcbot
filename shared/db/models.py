@@ -1047,6 +1047,7 @@ class PushDeliveryRecord(Model):
     trigger_mode: Mapped[str] = mapped_column(String(32), nullable=False)
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     counted_as_aborted: Mapped[Optional[bool]] = mapped_column(Boolean)
+    queue_item_version: Mapped[Optional[int]] = query_expression()
     has_available_target: Mapped[Optional[bool]] = query_expression()
     pending_payload: Mapped[Optional[str]] = query_expression()
     outcome: Mapped[str] = mapped_column(String(32), nullable=False)

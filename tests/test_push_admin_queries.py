@@ -447,6 +447,7 @@ async def test_record_and_release_eligibility_survive_concurrent_ignore(
     detail = await _api(api_env, f"queue/{item.item_id}")
     before = await _api(api_env, "records")
     assert before["items"][0]["can_re_release"]
+    assert before["items"][0]["queue_item_version"] == detail["version"]
     original = dispatcher.list_records
 
     async def commit_between(*args, **kwargs):
@@ -461,6 +462,7 @@ async def test_record_and_release_eligibility_survive_concurrent_ignore(
     after = await _api(api_env, "records")
     assert after["total"] == 2
     assert not after["items"][-1]["can_re_release"]
+    assert after["items"][-1]["queue_item_version"] > detail["version"]
 
 
 @pytest.mark.parametrize(

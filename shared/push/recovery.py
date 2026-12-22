@@ -87,6 +87,7 @@ async def _load_batches(db: AsyncSession, batch_id: int | None):
             select(
                 audit.batch_id,
                 audit.queue_item_id,
+                audit.action,
                 audit.outcome,
                 audit.counted_as_aborted,
             )
@@ -98,18 +99,24 @@ async def _load_batches(db: AsyncSession, batch_id: int | None):
             )
             .order_by(audit.id)
         )
-        for bid, item_id, outcome, counted in prior:
-            outcomes[bid][item_id] = counted_outcome(outcome, counted)
+        for bid, item_id, action, outcome, counted in prior:
+            if action == ACTION_EXPIRE:
+                # Only a push/release entry proves that the plan was audited.
+                # Retain a fallback for legacy expirations without plan rows.
+                outcomes[bid].setdefault(item_id, None)
+            else:
+                outcomes[bid][item_id] = counted_outcome(outcome, counted)
     return batches, outcomes
 
 
 async def _expired_receipts(
-    db: AsyncSession, item_ids: list[int]
-) -> dict[int, set[str]]:
-    """Only the current owner's transport facts can supplement an expiration audit."""
+    db: AsyncSession, item_ids: list[int], batch_id: int | None
+) -> dict[tuple[int, int], set[str]]:
+    """Expiration clears ownership, but attempts still belong to one fixed plan."""
     facts = defaultdict(set)
-    attempts = await db.execute(
+    attempts = (
         select(
+            PushAttempt.batch_id,
             PushAttempt.target_pk,
             PushAttempt.status,
             PushAttempt.part_key.like("body:%"),
@@ -117,14 +124,15 @@ async def _expired_receipts(
         .join(PushQueueTarget, PushQueueTarget.id == PushAttempt.target_pk)
         .where(
             PushQueueTarget.item_id.in_(item_ids),
-            PushAttempt.batch_id == PushQueueTarget.owner_batch_id,
             PushAttempt.status.in_(("confirmed", "rejected", "unknown")),
         )
         .distinct()
     )
-    for target_id, status, body in attempts:
+    if batch_id is not None:
+        attempts = attempts.where(PushAttempt.batch_id == batch_id)
+    for bid, target_id, status, body in await db.execute(attempts):
         # A confirmed mention can advance the cursor but is not a body receipt.
-        facts[target_id].add(
+        facts[bid, target_id].add(
             "confirmed_body" if body and status == "confirmed" else status
         )
     return facts
@@ -179,7 +187,7 @@ async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
         last_id = items[-1].id
         membership = defaultdict(set)
         expired = [r.id for r in items if r.status == QUEUE_STATUS_EXPIRED]
-        receipts = await _expired_receipts(db, expired) if expired else {}
+        receipts = await _expired_receipts(db, expired, batch_id) if expired else {}
         if expired:
             for target_pk, bid in await db.execute(
                 plans.where(PushQueueTarget.item_id.in_(expired))
@@ -205,21 +213,25 @@ def _audit_result(
     terminal: bool,
     in_flight: bool,
     prior: str | None,
-    receipts: dict[int, set[str]],
+    receipts: dict[tuple[int, int], set[str]],
     *,
     timed_out: bool = False,
     channels_lost: bool = False,
 ) -> tuple[str, bool, str | None] | None:
     """Return the delivery facts and the durable classification for batch counters."""
+    if prior is not None:
+        return None
     late = False
     reason = None
     if terminal:
         facts = set()
         for target in members:
-            if target.owner_batch_id == batch.id:
-                facts.update(receipts.get(target.id, ()))
-                if target.status == TARGET_STATUS_SENT:
-                    facts.add("confirmed_body")
+            facts.update(receipts.get((batch.id, target.id), ()))
+            if (
+                target.owner_batch_id == batch.id
+                and target.status == TARGET_STATUS_SENT
+            ):
+                facts.add("confirmed_body")
         if not in_flight and not facts:
             # Expiration already has its own record. Releasing an unsubmitted
             # reservation affects batch counters only.
@@ -230,8 +242,6 @@ def _audit_result(
             if in_flight or "unknown" in facts
             else "事件失效前已发出的请求收到回执"
         )
-    if prior is not None and not (terminal and prior == OUTCOME_EXPIRED):
-        return None
     unfinished = in_flight or (
         not timed_out
         and not terminal
@@ -344,8 +354,10 @@ async def recover_interrupted(
                     channels_lost=channels_lost and not timed_out,
                 )
                 if result is None:
-                    if terminal:
-                        outcomes[bid].setdefault(row.id, OUTCOME_EXPIRED)
+                    if terminal and outcomes[bid].get(row.id) is None:
+                        outcomes[bid][row.id] = counted_outcome(
+                            OUTCOME_EXPIRED, batch.abort_requested
+                        )
                     continue
                 outcome, counted, reason = result
                 item_outcomes.append(outcome)
@@ -406,7 +418,7 @@ async def recover_interrupted(
     for bid, batch in batches.items():
         if settle_batch(
             batch,
-            outcomes[bid].values(),
+            [outcome or OUTCOME_EXPIRED for outcome in outcomes[bid].values()],
             now,
             interrupted=False,
             reason=f"{cause}，未完成且仍有效的项目已回到待发送队列",

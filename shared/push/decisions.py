@@ -3,7 +3,7 @@
 from datetime import datetime
 from itertools import batched
 
-from sqlalchemy import and_, delete, exists, or_, select
+from sqlalchemy import and_, bindparam, delete, exists, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -141,9 +141,10 @@ async def preserve_observation(
         str(request.event_id),
     )
     entries = {
-        (key, name, identity, _OBSERVED): cutoff for name, identity in replaced.items()
+        (key, name, identity, _OBSERVED, None): cutoff
+        for name, identity in replaced.items()
     }
-    await _write_decisions(db, entries or {(key, "*", "", _OBSERVED): cutoff})
+    await _write_decisions(db, entries or {(key, "*", "", _OBSERVED, None): cutoff})
 
 
 async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
@@ -151,6 +152,7 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
     item, target = PushQueueItem, PushQueueTarget
     rows = await db.execute(
         select(
+            item.id,
             item.platform,
             item.event_type,
             item.source_key,
@@ -194,6 +196,7 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
     entries = {}
     for row in rows:
         key = _event_key(row.platform, row.event_type, row.source_key, row.event_id)
+        pin_id = row.id if row.event_type == EVENT_TYPE_PINNED else None
         # The original subscription cutoff must not advance to the cleanup date.
         at = ensure_utc(row.observed_at)
         if (
@@ -203,12 +206,12 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
         ):
             at = min(at, ensure_utc(row.event_time))
         if row.item_status == QUEUE_STATUS_IGNORED:
-            marker = (key, "*", "", QUEUE_STATUS_IGNORED)
+            marker = (key, "*", "", QUEUE_STATUS_IGNORED, pin_id)
             entries[marker] = min(at, entries.get(marker, at))
         elif row.target_status is None:
             # All recipients may have been retired. Keep their original cutoff
             # without inventing a receipt or ignoring future eligible recipients.
-            marker = (key, "*", "", _OBSERVED)
+            marker = (key, "*", "", _OBSERVED, pin_id)
             entries[marker] = min(at, entries.get(marker, at))
         if row.target_status:
             name = f"{row.target_type}:{normalize_target_id(row.target_id)}"
@@ -223,18 +226,39 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
                 # Expiring a snapshot need not change individual pending offsets.
                 # Once the attempts are gone, never rebuild that plan from zero.
                 decision = QUEUE_STATUS_EXPIRED
-            marker = (key, name, row.subscription_id, decision)
+            marker = (key, name, row.subscription_id, decision, pin_id)
             entries[marker] = min(at, entries.get(marker, at))
     await _write_decisions(db, entries)
 
 
 async def _write_decisions(
-    db: AsyncSession, entries: dict[tuple[str, str, str, str], datetime]
+    db: AsyncSession, entries: dict[tuple[str, str, str, str, int | None], datetime]
 ) -> None:
     if not entries:
         return
     insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
-    stmt = insert(PushDecision.__table__)
+    table = PushDecision.__table__
+    stmt = insert(table)
+    # SQLite ignores FOR UPDATE. The old pin can be archived between the
+    # maintenance read and this write, so recheck its ID in the INSERT itself.
+    guarded = any(pin_id is not None for *_, pin_id in entries)
+    if guarded:
+        names = ["event_key", "target_key", "subscription_id", "decision", "created_at"]
+        pin = bindparam("pin_id", type_=PushQueueItem.id.type)
+        stmt = stmt.from_select(
+            names,
+            select(
+                *(bindparam(name, type_=table.c[name].type) for name in names)
+            ).where(
+                or_(
+                    pin.is_(None),
+                    exists().where(
+                        PushQueueItem.id == pin,
+                        ~PushQueueItem.dedupe_key.startswith("archived:"),
+                    ),
+                )
+            ),
+        )
     stmt = stmt.on_conflict_do_update(
         index_elements=["event_key", "target_key", "subscription_id", "decision"],
         set_={"created_at": stmt.excluded.created_at},
@@ -250,7 +274,8 @@ async def _write_decisions(
                     subscription_id=subscription,
                     decision=decision,
                     created_at=at,
+                    **({"pin_id": pin_id} if guarded else {}),
                 )
-                for (key, name, subscription, decision), at in page
+                for (key, name, subscription, decision, pin_id), at in page
             ],
         )

@@ -14,6 +14,7 @@ def check_page(
     fail: bool = False,
     refresh: bool = False,
     auto_refresh: bool = False,
+    filtered: bool = False,
 ):
     records = action == "retry"
     ignore = action == "ignore"
@@ -26,6 +27,9 @@ def check_page(
     first["targets"].append(dict(owned, target_id="10002", id=2))
     owned.update(id=1, owner_batch_id=7, status="sending")
     first["target_counts"].update(total=2, sending=1)
+    if fail and not ignore:
+        first["targets"][1]["status"] = "uncertain"
+        first["target_counts"].update(pending=0, uncertain=1)
     batch = dict(
         id=7, status="running", completed_items=0, failed_items=0, aborted_items=0
     )
@@ -61,7 +65,10 @@ def check_page(
             dict(i, queue_item_id=i["id"], can_re_release=True, outcome="failed")
             for i in items
         ]
-        if auto_refresh and details:
+        if filtered:
+            # The other admin's new record falls outside the selected outcome.
+            history[0]["queue_item_version"] = 3 if details else 2
+        elif auto_refresh and details:
             history[0].update(can_re_release=False, queue_item_status="completed")
             history.insert(0, dict(history[0], id=203, outcome="success"))
         data = {
@@ -93,7 +100,7 @@ def check_page(
             if auto_refresh:
                 with page.expect_response("**/push/records?*"):
                     page.clock.fast_forward(2200)
-                expect(page.locator("article")).to_have_count(3)
+                expect(page.locator("article")).to_have_count(2 if filtered else 3)
             else:
                 page.get_by_text("刷新记录", exact=True).click()
             expect(retry.first).to_be_enabled()
@@ -145,18 +152,26 @@ def check_page(
         count = 2 if opened or fail else 1
         expect(dialog).to_contain_text(f"{count} 个群或好友，共 {count} 次待投递")
 
-    dialog.get_by_text(confirm, exact=True).click()
+    submit = dialog.get_by_text(confirm, exact=True)
     if fail:
-        for attempt in range(2):
-            if attempt:
-                dialog.get_by_text(confirm, exact=True).click()
+        for _ in range(2):
+            if not ignore:
+                expect(submit).to_be_disabled()
+                expect(dialog.get_by_role("checkbox")).not_to_be_checked()
+                dialog.get_by_role("checkbox").check()
+            submit.click()
             expect(dialog.get_by_role("alert")).to_contain_text("后端服务暂不可用")
             expect(dialog.get_by_text("取消", exact=True)).to_be_enabled()
+            expect(dialog).to_contain_text("消息 #201")
+            if not records:
+                expect(dialog).to_contain_text("消息 #202")
         assert len(writes) == 2 and writes[0] == writes[1]
         if ignore:
             dialog.get_by_text("取消", exact=True).click()
         else:
             page.keyboard.press("Escape")
+    else:
+        submit.click()
     expect(dialog).not_to_be_visible()
     expected = [dict(id=201, version=2), dict(id=202, version=1)]
     if records:
@@ -224,6 +239,12 @@ def check_stalled_write(page: Page, action: str):
         # A release was accepted, an ignore coincides with another batch,
         # and a record retry has not reached the server at all.
         running = (ignore or writes) and not records and batch["status"] == "running"
+        # The same item may return with a new version while its command is pending.
+        visible = (
+            [dict(original, version=3, summary="更新后的摘要"), message(202)]
+            if writes
+            else [original]
+        )
         data = {
             "setup/status": dict(initialized=True),
             "auth/me": dict(username="review", is_admin=True),
@@ -231,9 +252,9 @@ def check_stalled_write(page: Page, action: str):
                 qq=dict(connected=True), official_qq=dict(connected=False)
             ),
             "push/queue": dict(
-                items=[message(202, 3) if writes else original],
-                total=1,
-                pending_total=1,
+                items=visible,
+                total=len(visible),
+                pending_total=len(visible),
             ),
             "push/queue/201": original,
             "push/records": dict(
@@ -265,13 +286,24 @@ def check_stalled_write(page: Page, action: str):
     with page.expect_request("**/push/queue/" + ("ignore" if ignore else "release")):
         confirm.click()
     expect(dialog.get_by_text("返回列表", exact=True)).to_be_enabled()
+    if not ignore:
+        expect(dialog.get_by_role("checkbox")).to_be_checked()
+        expect(dialog.get_by_role("checkbox")).to_be_disabled()
     if ignore:
         page.keyboard.press("Escape")
     else:
         dialog.get_by_text("返回列表", exact=True).click()
     expect(dialog).to_have_count(0)
     abort = page.get_by_text("中止批次", exact=True)
+    row = page.locator("article").filter(has_text="更新后的摘要")
+    keep = row.get_by_role("button", name="保留", exact=True)
     if not records:
+        expect(keep).to_be_disabled()
+        expect(row).to_contain_text("更改勾选不会撤销请求")
+        other = page.locator("article").filter(has_text="消息 202")
+        expect(other.get_by_role("button", name="保留", exact=True)).to_be_enabled()
+        row.get_by_role("checkbox").check()
+        row.get_by_role("checkbox").uncheck()
         with page.expect_response("**/push/batches/7/abort"):
             abort.click()
         expect(abort).to_have_count(0)
@@ -280,12 +312,20 @@ def check_stalled_write(page: Page, action: str):
     page.clock.fast_forward(8100)
     review = page.get_by_text("核对原命令并重试", exact=True)
     expect(review).to_be_visible()
+    if not records:
+        expect(keep).to_be_disabled()
     page.locator(
         'a[href="/push/' + ("queue" if records else "records") + '"]'
     ).first.click()
     page.get_by_text("刷新列表" if records else "刷新记录", exact=True).wait_for()
+    if records:
+        expect(keep).to_be_disabled()
     review.click()
     assert len(writes) == 1
+    expect(dialog).to_contain_text("消息 #201")
+    expect(dialog).to_contain_text("消息 201")
+    expect(dialog).not_to_contain_text("更新后的摘要")
+    expect(dialog).not_to_contain_text("消息 202")
     if not ignore:
         expect(dialog).to_contain_text("间隔为 15 秒")
         expect(confirm).to_be_disabled()
@@ -317,4 +357,5 @@ if __name__ == "__main__":
             check_page(browser.new_page(), action, fail=True)
             check_page(browser.new_page(), action, refresh=True)
         check_page(browser.new_page(), "retry", auto_refresh=True)
+        check_page(browser.new_page(), "retry", auto_refresh=True, filtered=True)
         browser.close()

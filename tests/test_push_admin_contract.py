@@ -308,7 +308,13 @@ async def test_cleanup_preserves_audits_and_only_undecided_messages_are_counted(
         await _api(api_env, f"queue/{item_id}", status=404)
     records = await _api(api_env, "records")
     assert records["items"] == [
-        {**r, "queue_item_id": None, "queue_item_status": None, "can_re_release": False}
+        {
+            **r,
+            "queue_item_id": None,
+            "queue_item_status": None,
+            "queue_item_version": None,
+            "can_re_release": False,
+        }
         for r in history["items"]
     ]
     # Neither polling the same events nor replaying the original command can rearm delivery.

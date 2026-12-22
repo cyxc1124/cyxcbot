@@ -1,7 +1,10 @@
 import { QueryObserver } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import type { PushBatch, PushReleaseResponse } from '../../api/types'
-import { applyRunningPage, createPushClient, keys, markSettled, mergeBatch, reconcileRelease, refreshPush } from './queries'
+import {
+  applyRecentPage, applyRunningPage, createPushClient, initialProgress,
+  keys, markSettled, mergeBatch, reconcileRelease, refreshPush,
+} from './queries'
 
 const one = { id: 1, status: 'running' } as PushBatch
 const two = { ...one, id: 2 }
@@ -151,14 +154,100 @@ describe('running batch pages', () => {
     cache.clear()
   })
 
-  it('discards responses for cursors replaced by a new head page', () => {
+  it('immediately exposes recent batches and ignores omissions in an older running read', () => {
+    const cache = createPushClient()
+    const known = [one]
+    applyRunningPage(cache, undefined, { items: known, next_before_id: null })
+    applyRecentPage(cache, { items: [two], next_before_id: null })
+    expect(cache.getQueryData(keys.running)).toEqual([two, one])
+    applyRunningPage(cache, undefined, { items: [], next_before_id: null }, known)
+    expect(cache.getQueryData(keys.running)).toEqual([two])
+    applyRunningPage(cache, undefined, { items: [], next_before_id: null }, [two])
+    expect(applyRecentPage(cache, { items: [two, one], next_before_id: null }).items).toEqual([])
+    expect(cache.getQueryData(keys.running)).toEqual([])
+    cache.clear()
+  })
+
+  it('keeps the latest progress, then stopping and terminal states across all sources', () => {
+    const cache = createPushClient()
+    const previous = { ...two, updated_at: '2026-12-21T10:00:00' }
+    const newer = { ...two, updated_at: '2026-12-21T10:00:01', completed_items: 1 }
+    const stopping = { ...newer, execution_phase: 'stopping' as const }
+    const aborted = { ...newer, status: 'aborted' }
+    const recent = (batch: PushBatch) => applyRecentPage(cache, { items: [batch], next_before_id: null })
+    const running = (batch: PushBatch) => applyRunningPage(cache, undefined, { items: [batch], next_before_id: null })
+    running(newer)
+    expect(recent(previous).items).toEqual([newer])
+    refreshPush(cache, keys.root, previous)
+    expect(cache.getQueryData(keys.running)).toEqual([newer])
+    recent(stopping)
+    running(newer)
+    expect(cache.getQueryData(keys.running)).toEqual([stopping])
+    expect(recent(previous).items).toEqual([stopping])
+    cache.setQueryData(keys.recent, recent(aborted))
+    running(stopping)
+    expect(recent(previous).items).toEqual([aborted])
+    expect(cache.getQueryData(keys.running)).toEqual([])
+    cache.clear()
+  })
+
+  it('finishes an outstanding tail during repeated insertions without accumulating cursors', () => {
+    const cache = createPushClient()
+    const cursors = () => cache.getQueryData<typeof initialProgress>(keys.progress)?.cursors
+    applyRunningPage(cache, undefined, { items: [two], next_before_id: 2 })
+    const query = new QueryObserver(cache, {
+      queryKey: [...keys.running, 2], queryFn: () => new Promise<null>(() => {}),
+    })
+    const stop = query.subscribe(() => {})
+    for (let id = 3; id < 30; id++) {
+      applyRunningPage(cache, undefined, { items: [{ ...two, id }], next_before_id: id })
+    }
+    expect(cursors()).toEqual([2])
+    applyRunningPage(cache, 2, { items: [one], next_before_id: null })
+    expect(cache.getQueryData<PushBatch[]>(keys.running)?.at(-1)).toEqual(one)
+    stop()
+    cache.clear()
+  })
+
+  it('preserves a pending tail when the first page shrinks, then moves past a failed cursor', async () => {
+    const cache = createPushClient()
+    const cursors = () => cache.getQueryData<typeof initialProgress>(keys.progress)?.cursors
+    applyRunningPage(cache, undefined, { items: [three], next_before_id: 3 })
+    const request = cache.fetchQuery({
+      queryKey: [...keys.running, 3], queryFn: async () => { throw new Error('offline') },
+    })
+    applyRunningPage(cache, undefined, { items: [two], next_before_id: 2 })
+    expect(cursors()).toEqual([3])
+    await expect(request).rejects.toThrow('offline')
+    applyRunningPage(cache, undefined, { items: [two], next_before_id: 2 })
+    expect(cursors()).toEqual([2])
+    cache.clear()
+  })
+
+  it('still polls the known third page when the new middle page fails', () => {
+    const cache = createPushClient()
+    applyRunningPage(cache, undefined, { items: [three], next_before_id: 3 })
+    applyRunningPage(cache, 3, { items: [two], next_before_id: 2 })
+    applyRunningPage(cache, 2, { items: [one], next_before_id: null })
+    const four = { ...one, id: 4 }
+    applyRunningPage(cache, undefined, { items: [four], next_before_id: 4 })
+    applyRunningPage(cache, 2, { items: [], next_before_id: null })
+    expect(cache.getQueryData(keys.running)).toEqual([four, three, two])
+    applyRunningPage(cache, 4, { items: [three], next_before_id: 3 })
+    applyRunningPage(cache, 3, { items: [two], next_before_id: null })
+    expect(cache.getQueryData<typeof initialProgress>(keys.progress)?.cursors).toEqual([4, 3])
+    applyRunningPage(cache, 2, { items: [one], next_before_id: null })
+    expect(cache.getQueryData(keys.running)).toEqual([four, three, two])
+    cache.clear()
+  })
+
+  it('discards a late tail only after another page has covered it', () => {
     const cache = createPushClient()
     applyRunningPage(cache, undefined, { items: [two], next_before_id: 2 })
     applyRunningPage(cache, undefined, { items: [three], next_before_id: 3 })
+    applyRunningPage(cache, 3, { items: [two], next_before_id: null })
     applyRunningPage(cache, 2, { items: [one], next_before_id: null })
     expect(cache.getQueryData(keys.running)).toEqual([three, two])
-    applyRunningPage(cache, 3, { items: [two, one], next_before_id: null })
-    expect(cache.getQueryData(keys.running)).toEqual([three, two, one])
     cache.clear()
   })
 })

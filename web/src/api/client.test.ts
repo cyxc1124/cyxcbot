@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  cancelPushSettingsCommand, getRunningPushBatchPage, getPushBatches, getPushBatch, abortPushBatch, releasePushItems, ApiClientError,
+  bindAdminSession, cancelPushSettingsCommand, getRunningPushBatchPage, getPushBatches, getPushBatch, abortPushBatch, releasePushItems, ApiClientError,
   getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken,
   getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin,
   pollDouyinQrcodeLogin, putPassword, streamLogs,
-  getPushSettings, updatePushSettings,
+  getPushSettings, updatePushSettings, getSettings, patchSettings,
   updateDynamicTarget, updateLiveTarget, updateXTarget,
   deleteDynamicTarget, deleteLiveTarget, deleteXTarget, refreshXTargetProfile,
 } from './client'
@@ -13,6 +13,7 @@ let replies: ((value: unknown) => void)[]
 const fetchMock = vi.fn()
 
 beforeEach(() => {
+  bindAdminSession('admin', vi.fn())
   replies = []
   fetchMock.mockReset().mockImplementation((_input: unknown, options: RequestInit = {}) => new Promise<Response>((resolve, reject) => {
     replies.push(value => resolve(new Response(JSON.stringify(value))))
@@ -155,6 +156,41 @@ describe('cookie sessions', () => {
     expect(options.credentials).toBe('same-origin')
     expect(options.signal).toBe(controller.signal)
     expect(JSON.parse(options.body)).toEqual(body)
+  })
+})
+
+describe('admin page ownership', () => {
+  it('binds settings and push reads and writes to the same operator', async () => {
+    fetchMock.mockImplementation(async () => Response.json({}))
+    await getSettings()
+    await patchSettings({})
+    await getPushSettings()
+    await abortPushBatch(5)
+    await getMe()
+    expect(fetchMock.mock.calls.map(([, init]) => init.headers.get('X-Cyxcbot-Expected-Admin')))
+      .toEqual(['admin', 'admin', 'admin', 'admin', null])
+  })
+
+  it('keeps ordinary version conflicts distinct from identity changes', async () => {
+    const pause = vi.fn()
+    bindAdminSession('admin', pause)
+    fetchMock.mockResolvedValueOnce(Response.json({ detail: '设置冲突' }, { status: 409 }))
+      .mockResolvedValueOnce(new Response(null, { status: 409, headers: { 'X-Cyxcbot-Admin-Changed': '1' } }))
+    await expect(patchSettings({})).rejects.toThrow('设置冲突')
+    expect(pause).not.toHaveBeenCalled()
+    await expect(patchSettings({})).rejects.toThrow('管理员身份已变更')
+    expect(pause).toHaveBeenCalledOnce()
+  })
+
+  it('rejects a delayed receipt and blocks detached callbacks while suspended', async () => {
+    const suspend = bindAdminSession('admin', vi.fn())
+    const first = patchSettings({})
+    suspend!()
+    await expect(abortPushBatch(5)).rejects.toThrow('管理员身份已变更')
+    expect(fetchMock).toHaveBeenCalledOnce()
+    bindAdminSession('admin', vi.fn())
+    replies[0]({ ok: true })
+    await expect(first).rejects.toThrow('管理员身份已变更')
   })
 })
 

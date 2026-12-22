@@ -67,6 +67,7 @@ export function PushQueuePage() {
     })
   const action = usePushAction({ release, ignore, refresh }, () => setSelection(new Map()))
   const awaitingResult = !!action.pending
+  const pendingIds = new Set(action.pending?.command.items.map(item => item.id))
   const [previous, setPrevious] = useState<PushQueueListResponse>()
   if (queue && queue !== previous) {
     setPrevious(queue)
@@ -129,7 +130,7 @@ export function PushQueuePage() {
       next.delete(item.id)
       return next
     })
-    showToast('info', '该消息已继续保留在待发送队列中')
+    showToast('info', '「保留」只取消本页勾选，不会提交或撤销请求。')
   }
 
   const offlineChannels = Object.values(summary?.channels ?? {}).filter((ch) => !ch.available)
@@ -310,6 +311,7 @@ export function PushQueuePage() {
         <div className="space-y-3">
           {items.map((item) => {
             const selected = selection.get(item.id) === item.version
+            const pending = pendingIds.has(item.id)
             const expanded = expandedIds.has(item.id)
             const mediaMeta = mediaStatusMeta(item.media_status)
             return (
@@ -372,6 +374,7 @@ export function PushQueuePage() {
                     <button
                       type="button"
                       className="btn-secondary min-h-9 px-3 py-1.5 text-xs"
+                      disabled={pending}
                       onClick={() => handleKeepItem(item)}
                     >
                       保留
@@ -399,7 +402,11 @@ export function PushQueuePage() {
                   </p>
                 )}
 
-                {item.handler_available === false && (
+                {pending ? (
+                  <p className="ml-7 text-sm text-amber-700 dark:text-amber-300">
+                    这条消息的{action.pending?.command.kind === 'ignore' ? '忽略' : '放行'}结果尚未确认。更改勾选不会撤销请求。
+                  </p>
+                ) : item.handler_available === false && (
                   <p className="ml-7 text-sm text-amber-700 dark:text-amber-300">
                     来源处理器未就绪，暂不能放行。可继续保留或忽略。
                   </p>

@@ -1122,6 +1122,7 @@ export interface PushDeliveryRecord {
   reason: string | null
   created_at: string
   queue_item_status: string | null
+  queue_item_version?: number | null
   can_re_release: boolean
   re_release_blocked_reason?: string | null
 }

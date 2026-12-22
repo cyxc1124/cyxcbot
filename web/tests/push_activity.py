@@ -45,6 +45,10 @@ async def check_activity(page: Page, view: str) -> None:
             await route.fulfill(json=active[0])
             return
         if key == "push/batches" and "status=running" in route.request.url:
+            # Recent batches alone must expose the first abort while the running feed fails.
+            if view == "records" and active and not writes:
+                await route.fulfill(status=503, json={})
+                return
             if writes == [1, 2, 1] and not blocked.is_set():
                 blocked.set()
                 await release.wait()

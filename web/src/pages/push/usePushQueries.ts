@@ -7,8 +7,8 @@ import {
 import type { PushBatch } from '../../api/types'
 import { formatApiError } from '../../utils/apiError'
 import {
-  ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, applyRunningPage, initialProgress, keys,
-  markSettled, reconcileRelease, refreshPush,
+  ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, applyRecentPage, applyRunningPage,
+  initialProgress, keys, reconcileRelease, refreshPush,
 } from './queries'
 
 const empty: PushBatch[] = []
@@ -19,16 +19,17 @@ function useActivity(hint: boolean) {
   const { data: batches = empty } = useQuery<PushBatch[]>({
     queryKey: keys.running, queryFn: skipToken, gcTime: Infinity,
   })
-  const { data: { cursors, settled } = initialProgress } = useQuery<typeof initialProgress>({
+  const { data: { cursors } = initialProgress } = useQuery<typeof initialProgress>({
     queryKey: keys.progress, queryFn: skipToken, gcTime: Infinity,
   })
   const pages = useQueries({
     queries: [undefined, ...cursors].map(beforeId => queryOptions({
       queryKey: [...keys.running, beforeId],
       queryFn: async ({ signal }) => {
+        const known = client.getQueryData<PushBatch[]>(keys.running) ?? empty
         const page = await getRunningPushBatchPage(beforeId, signal)
         signal.throwIfAborted()
-        applyRunningPage(client, beforeId, page)
+        applyRunningPage(client, beforeId, page, known)
         return null
       },
       refetchInterval: q => q.state.error || hint || batches.length || cursors.length ? ACTIVE_DELAY : DISCOVERY_DELAY,
@@ -71,7 +72,7 @@ function useActivity(hint: boolean) {
     onSettled: () => refreshPush(client),
   })
   return {
-    runningBatches: batches, batchNotice, settled, settings: settings.data, refresh, finishWrite,
+    runningBatches: batches, batchNotice, settings: settings.data, refresh, finishWrite,
     release, ignore, delay: batches.length || hint ? ACTIVE_DELAY : IDLE_DELAY,
     error: failed || settings.error,
   }
@@ -103,8 +104,7 @@ export function useRecords(params: Parameters<typeof getPushRecords>[0]) {
     queryFn: async ({ signal }) => {
       const page = await getPushBatches({ limit: 10 }, signal)
       signal.throwIfAborted()
-      markSettled(client, page.items.filter(b => b.status !== 'running').map(b => b.id))
-      return page
+      return applyRecentPage(client, page)
     },
     refetchInterval: q => q.state.error || q.state.data?.items.some(b => b.status === 'running') ? ACTIVE_DELAY : DISCOVERY_DELAY,
   })
@@ -117,7 +117,11 @@ export function useRecords(params: Parameters<typeof getPushRecords>[0]) {
   const error = records.error || recent.error || activity.error
   return {
     ...activity, data: records.data,
-    batches: recent.data?.items.filter(b => b.status !== 'running' || !activity.settled.has(b.id)) ?? empty,
+    batches: recent.data?.items.flatMap(b => {
+      if (b.status !== 'running') return [b]
+      const active = activity.runningBatches.find(row => row.id === b.id)
+      return active ? [active] : []
+    }) ?? empty,
     loading: records.isPending, error: error ? formatApiError(error, '加载发送记录失败') : '',
   }
 }

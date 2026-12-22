@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { ignorePushItems, releasePushItems } from './client'
+import { bindAdminSession, ignorePushItems, releasePushItems } from './client'
 
 afterEach(() => {
   vi.useRealTimers()
@@ -12,6 +12,7 @@ it.each([
   ['放行', () => releasePushItems(items, 'keep-id', true, 12)],
   ['忽略', () => ignorePushItems(items, '', 'keep-id')],
 ] as const)('bounds %s even when only the response body stalls', async (label, submit) => {
+  bindAdminSession('admin', vi.fn())
   vi.useFakeTimers()
   const json = vi.fn(() => new Promise<never>(() => {}))
   const send = vi.fn().mockResolvedValue({ status: 200, ok: true, json })
