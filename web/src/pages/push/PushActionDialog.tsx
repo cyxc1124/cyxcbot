@@ -7,7 +7,7 @@ type Props = { action: ReturnType<typeof usePushAction> }
 
 export function PushActionDialog({ action }: Props) {
   const { draft, pending, submitting, close, submit } = action
-  const error = pending?.error && `${pending.error}。请先返回列表核对批次和发送记录。再次确认将重试原命令，未受理的请求可能执行。`
+  const error = pending?.error && `${pending.error}。请核对批次和发送记录。若原请求未受理，重试可能执行这次操作。`
 
   if (!draft) {
     if (!pending) return null
@@ -15,8 +15,10 @@ export function PushActionDialog({ action }: Props) {
     return (
       <div role="status" className="space-y-2 rounded-xl bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
         <p className="break-words">
-          {kind === 'ignore' ? '忽略' : '放行'} {items.length} 条消息，{submitting ? '等待回执' : '结果未确认'}。
-          {error || '请核实批次和发送记录，仍可中止运行中的批次。'}
+          {kind === 'ignore' ? '忽略' : '放行'} {items.length} 条消息。
+          {submitting
+            ? '正在等待回执，仍可中止运行中的批次。'
+            : '结果未确认，请核对批次和发送记录。若原请求未受理，重试可能执行这次操作。'}
         </p>
         {!submitting && (
           <div className="flex flex-wrap gap-2">
