@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy import and_, case, event, exists, func, or_, select, update
+from sqlalchemy import and_, case, event, exists, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import with_expression
 from sqlalchemy.util import await_only
@@ -30,7 +30,7 @@ from shared.push.channel_state import (
     ChannelAvailabilityService,
     get_channel_availability_service,
 )
-from shared.push.decisions import _sources
+from shared.push.decisions import _event_key, _sources
 from shared.push.ingestion import same_event
 from shared.push.permit import invalidate
 from shared.push.queue_store import (
@@ -107,18 +107,26 @@ async def _item_records(session: AsyncSession, item_id: int, event_id: str | Non
         .where(same_event(PushQueueItem, item), PushQueueItem.id != item_id)
         .correlate(None)
     )
-    decision_keys = _sources(
-        item.platform, item.event_type, item.source_key, item.event_id
+    # Live aliases can share both a recipient and a truncated summary, but
+    # their subscription identities belong to different source keys.
+    event_identity = (item.platform, item.event_type, item.source_key, item.event_id)
+    target = PushQueueTarget
+    own_targets = select(
+        target.target_type + ":" + target.target_id, target.subscription_id
+    ).where(target.item_id == item_id)
+    own_recipient = tuple_(PushDecision.target_key, PushDecision.subscription_id).in_(
+        own_targets
     )
-    recipient = PushQueueTarget.target_type + ":" + PushQueueTarget.target_id
-    own_targets = select(recipient).where(PushQueueTarget.item_id == item_id)
+    own_ignore = and_(
+        PushDecision.target_key == "*",
+        PushDecision.decision == QUEUE_STATUS_IGNORED,
+        item.status == QUEUE_STATUS_IGNORED,
+    )
     foreign_decision = exists().where(
-        PushDecision.event_key.in_(decision_keys),
-        PushDecision.target_key.not_in(own_targets),
-        ~and_(
-            PushDecision.target_key == "*",
-            PushDecision.decision == QUEUE_STATUS_IGNORED,
-            item.status == QUEUE_STATUS_IGNORED,
+        PushDecision.event_key.in_(_sources(*event_identity)),
+        or_(
+            PushDecision.event_key != _event_key(*event_identity),
+            ~or_(own_recipient, own_ignore),
         ),
     )
     # Legacy rows have no snapshot key. Require all evidence they carry to
@@ -138,7 +146,6 @@ async def _item_records(session: AsyncSession, item_id: int, event_id: str | Non
     rows = candidates.all()
     if not rows:
         return linked
-    target = PushQueueTarget
     recipients = set(
         await session.execute(
             select(target.channel, target.target_type, target.target_id).where(
@@ -180,6 +187,20 @@ class _ActiveBatchState:
     auto_deadline_at: datetime | None = None
     deadline_reached: asyncio.Event = field(default_factory=asyncio.Event)
     initialized: bool = False
+    initial_channels: set[str] = field(default_factory=set)
+    channels_lost: bool = False
+
+    def check_initial_channels(self) -> None:
+        # Once pipelines start, each owns its channel wait and any outstanding receipt.
+        if (
+            not self.initialized
+            and self.initial_channels
+            and all(
+                self.channel_abort_events[ch].is_set() for ch in self.initial_channels
+            )
+        ):
+            self.channels_lost = True
+            self.abort_event.set()
 
 
 class PushDispatcher:
@@ -244,6 +265,7 @@ class PushDispatcher:
             ev = active.channel_abort_events.get(channel)
             if ev is not None:
                 ev.set()
+                active.check_initial_channels()
 
     def _resolve_interval(self, interval_seconds: Optional[int]) -> int:
         if interval_seconds is not None:
@@ -390,7 +412,10 @@ class PushDispatcher:
                 if active is not None:
                     active.abort_event.set()
                 await self.store.recover_interrupted_items(
-                    session=db, batch_id=batch_id, claim_token=claim.token
+                    session=db,
+                    batch_id=batch_id,
+                    claim_token=claim.token,
+                    channels_lost=active is not None and active.channels_lost,
                 )
         if claim is not None:
             self._cancel_deadline(batch_id)
@@ -620,9 +645,26 @@ class PushDispatcher:
         # Do not hold the writer lock while reading the immutable plan.
         if claim.auto_deadline_at is not None:
             self.tighten_deadlines({bid: claim.auto_deadline_at})
+
+        async def read():
+            # Arm cancellation before fetching items. Include disconnects during
+            # approval or claim, even if the same channel is already online again.
+            async with self.session() as db:
+                channels = (
+                    await db.execute(outbox.plan_channels(bid).distinct())
+                ).all()
+            for channel, epoch in channels:
+                active.initial_channels.add(channel)
+                state = self.channel_service.get_state(channel)
+                if not state.available or state.epoch != epoch:
+                    active.channel_abort_events[channel].set()
+            active.check_initial_channels()
+            if active.abort_event.is_set():
+                raise DispatchAbortedError("批次或通道已中止")
+            return await self._read_plan(active)
+
         return await wait_with_abort(
-            lambda: self._read_plan(active),
-            (active.abort_event, active.deadline_reached),
+            read, (active.abort_event, active.deadline_reached)
         )
 
     async def _read_plan(self, active):
@@ -642,6 +684,8 @@ class PushDispatcher:
     async def _heartbeat(self, active):
         while True:
             await asyncio.sleep(outbox.LEASE.total_seconds() / 3)
+            if active.channels_lost:
+                return
             try:
                 async with self.session() as db, db.begin():
                     live = await outbox.renew(db, active.claim)

@@ -9,6 +9,7 @@ transaction nor a lock is held while waiting for a protocol receipt.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from weakref import WeakValueDictionary
 
 from sqlalchemy import event
@@ -83,6 +84,18 @@ def invalidate(
             gate.generation += 1
             gate.writers += 1
             gate.open.clear()
+
+
+async def read_current_policy[T](read: Callable[[], Awaitable[T]]) -> T:
+    """Retry a stale read even when the concurrent COMMIT never gets an ACK."""
+    gate = _fence(("policy", True))
+    while True:
+        while gate.writers:
+            await gate.open.wait()
+        generation = gate.generation
+        result = await read()
+        if generation == gate.generation:
+            return result
 
 
 class SubmissionPermit:

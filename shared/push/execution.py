@@ -21,7 +21,7 @@ from shared.push import outbox
 from shared.push.lifecycle import TIMEOUT_REASON
 from shared.push.live_sources import route_live_item
 from shared.push.media import EMPTY_MEDIA_NOTE, empty_materialized_body
-from shared.push.permit import SubmissionPermit
+from shared.push.permit import SubmissionPermit, read_current_policy
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
 from shared.push.receipts import interrupt_attempts
 from shared.push.recovery import _audit_result, _expired_receipts
@@ -545,12 +545,20 @@ class BatchExecution:
     async def _check_render_deadline(self, item) -> bool:
         if not self.active.automatic or not is_dynamic_post(item):
             return True
-        async with self.dispatcher.session() as db:
-            deadline = await db.scalar(
-                select(PushDispatchJob.auto_deadline_at).where(
-                    PushDispatchJob.batch_id == self.batch_id
+
+        async def read_deadline():
+            # The commit notification can stop this worker while it waits for
+            # a stable read. Do not open another connection once it has fired.
+            if self.deadline_reached.is_set():
+                return None
+            async with self.dispatcher.session() as db:
+                return await db.scalar(
+                    select(PushDispatchJob.auto_deadline_at).where(
+                        PushDispatchJob.batch_id == self.batch_id
+                    )
                 )
-            )
+
+        deadline = await read_current_policy(read_deadline)
         if deadline is not None:
             self.dispatcher.tighten_deadlines({self.batch_id: deadline})
         check_deadline(self.active)

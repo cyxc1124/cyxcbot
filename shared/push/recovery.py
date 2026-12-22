@@ -42,6 +42,7 @@ from shared.push.types import (
     QUEUE_STATUS_PENDING,
     QUEUE_STATUS_QUEUED,
     QUEUE_STATUS_SENDING,
+    REASON_CHANNEL_OFFLINE,
     REASON_ONLINE_TIMEOUT,
     TARGET_STATUS_PENDING,
     TARGET_STATUS_SENT,
@@ -207,6 +208,7 @@ def _audit_result(
     receipts: dict[int, set[str]],
     *,
     timed_out: bool = False,
+    channels_lost: bool = False,
 ) -> tuple[str, bool, str | None] | None:
     """Return the delivery facts and the durable classification for batch counters."""
     late = False
@@ -235,17 +237,21 @@ def _audit_result(
         and not terminal
         and any(t.status == TARGET_STATUS_PENDING for t in members)
     )
-    outcome = attempt_outcome(members, aborted=unfinished or batch.abort_requested)
+    # Initial channel loss interrupts the current approval. A failed or
+    # uncertain target can still carry the result of an earlier approval.
+    outcome = attempt_outcome(
+        members, aborted=unfinished or batch.abort_requested or channels_lost
+    )
     if late:
         outcome = OUTCOME_PARTIAL
     elif terminal and not in_flight:
         outcome = OUTCOME_EXPIRED
-    # Only outstanding requests can interrupt an expired delivery. Persist that
-    # distinction beside the receipt so replay uses the same counter.
+    # Expiration keeps its own audit. A requested abort still classifies
+    # the late receipt for the batch, including on recovery after this commit.
     counted = (
         unfinished
         or outcome == OUTCOME_ABORTED
-        or (outcome == OUTCOME_PARTIAL and not terminal and batch.abort_requested)
+        or (batch.abort_requested and (terminal or outcome == OUTCOME_PARTIAL))
     )
     return outcome, counted, reason
 
@@ -258,6 +264,7 @@ async def recover_interrupted(
     batch_id: int | None,
     claim_token: str | None,
     page_size: int,
+    channels_lost: bool = False,
 ) -> tuple[int, int]:
     """Startup closes every job. A lease reaper must own just the specified settling job."""
     deadline_reached = False
@@ -273,7 +280,7 @@ async def recover_interrupted(
             ).where(PushDispatchJob.batch_id == batch_id)
         )
         await close_jobs(db, [batch_id])
-        cause = "批次执行权已失效"
+        cause = "通道离线或连接已变化" if channels_lost else "批次执行权已失效"
     else:
         if claim_token is not None:
             raise ValueError("指定执行凭证时必须提供批次")
@@ -282,8 +289,13 @@ async def recover_interrupted(
         cause = "进程重启"
 
     batches, outcomes = await _load_batches(db, batch_id)
-    if batch_id in batches and batches[batch_id].abort_requested:
-        cause = "管理员请求中止"
+    offline_auto = False
+    if batch_id in batches:
+        batch = batches[batch_id]
+        if batch.abort_requested:
+            cause = "管理员请求中止"
+        elif channels_lost and batch.trigger_mode == TRIGGER_MODE_AUTO:
+            offline_auto = True
     reverted = 0
     intervals = {}
     async for items, membership, receipts in _item_pages(db, batch_id, page_size):
@@ -329,6 +341,7 @@ async def recover_interrupted(
                     outcomes[bid].get(row.id),
                     receipts,
                     timed_out=timed_out,
+                    channels_lost=channels_lost and not timed_out,
                 )
                 if result is None:
                     if terminal:
@@ -374,6 +387,10 @@ async def recover_interrupted(
                     row.enqueue_reason = row.enqueue_reason or REASON_ONLINE_TIMEOUT
                     row.status_reason = TIMEOUT_REASON
                 else:
+                    if offline_auto:
+                        row.enqueue_reason = (
+                            row.enqueue_reason or REASON_CHANNEL_OFFLINE
+                        )
                     row.status_reason = f"{cause}，已回到待发送等待人工决定"
                 reverted += 1
             else:

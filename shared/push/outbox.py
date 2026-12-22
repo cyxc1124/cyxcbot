@@ -16,6 +16,7 @@ from sqlalchemy.orm import aliased
 from shared.db.defaults import utcnow
 from shared.db.models import (
     PushBatch,
+    PushChannelState,
     PushPlanTarget,
     PushQueueItem,
     PushQueueTarget,
@@ -32,7 +33,12 @@ from shared.push.lifecycle import (
     pending_receipt,
     recovery_deadline,
 )
-from shared.push.types import BATCH_STATUS_RUNNING, TRIGGER_MODE_AUTO, ensure_utc
+from shared.push.types import (
+    BATCH_STATUS_RUNNING,
+    SENDABLE_TARGET_STATUSES,
+    TRIGGER_MODE_AUTO,
+    ensure_utc,
+)
 
 # A task which has lost its worker can only be reconciled, never redelivered.
 LEASE = timedelta(seconds=45)
@@ -329,9 +335,33 @@ async def take_job(
     return claim
 
 
+def plan_channels(batch_id):
+    """Only approved, still-owned recipients can keep a channel in the plan."""
+    return (
+        select(PushQueueTarget.channel, PushPlanTarget.epoch)
+        .select_from(PushPlanTarget)
+        .join(PushQueueTarget, PushQueueTarget.id == PushPlanTarget.target_pk)
+        .where(
+            PushPlanTarget.batch_id == batch_id,
+            PushQueueTarget.owner_batch_id == batch_id,
+            PushQueueTarget.status.in_(SENDABLE_TARGET_STATUSES),
+        )
+    )
+
+
 async def renew(db: AsyncSession, claim: Claim) -> Claim | None:
     """Publish the new local deadline only after the caller commits."""
     deadline = await _lock_job(db, claim.batch_id)
+    online = (
+        plan_channels(Job.batch_id)
+        .join(PushChannelState, PushChannelState.channel == PushQueueTarget.channel)
+        .where(
+            PushChannelState.available.is_(True),
+            PushChannelState.epoch == PushPlanTarget.epoch,
+        )
+        .correlate(Job)
+        .exists()
+    )
     now = utcnow()
     result = await db.execute(
         update(Job)
@@ -339,7 +369,7 @@ async def renew(db: AsyncSession, claim: Claim) -> Claim | None:
             _owned(claim.batch_id, claim.token, claim.phase, now),
             recovery_deadline() > now,
             # A stopped worker may only extend the lease to drain a reservation.
-            or_(_running(allow_abort=False), pending_receipt()),
+            or_(and_(_running(allow_abort=False), online), pending_receipt()),
             Job.owner_id == claim.owner_id,
         )
         .values(expires_at=now + LEASE, updated_at=now)

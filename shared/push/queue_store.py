@@ -1381,6 +1381,7 @@ class PushQueueStore:
         session: Optional[AsyncSession] = None,
         batch_id: int | None = None,
         claim_token: str | None = None,
+        channels_lost: bool = False,
     ) -> tuple[int, int]:
         """Settle all old plans on startup or just one job held by the lease reaper."""
         from shared.push.recovery import recover_interrupted
@@ -1393,6 +1394,7 @@ class PushQueueStore:
                 batch_id=batch_id,
                 claim_token=claim_token,
                 page_size=_MAINTENANCE_PAGE,
+                channels_lost=channels_lost,
             )
             if reverted or aborted:
                 logger.info(

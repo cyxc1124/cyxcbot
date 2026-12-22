@@ -399,8 +399,9 @@ async def test_unapplied_rate_cannot_weaken_an_approved_plan(
     assert not new.auto_rate_limit_enabled and new.interval_seconds == 1
 
 
+@pytest.mark.parametrize("pause", ["validation", "deadline_read"])
 async def test_lost_deadline_notification_before_render_is_recovered(
-    api_env, monkeypatch
+    api_env, monkeypatch, pause
 ):
     from test_push_admin_api import _SimpleHandler
     from test_push_admin_contract import _api
@@ -421,10 +422,29 @@ async def test_lost_deadline_notification_before_render_is_recovered(
     rendered = []
     validate, prepare = handler.validate_before_release, handler.prepare_message
 
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    validated = False
+    original_scalar = AsyncSession.scalar
+
     async def blocked(item):
-        started.set()
-        await resume.wait()
-        return await validate(item)
+        nonlocal validated
+        if pause == "validation":
+            started.set()
+            await resume.wait()
+        result = await validate(item)
+        validated = True
+        return result
+
+    async def delayed_read(db, stmt, *args, **kwargs):
+        result = await original_scalar(db, stmt, *args, **kwargs)
+        if validated and not started.is_set() and "auto_deadline_at" in str(stmt):
+            started.set()
+            await resume.wait()
+        return result
+
+    if pause == "deadline_read":
+        monkeypatch.setattr(AsyncSession, "scalar", delayed_read)
 
     async def render(item, *, at_all):
         rendered.append(item.id)
@@ -452,3 +472,53 @@ async def test_lost_deadline_notification_before_render_is_recovered(
     assert not handler.sent and not rendered
     assert row["status"] == "pending" and row["enqueue_reason"] == "online_timeout"
     assert "时限" in row["status_reason"] and "时限" in row["records"][0]["reason"]
+
+
+@pytest.mark.parametrize("first, second", [(PUSH, GENERAL), (GENERAL, PUSH)])
+async def test_unsynced_release_uses_stricter_interval(
+    api_env, monkeypatch, first, second
+):
+    from test_push_admin_api import _SimpleHandler
+    from test_push_admin_contract import _api, _selection
+
+    d = api_env["dispatcher"]
+    d.register_handler("dynamic_monitor", _SimpleHandler({"100": {"10001"}}))
+    await _patch(api_env, {INTERVAL: 3}, first)
+
+    async def fail():
+        raise RuntimeError("reload not applied")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(api_env["cfg"], "load", fail)
+        await _patch(api_env, {INTERVAL: 1}, second, status=503)
+    saved = await _read(api_env, first)
+    assert not saved["push_synced"] and saved[INTERVAL] == 1
+    assert saved["release_interval_seconds"] == 3
+    out = await d.store.enqueue(_claim_request("10001"))
+    row = await _api(api_env, f"queue/{out.item_id}")
+    body = {"items": [_selection(row)], "expected_interval_seconds": 1}
+    await _api(api_env, "queue/release", body, status=409)
+    body["expected_interval_seconds"] = 3
+    result = await _api(api_env, "queue/release", body)
+    assert result["batch"]["interval_seconds"] == 3
+    await d.wait_for_batch(result["batch"]["id"])
+    await api_env["cfg"].reload()
+    assert (await _read(api_env, second))["release_interval_seconds"] == 1
+
+
+async def test_unrelated_reload_failure_keeps_applied_policy_synced(api_env):
+    first = await _patch(api_env, {INTERVAL: 2})
+
+    async def fail(_):
+        raise RuntimeError("unrelated callback failure")
+
+    remove = api_env["cfg"].register_reload_callback(fail)
+    try:
+        saved = await _patch(api_env, {"log_level": "WARNING"}, GENERAL)
+        assert saved["push_version"] == first["push_effective_version"]
+        assert saved["push_synced"] and not api_env["cfg"].push_policy_pending
+        changed = await _patch(api_env, {INTERVAL: 3})
+        assert not changed["push_synced"] and api_env["cfg"].push_policy_pending
+        assert changed["release_interval_seconds"] == 3
+    finally:
+        remove()
