@@ -33,10 +33,13 @@ from shared.config.ai_image import (
 from shared.config.command_aliases import (
     DEFAULT_EXTRA_PREFIXES,
     command_prefixes,
+    merge_partial_command_aliases,
     normalize_command_aliases,
     normalize_extra_prefixes,
     serialize_command_aliases,
+    validation_error,
 )
+from shared.config.command_conflicts import new_rcon_command_conflict
 from shared.config.douyin_link_parser_policy import (
     DouyinLinkParserGroupPolicyRecord,
     DouyinLinkParserUserPolicyRecord,
@@ -641,7 +644,11 @@ class ConfigService:
             return entry.result["version"], True
 
     async def set_settings(
-        self, values: dict[str, str], *, push_command: policy.PolicyUpdate | None = None
+        self,
+        values: dict[str, str],
+        *,
+        push_command: policy.PolicyUpdate | None = None,
+        patch: bool = False,
     ) -> policy.PolicyReceipt | None:
         if policy.VERSION_KEY in values:
             raise ValueError("推送设置版本由系统维护")
@@ -674,6 +681,9 @@ class ConfigService:
                     event.listen(
                         session.sync_session, "after_commit", committed, once=True
                     )
+                # 先确认原命令的决定，再用当前配置校验新写入。
+                if patch:
+                    values = await self._resolve_settings_patch(session, values)
                 # 并发首次保存由数据库按主键裁决，多键写入按固定顺序取锁。
                 rows = [{"key": k, "value": v} for k, v in sorted(values.items())]
                 dialect = session.get_bind(mapper=SystemSetting).dialect.name
@@ -795,15 +805,61 @@ class ConfigService:
     async def set_settings_with_proxy_check(
         self, values: dict[str, str], *, push_command: policy.PolicyUpdate | None = None
     ) -> policy.PolicyReceipt | None:
-        """Write settings; feature proxy ids in ``values`` must exist when written."""
+        """Serialize partial settings updates with other edits and proxy deletion."""
         async with self._proxy_lock:
-            known = proxy_ids(await self.get_setting(PROXIES_KEY))
-            if any(
-                values.get(key) and values[key] not in known
-                for key in FEATURE_PROXY_KEYS
-            ):
-                raise ValueError("所选代理不存在，请刷新页面后重新选择")
-            return await self.set_settings(values, push_command=push_command)
+            return await self.set_settings(
+                values, push_command=push_command, patch=True
+            )
+
+    async def _resolve_settings_patch(
+        self, session, values: dict[str, str]
+    ) -> dict[str, str]:
+        selected = {values[key] for key in FEATURE_PROXY_KEYS if values.get(key)}
+        commands = values.keys() & {"command_aliases", "command_extra_prefixes"}
+        if not selected and not commands:
+            return values
+
+        # 上一笔写入可能尚未完成热重载，不能使用进程快照合并。
+        settings = await self._load_settings(session)
+        if selected - proxy_ids(settings[PROXIES_KEY]):
+            raise ValueError("所选代理不存在，请刷新页面后重新选择")
+        if not commands:
+            return values
+
+        current = AppConfigSnapshot(
+            command_aliases=settings["command_aliases"],
+            command_extra_prefixes=settings["command_extra_prefixes"],
+            rust_rcon_bindings=await self._load_rust_rcon_bindings(session),
+            rust_rcon_custom_commands=await self._load_rust_rcon_custom_commands(
+                session
+            ),
+        )
+        aliases = current.command_aliases
+        prefixes = current.command_extra_prefixes
+        resolved = values.copy()
+        if "command_aliases" in values:
+            aliases = normalize_command_aliases(
+                merge_partial_command_aliases(
+                    serialize_command_aliases(aliases),
+                    json.loads(values["command_aliases"]),
+                )
+            )
+            resolved["command_aliases"] = json.dumps(
+                serialize_command_aliases(aliases), ensure_ascii=False
+            )
+        if "command_extra_prefixes" in values:
+            prefixes = normalize_extra_prefixes(
+                json.loads(values["command_extra_prefixes"])
+            )
+            resolved["command_extra_prefixes"] = json.dumps(
+                prefixes, ensure_ascii=False
+            )
+        error = validation_error(aliases, prefixes) or new_rcon_command_conflict(
+            aliases, current, prefixes
+        )
+        if error:
+            raise ValueError(error)
+        return resolved
 
     async def _load_settings(self, session) -> dict:
         rows = (await session.scalars(select(SystemSetting))).all()
