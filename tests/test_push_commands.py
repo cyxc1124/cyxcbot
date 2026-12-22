@@ -135,7 +135,10 @@ async def test_abort_unclaimed_batch_recovered_without_its_worker(api_env, resta
         assert (await db.get(PushDispatchJob, bid)).phase == outbox.CLOSED
 
 
-async def test_release_checks_committed_interval_before_reload(api_env):
+@pytest.mark.parametrize("saved,stale,approved", [(7, 7, 15), (25, 15, 25)])
+async def test_release_checks_committed_interval_before_reload(
+    api_env, saved, stale, approved
+):
     from shared.db.models import SystemSetting
 
     d = api_env["dispatcher"]
@@ -145,17 +148,19 @@ async def test_release_checks_committed_interval_before_reload(api_env):
     request = {
         "items": [{"id": iid, "version": 1}],
         "command_id": "original",
-        "expected_interval_seconds": 15,
+        "expected_interval_seconds": stale,
     }
     async with d.session() as db, db.begin():
-        await db.merge(SystemSetting(key="push_target_interval_seconds", value="7"))
+        await db.merge(
+            SystemSetting(key="push_target_interval_seconds", value=str(saved))
+        )
     assert api_env["cfg"].get_snapshot().push_target_interval_seconds == 15
     await _api(api_env, "queue/release", request, status=409)
     assert not await d.list_batches()
     assert (await d.store.get_item(iid)).version == 1
-    request.update(command_id="reconfirmed", expected_interval_seconds=7)
+    request.update(command_id="reconfirmed", expected_interval_seconds=approved)
     first = await _api(api_env, "queue/release", request)
-    assert first["interval_seconds"] == first["batch"]["interval_seconds"] == 7
+    assert first["interval_seconds"] == first["batch"]["interval_seconds"] == approved
     await d.wait_for_batch(first["batch"]["id"])
     replay = await _api(api_env, "queue/release", request)
     assert replay["results"] == first["results"]

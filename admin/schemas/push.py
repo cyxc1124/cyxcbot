@@ -278,6 +278,7 @@ class PushSettingsValues(BaseModel):
 
 
 class PushSettingsResponse(PushSettingsValues):
+    release_interval_seconds: int
     push_version: int
     push_effective_version: int | None
     push_effective: PushSettingsValues
@@ -317,7 +318,3 @@ class PushSettingsUpdateRequest(PushSettingsFields):
     expected: PushSettingsFields | None = None
     expected_version: StrictInt | None = Field(default=None, ge=0)
     command_id: SettingsCommandId | None = None
-
-
-class PushSettingsCancelRequest(PushSettingsUpdateRequest):
-    command_id: SettingsCommandId = Field(...)

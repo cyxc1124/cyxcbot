@@ -57,6 +57,13 @@ class Policy:
     def values(self) -> dict[str, int | bool]:
         return {key: getattr(self, key) for key in FIELDS}
 
+    def release_interval(self, effective: Mapping[str, int | bool]) -> int:
+        # A failed reload must not silently accelerate an administrator's batch.
+        return max(
+            self.push_target_interval_seconds,
+            int(effective["push_target_interval_seconds"]),
+        )
+
     def automatic_rate(
         self,
         effective: Mapping[str, int | bool],
