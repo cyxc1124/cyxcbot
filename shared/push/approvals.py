@@ -214,7 +214,7 @@ async def approve_release(
     attempted = None
     interval_conflict = None
     try:
-        async with session_factory() as session:
+        async with session_factory() as session, store.write_turn(session):
             if interval_seconds is None:
                 from shared.config.service import get_config_service
 

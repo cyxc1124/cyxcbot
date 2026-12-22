@@ -633,7 +633,7 @@ class PushDispatcher:
         if not ticket or self._closing or active.abort_event.is_set():
             return None
         bid = active.batch_id
-        async with self.session() as db, db.begin():
+        async with self.session() as db, self.store.worker_transaction(db):
             claim = await outbox.take_job(
                 db, bid, self._run_id, self._run_id, ticket=ticket
             )
@@ -695,7 +695,7 @@ class PushDispatcher:
             if active.channels_lost:
                 return
             try:
-                async with self.session() as db, db.begin():
+                async with self.session() as db, self.store.worker_transaction(db):
                     live = await outbox.renew(db, active.claim)
                     abort = await db.scalar(
                         select(PushBatch.abort_requested).where(

@@ -64,7 +64,7 @@ from .contracts import (
     TargetSendResult,
     resolve_effective_start,
 )
-from .tasks import finish_handoff
+from .tasks import bounded_priority, finish_handoff
 
 if TYPE_CHECKING:
     from .dispatcher import PushDispatcher, _ActiveBatchState, _HandlerRegistration
@@ -244,7 +244,10 @@ class BatchExecution:
         await _retry_write(lambda: self._progress(status=True))
 
     async def _progress(self, status=None):
-        async with self.dispatcher.session() as db, db.begin():
+        async with (
+            self.dispatcher.session() as db,
+            self.store.worker_transaction(db),
+        ):
             if not await outbox.lock_claim(db, self.batch_id, allow_legacy=False):
                 self.active.abort_event.set()
                 return
@@ -298,7 +301,10 @@ class BatchExecution:
 
     async def _settle_item(self, item_id: int, aborted: bool) -> str | None:
         reason = "；".join(dict.fromkeys(self.reasons[item_id])) or None
-        async with self.dispatcher.session() as db, db.begin():
+        async with (
+            self.dispatcher.session() as db,
+            self.store.worker_transaction(db),
+        ):
             if not await outbox.lock_claim(db, self.batch_id, allow_legacy=False):
                 self.active.abort_event.set()
                 return None
@@ -559,26 +565,14 @@ class BatchExecution:
         turn = self.dispatcher._network_turn
         async with self._batch_turn:
             await turn.acquire()
-        owned = True
-
-        def relinquish():
-            nonlocal owned
-            if owned:
-                owned = False
-                turn.release()
-
-        timer = None
         try:
             async with self.dispatcher._network:
                 pass
-            # Reserve priority (not a slot) across a fast check. Expiry only
-            # lets others pass; it never authorizes a send or skips validation.
-            timer = asyncio.get_running_loop().call_later(0.05, relinquish)
+        except BaseException:
+            turn.release()
+            raise
+        with bounded_priority(turn):
             yield
-        finally:
-            if timer:
-                timer.cancel()
-            relinquish()
 
     async def _acquire_network(
         self, stack: AsyncExitStack, target, revalidate: Callable[[], Awaitable[bool]]
@@ -921,7 +915,10 @@ class BatchExecution:
             clock = lease.capture_attempt() if guard.in_flight else None
 
             async def persist():
-                async with self.dispatcher.session() as db, db.begin():
+                async with (
+                    self.dispatcher.session() as db,
+                    self.store.worker_transaction(db),
+                ):
                     if clock is not None:
                         await db.merge(clock)
                     await self.store.mark_target_outcome(
@@ -1341,7 +1338,10 @@ class _PartGuard:
             )
 
         async def persist():
-            async with run.dispatcher.session() as db, db.begin():
+            async with (
+                run.dispatcher.session() as db,
+                run.store.worker_transaction(db),
+            ):
                 if clock is not None:
                     await db.merge(clock)
                 await checkpoint(db)
