@@ -706,11 +706,16 @@ class PushQueueStore:
         epoch: int,
         *,
         part_key: str | None = None,
+        on_reserved: Callable[[int], None] | None = None,
     ) -> int | None:
         async with _use_session(None) as db:
-            return await reserve_part(
+            attempt_id = await reserve_part(
                 db, batch_id, target_pk, part, epoch, part_key=part_key
             )
+            # The identifier is usable for cleanup even if COMMIT loses its reply.
+            if on_reserved is not None and attempt_id is not None:
+                on_reserved(attempt_id)
+            return attempt_id
 
     async def update_target_progress(
         self,

@@ -243,6 +243,7 @@ def _serialize_delivery_record(
         "reason": record.reason,
         "created_at": record.created_at,
         "queue_item_status": queue_item_status,
+        "queue_item_version": record.queue_item_version,
         "can_re_release": pending and not blocked,
         "re_release_blocked_reason": blocked,
     }

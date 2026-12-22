@@ -6,14 +6,15 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from test_push_admin_api import _claim_request, _SimpleHandler
 from test_push_admin_api import api_env as _api_env
-from test_push_admin_contract import _api
+from test_push_admin_contract import _api, _onebot
 
 from admin.services.push.commands import ignore_push_items
 from shared.db.defaults import utcnow
 from shared.db.models import PushCommand, PushDispatchJob
-from shared.push import outbox
+from shared.push import approvals, outbox
 from shared.push.approvals import approve_release
 from shared.push.command_store import CommandConflict, reserve_command
 
@@ -166,3 +167,128 @@ async def test_release_checks_committed_interval_before_reload(
     assert replay["results"] == first["results"]
     assert replay["batch"]["status"] == "completed"
     assert h.sent == [("201", "10001")]
+
+
+@pytest.mark.parametrize("delay", ["lookup", "commit_reply"])
+async def test_abort_does_not_wait_for_another_approval(api_env, monkeypatch, delay):
+    d = api_env["dispatcher"]
+    sends = []
+
+    async def send(*, group_id, message):
+        sends.append(group_id)
+        return {"message_id": 789}
+
+    _onebot(api_env, monkeypatch, send)
+    handler = d.get_handler("dynamic_monitor")
+    prepare = handler.prepare_message
+    preparing, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_first(item, **kwargs):
+        if item.event_id == "201":
+            preparing.set()
+            await resume.wait()
+        return await prepare(item, **kwargs)
+
+    monkeypatch.setattr(handler, "prepare_message", pause_first)
+
+    async def release(group, event):
+        item = await d.store.enqueue(replace(_claim_request(group), event_id=event))
+        return await _api(
+            api_env,
+            "queue/release",
+            {"items": [{"id": item.item_id, "version": 1}], "command_id": event},
+        )
+
+    first = await release("10001", "201")
+    bid = first["batch"]["id"]
+    await asyncio.wait_for(preparing.wait(), 3)
+    paused, finish = asyncio.Event(), asyncio.Event()
+    owner, name = (
+        (approvals, "_read_command") if delay == "lookup" else (AsyncSession, "commit")
+    )
+    original = getattr(owner, name)
+
+    async def pause_second(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        if not paused.is_set():
+            paused.set()
+            await finish.wait()
+        return result
+
+    monkeypatch.setattr(owner, name, pause_second)
+    second = asyncio.create_task(release("10002", "202"))
+    try:
+        await asyncio.wait_for(paused.wait(), 3)
+        stop = asyncio.create_task(
+            api_env["client"].post(
+                f"/api/v1/push/batches/{bid}/abort",
+                headers=api_env["admin_headers"],
+                json={},
+            )
+        )
+        response = await asyncio.wait_for(asyncio.shield(stop), 3)
+        assert response.status_code in (200, 202)
+        assert response.json()["batch"]["abort_requested"]
+        resume.set()
+        await asyncio.wait_for(d.wait_for_batch(bid), 3)
+        assert (await d.get_batch(bid)).status == "aborted"
+        assert not sends and not second.done()
+    finally:
+        resume.set()
+        finish.set()
+        result = await second
+        await d.wait_for_batch(result["batch"]["id"])
+    assert sends == [10002]
+
+
+async def test_late_release_cannot_revive_interval_conflict(api_env, monkeypatch):
+    d = api_env["dispatcher"]
+    handler = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    iid = (await d.store.enqueue(_claim_request("10001"))).item_id
+    request = dict(
+        items=[dict(id=iid, version=1)],
+        expected_interval_seconds=15,
+        command_id="stale",
+    )
+
+    async def change_interval(seconds):
+        response = await api_env["client"].patch(
+            "/api/v1/push/settings",
+            headers=api_env["admin_headers"],
+            json={"push_target_interval_seconds": seconds},
+        )
+        assert response.status_code == 200
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    release = d.release_items
+
+    async def delayed(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            await resume.wait()
+        return await release(*args, **kwargs)
+
+    monkeypatch.setattr(d, "release_items", delayed)
+    late = asyncio.create_task(_api(api_env, "queue/release", request, status=409))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await change_interval(30)
+        denied = await _api(api_env, "queue/release", request, status=409)
+        assert "30 秒" in denied["detail"]
+        await change_interval(15)
+    finally:
+        resume.set()
+    assert await late == denied
+    changed = await _api(
+        api_env, "queue/release", {**request, "at_all": True}, status=409
+    )
+    assert "同一操作标识" in changed["detail"]
+    assert not await d.list_batches() and not handler.sent
+    assert (await d.store.get_item(iid)).version == 1
+    accepted = await _api(api_env, "queue/release", {**request, "command_id": "fresh"})
+    await d.wait_for_batch(accepted["batch"]["id"])
+    await d.store.cleanup_terminal_items(now=utcnow() + timedelta(days=35))
+    assert await d.store.get_item(iid) is None
+    assert await _api(api_env, "queue/release", request, status=409) == denied
+    assert handler.sent == [("201", "10001")]

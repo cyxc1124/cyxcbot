@@ -132,6 +132,8 @@ async def _read_command(
     if batch.request_signature != signature:
         raise ValueError("同一操作标识不能用于不同的放行请求")
     data = json.loads(batch.result_json)
+    if "interval_conflict" in data:
+        raise ValueError(data["interval_conflict"])
     accepted = data["accepted_ids"]
     ticket = None
     # Only the creator can recover its own handoff after an ambiguous COMMIT.
@@ -202,6 +204,7 @@ async def approve_release(
         return closed_result(ids, resolve_interval(interval_seconds), at_all)
 
     attempted = None
+    interval_conflict = None
     try:
         async with session_factory() as session:
             if interval_seconds is None:
@@ -225,24 +228,30 @@ async def approve_release(
                 expected_interval_seconds is not None
                 and expected_interval_seconds != interval
             ):
-                raise ValueError(
+                interval_conflict = (
                     f"同一目标发送间隔已变更为 {interval} 秒，请重新确认放行"
                 )
-            accepted, results = await store.claim_for_release(
-                ids,
-                batch_id=batch.id,
-                session=session,
-                expected_versions=expected_versions,
-                epochs=epochs,
-                allow_uncertain=allow_uncertain,
-                handler_available=handler_available,
-            )
+                if not key:
+                    raise ValueError(interval_conflict)
+                accepted, results = [], []
+            else:
+                accepted, results = await store.claim_for_release(
+                    ids,
+                    batch_id=batch.id,
+                    session=session,
+                    expected_versions=expected_versions,
+                    epochs=epochs,
+                    allow_uncertain=allow_uncertain,
+                    handler_available=handler_available,
+                )
             batch.total_items = len(accepted)
             if key:
-                batch.result_json = json.dumps(
-                    dict(accepted_ids=accepted, results=[asdict(r) for r in results]),
-                    ensure_ascii=False,
+                decision = dict(
+                    accepted_ids=accepted, results=[asdict(r) for r in results]
                 )
+                if interval_conflict:
+                    decision["interval_conflict"] = interval_conflict
+                batch.result_json = json.dumps(decision, ensure_ascii=False)
             ticket = None
             if accepted:
                 ticket = outbox.stage_job(session, batch.id, run_id)
@@ -254,7 +263,7 @@ async def approve_release(
             else:
                 await session.delete(batch)
             await session.flush()
-            if closing():
+            if closing() and not interval_conflict:
                 await session.rollback()
                 return closed_result(ids, interval, at_all)
             attempted = ReleaseBatchResult(
@@ -267,7 +276,6 @@ async def approve_release(
                 ticket,
             )
             await session.commit()
-            return attempted
     except Exception as error:
         # The key may belong to a concurrent writer, or our COMMIT reply was lost.
         # Never issue another approval while resolving an ambiguous outcome.
@@ -278,3 +286,8 @@ async def approve_release(
             if prior is not None:
                 return prior
         raise
+    # An interval change ends this command even if the administrator later
+    # restores the old setting. Report the conflict only after it is durable.
+    if interval_conflict:
+        raise ValueError(interval_conflict)
+    return attempted

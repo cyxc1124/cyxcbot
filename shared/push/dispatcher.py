@@ -227,10 +227,11 @@ class PushDispatcher:
         self._check_waiters: dict[asyncio.Task, int] = {}
 
         self._closing = False
-        self._lock = asyncio.Lock()
+        self._approval_lock = asyncio.Lock()
         self._checks: dict[tuple[int, int, int], asyncio.Task] = {}
         self._network = asyncio.Semaphore(16)
         self._uploads = asyncio.Semaphore(16)
+        self._role_queries = asyncio.Semaphore(16)
 
     @staticmethod
     def session():
@@ -569,7 +570,7 @@ class PushDispatcher:
             )
 
         async def approve():
-            async with self._lock:
+            async with self._approval_lock:
                 result = await approvals.approve_release(
                     self.store,
                     self.session,
@@ -771,56 +772,57 @@ class PushDispatcher:
             local.abort_event.set()
 
         async def request():
-            async with self._lock:
-                async with self.session() as db, db.begin():
-                    invalidate(db, batch_id=batch_id)
-                    # Take locks in claim order. An unclaimed job can be swept
-                    # immediately. Never shorten the lease of a live receipt owner.
-                    await db.execute(
-                        update(PushDispatchJob)
-                        .where(
-                            PushDispatchJob.batch_id == batch_id,
-                            PushDispatchJob.phase == outbox.READY,
-                            exists().where(
-                                PushBatch.id == batch_id,
-                                PushBatch.status == BATCH_STATUS_RUNNING,
-                                PushBatch.abort_requested.is_(False),
-                            ),
-                        )
-                        .values(expires_at=utcnow())
-                    )
-                    changed = await db.execute(
-                        update(PushBatch)
-                        .where(
+            # Stop this batch before waiting for any SQL lock. A late approval
+            # handoff must still pass take_job's durable abort check.
+            async with self.session() as db, db.begin():
+                invalidate(db, batch_id=batch_id)
+                # Take locks in claim order. An unclaimed job can be swept
+                # immediately. Never shorten the lease of a live receipt owner.
+                await db.execute(
+                    update(PushDispatchJob)
+                    .where(
+                        PushDispatchJob.batch_id == batch_id,
+                        PushDispatchJob.phase == outbox.READY,
+                        exists().where(
                             PushBatch.id == batch_id,
                             PushBatch.status == BATCH_STATUS_RUNNING,
                             PushBatch.abort_requested.is_(False),
-                        )
-                        .values(
-                            abort_requested=True,
-                            error=f"{actor or 'admin'} 已请求中止",
-                            updated_at=utcnow(),
-                        )
+                        ),
                     )
-                    # Repeated requests still drain the same outstanding receipts.
-                    if not changed.rowcount and not await db.scalar(
-                        select(PushBatch.abort_requested).where(
-                            PushBatch.id == batch_id,
-                            PushBatch.status == BATCH_STATUS_RUNNING,
-                        )
-                    ):
-                        return False
-                    if await db.get(PushDispatchJob, batch_id) is None:
-                        # Legacy empty plans have no worker or receipts to drain.
-                        await db.execute(
-                            update(PushBatch)
-                            .where(PushBatch.id == batch_id, PushBatch.total_items == 0)
-                            .values(status="aborted", finished_at=utcnow())
-                        )
-                active = self._active_batches.get(batch_id)
-                if active:
-                    active.abort_event.set()
-                return True
+                    .values(expires_at=utcnow())
+                )
+                changed = await db.execute(
+                    update(PushBatch)
+                    .where(
+                        PushBatch.id == batch_id,
+                        PushBatch.status == BATCH_STATUS_RUNNING,
+                        PushBatch.abort_requested.is_(False),
+                    )
+                    .values(
+                        abort_requested=True,
+                        error=f"{actor or 'admin'} 已请求中止",
+                        updated_at=utcnow(),
+                    )
+                )
+                # Repeated requests still drain the same outstanding receipts.
+                if not changed.rowcount and not await db.scalar(
+                    select(PushBatch.abort_requested).where(
+                        PushBatch.id == batch_id,
+                        PushBatch.status == BATCH_STATUS_RUNNING,
+                    )
+                ):
+                    return False
+                if await db.get(PushDispatchJob, batch_id) is None:
+                    # Legacy empty plans have no worker or receipts to drain.
+                    await db.execute(
+                        update(PushBatch)
+                        .where(PushBatch.id == batch_id, PushBatch.total_items == 0)
+                        .values(status="aborted", finished_at=utcnow())
+                    )
+            active = self._active_batches.get(batch_id)
+            if active:
+                active.abort_event.set()
+            return True
 
         if await finish_handoff(request()) and wait_for_completion:
             await self.wait_for_batch(batch_id)
@@ -845,7 +847,7 @@ class PushDispatcher:
             await asyncio.gather(self._sweeper, return_exceptions=True)
         for entry in self._active_batches.values():
             entry.abort_event.set()
-        async with self._lock:
+        async with self._approval_lock:
             tasks = [a.task for a in self._active_batches.values() if a.task]
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=max(0.1, timeout))
@@ -960,7 +962,10 @@ class PushDispatcher:
                 target.in_flight_part.is_(None),
             )
             stmt = stmt.options(
-                with_expression(PushDeliveryRecord.has_available_target, available)
+                with_expression(
+                    PushDeliveryRecord.queue_item_version, PushQueueItem.version
+                ),
+                with_expression(PushDeliveryRecord.has_available_target, available),
             )
             if queue_item_id is None:
                 # Detail already has the snapshot. For a history page, capture

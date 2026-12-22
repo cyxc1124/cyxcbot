@@ -161,6 +161,20 @@ async def _finish_attempt(db, target, batch_id, attempt_id, result):
     return attempt.part_key
 
 
+async def discard_unsubmitted(
+    db: AsyncSession, batch_id: int, target: PushQueueTarget, attempt_id: int
+) -> None:
+    """Reconcile an interrupted reservation before it has issued a send permit."""
+    current = await _lock_target(
+        db, target.item_id, target.target_type, target.target_id, batch_id, strict=True
+    )
+    if current is None or current.in_flight_part is None:
+        # The transaction rolled back, or a previous cleanup already committed.
+        return
+    await _finish_attempt(db, current, batch_id, attempt_id, "not_sent")
+    current.in_flight_part = None
+
+
 async def _unknown_parts(db, target):
     # Rejections, local cancellation and missing media never resolve an earlier
     # ambiguous post. Only a confirmation for the same stable key may do so.

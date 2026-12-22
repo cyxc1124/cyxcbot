@@ -195,7 +195,9 @@ async def test_no_members_no_job_and_rejected_command_stays_rejected(isolated_pu
         event = await _stage(store, db, "300")
         assert event.ticket is event.batch_id is None
     with pytest.raises(ValueError, match="间隔已变更"):
-        await _approve(store, factory, event.item_id, expected_interval_seconds=20)
+        await _approve(
+            store, factory, event.item_id, expected_interval_seconds=20, command_id=None
+        )
     stale = await _approve(
         store,
         factory,
@@ -210,3 +212,37 @@ async def test_no_members_no_job_and_rejected_command_stays_rejected(isolated_pu
     async with factory() as db:
         assert await db.scalar(select(PushDispatchJob)) is None
         assert (await db.scalars(select(PushBatch))).one().trigger_mode == "command"
+
+
+@pytest.mark.parametrize("committed", [True, False])
+async def test_interval_conflict_requires_durable_rejection(
+    isolated_push_db, monkeypatch, committed
+):
+    factory, _ = isolated_push_db
+    store = PushQueueStore()
+    iid = (await store.enqueue(request("interval", "100"))).item_id
+    commit = AsyncSession.commit
+
+    async def broken(db):
+        if committed:
+            await commit(db)
+        raise ConnectionError("commit failed or lost acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "commit", broken)
+        with pytest.raises(ValueError if committed else ConnectionError) as error:
+            await _approve(store, factory, iid, expected_interval_seconds=20)
+    if committed:
+        assert "15 秒" in str(error.value)
+        with pytest.raises(ValueError, match="15 秒"):
+            await _approve(
+                store, factory, iid, expected_interval_seconds=20, closing=lambda: True
+            )
+    async with factory() as db:
+        batch = await db.scalar(select(PushBatch))
+        if committed:
+            assert batch.trigger_mode == "command" and batch.finished_at
+        else:
+            assert batch is None
+        assert await db.scalar(select(PushDispatchJob)) is None
+        assert await db.scalar(select(PushPlanTarget)) is None
