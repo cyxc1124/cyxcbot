@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Path, Query, Response
+from fastapi.responses import JSONResponse
 
 from admin.deps import AdminUser, RequireSetup
 from admin.schemas.push import (
@@ -44,6 +45,7 @@ from admin.services.push.settings import (
     update_push_settings,
 )
 from shared.config.service import get_config_service
+from shared.push.approvals import IntervalConflict
 from shared.push.command_store import CommandConflict
 from shared.push.types import (
     EVENT_TYPE_DYNAMIC,
@@ -168,6 +170,11 @@ async def push_queue_release(body: PushReleaseRequest, admin: AdminUser):
             at_all=body.at_all,
             command_id=body.command_id,
             allow_uncertain=body.allow_uncertain,
+        )
+    except IntervalConflict as exc:
+        return JSONResponse(
+            status_code=409,
+            content={"detail": str(exc), "code": "push_interval_conflict"},
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

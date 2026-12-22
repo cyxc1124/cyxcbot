@@ -6,12 +6,14 @@ from collections.abc import Collection
 from datetime import datetime
 from itertools import batched
 
-from sqlalchemy import exists, select, update
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushDispatchJob, PushQueueTarget
 from shared.push.outbox import active_claim, claim_is_current, lock_claim
+from shared.push.permit import LocalReservation
+from shared.push.tasks import finish_handoff
 from shared.push.types import (
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_FAILED,
@@ -29,18 +31,32 @@ class StaleReceiptError(ValueError):
 
 async def interrupt_attempts(
     db: AsyncSession, batch_id: int, target_pks: Collection[int]
-) -> None:
+) -> dict[int, str]:
+    """Resolve outstanding attempts under the job lock, including clock-only repairs."""
+    facts = {}
+    a = PushAttempt
     for page in batched(target_pks, 400):
-        await db.execute(
-            update(PushAttempt)
-            .where(
-                PushAttempt.batch_id == batch_id,
-                PushAttempt.target_pk.in_(page),
-                PushAttempt.status == "reserved",
-            )
-            .values(status="unknown")
-            .execution_options(synchronize_session=False)
+        latest = (
+            select(func.max(a.id))
+            .where(a.batch_id == batch_id, a.target_pk.in_(page))
+            .group_by(a.target_pk)
         )
+        for attempt in await db.scalars(
+            select(a)
+            .where(a.id.in_(latest))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ):
+            if attempt.status == "reserved":
+                unused = (
+                    attempt.claim_token
+                    and LocalReservation(
+                        batch_id, attempt.target_pk, attempt.claim_token, attempt.id
+                    ).pending()
+                )
+                attempt.status = "not_sent" if unused else "unknown"
+            facts[attempt.target_pk] = attempt.status
+    return facts
 
 
 def reservation(batch_id: int, attempt_id: int):
@@ -64,8 +80,14 @@ async def _lock_target(db, item_id, target_type, target_id, batch_id, *, strict)
         t.target_id == target_id,
     ]
     if batch_id is not None:
-        if active_claim(batch_id) and not await lock_claim(db, batch_id):
-            raise StaleReceiptError("执行权已失效")
+        if active_claim(batch_id):
+            lock = lock_claim(db, batch_id)
+            if db.get_bind().dialect.name == "sqlite":
+                # aiosqlite cannot interrupt a queued writer. Let it acquire or
+                # time out before cancellation rolls this transaction back.
+                lock = finish_handoff(lock)
+            if not await lock:
+                raise StaleReceiptError("执行权已失效")
         filters.extend([t.owner_batch_id == batch_id, claim_is_current(batch_id)])
     else:
         # Local legacy imports may only touch rows outside the durable dispatcher.
@@ -243,8 +265,14 @@ async def checkpoint(
         raise ValueError("无效的分段结果")
     if token and receipt == "standalone":
         raise StaleReceiptError("受管投递必须提供分段回执")
-    if keep_in_flight and (receipt != "confirmed" or not batch_id or part_progress < 1):
-        raise ValueError("保留在途标记需要有效批次和已确认的分段")
+    if keep_in_flight and not (
+        batch_id
+        and (
+            (receipt == "confirmed" and part_progress >= 1)
+            or (receipt == "rejected" and part_progress == t.part_progress)
+        )
+    ):
+        raise ValueError("保留在途标记需要有效批次和明确的分段回执")
     was_unknown = t.status == TARGET_STATUS_UNCERTAIN
     if receipt in ("confirmed", "rejected", "not_sent"):
         if (
@@ -261,6 +289,13 @@ async def checkpoint(
         key = await _finish_attempt(db, t, batch_id, attempt_id, receipt)
         if part_key is not None and key != part_key:
             raise StaleReceiptError("回执分段不匹配")
+        if keep_in_flight and receipt == "rejected":
+            # Retain the original offset for clock repair, without acknowledging
+            # this part or resolving an earlier ambiguous delivery.
+            if t.status in SENDABLE_TARGET_STATUSES and not was_unknown:
+                t.status = TARGET_STATUS_FAILED
+                t.last_error = "平台已拒绝本次发送"
+            return
         t.in_flight_part = part_progress - 1 if keep_in_flight else None
         if receipt != "confirmed":
             return

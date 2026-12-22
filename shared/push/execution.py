@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from nonebot.log import logger
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
@@ -21,7 +23,7 @@ from shared.push import outbox
 from shared.push.lifecycle import TIMEOUT_REASON
 from shared.push.live_sources import route_live_item
 from shared.push.media import EMPTY_MEDIA_NOTE, empty_materialized_body
-from shared.push.permit import SubmissionPermit, read_current_policy
+from shared.push.permit import LocalReservation, SubmissionPermit, read_current_policy
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
 from shared.push.receipts import discard_unsubmitted, interrupt_attempts
 from shared.push.recovery import _audit_result, _expired_receipts
@@ -83,16 +85,30 @@ async def _retry_write[T](
     write: Callable[[], Awaitable[T]],
     *,
     on_retry: Callable[[], Awaitable[None]] | None = None,
+    retryable: Callable[[Exception], bool] | None = None,
 ) -> T:
     """Retry a local transaction only. The transport must never be inside this callback."""
     for delay in (0.05, 0.15):
         try:
             return await write()
-        except Exception:
+        except Exception as exc:
+            if retryable is not None and not retryable(exc):
+                raise
             if on_retry is not None:
                 await on_retry()
             await asyncio.sleep(delay)
     return await write()
+
+
+def _sqlite_contention(exc: Exception) -> bool:
+    if not isinstance(exc, OperationalError):
+        return False
+    # The low byte also matches extended BUSY codes (e.g. BUSY_SNAPSHOT).
+    code = getattr(exc.orig, "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 0xFF) in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
 
 
 class _HandlerChanged(DeliveryCancelledError):
@@ -149,6 +165,7 @@ class BatchExecution:
         self.deferred: set[int] = set()
         self.budgets: dict[int, _PartBudget] = defaultdict(_PartBudget)
         self.finish_lock = asyncio.Lock()
+        self._batch_turn = asyncio.Lock()
         self.completed_count = self.failed_count = self.aborted_count = 0
 
     async def _initialize(self):
@@ -389,12 +406,14 @@ class BatchExecution:
         # Expiration can only revoke future submissions. Use the same body
         # evidence and interruption rules as recovery for outstanding requests.
         pending = [t for t in late if t.in_flight_part is not None]
-        unknown = any(t.in_flight_part >= t.part_progress for t in pending)
+        unknown = False
         if pending:
-            await interrupt_attempts(db, batch.id, [t.id for t in pending])
+            facts = await interrupt_attempts(db, batch.id, [t.id for t in pending])
             intervals = {}
             for target in pending:
-                interrupt_target(target, batch, intervals)
+                unknown |= interrupt_target(
+                    target, batch, intervals, facts.get(target.id)
+                )
             await restore_interrupted_clocks(db, utcnow(), intervals)
         receipts = await _expired_receipts(db, [members[0].item_id], batch.id)
         result = _audit_result(members, batch, True, unknown, None, receipts)
@@ -533,17 +552,61 @@ class BatchExecution:
         self.reasons[item.id].append(reason)
         return False
 
+    @asynccontextmanager
+    async def _submission_turn(self):
+        # At most one waiter per batch in the dispatcher's FIFO. Do not keep
+        # either queue locked for the full duration of a remote status check.
+        turn = self.dispatcher._network_turn
+        async with self._batch_turn:
+            await turn.acquire()
+        owned = True
+
+        def relinquish():
+            nonlocal owned
+            if owned:
+                owned = False
+                turn.release()
+
+        timer = None
+        try:
+            async with self.dispatcher._network:
+                pass
+            # Reserve priority (not a slot) across a fast check. Expiry only
+            # lets others pass; it never authorizes a send or skips validation.
+            timer = asyncio.get_running_loop().call_later(0.05, relinquish)
+            yield
+        finally:
+            if timer:
+                timer.cancel()
+            relinquish()
+
     async def _acquire_network(
-        self, stack: AsyncExitStack, target, *, upload: bool = False
+        self, stack: AsyncExitStack, target, revalidate: Callable[[], Awaitable[bool]]
     ) -> bool:
-        """Return whether capacity was available without yielding to another task."""
-        network = self.dispatcher._uploads if upload else self.dispatcher._network
+        """Keep capacity only if the latest check is still fresh."""
         events = self._stop_events(target)
-        if not network.locked() and not any(event.is_set() for event in events):
+        network = self.dispatcher._network
+        turn = self.dispatcher._network_turn
+        if (
+            not turn.locked()
+            and not network.locked()
+            and not any(ev.is_set() for ev in events)
+        ):
             await stack.enter_async_context(network)
             return True
-        await wait_with_abort(lambda: stack.enter_async_context(network), events)
-        return False
+
+        async def wait_for_turn():
+            # A queued grant invalidates the last check. Only retain an
+            # immediately available slot after checking outside the semaphore.
+            while True:
+                async with self._submission_turn():
+                    if not await revalidate():
+                        return False
+                    if not network.locked():
+                        await stack.enter_async_context(network)
+                        return True
+
+        return await wait_with_abort(wait_for_turn, events)
 
     async def _check_render_deadline(self, item) -> bool:
         if not self.active.automatic or not is_dynamic_post(item):
@@ -709,7 +772,8 @@ class BatchExecution:
                 # OneBot submits a plain first message without an intervening upload.
                 # Reuse the shared post-slot validation only on that immediate path.
                 if target.channel == CHANNEL_ONEBOT and not self.at_all:
-                    guard.initial_check = await self._acquire_network(network, target)
+                    if not await guard.acquire_submission(checked=True):
+                        return
                 self._require_handler(item, registration)
                 if not guard():
                     self.aborted.add(item.id)
@@ -818,14 +882,22 @@ class BatchExecution:
         guard.next_part = start
         guard.total = total
         guard.blocked = total is not None and start >= total
-        if not await self.store.freeze_render(
-            target.id,
-            self.batch_id,
-            target.part_progress,
-            fingerprint,
-            compatible_fingerprints=compatible,
-            restored_from=restored_from,
-            total_parts=total,
+
+        async def bind_render():
+            return await self.store.freeze_render(
+                target.id,
+                self.batch_id,
+                target.part_progress,
+                fingerprint,
+                compatible_fingerprints=compatible,
+                restored_from=restored_from,
+                total_parts=total,
+            )
+
+        # Each attempt starts a new transaction and checks the original owner,
+        # offset and fingerprint. Neither rendering nor delivery is replayed.
+        if not await _retry_write(
+            bind_render, retryable=_sqlite_contention, on_retry=guard.release_network
         ):
             self.reasons[item.id].append("无法核实原分段计划或投递回执，已停止发送")
             return False
@@ -844,6 +916,8 @@ class BatchExecution:
             )
 
         async def outcome(status: str, error: str | None):
+            if guard.in_flight:
+                guard.reservation.forget()
             clock = lease.capture_attempt() if guard.in_flight else None
 
             async def persist():
@@ -949,6 +1023,7 @@ class _PartGuard:
         self.total: int | None = None
         self.attempt_id: int | None = None
         self.permit: SubmissionPermit | None = None
+        self.reservation: LocalReservation | None = None
         self.completed = False
         self.blocked = False
         self.unsubscribed = False
@@ -1010,7 +1085,12 @@ class _PartGuard:
     async def upload_slot(self):
         async with AsyncExitStack() as stack:
             try:
-                await self.execution._acquire_network(stack, self.target, upload=True)
+                await wait_with_abort(
+                    lambda: stack.enter_async_context(
+                        self.execution.dispatcher._uploads
+                    ),
+                    self.lease.abort_events,
+                )
             except DispatchAbortedError:
                 raise DeliveryCancelledError("推送目标已取消") from None
             if not self():
@@ -1062,7 +1142,23 @@ class _PartGuard:
         )
 
     def take_permit(self) -> bool:
-        return self.ready_to_submit() and self.permit.take(self.attempt_id)
+        if not self.ready_to_submit() or not self.permit.take(self.attempt_id):
+            return False
+        self.reservation.forget()
+        return True
+
+    async def acquire_submission(self, *, checked: bool = False) -> bool:
+        async def validate():
+            return await self.execution._valid(
+                self.item, self.registration, self.target
+            )
+
+        if not checked and not await validate():
+            return False
+        self.initial_check = await self.execution._acquire_network(
+            self.network, self.target, validate
+        )
+        return self.initial_check
 
     async def wait_before_part(self, delay: float = 0.0) -> bool:
         self.track_requests()
@@ -1078,7 +1174,8 @@ class _PartGuard:
                 await self.release_network()
                 await self.lease.wait(delay)
                 delay = 0.0
-                await self.execution._acquire_network(self.network, self.target)
+                if not await self.acquire_submission():
+                    return False
         except DispatchAbortedError:
             return False
         return self()
@@ -1090,6 +1187,10 @@ class _PartGuard:
         def remember(attempt_id: int):
             nonlocal candidate
             candidate = attempt_id
+            self.reservation = LocalReservation(
+                run.batch_id, self.target.id, run.active.claim.token, attempt_id
+            )
+            self.reservation.remember()
 
         async def discard():
             async with run.dispatcher.session() as db, db.begin():
@@ -1112,20 +1213,25 @@ class _PartGuard:
             if candidate is not None:
                 await self.release_network()
                 await finish_handoff(_retry_write(discard))
+                self.reservation.forget()
             raise
 
     async def before_part(self):
+        try:
+            return await self._before_part()
+        except DispatchAbortedError:
+            return False
+
+    async def _before_part(self):
         run = self.execution
+        retries = iter((0.05, 0.15))
         while await self.wait_before_part():
             if not self.initial_check:
                 # Waiters for one shared revalidation must not exhaust send capacity.
                 await self.release_network()
-                if not await run._valid(self.item, self.registration, self.target):
+
+                if not await self.acquire_submission():
                     return False
-                if not await run._acquire_network(self.network, self.target):
-                    # Capacity was queued. Revalidate outside the slot before reserving.
-                    await self.release_network()
-                    continue
             self.initial_check = False
             if not self():
                 return False
@@ -1134,7 +1240,24 @@ class _PartGuard:
             if not await run._subscribed(self.registration, self.item, self.target):
                 self.unsubscribed = True
                 return False
-            self.attempt_id = await self._reserve()
+            self.reservation = None
+            try:
+                self.attempt_id = await self._reserve()
+            except OperationalError as exc:
+                # A busy writer before the reservation exists is safe to retry.
+                # Reacquire capacity and recheck all eligibility from scratch.
+                delay = next(retries, None)
+                if (
+                    self.reservation is not None
+                    or delay is None
+                    or not _sqlite_contention(exc)
+                ):
+                    raise
+                await self.release_network()
+                await wait_with_abort(
+                    lambda: asyncio.sleep(delay), self.lease.abort_events
+                )
+                continue
             if self.attempt_id is None:
                 return False
             try:
@@ -1194,6 +1317,8 @@ class _PartGuard:
     async def finish_part(self, next_part, *, receipt, **details):
         run = self.execution
         key = self.part_key
+        if receipt in ("confirmed", "rejected"):
+            self.reservation.forget()
         clock = (
             self.lease.capture_attempt()
             if receipt in ("confirmed", "rejected")
@@ -1226,11 +1351,13 @@ class _PartGuard:
         except Exception, asyncio.CancelledError:
             self.write_failed = True
             run.deferred.add(self.item.id)
-            if receipt == "confirmed":
+            if receipt in ("confirmed", "rejected"):
                 # The clock table alone may be blocked. A retained reservation
                 # lets recovery rebuild the deadline without replaying the part.
                 await checkpoint(keep_in_flight=True)
             raise
+        if receipt == "not_sent":
+            self.reservation.forget()
         self.attempt_id = None
         if receipt in ("rejected", "not_sent"):
             return

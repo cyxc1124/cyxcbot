@@ -80,6 +80,72 @@ async def test_filtered_first_capture_retains_cutoff_in_cursor_transaction(
     ]
 
 
+@pytest.mark.parametrize("clean_first", [False, True])
+@pytest.mark.parametrize("first", ["removed", "replaced", "empty"])
+async def test_new_pin_round_starts_even_when_first_channel_is_filtered(
+    isolated_push_db, clean_first, first
+):
+    factory, _ = isolated_push_db
+    store = PushQueueStore()
+    source = ("dynamic_monitor", "100")
+    groups = ["1001", "OPENID_B"]
+    members = {("group", group) for group in groups}
+    async with factory() as db, db.begin():
+        await update_subscriptions(db, *source, members, previous=set())
+    plan = request("202", "1001", event_type="pinned")
+    old = (await store.enqueue(plan)).item_id
+    assert (await store.ignore_items([old]))[0] == [old]
+    cleanup = utcnow() + timedelta(days=31)
+    if clean_first:
+        assert await store.cleanup_terminal_items(now=cleanup) == (1, 0)
+
+    plan.subscription_scope = await capture_subscriptions(*source, groups, [])
+    if first == "empty":
+        plan.targets = []
+    async with factory() as db, db.begin():
+        await store.revoke_removed(
+            db, *source, {("group", "OPENID_B")}, previous=members
+        )
+        if first == "replaced":
+            await update_subscriptions(db, *source, members)
+    plan.observed_at = utcnow()
+    async with factory() as db:
+        result = await store.enqueue(plan, reopen_terminal=True, session=db)
+        assert result.action == "skipped" and not result.item_id
+        assert await read_decisions(db, plan) == ({}, plan.observed_at)
+        await db.rollback()
+        assert (await read_decisions(db, plan))[0]["*"] == "ignored"
+
+    assert (await store.enqueue(plan, reopen_terminal=True)).action == "skipped"
+    if not clean_first:
+        assert (await store.get_item(old)).status == "ignored"
+        assert await store.cleanup_terminal_items(now=cleanup) == (1, 0)
+    async with factory() as db, db.begin():
+        await update_subscriptions(db, *source, members)
+    late = replace(
+        plan,
+        targets=[PlannedTarget("group", group) for group in groups],
+        observed_at=utcnow(),
+        subscription_scope=await capture_subscriptions(*source, groups, []),
+    )
+    async with factory() as db, db.begin():
+        staged = await stage_event(
+            store,
+            late,
+            session=db,
+            run_id="run",
+            epochs={"onebot": 1, "official_qq": 1},
+            auto_targets=members,
+            interval_seconds=15,
+            closing=lambda: False,
+        )
+    assert staged.action == "merged" and staged.batch_id is None
+    assert staged.item_id != old
+    row = await store.get_item(staged.item_id)
+    assert [(t.target_id, t.status) for t in row.targets] == [("OPENID_B", "pending")]
+    assert (await store.enqueue(late)).added_targets == 0
+
+
 @pytest.mark.parametrize("terminal", ["uncertain", "rejected", "expired"])
 async def test_cleanup_closes_original_recipient_without_inventing_a_receipt(
     isolated_push_db, terminal

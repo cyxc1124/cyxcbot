@@ -202,9 +202,10 @@ async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
                 membership[target.id].add(owner)
                 if target.in_flight_part is not None:
                     pending[owner].append(target.id)
+        interrupted = {}
         for bid, target_ids in pending.items():
-            await interrupt_attempts(db, bid, target_ids)
-        yield items, membership, receipts
+            interrupted.update(await interrupt_attempts(db, bid, target_ids))
+        yield items, membership, receipts, interrupted
 
 
 def _audit_result(
@@ -308,7 +309,9 @@ async def recover_interrupted(
             offline_auto = True
     reverted = 0
     intervals = {}
-    async for items, membership, receipts in _item_pages(db, batch_id, page_size):
+    async for items, membership, receipts, interrupted in _item_pages(
+        db, batch_id, page_size
+    ):
         history = []
         for row in items:
             terminal = row.status in TERMINAL_QUEUE_STATUSES
@@ -326,11 +329,17 @@ async def recover_interrupted(
                     continue
                 released.append(target)
                 if target.in_flight_part is not None:
-                    if target.in_flight_part >= target.part_progress:
+                    if interrupt_target(
+                        target,
+                        batches.get(owner),
+                        intervals,
+                        interrupted.get(target.id),
+                    ):
                         in_flight.add(owner)
-                    interrupt_target(target, batches.get(owner), intervals)
-                    if terminal and target.status == TARGET_STATUS_UNCERTAIN:
-                        target.last_error = "提醒已失效，在途请求送达情况未知，不能重发"
+                        if terminal and target.status == TARGET_STATUS_UNCERTAIN:
+                            target.last_error = (
+                                "提醒已失效，在途请求送达情况未知，不能重发"
+                            )
 
             item_outcomes = []
             timed_out = False

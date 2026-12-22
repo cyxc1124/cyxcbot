@@ -9,7 +9,8 @@ transaction nor a lock is held while waiting for a protocol receipt.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
+from typing import NamedTuple
 from weakref import WeakValueDictionary
 
 from sqlalchemy import event
@@ -18,6 +19,7 @@ from sqlalchemy.orm import Session
 
 type _Scope = tuple[object, ...]
 _PENDING = "push.pending_invalidations"
+_RETIRED = "push.retired_reservations"
 
 
 class _Fence:
@@ -43,6 +45,11 @@ def _fence(scope: _Scope) -> _Fence:
 
 
 def _release(session: Session, transaction) -> None:
+    retired = session.info.get(_RETIRED)
+    if retired is not None:
+        retired.pop(transaction, None)
+        if not retired:
+            session.info.pop(_RETIRED)
     if transaction.parent is not None:
         return
     for gate in session.info.pop(_PENDING, ()):
@@ -96,6 +103,57 @@ async def read_current_policy[T](read: Callable[[], Awaitable[T]]) -> T:
         result = await read()
         if generation == gate.generation:
             return result
+
+
+class LocalReservation(NamedTuple):
+    """Proof that this process still owns the handoff for one specific attempt."""
+
+    batch_id: int
+    target_pk: int
+    claim_token: str
+    attempt_id: int
+
+    def remember(self) -> None:
+        _unsubmitted.add(self)
+
+    def forget(self) -> None:
+        _unsubmitted.discard(self)
+
+    def pending(self) -> bool:
+        return self in _unsubmitted
+
+
+# Independent of the worker's lifetime: cancellation can interrupt its cleanup.
+# A new process has no such proof and must treat a reservation as ambiguous.
+_unsubmitted: set[LocalReservation] = set()
+
+
+def retire_reservations(db: AsyncSession, batch_ids: Collection[int] | None) -> None:
+    pending = {r for r in _unsubmitted if batch_ids is None or r.batch_id in batch_ids}
+    if not pending:
+        return
+    for bid in {r.batch_id for r in pending}:
+        invalidate(db, batch_id=bid)
+
+    session = db.sync_session
+    if not event.contains(session, "after_commit", _retire_committed):
+        event.listen(session, "after_commit", _retire_committed)
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    session.info.setdefault(_RETIRED, {}).setdefault(transaction, set()).update(pending)
+
+
+def _retire_committed(session: Session) -> None:
+    # A savepoint can commit before the outer recovery rolls back. Discard
+    # evidence only on the outer commit, never on later reuse of the session.
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    retired = session.info.get(_RETIRED, {})
+    pending = retired.get(transaction)
+    if not pending:
+        return
+    if transaction.parent is not None:
+        retired.setdefault(transaction.parent, set()).update(pending)
+    else:
+        _unsubmitted.difference_update(pending)
 
 
 class SubmissionPermit:

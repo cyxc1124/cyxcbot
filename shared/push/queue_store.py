@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import defaultdict
 from collections.abc import Callable
@@ -181,6 +182,22 @@ def _same_subscription(target: PushQueueTarget, members: dict[str, str] | None) 
 
 class PushQueueStore:
     """CRUD, deduplication, atomic transitions, and cleanup for push queue items."""
+
+    def __init__(self):
+        self._sqlite_submission_lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def _submission_write(self):
+        # SQLite has no FIFO ordering for contending writers. Queue the
+        # high-fanout preflight writes before checking out their connections.
+        # Leave the queue before awaiting COMMIT; neither admin aborts nor
+        # receipt persistence ever depend on this lock.
+        async with _use_session(None) as db:
+            if db.get_bind(mapper=PushQueueTarget).dialect.name == "sqlite":
+                async with self._sqlite_submission_lock:
+                    yield db
+            else:
+                yield db
 
     async def enqueue(
         self,
@@ -594,7 +611,7 @@ class PushQueueStore:
         total_parts: int | None = None,
     ) -> bool:
         """Bind the prepared body before the first packet, even if the process dies mid-send."""
-        async with _use_session(None) as db:
+        async with self._submission_write() as db:
             t = PushQueueTarget
             res = await db.execute(
                 update(t)
@@ -708,7 +725,7 @@ class PushQueueStore:
         part_key: str | None = None,
         on_reserved: Callable[[int], None] | None = None,
     ) -> int | None:
-        async with _use_session(None) as db:
+        async with self._submission_write() as db:
             attempt_id = await reserve_part(
                 db, batch_id, target_pk, part, epoch, part_key=part_key
             )
@@ -1051,16 +1068,19 @@ class PushQueueStore:
             )
             if row is None or row.status in TERMINAL_QUEUE_STATUSES:
                 return False
-            if batch_id is not None and not any(
-                t.owner_batch_id == batch_id for t in row.targets
-            ):
-                return False
+            # Expiration stops the whole item. A batch audit only describes
+            # its own recipients, captured before releasing their ownership.
+            members = row.targets
+            if batch_id is not None:
+                members = [t for t in row.targets if t.owner_batch_id == batch_id]
+                if not members:
+                    return False
 
             invalidate(db, item_id=item_id)
             row_version = int(row.version)
             entry = self._item_record(
                 row,
-                row.targets,
+                members,
                 trigger_mode=(
                     await db.scalar(
                         select(PushBatch.trigger_mode).where(PushBatch.id == batch_id)

@@ -130,8 +130,15 @@ def settle_batch(
 
 
 def interrupt_target(
-    target: PushQueueTarget, batch: PushBatch | None, intervals: ClockIntervals
-) -> None:
+    target: PushQueueTarget,
+    batch: PushBatch | None,
+    intervals: ClockIntervals,
+    receipt: str | None,
+) -> bool:
+    """Restore clocks only after a possible handoff. Return whether it is ambiguous."""
+    if receipt == "not_sent":
+        target.in_flight_part = None
+        return False
     key = target.channel, target.target_type, normalize_target_id(target.target_id)
     seconds = (
         max(1, batch.interval_seconds)
@@ -139,7 +146,12 @@ def interrupt_target(
         else 0
     )
     intervals[key] = max(intervals.get(key, 0), seconds)
+    if receipt == "rejected":
+        target.in_flight_part = None
+        return False
+    unknown = target.in_flight_part >= target.part_progress
     settle_interrupted(target)
+    return unknown
 
 
 async def restore_interrupted_clocks(
@@ -223,12 +235,13 @@ async def finalize_item(
         pending = [t for t in members if t.in_flight_part is not None]
         if pending:
             batch = None
+            facts = {}
             if batch_id is not None:
-                await interrupt_attempts(db, batch_id, [t.id for t in pending])
+                facts = await interrupt_attempts(db, batch_id, [t.id for t in pending])
                 batch = await db.get(PushBatch, batch_id)
             intervals = {}
             for target in pending:
-                interrupt_target(target, batch, intervals)
+                interrupt_target(target, batch, intervals, facts.get(target.id))
             await restore_interrupted_clocks(db, now, intervals)
         for target in members:
             target.owner_batch_id = None

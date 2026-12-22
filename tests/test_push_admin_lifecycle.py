@@ -16,7 +16,7 @@ from test_push_admin_contract import _api, _onebot, _selection
 from admin.services.push import queries
 from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushDispatchJob, PushTargetClock
-from shared.push import execution, outbox
+from shared.push import ReleaseValidationResult, execution, outbox
 
 api_env = _api_env
 
@@ -178,6 +178,67 @@ async def test_disconnect_before_retry_preserves_previous_attempts(
     assert row["delivery_attempts"] == first["delivery_attempts"]
     assert row["records"][0]["outcome"] == "aborted"
     assert {t["status"] for t in row["targets"]} == {"uncertain", "failed"}
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+@pytest.mark.parametrize("by_batch", [False, True])
+async def test_expiry_audits_only_the_triggering_plan_or_the_whole_event(
+    api_env, monkeypatch, in_flight, by_batch
+):
+    d = api_env["dispatcher"]
+    entered, resume = asyncio.Event(), asyncio.Event()
+    posted = []
+
+    async def send(*, group_id, message):
+        posted.append(group_id)
+        entered.set()
+        if in_flight:
+            await resume.wait()
+        return {"message_id": 123}
+
+    async def expired(item):
+        return ReleaseValidationResult("expired", "置顶已失效")
+
+    _onebot(api_env, monkeypatch, send)
+    request = replace(_claim_request("10001", "10002"), event_type="pinned")
+    async with d.session() as db, db.begin():
+        first = await d.stage_event(
+            request, session=db, auto_targets={("group", "10001")}
+        )
+    task = d.start_auto(first)
+    second = None
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            if not in_flight:
+                await task
+            if by_batch:
+                handler = d.get_handler("dynamic_monitor")
+                monkeypatch.setattr(handler, "validate_before_release", expired)
+                second = (await d.release_items([first.item_id])).batch_id
+                assert second
+                await d.wait_for_batch(second)
+            else:
+                assert await d.store.expire_item(first.item_id, reason="置顶已失效")
+    finally:
+        resume.set()
+        await task
+
+    assert posted == [10001]
+    assert await d.store.recover_interrupted_items() == (0, 0)
+    row = await _api(api_env, f"queue/{first.item_id}")
+    assert row["status"] == "expired"
+    assert len(row["records"]) == 2
+    records = {record["batch_id"]: record for record in row["records"]}
+    assert set(records) == {first.batch_id, second}
+    sent, expired_record = records[first.batch_id], records[second]
+    assert sent["target_succeeded"] == sent["target_total"] == 1
+    assert [t["target_id"] for t in sent["targets"]] == ["10001"]
+    assert expired_record["action"] == "expire"
+    expected = ["10002"] if by_batch else ["10001", "10002"]
+    assert [t["target_id"] for t in expired_record["targets"]] == expected
+    assert expired_record["target_total"] == len(expected)
+    assert expired_record["target_succeeded"] == int(not by_batch and not in_flight)
 
 
 @pytest.mark.parametrize("receipt", ["confirmed", "unknown"])
