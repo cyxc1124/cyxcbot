@@ -7,9 +7,6 @@ from datetime import datetime
 from typing import Mapping
 
 from sqlalchemy import and_, bindparam, case, event, func, or_, select, update
-from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.dialects.postgresql import insert as postgresql_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.db.defaults import utcnow
@@ -24,6 +21,7 @@ from shared.db.models import (
 from shared.db.models import (
     PushDispatchJob as Job,
 )
+from shared.db.setting_lock import lock_setting
 from shared.push.outbox import CLAIMED, READY
 from shared.push.settings import (
     DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
@@ -160,26 +158,8 @@ async def read_policy(session: AsyncSession, *, lock: bool = False) -> Policy:
         SystemSetting.key.in_((*FIELDS, VERSION_KEY))
     )
     if lock:
-        # Materialize the guard even on a fresh installation. The INSERT also takes
-        # SQLite's writer lock before the first policy read.
-        dialect = session.get_bind(mapper=SystemSetting).dialect.name
-        values = {"key": VERSION_KEY, "value": "0"}
-        if dialect in {"mysql", "mariadb"}:
-            stmt = mysql_insert(SystemSetting).values(values)
-            stmt = stmt.on_duplicate_key_update(key=stmt.inserted.key)
-        else:
-            insert = sqlite_insert if dialect == "sqlite" else postgresql_insert
-            stmt = insert(SystemSetting).values(values).on_conflict_do_nothing()
-        await session.execute(stmt)
-        # Lock the guard separately before reading *any* of the policy fields.
-        # PostgreSQL can otherwise return pre-wait values for the other rows.
-        if dialect != "sqlite":
-            await session.scalar(
-                select(SystemSetting.value)
-                .where(SystemSetting.key == VERSION_KEY)
-                .with_for_update()
-            )
-            query = query.with_for_update()
+        await lock_setting(session, VERSION_KEY, "0")
+        query = query.with_for_update()
     return parse_policy(dict((await session.execute(query)).all()))
 
 

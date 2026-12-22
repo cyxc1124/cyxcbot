@@ -111,6 +111,7 @@ from shared.db.models import (
     XTarget,
     XTimelineCapture,
 )
+from shared.db.setting_lock import lock_setting
 from shared.logging.levels import default_log_levels, normalize_log_level
 from shared.push import policy
 from shared.push.settings import (
@@ -188,6 +189,14 @@ SETTING_KEYS = {
 
 for key, default in MESSAGE_TEMPLATE_KEYS.items():
     SETTING_KEYS[key] = (default, str)
+
+
+COMMAND_KEYS = {"command_aliases", "command_extra_prefixes"}
+
+
+async def lock_command_settings(session) -> None:
+    """Lock before reading aliases, prefixes or RCON rows until the edit commits."""
+    await lock_setting(session, "command_aliases", SETTING_KEYS["command_aliases"][0])
 
 
 def _parse_bool(value: str) -> bool:
@@ -657,6 +666,8 @@ class ConfigService:
         receipt = None
         async with get_session() as session:
             async with session.begin():
+                if values.keys() & COMMAND_KEYS:
+                    await lock_command_settings(session)
                 if values.keys() & set(policy.FIELDS):
                     current = await policy.read_policy(session, lock=True)
                     # A prior writer may have lost its COMMIT acknowledgement.
@@ -815,7 +826,7 @@ class ConfigService:
         self, session, values: dict[str, str]
     ) -> dict[str, str]:
         selected = {values[key] for key in FEATURE_PROXY_KEYS if values.get(key)}
-        commands = values.keys() & {"command_aliases", "command_extra_prefixes"}
+        commands = values.keys() & COMMAND_KEYS
         if not selected and not commands:
             return values
 
@@ -826,14 +837,7 @@ class ConfigService:
         if not commands:
             return values
 
-        current = AppConfigSnapshot(
-            command_aliases=settings["command_aliases"],
-            command_extra_prefixes=settings["command_extra_prefixes"],
-            rust_rcon_bindings=await self._load_rust_rcon_bindings(session),
-            rust_rcon_custom_commands=await self._load_rust_rcon_custom_commands(
-                session
-            ),
-        )
+        current = await self.read_command_settings(session, settings)
         aliases = current.command_aliases
         prefixes = current.command_extra_prefixes
         resolved = values.copy()
@@ -860,6 +864,19 @@ class ConfigService:
         if error:
             raise ValueError(error)
         return resolved
+
+    async def read_command_settings(self, session, settings=None) -> AppConfigSnapshot:
+        """Read a common pre-edit state inside the caller's locked transaction."""
+        if settings is None:
+            settings = await self._load_settings(session)
+        return AppConfigSnapshot(
+            command_aliases=settings["command_aliases"],
+            command_extra_prefixes=settings["command_extra_prefixes"],
+            rust_rcon_bindings=await self._load_rust_rcon_bindings(session),
+            rust_rcon_custom_commands=await self._load_rust_rcon_custom_commands(
+                session
+            ),
+        )
 
     async def _load_settings(self, session) -> dict:
         rows = (await session.scalars(select(SystemSetting))).all()

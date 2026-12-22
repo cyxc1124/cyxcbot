@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from shared.config.command_aliases import (
     COMMAND_LABELS,
+    command_prefixes,
     match_plain,
 )
 from shared.config.command_aliases import (
@@ -71,13 +72,19 @@ def _strip_command_prefix(text: str) -> str | None:
     return strip_prefix(text)
 
 
-def trigger_match_keys(trigger: str) -> set[str]:
+def trigger_match_keys(
+    trigger: str, prefixes: frozenset[str] | None = None
+) -> set[str]:
     """Forms a trigger can match after the same prefix stripping as runtime matchers."""
     trigger = str(trigger).strip()
     if not trigger:
         return set()
     keys = {trigger}
-    stripped = _strip_command_prefix(trigger)
+    stripped = (
+        _strip_command_prefix(trigger)
+        if prefixes is None
+        else _strip_with_prefixes(trigger, prefixes)
+    )
     if stripped is not None:
         stripped = stripped.strip()
         if stripped:
@@ -85,8 +92,12 @@ def trigger_match_keys(trigger: str) -> set[str]:
     return keys
 
 
-def triggers_conflict(left: str, right: str) -> bool:
-    return bool(trigger_match_keys(left) & trigger_match_keys(right))
+def triggers_conflict(
+    left: str, right: str, prefixes: frozenset[str] | None = None
+) -> bool:
+    return bool(
+        trigger_match_keys(left, prefixes) & trigger_match_keys(right, prefixes)
+    )
 
 
 def match_rust_rcon_custom_command(
@@ -195,18 +206,25 @@ def custom_command_name_conflict(
     semantics as runtime ``match_plain(..., is_tome=True)``, so names like
     ``签到奖励`` conflict with trigger ``签到``.
     """
+    prefixes = command_prefixes(snapshot.command_extra_prefixes)
     if check_builtin_commands:
         for command_id in COMMAND_LABELS:
-            if match_plain(name, command_id, snapshot.command_aliases, is_tome=True):
+            if match_plain(
+                name,
+                command_id,
+                snapshot.command_aliases,
+                is_tome=True,
+                prefixes=prefixes,
+            ):
                 label = COMMAND_LABELS[command_id]
                 return f"指令名「{name}」与命令「{label}」冲突"
 
     for binding in snapshot.rust_rcon_bindings:
-        if binding.enabled and triggers_conflict(binding.alias, name):
+        if binding.enabled and triggers_conflict(binding.alias, name, prefixes):
             return f"指令名「{name}」与 RCON 绑定触发词冲突"
 
     for command in snapshot.rust_rcon_custom_commands:
-        if command.id != exclude_id and triggers_conflict(command.name, name):
+        if command.id != exclude_id and triggers_conflict(command.name, name, prefixes):
             return f"指令名「{name}」已存在"
 
     return None
@@ -215,9 +233,11 @@ def custom_command_name_conflict(
 def alias_custom_command_conflict(
     alias: str,
     commands: list[RustRconCustomCommandRecord],
+    *,
+    prefixes: frozenset[str] | None = None,
 ) -> str | None:
     for command in commands:
-        if command.enabled and triggers_conflict(command.name, alias):
+        if command.enabled and triggers_conflict(command.name, alias, prefixes):
             return f"触发词「{alias}」与自定义指令「{command.name}」冲突"
     return None
 

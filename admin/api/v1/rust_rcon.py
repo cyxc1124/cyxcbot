@@ -16,6 +16,7 @@ from admin.schemas.rust_rcon import (
     RustRconBindingUpdate,
     RustRconPasswordStatus,
 )
+from shared.config.command_aliases import command_prefixes
 from shared.config.command_conflicts import new_rcon_command_conflict
 from shared.config.rust_rcon import (
     RustRconBindingRecord,
@@ -24,7 +25,8 @@ from shared.config.rust_rcon import (
     normalize_port,
 )
 from shared.config.rust_rcon_custom import alias_custom_command_conflict
-from shared.config.service import get_config_service
+from shared.config.service import get_config_service, lock_command_settings
+from shared.config.types import AppConfigSnapshot
 from shared.db.models import RustRconBinding, RustRconBindingAllowedUser
 from shared.security.crypto import encrypt_value, mask_secret
 
@@ -75,13 +77,12 @@ async def _sync_allowed_users(
 
 
 def _ensure_alias_available(
+    snap: AppConfigSnapshot,
     alias: str,
     *,
     exclude_id: int | None = None,
     require_command_clear: bool = True,
 ) -> None:
-    svc = get_config_service()
-    snap = svc.get_snapshot()
     proposed = [item for item in snap.rust_rcon_bindings if item.id != exclude_id]
     previous = next(
         (item for item in snap.rust_rcon_bindings if item.id == exclude_id), None
@@ -113,7 +114,9 @@ def _ensure_alias_available(
             )
 
     custom_conflict = alias_custom_command_conflict(
-        alias, snap.rust_rcon_custom_commands
+        alias,
+        snap.rust_rcon_custom_commands,
+        prefixes=command_prefixes(snap.command_extra_prefixes),
     )
     if custom_conflict:
         raise HTTPException(
@@ -155,18 +158,11 @@ async def create_rust_rcon_binding(body: RustRconBindingCreate, _: AdminUser):
             status_code=status.HTTP_400_BAD_REQUEST, detail="主机地址不能为空"
         )
 
-    _ensure_alias_available(alias, require_command_clear=body.enabled)
-
     async with get_session() as session:
         async with session.begin():
-            existing = await session.scalar(
-                select(RustRconBinding).where(RustRconBinding.alias == alias)
-            )
-            if existing:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"触发词「{alias}」已存在",
-                )
+            await lock_command_settings(session)
+            snap = await get_config_service().read_command_settings(session)
+            _ensure_alias_available(snap, alias, require_command_clear=body.enabled)
 
             row = RustRconBinding(
                 alias=alias,
@@ -194,6 +190,7 @@ async def update_rust_rcon_binding(
 ):
     async with get_session() as session:
         async with session.begin():
+            await lock_command_settings(session)
             row = await session.scalar(
                 select(RustRconBinding)
                 .where(RustRconBinding.id == binding_id)
@@ -208,7 +205,7 @@ async def update_rust_rcon_binding(
             alias_changed = False
 
             decrypted = ""
-            snap = get_config_service().get_snapshot()
+            snap = await get_config_service().read_command_settings(session)
             for item in snap.rust_rcon_bindings:
                 if item.id == binding_id:
                     decrypted = item.password
@@ -251,7 +248,10 @@ async def update_rust_rcon_binding(
 
             if alias_changed or (row.enabled and not was_enabled):
                 _ensure_alias_available(
-                    row.alias, exclude_id=binding_id, require_command_clear=row.enabled
+                    snap,
+                    row.alias,
+                    exclude_id=binding_id,
+                    require_command_clear=row.enabled,
                 )
 
             if "name" in body.model_fields_set:
@@ -277,6 +277,7 @@ async def update_rust_rcon_binding(
 async def delete_rust_rcon_binding(binding_id: int, _: AdminUser):
     async with get_session() as session:
         async with session.begin():
+            await lock_command_settings(session)
             row = await session.get(RustRconBinding, binding_id)
             if not row:
                 raise HTTPException(
