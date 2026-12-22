@@ -1,7 +1,7 @@
 import { QueryObserver } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
-import type { PushBatch } from '../../api/types'
-import { createPushClient, keys, mergeBatch, refreshPush } from './queries'
+import type { PushBatch, PushReleaseResponse } from '../../api/types'
+import { applyRunningPage, createPushClient, keys, markSettled, mergeBatch, reconcileRelease, refreshPush } from './queries'
 
 const one = { id: 1, status: 'running' } as PushBatch
 const two = { ...one, id: 2 }
@@ -99,6 +99,66 @@ describe('push query isolation', () => {
     expect(cache.getQueryData(keys.running)).toEqual([two])
     expect(stall.getCurrentResult().isFetching).toBe(true)
     stop()
+    cache.clear()
+  })
+})
+
+describe('running batch pages', () => {
+  const three = { ...one, id: 3 }
+  const release = { batch: two, accepted_ids: [9], interval_seconds: 15, at_all: false, results: [] } satisfies PushReleaseResponse
+
+  it.each([false, true])('keeps a settled release out of the running list (parallel batch: %s)', parallel => {
+    const cache = createPushClient()
+    const other = parallel ? [one] : []
+    applyRunningPage(cache, undefined, { items: [two, ...other], next_before_id: null })
+    applyRunningPage(cache, undefined, { items: other, next_before_id: null })
+    expect(reconcileRelease(cache, release)).toEqual({ ...release, batch: null })
+    refreshPush(cache, keys.root, two)
+    expect(cache.getQueryData(keys.running)).toEqual(other)
+    refreshPush(cache, keys.root, three)
+    expect(cache.getQueryData(keys.running)).toEqual([three, ...other])
+    cache.clear()
+  })
+
+  it('preserves the last known progress and terminal result when release returns late', () => {
+    const cache = createPushClient()
+    const stopping = { ...two, abort_requested: true }
+    applyRunningPage(cache, undefined, { items: [stopping], next_before_id: null })
+    applyRunningPage(cache, undefined, { items: [two], next_before_id: null })
+    expect(reconcileRelease(cache, release).batch).toEqual(stopping)
+    const aborted = { ...two, status: 'aborted' }
+    cache.setQueryData(keys.recent, { items: [aborted] })
+    markSettled(cache, [two.id])
+    expect(reconcileRelease(cache, release).batch).toEqual(aborted)
+    cache.removeQueries({ queryKey: keys.recent })
+    applyRunningPage(cache, undefined, { items: [two], next_before_id: null })
+    expect(cache.getQueryData(keys.running)).toEqual([])
+    expect(reconcileRelease(cache, release).batch).toBeNull()
+    cache.clear()
+  })
+
+  it('retains the unread tail and applies settlement only inside the successful page', () => {
+    const cache = createPushClient()
+    applyRunningPage(cache, undefined, { items: [three, two], next_before_id: 2 })
+    expect(cache.getQueryData(keys.running)).toEqual([three, two])
+    applyRunningPage(cache, 2, { items: [one], next_before_id: null })
+    applyRunningPage(cache, undefined, { items: [two], next_before_id: 2 })
+    expect(cache.getQueryData(keys.running)).toEqual([two, one])
+    refreshPush(cache, keys.root, three)
+    expect(cache.getQueryData(keys.running)).toEqual([two, one])
+    applyRunningPage(cache, 2, { items: [], next_before_id: null })
+    expect(cache.getQueryData(keys.running)).toEqual([two])
+    cache.clear()
+  })
+
+  it('discards responses for cursors replaced by a new head page', () => {
+    const cache = createPushClient()
+    applyRunningPage(cache, undefined, { items: [two], next_before_id: 2 })
+    applyRunningPage(cache, undefined, { items: [three], next_before_id: 3 })
+    applyRunningPage(cache, 2, { items: [one], next_before_id: null })
+    expect(cache.getQueryData(keys.running)).toEqual([three, two])
+    applyRunningPage(cache, 3, { items: [two, one], next_before_id: null })
+    expect(cache.getQueryData(keys.running)).toEqual([three, two, one])
     cache.clear()
   })
 })

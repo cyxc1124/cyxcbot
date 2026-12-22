@@ -9,7 +9,12 @@ from test_push_maintenance import request
 from test_push_queue import isolated_push_db as _fixture
 
 from shared.db.defaults import utcnow
-from shared.db.models import PushBatch, PushDispatchJob, PushPlanTarget
+from shared.db.models import (
+    PushBatch,
+    PushChannelState,
+    PushDispatchJob,
+    PushPlanTarget,
+)
 from shared.push import PushQueueStore, outbox
 
 isolated_push_db = _fixture
@@ -136,6 +141,33 @@ async def test_aborted_lease_only_renews_until_receipt_is_saved(
         async with session() as db, db.begin():
             assert not await outbox.renew(db, claim)
             assert await outbox.lock_claim(db, bid)
+
+
+@pytest.mark.parametrize("remove_subscription", [False, True])
+async def test_lease_requires_a_current_recipient_without_pending_receipts(
+    isolated_push_db, remove_subscription
+):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    async with session() as db, db.begin():
+        item, bid, ticket = await stage(db, store)
+        claim = await outbox.take_job(db, bid, "first", "worker", ticket=ticket)
+    row = await store.get_item(item)
+    async with session() as db, db.begin():
+        if remove_subscription:
+            await store.revoke_removed(db, row.source_plugin, row.source_key, set())
+        else:
+            state = await db.get(PushChannelState, "onebot")
+            assert state.available
+            state.epoch += 1
+    async with session() as db, db.begin():
+        assert not await outbox.renew(db, claim)
+        assert await outbox.lock_claim(db, bid, claim.token)
+    await store.recover_interrupted_items()
+    row = await store.get_item(item)
+    assert row.status == ("expired" if remove_subscription else "pending")
+    assert row.targets[0].owner_batch_id is None
+    assert await store.recover_interrupted_items() == (0, 0)
 
 
 async def test_abort_persisted_before_claim_is_binding(isolated_push_db):

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field, model_validator
 
-from admin.schemas.push import PushSettingsResponse, PushSettingsUpdateRequest
+from admin.schemas.push import (
+    PushSettingsResponse,
+    PushSettingsUpdateRequest,
+    SettingsCommandId,
+)
 from shared.config.ai_image import CACHE_MAX_ENTRIES_DEFAULT, CACHE_MAX_ENTRIES_LIMIT
 from shared.config.message_templates import (
     DOUYIN_LINK_TEMPLATE_KEYS,
@@ -147,8 +151,6 @@ class CookieTestResultResponse(BaseModel):
 
 
 class SettingsUpdateRequest(PushSettingsUpdateRequest):
-    model_config = ConfigDict(extra="ignore")
-
     log_level: Optional[LogLevel] = None
     log_file_level: Optional[LogLevel] = None
     dynamic_monitor_interval: Optional[int] = Field(default=None, ge=10, le=3600)
@@ -178,7 +180,7 @@ class SettingsUpdateRequest(PushSettingsUpdateRequest):
     x_monitor_interval: Optional[int] = Field(default=None, ge=10, le=3600)
     x_monitor_use_stagger: Optional[bool] = None
     x_template_push: Optional[str] = Field(default=None, max_length=500)
-    x_api_bearer: Optional[str] = None
+    x_api_bearer: Optional[str] = Field(default=None, repr=False)
     ai_image_openai_api_key: Optional[str] = Field(
         default=None, max_length=512, repr=False
     )
@@ -199,8 +201,22 @@ class SettingsUpdateRequest(PushSettingsUpdateRequest):
     command_extra_prefixes: Optional[list[str]] = None
     link_parser_shared_media_dir: Optional[str] = Field(default=None, max_length=512)
     official_qq_app_id: Optional[str] = Field(default=None, max_length=64)
-    official_qq_app_secret: Optional[str] = None
+    official_qq_app_secret: Optional[str] = Field(default=None, repr=False)
     official_qq_is_sandbox: Optional[bool] = Field(
         default=None, description="兼容旧客户端，仅接受 false"
     )
     official_qq_use_websocket: Optional[bool] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_fields(cls, data: object) -> object:
+        # 无命令标识的旧客户端可携带额外字段；带标识的请求必须能原样撤销。
+        if isinstance(data, dict) and data.get("command_id") is None:
+            return {
+                key: value for key, value in data.items() if key in cls.model_fields
+            }
+        return data
+
+
+class PushSettingsCancelRequest(SettingsUpdateRequest):
+    command_id: SettingsCommandId = Field(...)

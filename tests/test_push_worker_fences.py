@@ -84,7 +84,10 @@ async def test_failed_recovery_does_not_block_subsequent_pages(
     assert await store.count_pending() == 3
 
 
-async def test_abort_retains_lease_for_outstanding_receipt(dispatcher_env, monkeypatch):
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_stop_retains_lease_for_outstanding_receipt(
+    dispatcher_env, monkeypatch, disconnect
+):
     store, d, *_ = dispatcher_env
     renewed = asyncio.Event()
     submitted = asyncio.Event()
@@ -93,7 +96,12 @@ async def test_abort_retains_lease_for_outstanding_receipt(dispatcher_env, monke
 
     async def renew(db, claim):
         updated = await actual(db, claim)
-        if updated and d._active_batches[claim.batch_id].abort_event.is_set():
+        active = d._active_batches[claim.batch_id]
+        if updated and (
+            active.channel_abort_events["onebot"].is_set()
+            if disconnect
+            else active.abort_event.is_set()
+        ):
             renewed.set()
         return updated
 
@@ -113,7 +121,16 @@ async def test_abort_retains_lease_for_outstanding_receipt(dispatcher_env, monke
     plan = await _stage(d)
     task = d.start_auto(plan)
     await asyncio.wait_for(submitted.wait(), 3)
-    batch = await d.abort_batch(plan.batch_id)
-    await task
+    if disconnect:
+        await d.channel_service.record_channel_disconnected(
+            "onebot", still_connected=False
+        )
+        await d.channel_service.record_channel_connected("onebot")
+        await task
+        batch = await d.get_batch(plan.batch_id)
+    else:
+        batch = await d.abort_batch(plan.batch_id)
+        await task
     assert batch.status == "completed"
+    assert batch.abort_requested is not disconnect
     assert (await store.get_item(plan.item_id)).targets[0].status == "sent"

@@ -205,9 +205,10 @@ async def approve_release(
     try:
         async with session_factory() as session:
             if interval_seconds is None:
-                interval = (
-                    await read_policy(session, lock=True)
-                ).push_target_interval_seconds
+                from shared.config.service import get_config_service
+
+                saved = await read_policy(session, lock=True)
+                interval = saved.release_interval(get_config_service().push_effective)
             else:
                 interval = resolve_interval(interval_seconds)
             batch = PushBatch(

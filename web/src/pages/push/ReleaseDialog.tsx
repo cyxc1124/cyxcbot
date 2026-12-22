@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { PushQueueItem } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
-import { createCommandId, channelLabel, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
+import { channelLabel, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
 
 type ReleaseDialogProps = {
   selection: PushQueueItem[]
@@ -10,18 +10,10 @@ type ReleaseDialogProps = {
   error?: string
   retry?: boolean
   onCancel: () => void
-  onConfirm: (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => Promise<void>
+  onConfirm: (allowUncertain: boolean) => void
 }
 
-export function ReleaseDialog(props: ReleaseDialogProps) {
-  const key = props.selection.map(({ id, version }) => `${id}:${version}`).join(',')
-  return <ReleaseConfirmation key={key} {...props} />
-}
-
-function ReleaseConfirmation({ selection, intervalSeconds, submitting, error, retry, onCancel, onConfirm }: ReleaseDialogProps) {
-  const [commandId] = useState(createCommandId)
-  // 后台轮询不能改变本次确认和网络重试使用的间隔。
-  const [expectedIntervalSeconds] = useState(intervalSeconds)
+export function ReleaseDialog({ selection, intervalSeconds, submitting, error, retry, onCancel, onConfirm }: ReleaseDialogProps) {
   const [confirmed, setConfirmed] = useState(false)
   const { itemCount, uniqueTargetCount, recipients } = summarizeSelection(selection)
   const uncertain = recipients.filter(({ target }) => target.status === 'uncertain')
@@ -40,7 +32,7 @@ function ReleaseConfirmation({ selection, intervalSeconds, submitting, error, re
             即将按原始时间从早到晚补发 <strong className="text-foreground">{itemCount}</strong> 条消息，
             涉及 <strong className="text-foreground">{uniqueTargetCount}</strong> 个群或好友，共 <strong className="text-foreground">{recipients.length}</strong> 次待投递。
           </p>
-          <p>同一目标跨插件发送间隔为 {expectedIntervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。</p>
+          <p>同一目标跨插件发送间隔为 {intervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。</p>
           {offline.length > 0 && (
             <p className="text-amber-700 dark:text-amber-300">
               {offline.length === recipients.length
@@ -48,9 +40,9 @@ function ReleaseConfirmation({ selection, intervalSeconds, submitting, error, re
                 : `其中 ${offline.length} 次投递的目标当前离线，提交时仍离线的目标将继续等待。`}
             </p>
           )}
-          {(retry || uncertain.length > 0 || offline.length > 0) && (
+          {(retry || error || uncertain.length > 0 || offline.length > 0) && (
             <div className="space-y-1">
-              <p className="font-medium text-foreground">本次按当前待决范围放行</p>
+              <p className="font-medium text-foreground">{error ? '原命令确认的目标' : '本次按当前待决范围放行'}</p>
               <ul className="max-h-32 divide-y divide-border overflow-auto rounded-lg border border-border px-3">
                 {recipients.map(({ item, target }) => (
                   <li key={`${item.id}-${target.id}`} className="break-all py-2">
@@ -73,16 +65,18 @@ function ReleaseConfirmation({ selection, intervalSeconds, submitting, error, re
               </label>
             </div>
           )}
+          {submitting && <p role="status">返回列表不会撤销请求。可在列表核实进度或中止批次。</p>}
         </div>
       }
       confirmLabel="确认放行"
-      cancelLabel="取消"
+      cancelLabel={submitting ? '返回列表' : '取消'}
       loading={submitting}
+      allowCloseWhileLoading
       error={error}
       confirmDisabled={disabled}
       onCancel={onCancel}
       onConfirm={() => {
-        if (!disabled && !submitting) void onConfirm(commandId, confirmed, expectedIntervalSeconds)
+        if (!disabled && !submitting) onConfirm(confirmed)
       }}
     />
   )

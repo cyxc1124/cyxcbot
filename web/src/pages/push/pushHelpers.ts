@@ -345,7 +345,7 @@ export function validatePushSettingsInput(intervalRaw: string, timeoutRaw: strin
   return null
 }
 
-// 在同一个确认框内重试网络请求时沿用操作 ID。
+// 确认后重试沿用原操作 ID。
 export function createCommandId() {
   return Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16).padStart(8, '0')).join('')
 }

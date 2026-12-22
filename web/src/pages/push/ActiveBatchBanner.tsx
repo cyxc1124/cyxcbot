@@ -9,11 +9,12 @@ import { isStopping } from './queries'
 
 interface ActiveBatchBannerProps {
   batches: PushBatch[]
+  notice?: string
   onUpdating?: () => void
   onUpdated: (batch?: PushBatch) => Promise<void> | void
 }
 
-export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatchBannerProps) {
+export function ActiveBatchBanner({ batches, notice, onUpdating, onUpdated }: ActiveBatchBannerProps) {
   const { showToast } = useToast()
   const [abortingIds, setAbortingIds] = useState<Set<number>>(() => new Set())
   const abortingRef = useRef<Set<number>>(new Set())
@@ -27,7 +28,7 @@ export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatc
   }, [])
 
   const running = batches.filter((b) => b.status === 'running')
-  if (running.length === 0) return null
+  if (!notice && running.length === 0) return null
 
   const handleAbort = async (batchId: number) => {
     if (abortingRef.current.has(batchId)) return
@@ -81,6 +82,11 @@ export function ActiveBatchBanner({ batches, onUpdating, onUpdated }: ActiveBatc
 
   return (
     <div className="space-y-3" aria-live="polite">
+      {notice && (
+        <p role="status" className="rounded-xl bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
+          {notice}
+        </p>
+      )}
       {running.map((batch) => {
         const done = batch.completed_items + batch.failed_items + batch.aborted_items
         const percent = batch.total_items > 0 ? Math.min(100, Math.round((done / batch.total_items) * 100)) : 0

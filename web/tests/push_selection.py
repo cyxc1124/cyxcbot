@@ -13,6 +13,7 @@ def check_page(
     opened: bool = False,
     fail: bool = False,
     refresh: bool = False,
+    auto_refresh: bool = False,
 ):
     records = action == "retry"
     ignore = action == "ignore"
@@ -56,6 +57,13 @@ def check_page(
         if endpoint.startswith("push/queue/"):
             details.append(route)
             return
+        history = [
+            dict(i, queue_item_id=i["id"], can_re_release=True, outcome="failed")
+            for i in items
+        ]
+        if auto_refresh and details:
+            history[0].update(can_re_release=False, queue_item_status="completed")
+            history.insert(0, dict(history[0], id=203, outcome="success"))
         data = {
             "setup/status": dict(initialized=True),
             "auth/me": dict(username="review", is_admin=True),
@@ -63,15 +71,7 @@ def check_page(
                 qq=dict(connected=True), official_qq=dict(connected=False)
             ),
             "push/queue": dict(items=items, total=2, pending_total=2),
-            "push/records": dict(
-                items=[
-                    dict(
-                        i, queue_item_id=i["id"], can_re_release=True, outcome="failed"
-                    )
-                    for i in items
-                ],
-                total=2,
-            ),
+            "push/records": dict(items=history, total=len(history)),
             "push/summary": dict(pending_count=2),
             "push/settings": dict(push_target_interval_seconds=15),
             "push/batches": dict(items=[] if fail else [batch]),
@@ -89,8 +89,13 @@ def check_page(
         expect(page.get_by_role("button", name="读取中…")).to_be_disabled()
         expect(retry.last).to_be_disabled()
         assert len(details) == 1
-        if refresh:
-            page.get_by_text("刷新记录", exact=True).click()
+        if refresh or auto_refresh:
+            if auto_refresh:
+                with page.expect_response("**/push/records?*"):
+                    page.clock.fast_forward(2200)
+                expect(page.locator("article")).to_have_count(3)
+            else:
+                page.get_by_text("刷新记录", exact=True).click()
             expect(retry.first).to_be_enabled()
             details[0].fulfill(json=first)
             with page.expect_request("**/push/queue/202"):
@@ -171,6 +176,136 @@ def check_page(
     page.close()
 
 
+def check_stalled_write(page: Page, action: str):
+    """Leave a pending POST, abort independently and replay only the original body."""
+    records = action == "retry"
+    ignore = action == "ignore"
+    original = message(201, 2)
+    original["targets"][0]["status"] = "uncertain"
+    batch = dict(
+        id=7,
+        status="running",
+        total_items=1,
+        completed_items=0,
+        failed_items=0,
+        aborted_items=0,
+    )
+    writes = []
+    held = []
+    aborts = []
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+
+    def serve(route: Route) -> None:
+        path = urlsplit(route.request.url).path
+        if not path.startswith("/api/v1/"):
+            route.fulfill(
+                path=DIST / (path[1:] if path.startswith("/assets/") else "index.html")
+            )
+            return
+        endpoint = path.removeprefix("/api/v1/")
+        if endpoint == "push/batches/7/abort":
+            aborts.append(endpoint)
+            batch.update(status="aborted", aborted_items=1)
+            route.fulfill(json=dict(batch=batch, pending_count=1))
+            return
+        if route.request.method == "POST":
+            writes.append((endpoint, route.request.post_data_json))
+            if len(writes) == 1:
+                held.append(route)
+                return
+            if ignore:
+                route.fulfill(json=dict(results=[], ignored_ids=[201]))
+            elif records:
+                route.fulfill(json=dict(results=[], accepted_ids=[]))
+            else:
+                route.fulfill(json=dict(results=[], accepted_ids=[201], batch=batch))
+            return
+        # A release was accepted, an ignore coincides with another batch,
+        # and a record retry has not reached the server at all.
+        running = (ignore or writes) and not records and batch["status"] == "running"
+        data = {
+            "setup/status": dict(initialized=True),
+            "auth/me": dict(username="review", is_admin=True),
+            "connections/bots": dict(
+                qq=dict(connected=True), official_qq=dict(connected=False)
+            ),
+            "push/queue": dict(
+                items=[message(202, 3) if writes else original],
+                total=1,
+                pending_total=1,
+            ),
+            "push/queue/201": original,
+            "push/records": dict(
+                items=[
+                    dict(
+                        original,
+                        queue_item_id=201,
+                        can_re_release=True,
+                        outcome="failed",
+                    )
+                ],
+                total=1,
+            ),
+            "push/summary": dict(pending_count=1),
+            "push/settings": dict(push_target_interval_seconds=3 if writes else 15),
+            "push/batches": dict(items=[batch] if running else []),
+        }
+        route.fulfill(json=data.get(endpoint, {}))
+
+    page.route("**/*", serve)
+    page.clock.install()
+    page.goto("http://push.test/push/" + ("records" if records else "queue"))
+    dialog = page.get_by_role("dialog")
+    title = "忽略" if ignore else "放行"
+    confirm = dialog.get_by_text("确认" + title, exact=True)
+    page.get_by_text("再次放行" if records else title, exact=True).click()
+    if not ignore:
+        dialog.get_by_role("checkbox").check()
+    with page.expect_request("**/push/queue/" + ("ignore" if ignore else "release")):
+        confirm.click()
+    expect(dialog.get_by_text("返回列表", exact=True)).to_be_enabled()
+    if ignore:
+        page.keyboard.press("Escape")
+    else:
+        dialog.get_by_text("返回列表", exact=True).click()
+    expect(dialog).to_have_count(0)
+    abort = page.get_by_text("中止批次", exact=True)
+    if not records:
+        with page.expect_response("**/push/batches/7/abort"):
+            abort.click()
+        expect(abort).to_have_count(0)
+        assert len(aborts) == 1
+    assert len(writes) == 1 and held
+    page.clock.fast_forward(8100)
+    review = page.get_by_text("核对原命令并重试", exact=True)
+    expect(review).to_be_visible()
+    page.locator(
+        'a[href="/push/' + ("queue" if records else "records") + '"]'
+    ).first.click()
+    page.get_by_text("刷新列表" if records else "刷新记录", exact=True).wait_for()
+    review.click()
+    assert len(writes) == 1
+    if not ignore:
+        expect(dialog).to_contain_text("间隔为 15 秒")
+        expect(confirm).to_be_disabled()
+        dialog.get_by_role("checkbox").check()
+    confirm.click()
+    expect(dialog).to_have_count(0)
+    expect(review).to_have_count(0)
+    assert len(writes) == 2 and writes[0] == writes[1]
+    assert writes[0][1]["command_id"] and writes[0][1]["items"] == [
+        dict(id=201, version=2)
+    ]
+    held[0].fulfill(
+        json=dict(results=[], accepted_ids=[201], batch=dict(batch, status="running"))
+    )
+    page.wait_for_load_state("networkidle", timeout=4000)
+    expect(abort).to_have_count(0)
+    assert not errors, errors
+    page.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chromium")
@@ -178,6 +313,8 @@ if __name__ == "__main__":
             for opened in [False, True]:
                 check_page(browser.new_page(), action, opened=opened)
         for action in ["release", "ignore", "retry"]:
+            check_stalled_write(browser.new_page(), action)
             check_page(browser.new_page(), action, fail=True)
             check_page(browser.new_page(), action, refresh=True)
+        check_page(browser.new_page(), "retry", auto_refresh=True)
         browser.close()

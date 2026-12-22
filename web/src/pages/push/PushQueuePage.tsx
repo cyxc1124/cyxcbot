@@ -1,21 +1,17 @@
 import { useState } from 'react'
-import { ApiClientError } from '../../api/client'
 import type { PushCategory, PushQueueItem, PushQueueListResponse } from '../../api/types'
-import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { Pagination } from '../../components/Pagination'
 import { useToast } from '../../contexts/ToastContext'
 import { useQueue } from './usePushQueries'
-import { formatApiError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
-import { ReleaseDialog } from './ReleaseDialog'
+import { PushActionDialog } from './PushActionDialog'
+import { usePushAction } from './usePushAction'
 import { DeliveryHistory } from './DeliveryHistory'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
 import {
   CATEGORY_OPTIONS,
-  createCommandId,
-  actionStatusSummary,
   channelLabel,
   enqueueReasonLabel,
   eventTypeLabel,
@@ -24,9 +20,7 @@ import {
   type QueueSelection,
   reconcileSelection,
   removedSelectionCount,
-  releaseFeedback,
   selectAllVisible,
-  summarizeSelection,
   targetStatusMeta,
   targetTypeLabel,
   toggleSelectedItem,
@@ -61,16 +55,7 @@ export function PushQueuePage() {
   }
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
 
-  // 后台轮询可能改变分页，展示与提交都使用打开确认框时的选择和版本。
-  const [releaseSelection, setReleaseSelection] = useState<PushQueueItem[] | null>(null)
-  const [ignoreRequest, setIgnoreRequest] = useState<{ items: PushQueueItem[]; id: string } | null>(null)
-  const ignoreSelection = ignoreRequest?.items
-  const setIgnoreSelection = (items: PushQueueItem[] | null) =>
-    setIgnoreRequest(items ? { items, id: createCommandId() } : null)
-  const [submitError, setSubmitError] = useState('')
-  const ignoreSummary = summarizeSelection(ignoreSelection ?? [])
-
-  const { queue, summary, settings, runningBatches, loading, error, refresh, finishWrite, release, ignore } =
+  const { queue, summary, settings, runningBatches, batchNotice, loading, error, refresh, finishWrite, release, ignore } =
     useQueue({
       status: 'pending',
       category,
@@ -80,7 +65,8 @@ export function PushQueuePage() {
       page,
       page_size: PAGE_SIZE,
     })
-  const submitting = release.isPending || ignore.isPending
+  const action = usePushAction({ release, ignore, refresh }, () => setSelection(new Map()))
+  const awaitingResult = !!action.pending
   const [previous, setPrevious] = useState<PushQueueListResponse>()
   if (queue && queue !== previous) {
     setPrevious(queue)
@@ -136,56 +122,6 @@ export function PushQueuePage() {
     })
   }
 
-  const confirmRelease = async (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => {
-    if (submitting || !releaseSelection?.length) return
-    setSubmitError('')
-    try {
-      const res = await release.mutateAsync([releaseSelection, commandId, allowUncertain, expectedIntervalSeconds])
-      setReleaseSelection(null)
-      setSelection(new Map())
-      showToast(...releaseFeedback(res))
-    } catch (err) {
-      const message = formatApiError(err, '提交放行失败')
-      if (err instanceof ApiClientError && err.status === 409) {
-        showToast('error', message)
-        setReleaseSelection(null)
-        setSelection(new Map())
-      } else {
-        setSubmitError(message)
-      }
-    }
-  }
-
-  const confirmIgnore = async () => {
-    if (submitting || !ignoreRequest?.items.length) return
-    setSubmitError('')
-    try {
-      const res = await ignore.mutateAsync([ignoreRequest.items, '', ignoreRequest.id])
-      setIgnoreSelection(null)
-      setSelection(new Map())
-      const conflicts = res.results.filter((r) => r.status !== 'ignored')
-      if (res.ignored_ids.length > 0 && conflicts.length === 0) {
-        showToast('success', `已忽略 ${res.ignored_ids.length} 条消息的待处理目标${actionStatusSummary(res.results)}`)
-      } else if (res.ignored_ids.length > 0) {
-        showToast(
-          'info',
-          `已忽略 ${res.ignored_ids.length} 条消息的待处理目标${actionStatusSummary(res.results)}。${conflicts.length} 条状态已变化（${conflicts[0].message}）`,
-        )
-      } else {
-        showToast('error', conflicts[0]?.message || '所选消息已处理，请核对发送记录')
-      }
-    } catch (err) {
-      const message = formatApiError(err, '忽略操作失败')
-      if (err instanceof ApiClientError && err.status === 409) {
-        showToast('error', message)
-        setIgnoreSelection(null)
-        setSelection(new Map())
-      } else {
-        setSubmitError(message)
-      }
-    }
-  }
-
   const handleKeepItem = (item: PushQueueItem) => {
     setSelection((prev) => {
       if (!prev.has(item.id)) return prev
@@ -199,7 +135,7 @@ export function PushQueuePage() {
   const offlineChannels = Object.values(summary?.channels ?? {}).filter((ch) => !ch.available)
   const pendingTotal = queue?.pending_total ?? summary?.pending_count
   const allVisibleSelected = items.length > 0 && selectedItems.length === items.length
-  const intervalSeconds = settings?.push_target_interval_seconds ?? 15
+  const intervalSeconds = settings?.release_interval_seconds ?? settings?.push_target_interval_seconds ?? 15
 
   return (
     <div className="space-y-6">
@@ -236,7 +172,8 @@ export function PushQueuePage() {
         </p>
       )}
 
-      <ActiveBatchBanner batches={runningBatches} onUpdated={finishWrite} />
+      <PushActionDialog action={action} />
+      <ActiveBatchBanner batches={runningBatches} notice={batchNotice} onUpdated={finishWrite} />
 
       {error && <LoadErrorBanner message={error} onRetry={() => void refresh()} />}
 
@@ -343,16 +280,16 @@ export function PushQueuePage() {
             <button
               type="button"
               className="btn-primary px-3.5 py-1.5 text-xs"
-              disabled={!settings || !selectedItems.length || submitting || selectedItems.some((item) => item.handler_available === false || !!item.release_blocked_reason)}
-              onClick={() => setReleaseSelection(selectedItems)}
+              disabled={!settings || !selectedItems.length || awaitingResult || selectedItems.some((item) => item.handler_available === false || !!item.release_blocked_reason)}
+              onClick={() => action.open('release', selectedItems, intervalSeconds)}
             >
               批量放行 ({selectedItems.length})
             </button>
             <button
               type="button"
               className="btn-danger px-3.5 py-1.5 text-xs"
-              disabled={selectedItems.length === 0 || submitting}
-              onClick={() => setIgnoreSelection(selectedItems)}
+              disabled={selectedItems.length === 0 || awaitingResult}
+              onClick={() => action.open('ignore', selectedItems)}
             >
               忽略选中 ({selectedItems.length})
             </button>
@@ -427,8 +364,8 @@ export function PushQueuePage() {
                     <button
                       type="button"
                       className="btn-primary min-h-9 px-3 py-1.5 text-xs"
-                      disabled={!settings || submitting || item.handler_available === false || !!item.release_blocked_reason}
-                      onClick={() => setReleaseSelection([item])}
+                      disabled={!settings || awaitingResult || item.handler_available === false || !!item.release_blocked_reason}
+                      onClick={() => action.open('release', [item], intervalSeconds)}
                     >
                       放行
                     </button>
@@ -442,8 +379,8 @@ export function PushQueuePage() {
                     <button
                       type="button"
                       className="btn-danger min-h-9 px-3 py-1.5 text-xs"
-                      disabled={submitting}
-                      onClick={() => setIgnoreSelection([item])}
+                      disabled={awaitingResult}
+                      onClick={() => action.open('ignore', [item])}
                     >
                       忽略
                     </button>
@@ -561,43 +498,6 @@ export function PushQueuePage() {
           }}
         />
       )}
-
-      {releaseSelection && (
-        <ReleaseDialog
-          selection={releaseSelection}
-          intervalSeconds={intervalSeconds}
-          submitting={submitting}
-          error={submitError}
-          onCancel={() => {
-            setReleaseSelection(null)
-            setSubmitError('')
-          }}
-          onConfirm={confirmRelease}
-        />
-      )}
-
-      <ConfirmDialog
-        open={!!ignoreSelection?.length}
-        title="确认忽略剩余待处理目标"
-        message={
-          <div className="space-y-2">
-            <p>
-              仅忽略所选 {ignoreSummary.itemCount} 条消息中尚未放行的目标，
-              涉及 {ignoreSummary.uniqueTargetCount} 个群或好友，共 {ignoreSummary.recipients.length} 次待投递。
-            </p>
-            <p>已放行的目标会继续投递。如需停止人工补发，请使用「中止批次」。</p>
-          </div>
-        }
-        confirmLabel="确认忽略"
-        cancelLabel="取消"
-        loading={submitting}
-        error={submitError}
-        onCancel={() => {
-          setIgnoreSelection(null)
-          setSubmitError('')
-        }}
-        onConfirm={() => void confirmIgnore()}
-      />
     </div>
   )
 }

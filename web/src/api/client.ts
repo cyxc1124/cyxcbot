@@ -896,7 +896,7 @@ export const releasePushItems = (
   allowUncertain: boolean,
   expectedIntervalSeconds: number,
 ) =>
-  request<PushReleaseResponse>('/push/queue/release', {
+  pushRequest<PushReleaseResponse>('/push/queue/release', {
     method: 'POST',
     body: JSON.stringify({
       items: selection.map(({ id, version }) => ({ id, version })),
@@ -905,60 +905,57 @@ export const releasePushItems = (
       at_all: false,
       allow_uncertain: allowUncertain,
     }),
-  })
+  }, '放行请求超时，结果未确认')
 
 export const ignorePushItems = (selection: PushSelection[], reason = '', commandId?: string) =>
-  request<PushIgnoreResponse>('/push/queue/ignore', {
+  pushRequest<PushIgnoreResponse>('/push/queue/ignore', {
     method: 'POST',
     body: JSON.stringify({ items: selection.map(({ id, version }) => ({ id, version })), reason, command_id: commandId }),
-  })
+  }, '忽略请求超时，结果未确认')
 
 // 限制每次请求（含响应体）的等待时间，翻页时重新计时。
-async function batchRequest<T>(path: string, { signal: parent, method = 'GET' }: RequestInit = {}): Promise<T> {
+async function pushRequest<T>(
+  path: string,
+  { signal: parent, ...options }: RequestInit = {},
+  timeoutMessage = '读取批次超时，请稍后重试',
+  timeoutMs = 8000,
+): Promise<T> {
   const controller = new AbortController()
   const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(method === 'POST'
-        ? '中止请求超时，结果未确认，请核实后重试'
-        : '读取批次超时，请稍后重试'))
+      reject(new Error(timeoutMessage))
       controller.abort()
-    }, 8000)
+    }, timeoutMs)
   })
   try {
-    return await Promise.race([request<T>(path, { signal, method }), deadline])
+    return await Promise.race([request<T>(path, { ...options, signal }), deadline])
   } finally {
     clearTimeout(timer)
   }
 }
 
 export const getPushBatches = (params: { status?: string; limit?: number; before_id?: number } = {}, signal?: AbortSignal) =>
-  batchRequest<PushBatchListResponse>(
+  pushRequest<PushBatchListResponse>(
     `/push/batches${buildQuery(params as Record<string, string | number | undefined>)}`,
     { signal },
   )
 
-export async function getRunningPushBatches(signal?: AbortSignal): Promise<PushBatch[]> {
-  const running: PushBatch[] = []
-  let beforeId: number | undefined
-  do {
-    const page = await getPushBatches({ status: 'running', limit: 100, before_id: beforeId }, signal)
-    running.push(...page.items)
-    const next: number | null = page.next_before_id
-    if (next != null && (!Number.isSafeInteger(next) || next < 1 || (beforeId != null && next >= beforeId))) {
-      throw new Error('批次分页位置无效，请刷新后重试')
-    }
-    beforeId = next ?? undefined
-  } while (beforeId !== undefined)
-  return running
+export async function getRunningPushBatchPage(beforeId?: number, signal?: AbortSignal) {
+  const page = await getPushBatches({ status: 'running', limit: 100, before_id: beforeId }, signal)
+  const next = page.next_before_id
+  if (next != null && (!Number.isSafeInteger(next) || next < 1 || (beforeId != null && next >= beforeId))) {
+    throw new Error('批次分页位置无效，请刷新后重试')
+  }
+  return page
 }
 
 export const getPushBatch = (batchId: number) =>
-  batchRequest<PushBatch>(`/push/batches/${batchId}`)
+  pushRequest<PushBatch>(`/push/batches/${batchId}`)
 
 export const abortPushBatch = (batchId: number) =>
-  batchRequest<PushBatchAbortResponse>(`/push/batches/${batchId}/abort`, { method: 'POST' })
+  pushRequest<PushBatchAbortResponse>(`/push/batches/${batchId}/abort`, { method: 'POST' }, '中止请求超时，结果未确认，请核实后重试')
 
 export const getPushRecords = (params: {
   trigger_mode?: string
@@ -978,21 +975,20 @@ export const getPushRecords = (params: {
     { signal },
   )
 
-export const getPushSettings = (signal?: AbortSignal) => request<PushSettings>('/push/settings', { signal })
+export const getPushSettings = (signal?: AbortSignal) =>
+  pushRequest<PushSettings>('/push/settings', { signal }, '读取推送设置超时，请稍后重试')
 
 export const updatePushSettings = (data: PushSettingsUpdate) =>
-  request<PushSettings>('/push/settings', {
+  pushRequest<PushSettings>('/push/settings', {
     method: 'PATCH',
-    signal: AbortSignal.timeout(15000),
     body: JSON.stringify(data),
-  })
+  }, '保存推送设置超时，结果未确认，请核实后重试', 15000)
 
 export const cancelPushSettingsCommand = (command: PushSettingsCommand) =>
-  request<PushSettingsCancellation>('/push/settings/commands/cancel', {
+  pushRequest<PushSettingsCancellation>('/push/settings/commands/cancel', {
     method: 'POST',
     body: JSON.stringify(command),
-    signal: AbortSignal.timeout(15000),
-  })
+  }, '撤销请求超时，结果未确认，请重试撤销', 15000)
 
 export const getRecentLogs = (
   params: { limit?: number; min_level?: string } = {},

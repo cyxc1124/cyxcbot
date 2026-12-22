@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 
-from admin.schemas.push import PushSettingsCancelRequest, PushSettingsUpdateRequest
+from admin.schemas.push import PushSettingsUpdateRequest
+from admin.schemas.settings import PushSettingsCancelRequest
 from shared.config.service import ConfigService
 from shared.push.command_store import CommandConflict
 from shared.push.policy import FIELDS, PolicyConflict, PolicyUpdate
@@ -19,11 +20,8 @@ async def get_push_settings(service: ConfigService) -> dict:
         "push_version": saved.version,
         "push_effective_version": version,
         "push_effective": effective,
-        "push_synced": (
-            service.push_reload_complete
-            and saved.version == version
-            and saved.values() == effective
-        ),
+        "release_interval_seconds": saved.release_interval(effective),
+        "push_synced": saved.version == version and saved.values() == effective,
     }
 
 
@@ -33,7 +31,8 @@ def _policy_update(body: PushSettingsUpdateRequest, actor: str) -> PolicyUpdate:
         command_id=body.command_id,
         expected_version=body.expected_version,
         expected=body.expected.model_dump(exclude_none=True) if body.expected else None,
-        payload=body.model_dump(mode="json", exclude_none=True)
+        # 部分别名按显式字段合并，省略 enabled 与传入默认值 true 含义不同。
+        payload=body.model_dump(mode="json", exclude_none=True, exclude_unset=True)
         if body.command_id
         else {},
     )

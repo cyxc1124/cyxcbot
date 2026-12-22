@@ -7,6 +7,18 @@ from playwright.async_api import Page, Route, async_playwright, expect
 from push_confirmation import DIST
 
 
+def running_batch(batch_id: int) -> dict:
+    return dict(
+        id=batch_id,
+        status="running",
+        total_items=1,
+        completed_items=0,
+        failed_items=0,
+        aborted_items=0,
+        interval_seconds=15,
+    )
+
+
 async def check_activity(page: Page, view: str) -> None:
     release = asyncio.Event()
     held = asyncio.Event()
@@ -71,19 +83,6 @@ async def check_activity(page: Page, view: str) -> None:
         }
         await route.fulfill(json=data.get(key, {}))
 
-    def add(batch_id):
-        active.append(
-            dict(
-                id=batch_id,
-                status="running",
-                total_items=1,
-                completed_items=0,
-                failed_items=0,
-                aborted_items=0,
-                interval_seconds=15,
-            )
-        )
-
     await page.clock.install()
     await page.route("**/*", serve)
     await page.goto(f"http://push.test/push/{view}")
@@ -95,11 +94,11 @@ async def check_activity(page: Page, view: str) -> None:
             "当前没有待发送的消息" if view == "queue" else "暂无匹配的发送记录。",
             exact=True,
         ).wait_for()
-        add(1)
+        active.append(running_batch(1))
         await page.clock.fast_forward(10500)
         await abort.click(timeout=4000)
         await asyncio.wait_for(held.wait(), 3)
-        add(2)
+        active.append(running_batch(2))
         await page.clock.fast_forward(2200)
         await expect(page.get_by_text("补发批次 #2", exact=True)).to_be_visible()
         await abort.click(timeout=4000)
@@ -114,7 +113,7 @@ async def check_activity(page: Page, view: str) -> None:
 
         # A stuck poll should not need a manual refresh to discover batch 3.
         await asyncio.wait_for(blocked.wait(), 3)
-        add(3)
+        active.append(running_batch(3))
         await page.clock.fast_forward(8100)
         await page.wait_for_timeout(100)
         await page.clock.fast_forward(2200)
@@ -136,12 +135,85 @@ async def check_activity(page: Page, view: str) -> None:
         await page.close()
 
 
+async def check_paging(page: Page, view: str) -> None:
+    tail_started = asyncio.Event()
+    release_tail = asyncio.Event()
+    reads = 0
+    fail = False
+    rows = [running_batch(i) for i in range(101, 0, -1)]
+
+    async def serve(route: Route) -> None:
+        nonlocal reads
+        url = urlsplit(route.request.url)
+        if not url.path.startswith("/api/v1/"):
+            asset = url.path[1:] if url.path.startswith("/assets/") else "index.html"
+            await route.fulfill(path=DIST / asset)
+            return
+        key = url.path.removeprefix("/api/v1/")
+        if key == "push/batches" and "status=running" in url.query:
+            if "before_id=2" not in url.query:
+                await route.fulfill(json=dict(items=rows[:100], next_before_id=2))
+            else:
+                reads += 1
+                if reads == 1:
+                    tail_started.set()
+                    await release_tail.wait()
+                if fail:
+                    await route.fulfill(status=503, json={})
+                else:
+                    await route.fulfill(
+                        json=dict(items=rows[100:], next_before_id=None)
+                    )
+            return
+        data = {
+            "setup/status": dict(initialized=True),
+            "auth/me": dict(username="review", is_admin=True),
+            "connections/bots": dict(
+                qq=dict(connected=True), official_qq=dict(connected=False)
+            ),
+            "push/summary": dict(pending_count=0, active_batches=len(rows)),
+            "push/batches": dict(items=rows[:10]),
+            "push/settings": dict(push_target_interval_seconds=15),
+        }
+        await route.fulfill(json=data.get(key, dict(items=[], total=0)))
+
+    await page.clock.install()
+    await page.route("**/*", serve)
+    await page.goto(f"http://push.test/push/{view}")
+    abort = page.get_by_text("中止批次", exact=True)
+    notice = page.get_by_text("运行批次列表不完整")
+    try:
+        await asyncio.wait_for(tail_started.wait(), 4)
+        await expect(abort).to_have_count(100)
+        await expect(abort.first).to_be_enabled()
+        # The head keeps polling while a later cursor has not responded.
+        rows[0]["abort_requested"] = True
+        await page.clock.fast_forward(2200)
+        await expect(page.get_by_text("正在中止…", exact=True)).to_be_visible()
+        await page.clock.fast_forward(6100)
+        await expect(notice).to_be_visible()
+        await page.clock.fast_forward(2200)
+        await expect(abort).to_have_count(100)
+        await expect(page.get_by_text("补发批次 #1", exact=True)).to_be_visible()
+        await expect(notice).to_have_count(0)
+        assert reads >= 2
+        # A subsequent failure of the same cursor cannot retire known rows.
+        fail = True
+        await page.clock.fast_forward(2200)
+        await expect(notice).to_be_visible()
+        await expect(page.get_by_text("补发批次 #1", exact=True)).to_be_visible()
+    finally:
+        release_tail.set()
+        await page.close()
+
+
 async def main():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(channel="chromium")
         try:
             for view in ("queue", "records"):
                 await check_activity(await browser.new_page(), view)
+                await check_paging(await browser.new_page(), view)
         finally:
             await browser.close()
 

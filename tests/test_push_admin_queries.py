@@ -14,7 +14,7 @@ from test_push_admin_api import api_env as api_env
 from test_push_admin_contract import _api, _selection
 
 from shared.db.defaults import utcnow
-from shared.db.models import PushAttempt, PushDeliveryRecord
+from shared.db.models import PushAttempt, PushDecision, PushDeliveryRecord
 from shared.push import (
     EVENT_TYPE_PINNED,
     DeliveryRecordInput,
@@ -146,6 +146,82 @@ async def test_legacy_event_aliases_need_a_single_snapshot_even_after_cleanup(
         )
     assert deleted == 1
     assert [r["id"] for r in (await _api(api_env, path))["records"]] == [direct]
+
+
+@pytest.mark.parametrize(
+    "kind, original, alias", [("start", "777", "0777"), ("end", "0777", "777")]
+)
+async def test_cleaned_live_alias_with_identical_preview_and_recipient_stays_global(
+    api_env, kind, original, alias
+):
+    store = api_env["store"]
+
+    def live(room, suffix, groups):
+        message = [{"type": "text", "data": {"text": "直播" * 110 + suffix}}]
+        req = build_request_from_legacy_live_entry(
+            room,
+            kind,
+            {"groups": groups, "message": message},
+            session_id=f"{room}:123:4",
+        )
+        req.targets[0] = replace(
+            req.targets[0], status="sent", part_progress=1, total_parts=1
+        )
+        return req
+
+    first = live(original, "A", ["1001"])
+    second = live(alias, "B", ["1001", "1002"])
+    assert first.summary == second.summary and first.summary.endswith("…")
+    a = await store.enqueue(first)
+    item = await store.get_item(a.item_id)
+    old = await store.record_delivery(
+        store._item_record(
+            item,
+            item.targets,
+            trigger_mode="auto",
+            action="auto_push",
+            outcome="success",
+            reason="",
+        )
+    )
+    b = await store.enqueue(second)
+    assert a.item_id != b.item_id
+    direct = await _legacy_record(store, second, item_id=b.item_id)
+    path = f"queue/{b.item_id}"
+    assert [r["id"] for r in (await _api(api_env, path))["records"]] == [direct]
+
+    async with api_env["dispatcher"].session() as db, db.begin():
+        deleted, _ = await store.cleanup_terminal_items(
+            now=utcnow() + timedelta(days=31), session=db
+        )
+    assert deleted == 1
+    assert [r["id"] for r in (await _api(api_env, path))["records"]] == [direct]
+    records = {r["id"]: r for r in (await _api(api_env, "records"))["items"]}
+    assert records[old]["queue_item_id"] is None
+    assert records[old]["source_key"] == original
+    assert records[old]["targets"][0]["target_id"] == "1001"
+
+
+@pytest.mark.parametrize("identity", ["", "previous"])
+async def test_same_source_legacy_history_checks_subscription_identity(
+    api_env, identity
+):
+    store = api_env["store"]
+    req = _claim_request("1001")
+    req.targets[0] = replace(req.targets[0], status="sent")
+    item = await store.enqueue(req)
+    old = await _legacy_record(store, req)
+    async with api_env["dispatcher"].session() as db, db.begin():
+        db.add(
+            PushDecision(
+                event_key=item.dedupe_key,
+                target_key="group:1001",
+                subscription_id=identity,
+                decision="sent",
+            )
+        )
+    detail = await _api(api_env, f"queue/{item.item_id}")
+    assert [r["id"] for r in detail["records"]] == ([] if identity else [old])
 
 
 async def test_corrupt_targets_do_not_hide_other_records_or_invent_receipts(api_env):

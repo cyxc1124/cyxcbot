@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiClientError, getPushQueueItem } from '../../api/client'
-import type { PushCategory, PushQueueItem } from '../../api/types'
-import { ReleaseDialog } from './ReleaseDialog'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { getPushQueueItem } from '../../api/client'
+import type { PushCategory, PushRecordListResponse } from '../../api/types'
+import { useQueryClient } from '@tanstack/react-query'
+import { keys } from './queries'
+import { PushActionDialog } from './PushActionDialog'
+import { usePushAction } from './usePushAction'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { Pagination } from '../../components/Pagination'
@@ -18,12 +21,17 @@ import {
   isRecordExpired,
   outcomeMeta,
   platformLabel,
-  releaseFeedback,
   targetStatusMeta,
   targetTypeLabel,
 } from './pushHelpers'
 
 const PAGE_SIZE = 20
+
+// 只对照当前消息的记录，其他消息的轮询变化不应打断详情读取。
+function recordHistory(data: PushRecordListResponse | undefined, itemId: number) {
+  return data?.items.filter(row => row.queue_item_id === itemId)
+    .map(row => [row.id, row.can_re_release, row.queue_item_status, row.outcome].join(':')).join(',')
+}
 
 export function PushRecordsPage() {
   const { showToast } = useToast()
@@ -35,30 +43,33 @@ export function PushRecordsPage() {
   const [appliedSearch, setAppliedSearch] = useState('')
   const [page, setPage] = useState(1)
 
-  const [reReleaseRecord, setReReleaseRecord] = useState<PushQueueItem | null>(null)
-  const [submitError, setSubmitError] = useState('')
   const [loadingRecordId, setLoadingRecordId] = useState<number | null>(null)
 
-  const { data, batches, settings, runningBatches, loading, error, refresh, finishWrite, release } =
-    useRecords({
-      trigger_mode: triggerMode || undefined,
-      outcome: outcome || undefined,
-      category,
-      q: appliedSearch || undefined,
-      page,
-      page_size: PAGE_SIZE,
-    })
-  const submitting = release.isPending
+  const client = useQueryClient()
+  const params = {
+    trigger_mode: triggerMode || undefined,
+    outcome: outcome || undefined,
+    category,
+    q: appliedSearch || undefined,
+    page,
+    page_size: PAGE_SIZE,
+  }
+  const { data, batches, settings, runningBatches, batchNotice, loading, error, refresh, finishWrite, release, ignore } =
+    useRecords(params)
+  const action = usePushAction({ release, ignore, refresh })
   if (data && !data.items.length && page > Math.max(1, Math.ceil(data.total / PAGE_SIZE))) {
     setPage(Math.max(1, Math.ceil(data.total / PAGE_SIZE)))
   }
-  const detailRequest = useRef<AbortController | null>(null)
+  const detailRequest = useRef<{ controller: AbortController; current: () => boolean } | null>(null)
   const cancelDetail = useCallback(() => {
-    detailRequest.current?.abort()
+    detailRequest.current?.controller.abort()
     detailRequest.current = null
     setLoadingRecordId(null)
   }, [])
-  useEffect(() => cancelDetail, [triggerMode, outcome, category, appliedSearch, page, cancelDetail])
+  useLayoutEffect(() => cancelDetail, [triggerMode, outcome, category, appliedSearch, page, cancelDetail])
+  useLayoutEffect(() => {
+    if (detailRequest.current && !detailRequest.current.current()) cancelDetail()
+  }, [data, cancelDetail])
 
   const refreshRecords = () => {
     cancelDetail()
@@ -73,13 +84,17 @@ export function PushRecordsPage() {
   }
 
   const openReRelease = async (recordId: number, id: number | null) => {
-    if (!id || submitting || detailRequest.current) return
-    const request = new AbortController()
+    if (!id || action.pending || detailRequest.current) return
+    const history = recordHistory(data, id)
+    const request = {
+      controller: new AbortController(),
+      current: () => recordHistory(client.getQueryData<PushRecordListResponse>([...keys.records, params]), id) === history,
+    }
     detailRequest.current = request
     setLoadingRecordId(recordId)
     try {
-      const item = await getPushQueueItem(id, request.signal)
-      if (request.signal.aborted) return
+      const item = await getPushQueueItem(id, request.controller.signal)
+      if (request.controller.signal.aborted || !request.current()) return
       if (item.release_blocked_reason) {
         showToast('error', item.release_blocked_reason)
         refreshRecords()
@@ -92,31 +107,13 @@ export function PushRecordsPage() {
         void refresh()
         return
       }
-      setReReleaseRecord(item)
+      action.open('retry', [item], settings?.release_interval_seconds ?? settings?.push_target_interval_seconds ?? 15)
     } catch (err) {
-      if (!request.signal.aborted) showToast('error', formatApiError(err, '读取待发送消息失败'))
+      if (!request.controller.signal.aborted) showToast('error', formatApiError(err, '读取待发送消息失败'))
     } finally {
       if (detailRequest.current === request) {
         detailRequest.current = null
         setLoadingRecordId(null)
-      }
-    }
-  }
-
-  const handleConfirmReRelease = async (commandId: string, allowUncertain: boolean, expectedIntervalSeconds: number) => {
-    if (submitting || !reReleaseRecord) return
-    setSubmitError('')
-    try {
-      const res = await release.mutateAsync([[reReleaseRecord], commandId, allowUncertain, expectedIntervalSeconds])
-      setReReleaseRecord(null)
-      showToast(...releaseFeedback(res))
-    } catch (err) {
-      const message = formatApiError(err, '重新放行失败')
-      if (err instanceof ApiClientError && err.status === 409) {
-        showToast('error', message)
-        setReReleaseRecord(null)
-      } else {
-        setSubmitError(message)
       }
     }
   }
@@ -137,7 +134,9 @@ export function PushRecordsPage() {
         </button>
       </div>
 
+      <PushActionDialog action={action} />
       <ActiveBatchBanner
+        notice={batchNotice}
         batches={runningBatches}
         onUpdating={cancelDetail}
         onUpdated={finishWrite}
@@ -321,7 +320,7 @@ export function PushRecordsPage() {
                       <button
                         type="button"
                         className="btn-primary min-h-9 px-3 py-1.5 text-xs"
-                        disabled={!settings || submitting || loadingRecordId !== null}
+                        disabled={!settings || !!action.pending || loadingRecordId !== null}
                         aria-busy={loadingRecordId === rec.id}
                         onClick={() => void openReRelease(rec.id, rec.queue_item_id)}
                       >
@@ -382,21 +381,6 @@ export function PushRecordsPage() {
 
       {data && data.total > 0 && (
         <Pagination page={page} pageSize={PAGE_SIZE} total={data.total} onPageChange={setPage} />
-      )}
-
-      {reReleaseRecord && (
-        <ReleaseDialog
-          selection={[reReleaseRecord]}
-          intervalSeconds={settings?.push_target_interval_seconds ?? 15}
-          submitting={submitting}
-          retry
-          error={submitError}
-          onCancel={() => {
-            setReReleaseRecord(null)
-            setSubmitError('')
-          }}
-          onConfirm={handleConfirmReRelease}
-        />
       )}
     </div>
   )

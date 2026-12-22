@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  cancelPushSettingsCommand, getRunningPushBatches, getPushBatches, getPushBatch, abortPushBatch, releasePushItems, ApiClientError,
+  cancelPushSettingsCommand, getRunningPushBatchPage, getPushBatches, getPushBatch, abortPushBatch, releasePushItems, ApiClientError,
   getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken,
   getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin,
   pollDouyinQrcodeLogin, putPassword, streamLogs,
+  getPushSettings, updatePushSettings,
   updateDynamicTarget, updateLiveTarget, updateXTarget,
   deleteDynamicTarget, deleteLiveTarget, deleteXTarget, refreshXTargetProfile,
 } from './client'
@@ -300,10 +301,14 @@ it('uses the displayed subscription timestamps without losing microseconds on ev
   }
 })
 
-it('follows running batch cursors until the oldest abort control is reachable', async () => {
+it('returns each running batch page before the next cursor is fetched', async () => {
   fetchMock.mockResolvedValueOnce(Response.json({ items: [{ id: 8 }], next_before_id: 8 }))
     .mockResolvedValueOnce(Response.json({ items: [{ id: 2 }], next_before_id: null }))
-  expect((await getRunningPushBatches()).map(batch => batch.id)).toEqual([8, 2])
+  const page = await getRunningPushBatchPage()
+  expect(page.items).toEqual([{ id: 8 }])
+  expect(fetchMock).toHaveBeenCalledOnce()
+  const last = await getRunningPushBatchPage(page.next_before_id!)
+  expect(last.items).toEqual([{ id: 2 }])
   expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
     '/api/v1/push/batches?status=running&limit=100',
     '/api/v1/push/batches?status=running&limit=100&before_id=8',
@@ -312,13 +317,11 @@ it('follows running batch cursors until the oldest abort control is reachable', 
 
 it('cancels a slow read of the next batch page on navigation', async () => {
   const controller = new AbortController()
-  const reading = getRunningPushBatches(controller.signal)
+  const reading = getRunningPushBatchPage(8, controller.signal)
   const finished = expect(reading).rejects.toBeInstanceOf(ApiClientError)
-  replies[0]({ items: [{ id: 8 }], next_before_id: 8 })
-  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
   controller.abort()
   await finished
-  expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true)
+  expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true)
 })
 
 describe('push batch deadlines', () => {
@@ -326,17 +329,18 @@ describe('push batch deadlines', () => {
   afterEach(() => { vi.useRealTimers() })
 
   it('gives each cursor its own timeout, including when the full read exceeds the deadline', async () => {
-    const reading = getRunningPushBatches()
+    const reading = getRunningPushBatchPage()
     await vi.advanceTimersByTimeAsync(6500)
     replies[0]({ items: [{ id: 8 }], next_before_id: 8 })
+    const secondPage = getRunningPushBatchPage((await reading).next_before_id!)
     await vi.advanceTimersByTimeAsync(6500)
     replies[1]({ items: [{ id: 2 }], next_before_id: null })
-    expect((await reading).map(b => b.id)).toEqual([8, 2])
+    expect((await secondPage).items).toEqual([{ id: 2 }])
     expect(vi.getTimerCount()).toBe(0)
   })
 
   it.each([
-    ['running', () => getRunningPushBatches()],
+    ['running', () => getRunningPushBatchPage()],
     ['recent', () => getPushBatches({ limit: 10 })],
     ['detail', () => getPushBatch(5)],
     ['abort', () => abortPushBatch(5)],
@@ -350,19 +354,44 @@ describe('push batch deadlines', () => {
 
   it('allows a new read if a response body never settles after cancellation', async () => {
     fetchMock.mockResolvedValueOnce(new Response(new ReadableStream()))
-    const timedOut = expect(getRunningPushBatches()).rejects.toThrow('读取批次超时')
+    const timedOut = expect(getRunningPushBatchPage()).rejects.toThrow('读取批次超时')
     await vi.advanceTimersByTimeAsync(8000)
     await timedOut
     fetchMock.mockResolvedValueOnce(Response.json({ items: [{ id: 9 }], next_before_id: null }))
-    expect(await getRunningPushBatches()).toEqual([{ id: 9 }])
+    expect((await getRunningPushBatchPage()).items).toEqual([{ id: 9 }])
   })
 })
 
 it('rejects a repeating batch cursor without requesting the same page indefinitely', async () => {
   fetchMock.mockResolvedValueOnce(Response.json({ items: [{ id: 8 }], next_before_id: 8 }))
     .mockResolvedValueOnce(Response.json({ items: [{ id: 8 }], next_before_id: 8 }))
-  await expect(getRunningPushBatches()).rejects.toThrow('批次分页位置无效')
+  const page = await getRunningPushBatchPage()
+  await expect(getRunningPushBatchPage(page.next_before_id!)).rejects.toThrow('批次分页位置无效')
   expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+describe('push settings deadlines', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  const command = {
+    command_id: 'a'.repeat(32),
+    dynamic_online_push_timeout_minutes: 0,
+    expected: { dynamic_online_push_timeout_minutes: 90 },
+  }
+
+  it.each([
+    ['read', () => getPushSettings(), 8000, '读取推送设置超时'],
+    ['save', () => updatePushSettings(command), 15000, '保存推送设置超时'],
+    ['cancel', () => cancelPushSettingsCommand(command), 15000, '撤销请求超时'],
+  ] as const)('bounds %s even if the response body never settles', async (_, send, deadline, message) => {
+    fetchMock.mockResolvedValueOnce(new Response(new ReadableStream()))
+    const timedOut = expect(send()).rejects.toThrow(message)
+    await vi.advanceTimersByTimeAsync(deadline)
+    await timedOut
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true)
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
 })
 
 it('cancels the exact settings command, including its original field preconditions', async () => {

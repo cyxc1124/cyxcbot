@@ -1,30 +1,49 @@
-import { useEffect, useMemo, useRef } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
+import { queryOptions, skipToken, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   getPushBatches, getPushQueue, getPushRecords, getPushSettings,
-  getPushSummary, getRunningPushBatches, ignorePushItems, releasePushItems,
+  getPushSummary, getRunningPushBatchPage, ignorePushItems, releasePushItems,
 } from '../../api/client'
 import type { PushBatch } from '../../api/types'
 import { formatApiError } from '../../utils/apiError'
-import { ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, keys, refreshPush } from './queries'
+import {
+  ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, applyRunningPage, initialProgress, keys,
+  markSettled, reconcileRelease, refreshPush,
+} from './queries'
 
 const empty: PushBatch[] = []
 
-function useActivity(hint: boolean, recent: PushBatch[] = empty) {
+function useActivity(hint: boolean) {
   const client = useQueryClient()
-  const running = useQuery({
-    queryKey: keys.running,
-    queryFn: ({ signal }) => getRunningPushBatches(signal),
-    refetchInterval: q => hint || q.state.error || q.state.data?.length ? ACTIVE_DELAY : DISCOVERY_DELAY,
+  // 队列和记录共用已知批次。各游标独立轮询和重试，离开页面时取消尚未完成的读取。
+  const { data: batches = empty } = useQuery<PushBatch[]>({
+    queryKey: keys.running, queryFn: skipToken, gcTime: Infinity,
   })
+  const { data: { cursors, settled } = initialProgress } = useQuery<typeof initialProgress>({
+    queryKey: keys.progress, queryFn: skipToken, gcTime: Infinity,
+  })
+  const pages = useQueries({
+    queries: [undefined, ...cursors].map(beforeId => queryOptions({
+      queryKey: [...keys.running, beforeId],
+      queryFn: async ({ signal }) => {
+        const page = await getRunningPushBatchPage(beforeId, signal)
+        signal.throwIfAborted()
+        applyRunningPage(client, beforeId, page)
+        return null
+      },
+      refetchInterval: q => q.state.error || hint || batches.length || cursors.length ? ACTIVE_DELAY : DISCOVERY_DELAY,
+    })),
+  })
+  const failed = pages.find(page => page.error)?.error
+  const batchNotice = failed
+    ? '运行批次列表不完整，部分状态可能已过期。将自动重试读取失败的页面。'
+    : pages.some(page => page.isPending) && (hint || batches.length || cursors.length)
+      ? '正在核实运行批次，当前列表可能不完整。' : ''
   const settings = useQuery({
     queryKey: keys.settings,
     queryFn: ({ signal }) => getPushSettings(signal),
     refetchInterval: IDLE_DELAY,
   })
-  // 最近批次与运行列表独立轮询，慢分页尚未结束时也要尊重已知终态。
-  const batches = useMemo(() => (running.data ?? empty).filter(batch =>
-    !recent.some(row => row.id === batch.id && row.status !== 'running')), [running.data, recent])
   const previous = useRef<PushBatch[]>(empty)
   useEffect(() => {
     const prior = previous.current
@@ -41,18 +60,24 @@ function useActivity(hint: boolean, recent: PushBatch[] = empty) {
   const refresh = () => refreshPush(client)
   const finishWrite = (batch?: PushBatch | null) => refreshPush(client, keys.root, batch)
   const release = useMutation({
-    mutationFn: (args: Parameters<typeof releasePushItems>) => releasePushItems(...args),
+    networkMode: 'always',
+    mutationFn: async (args: Parameters<typeof releasePushItems>) =>
+      reconcileRelease(client, await releasePushItems(...args)),
     onSettled: result => finishWrite(result?.batch),
   })
+  const ignore = useMutation({
+    networkMode: 'always',
+    mutationFn: (args: Parameters<typeof ignorePushItems>) => ignorePushItems(...args),
+    onSettled: () => refreshPush(client),
+  })
   return {
-    runningBatches: batches, settings: settings.data, refresh, finishWrite,
-    release, delay: batches.length || hint ? ACTIVE_DELAY : IDLE_DELAY,
-    error: running.error || settings.error,
+    runningBatches: batches, batchNotice, settled, settings: settings.data, refresh, finishWrite,
+    release, ignore, delay: batches.length || hint ? ACTIVE_DELAY : IDLE_DELAY,
+    error: failed || settings.error,
   }
 }
 
 export function useQueue(params: Parameters<typeof getPushQueue>[0]) {
-  const client = useQueryClient()
   const summary = useQuery({
     queryKey: keys.summary,
     queryFn: ({ signal }) => getPushSummary(signal),
@@ -64,24 +89,26 @@ export function useQueue(params: Parameters<typeof getPushQueue>[0]) {
     queryFn: ({ signal }) => getPushQueue(params, signal),
     refetchInterval: activity.delay,
   })
-  const ignore = useMutation({
-    mutationFn: (args: Parameters<typeof ignorePushItems>) => ignorePushItems(...args),
-    onSettled: () => refreshPush(client),
-  })
   const error = queue.error || summary.error || activity.error
   return {
-    ...activity, queue: queue.data, summary: summary.data, ignore,
+    ...activity, queue: queue.data, summary: summary.data,
     loading: queue.isPending, error: error ? formatApiError(error, '加载待发送队列失败') : '',
   }
 }
 
 export function useRecords(params: Parameters<typeof getPushRecords>[0]) {
+  const client = useQueryClient()
   const recent = useQuery({
     queryKey: keys.recent,
-    queryFn: ({ signal }) => getPushBatches({ limit: 10 }, signal),
+    queryFn: async ({ signal }) => {
+      const page = await getPushBatches({ limit: 10 }, signal)
+      signal.throwIfAborted()
+      markSettled(client, page.items.filter(b => b.status !== 'running').map(b => b.id))
+      return page
+    },
     refetchInterval: q => q.state.error || q.state.data?.items.some(b => b.status === 'running') ? ACTIVE_DELAY : DISCOVERY_DELAY,
   })
-  const activity = useActivity(!!recent.data?.items.some(b => b.status === 'running'), recent.data?.items)
+  const activity = useActivity(!!recent.data?.items.some(b => b.status === 'running'))
   const records = useQuery({
     queryKey: [...keys.records, params],
     queryFn: ({ signal }) => getPushRecords(params, signal),
@@ -89,7 +116,8 @@ export function useRecords(params: Parameters<typeof getPushRecords>[0]) {
   })
   const error = records.error || recent.error || activity.error
   return {
-    ...activity, data: records.data, batches: recent.data?.items ?? empty,
+    ...activity, data: records.data,
+    batches: recent.data?.items.filter(b => b.status !== 'running' || !activity.settled.has(b.id)) ?? empty,
     loading: records.isPending, error: error ? formatApiError(error, '加载发送记录失败') : '',
   }
 }

@@ -13,9 +13,16 @@ function describe(values: PushSettingsValues) {
 export function PushSettingsPage() {
   const editor = usePushSettingsEditor()
   const { saved, busy, conflict, pending, error, loadError } = editor
-  if (!saved) return loadError
-    ? <LoadErrorBanner message={loadError} onRetry={editor.verify} />
-    : <PageLoading />
+  if (!saved) return (
+    <>
+      {editor.rechecking && (
+        <p role="alert" className="text-sm text-amber-700 dark:text-amber-300">
+          上次保存结果尚未核实。已保留你的输入，需重新读取服务器设置。
+        </p>
+      )}
+      {loadError ? <LoadErrorBanner message={loadError} onRetry={editor.verify} /> : <PageLoading />}
+    </>
+  )
 
   const synced = isSynced(saved)
   const canReload = !synced && !pending && !conflict && !loadError

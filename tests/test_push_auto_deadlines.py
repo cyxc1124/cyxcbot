@@ -84,23 +84,34 @@ async def test_ready_expires_without_waiting_for_predecessor_receipt(
     assert sends == ["201", "202"]
 
 
-@pytest.mark.parametrize("missed_wakeup", [False, True])
+@pytest.mark.parametrize(
+    ("step", "missed_wakeup"),
+    [
+        ("_read_plan", False),
+        ("plan_epochs", False),
+        ("get_item", False),
+        ("plan_epochs", True),
+    ],
+)
 async def test_claimed_initialization_does_not_hold_an_expired_plan(
-    api_env, monkeypatch, missed_wakeup
+    api_env, monkeypatch, step, missed_wakeup
 ):
     await _online(api_env)
     d = api_env["dispatcher"]
     handler = _SimpleHandler({"100": {"10001"}})
     d.register_handler("dynamic_monitor", handler)
     entered, resume = asyncio.Event(), asyncio.Event()
-    read = d.store.plan_epochs
+    source = d if step == "_read_plan" else d.store
+    read = getattr(source, step)
 
-    async def blocked(bid):
-        entered.set()
-        await resume.wait()
-        return await read(bid)
+    async def blocked(*args, **kwargs):
+        result = await read(*args, **kwargs)
+        if not entered.is_set():
+            entered.set()
+            await resume.wait()
+        return result
 
-    monkeypatch.setattr(d.store, "plan_epochs", blocked)
+    monkeypatch.setattr(source, step, blocked)
     req = _claim_request("10001")
     if not missed_wakeup:
         # A claimed worker must stop its own read even if the sweeper is delayed.
@@ -123,11 +134,39 @@ async def test_claimed_initialization_does_not_hold_an_expired_plan(
                 )
             await d.reconcile()
         await _pending(api_env, plan.item_id)
+        await asyncio.wait_for(asyncio.shield(task), 3)
     finally:
         resume.set()
         await task
     assert not handler.sent
-    await _pending(api_env, plan.item_id)
+    row = await _pending(api_env, plan.item_id)
+    async with d.session() as db:
+        assert (await db.get(PushDispatchJob, plan.batch_id)).phase == outbox.CLOSED
+    result = await _api(api_env, "queue/release", {"items": [_selection(row)]})
+    await d.wait_for_batch(result["batch"]["id"])
+    assert handler.sent == [("201", "10001")]
+
+
+async def test_real_deadline_before_claim_when_timer_is_missing(api_env):
+    await _online(api_env)
+    d = api_env["dispatcher"]
+    handler = _SimpleHandler({"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    req = replace(_claim_request("10001"), event_time=utcnow() - timedelta(seconds=59))
+    plan = await _stage(api_env, req)
+    assert plan.ticket
+    d._cancel_deadline(plan.batch_id)
+    await asyncio.sleep(
+        (req.event_time + timedelta(minutes=1) - utcnow()).total_seconds() + 0.05
+    )
+    await asyncio.wait_for(d.start_auto(plan), 3)
+    row = await _pending(api_env, plan.item_id)
+    assert not handler.sent and not row["delivery_attempts"]
+    async with d.session() as db:
+        assert (await db.get(PushDispatchJob, plan.batch_id)).phase == outbox.CLOSED
+    result = await _api(api_env, "queue/release", {"items": [_selection(row)]})
+    await d.wait_for_batch(result["batch"]["id"])
+    assert handler.sent == [("201", "10001")]
 
 
 async def test_predecessor_can_only_extend_ready_until_utc_limit(api_env, monkeypatch):

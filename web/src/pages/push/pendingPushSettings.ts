@@ -2,10 +2,11 @@ import { useSyncExternalStore } from 'react'
 import type { PushSettingsCommand } from '../../api/types'
 
 type Pending = { command: PushSettingsCommand; cancelling: boolean }
+type Snapshot = { current?: Pending; revision: number }
 
-// Keep only the unresolved command across navigation, never the editor's read baseline.
-// A full reload can also recover it when the tab permits session storage.
-const requests = new Map<string, Pending | undefined>()
+// Only the unresolved command survives a reload. The revision invalidates reads
+// started by another editor in this tab, without sharing either editor's values.
+const requests = new Map<string, Snapshot>()
 const listeners = new Set<() => void>()
 
 function subscribe(listener: () => void) {
@@ -13,24 +14,25 @@ function subscribe(listener: () => void) {
   return () => { listeners.delete(listener) }
 }
 
-function read(key: string) {
-  if (!requests.has(key)) {
-    let request: Pending | undefined
-    try {
-      const value = JSON.parse(sessionStorage.getItem(key) ?? 'null')
-      if (typeof value?.command?.command_id === 'string' && typeof value.cancelling === 'boolean') {
-        request = value
-      }
-    } catch { /* Storage may be unavailable. */ }
-    requests.set(key, request)
-  }
-  return requests.get(key)
+function read(key: string): Snapshot {
+  const cached = requests.get(key)
+  if (cached) return cached
+  let current: Pending | undefined
+  try {
+    const value = JSON.parse(sessionStorage.getItem(key) ?? 'null')
+    if (typeof value?.command?.command_id === 'string' && typeof value.cancelling === 'boolean') {
+      current = value
+    }
+  } catch { /* Storage may be unavailable. */ }
+  const snapshot = { current, revision: 0 }
+  requests.set(key, snapshot)
+  return snapshot
 }
 
-function put(key: string, request?: Pending) {
-  requests.set(key, request)
+function put(key: string, snapshot: Snapshot) {
+  requests.set(key, snapshot)
   try {
-    if (request) sessionStorage.setItem(key, JSON.stringify(request))
+    if (snapshot.current) sessionStorage.setItem(key, JSON.stringify(snapshot.current))
     else sessionStorage.removeItem(key)
   } catch { /* In-memory recovery still works across route changes. */ }
   listeners.forEach(listener => listener())
@@ -38,15 +40,16 @@ function put(key: string, request?: Pending) {
 
 export function usePendingPushSettings(username: string) {
   const key = 'cyxcbot_push_settings_' + username
-  const current = useSyncExternalStore(subscribe, () => read(key), () => read(key))
+  const snapshot = useSyncExternalStore(subscribe, () => read(key), () => read(key))
   return {
-    current,
+    ...snapshot,
     start(command: PushSettingsCommand, cancelling = false) {
       const attempt = { command, cancelling }
-      put(key, attempt)
-      return () => {
+      const { revision } = snapshot
+      put(key, { current: attempt, revision })
+      return (detached: boolean) => {
         // A detached editor must not acknowledge a newer retry or cancellation.
-        if (read(key) === attempt) put(key)
+        if (read(key).current === attempt) put(key, { revision: detached ? revision + 1 : revision })
       }
     },
   }

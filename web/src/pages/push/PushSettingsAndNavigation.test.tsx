@@ -39,19 +39,33 @@ vi.mock('@tanstack/react-query', () => ({
   useQueryClient: () => ({
     setQueryData: (_key: string[], data: PushSettings) => { hooks.data = data },
   }),
-  useQuery: ({ queryFn }: { queryFn: (ctx: { signal: AbortSignal }) => Promise<PushSettings> }) => ({
-    data: hooks.data, isError: !!hooks.error, error: hooks.error,
-    refetch: async () => {
-      try {
-        hooks.data = await queryFn({ signal: new AbortController().signal })
-        hooks.error = undefined
-        return { data: hooks.data }
-      } catch (error) {
-        hooks.error = error
-        return { isError: true }
-      }
-    },
-  }),
+  useQuery: ({ queryKey, queryFn }: {
+    queryKey: readonly unknown[]
+    queryFn: (ctx: { signal: AbortSignal }) => Promise<PushSettings>
+  }) => {
+    // A new query key cannot reuse an earlier snapshot. Tests provide the next
+    // response via hooks.data or by explicitly retrying a failed read.
+    const slot = hooks.index++
+    const key = JSON.stringify(queryKey)
+    if (slot in hooks.state && hooks.state[slot] !== key) {
+      hooks.data = undefined
+      hooks.error = undefined
+    }
+    hooks.state[slot] = key
+    return {
+      data: hooks.data, isError: !!hooks.error, error: hooks.error,
+      refetch: async () => {
+        try {
+          hooks.data = await queryFn({ signal: new AbortController().signal })
+          hooks.error = undefined
+          return { data: hooks.data }
+        } catch (error) {
+          hooks.error = error
+          return { isError: true }
+        }
+      },
+    }
+  },
   useMutation: ({ mutationFn }: { mutationFn: typeof updatePushSettings }) => ({
     isPending: hooks.isPending,
     mutateAsync: async (command: PushSettingsUpdate) => {
@@ -314,14 +328,16 @@ it.each([false, true])('isolates remounted drafts from a detached PATCH, older r
   expect(Form().pending).toBe(write.mock.calls[0][0])
   finish(success(write.mock.calls[0][0], { [timeout]: older ? 90 : 0, [interval]: 8 }))
   await first
-  expect(Form().saved).toBe(current)
+  expect(Form().saved).toBeUndefined()
   expect(Form().pending).toBeUndefined()
+  expect(page()).toContain('上次保存结果尚未核实')
+  hooks.data = older ? current : snapshot({ [timeout]: 0, [interval]: 8 }, 2)
   expect(Form().timeoutRaw).toBe('5')
+  expect(Form().intervalRaw).toBe('8')
   expect(hooks.showToast).not.toHaveBeenCalled()
-  if (!older) write.mockRejectedValueOnce(new ApiClientError('冲突', 409))
+  expect(Form().conflict).toBe(older ? undefined : 'confirm')
   await Form().save()
-  expect(write).toHaveBeenLastCalledWith({ [timeout]: 5, expected: { [timeout]: current[timeout] }, command_id: commandId })
-  expect(Form().conflict).toBe(older ? undefined : 'read')
+  expect(write).toHaveBeenLastCalledWith({ [timeout]: 5, expected: { [timeout]: 0 }, command_id: commandId })
 })
 
 it('keeps a remounted cancellation retry isolated from a late write response', async () => {
@@ -478,7 +494,10 @@ it('does not silently drop an explicit revert during a detached save of the same
   Form().setInterval('8')
   finish(success(write.mock.calls[0][0], { [timeout]: 0 }))
   await first
-  expect(Form().conflict).toBe('read')
+  expect(Form().rechecking).toBe(true)
+  hooks.error = new Error('核实失败')
+  expect(page()).toContain('上次保存结果尚未核实')
+  expect(page()).toContain('核实失败')
   await Form().save()
   expect(write).toHaveBeenCalledOnce()
   read.mockResolvedValueOnce(snapshot({ [timeout]: 0 }, 2))
@@ -507,4 +526,79 @@ it('recovers a lost cancellation receipt in the same tab for the issuing adminis
   expect(cancel).toHaveBeenCalledExactlyOnceWith(command)
   expect(write).not.toHaveBeenCalled()
   expect(removeItem).toHaveBeenCalledWith(key)
+})
+
+it('rechecks the baseline before an explicit restore entered after a detached save', async () => {
+  let finish!: (value: PushSettings) => void
+  write.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  Form().setTimeout('0')
+  hooks.effects = true
+  const first = Form().save()
+  hooks.detach()
+  hooks.state = []
+  hooks.isPending = false
+  expect(Form().timeoutRaw).toBe('90')
+  finish(success(write.mock.calls[0][0], { [timeout]: 0 }))
+  await first
+  expect(Form().saved).toBeUndefined()
+  expect(page()).toContain('上次保存结果尚未核实')
+  hooks.data = snapshot({ [timeout]: 0 }, 2)
+  expect(Form().timeoutRaw).toBe('0')
+  expect(page()).not.toContain('上次保存结果尚未核实')
+  Form().setTimeout('91')
+  Form().setTimeout('90')
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [timeout]: 90, expected: { [timeout]: 0 }, command_id: commandId })
+  Form().setInterval('9')
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [interval]: 9, expected: { [interval]: 2 }, command_id: commandId })
+})
+
+it('rechecks a detached cancellation and preserves conflicts with a later admin update', async () => {
+  write.mockRejectedValueOnce(new Error('保存超时'))
+  Form().setTimeout('0')
+  await Form().save()
+  let finish!: (value: ReturnType<typeof resolved>) => void
+  cancel.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  hooks.effects = true
+  const first = Form().cancel()
+  hooks.detach()
+  hooks.state = []
+  hooks.isPending = false
+  Form().setInterval('5')
+  finish(resolved(snapshot({ [timeout]: 0 }, 2), false))
+  await first
+  expect(Form().saved).toBeUndefined()
+  hooks.data = snapshot({ [timeout]: 0, [interval]: 12 }, 3)
+  expect(Form().timeoutRaw).toBe('0')
+  expect(Form().intervalRaw).toBe('5')
+  expect(Form().conflict).toBe('confirm')
+  expect(write).toHaveBeenCalledOnce()
+  Form().discard()
+  expect(Form().intervalRaw).toBe('12')
+  await Form().save()
+  expect(write).toHaveBeenCalledOnce()
+})
+
+it('retires a matching remounted draft so a later verify adopts another admin’s rollback', async () => {
+  let finish!: (value: PushSettings) => void
+  write.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  Form().setTimeout('0')
+  hooks.effects = true
+  const first = Form().save()
+  hooks.detach()
+  hooks.state = []
+  hooks.isPending = false
+  Form().setTimeout('0')
+  finish(success(write.mock.calls[0][0], { [timeout]: 0 }))
+  await first
+  expect(Form().rechecking).toBe(true)
+  hooks.data = snapshot({ [timeout]: 0 }, 2)
+  expect(Form().timeoutRaw).toBe('0')
+  read.mockResolvedValueOnce(snapshot({ [timeout]: 90 }, 3))
+  await Form().verify()
+  Form().setInterval('7')
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [interval]: 7, expected: { [interval]: 2 }, command_id: commandId })
+  expect(Form().timeoutRaw).toBe('90')
 })

@@ -1,6 +1,7 @@
 """An uncertain settings command and its cancellation have one durable decision."""
 
 import asyncio
+import secrets
 
 import pytest
 from sqlalchemy import select
@@ -9,7 +10,7 @@ from test_push_admin_contract import _api
 from test_push_policy import GENERAL, INTERVAL, PUSH, RATE, TIMEOUT, _patch, _read
 
 from admin.auth.jwt import create_access_token
-from shared.db.models import User
+from shared.db.models import PushCommand, User
 from shared.push import policy
 
 api_env = _api_env
@@ -63,11 +64,13 @@ async def test_cancel_before_delayed_write_survives_lost_response(
 
 
 @pytest.mark.parametrize("cancel_first", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
 async def test_settings_and_cancellation_serialize_on_policy_lock(
-    api_env, monkeypatch, cancel_first
+    api_env, monkeypatch, cancel_first, mixed
 ):
     env = api_env
-    await _patch(env, {TIMEOUT: 90})
+    await _patch(env, {TIMEOUT: 90, "dynamic_monitor_interval": 55}, GENERAL)
+    body = {**ORIGINAL, "dynamic_monitor_interval": 37} if mixed else ORIGINAL
     first_locked, waiting, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
     read = policy.read_policy
 
@@ -81,8 +84,8 @@ async def test_settings_and_cancellation_serialize_on_policy_lock(
         return current
 
     monkeypatch.setattr(policy, "read_policy", pause)
-    write = _patch(env, ORIGINAL, GENERAL, status=409 if cancel_first else 200)
-    cancel = _api(env, CANCEL, ORIGINAL)
+    write = _patch(env, body, GENERAL, status=409 if cancel_first else 200)
+    cancel = _api(env, CANCEL, body)
     first, second = (cancel, write) if cancel_first else (write, cancel)
     task = asyncio.create_task(first)
     try:
@@ -96,7 +99,19 @@ async def test_settings_and_cancellation_serialize_on_policy_lock(
     receipt = results[0 if cancel_first else 1]
     assert receipt["cancelled"] is cancel_first
     assert receipt["command_version"] == (None if cancel_first else 2)
-    assert (await _read(env))[TIMEOUT] == (90 if cancel_first else 0)
+    assert "dynamic_monitor_interval" not in receipt
+    current = await _read(env, GENERAL)
+    assert current[TIMEOUT] == (90 if cancel_first else 0)
+    assert current["dynamic_monitor_interval"] == (
+        37 if mixed and not cancel_first else 55
+    )
+    if mixed:
+        await _api(env, CANCEL, ORIGINAL, status=409)
+        await _patch(env, ORIGINAL, status=409)
+        await _patch(env, body, status=422)
+        changed = {**body, "dynamic_monitor_interval": 38}
+        await _api(env, CANCEL, changed, status=409)
+        await _patch(env, changed, GENERAL, status=409)
 
 
 async def test_cancel_committed_command_never_restores_old_values(api_env):
@@ -153,14 +168,19 @@ async def test_cancel_does_not_activate_an_unsynced_write(api_env, monkeypatch):
     assert (await _patch(env, ORIGINAL))["push_applied"]
 
 
-async def test_cancel_requires_original_command_and_is_scoped_to_admin(api_env):
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_cancel_requires_original_command_and_is_scoped_to_admin(api_env, mixed):
     env = api_env
+    body = (
+        {**ORIGINAL, "x_api_bearer": secrets.token_urlsafe(24)} if mixed else ORIGINAL
+    )
     await _patch(env, {TIMEOUT: 90})
-    await _api(env, CANCEL, ORIGINAL, headers=env["viewer_headers"], status=403)
+    await _api(env, CANCEL, body, headers=env["viewer_headers"], status=403)
     await _api(env, CANCEL, {TIMEOUT: 0}, status=422)
     await _api(env, CANCEL, {"command_id": "old"}, status=400)
     await _api(env, CANCEL, {**ORIGINAL, "expected": {RATE: True}}, status=400)
-    await _api(env, CANCEL, {**ORIGINAL, "actor": "admin"}, status=422)
+    await _api(env, CANCEL, {**body, "actor": "admin"}, status=422)
+    await _patch(env, {**body, "actor": "admin"}, GENERAL, status=422)
     async with env["dispatcher"].session() as db, db.begin():
         password_hash = await db.scalar(
             select(User.password_hash).where(User.username == "admin")
@@ -168,10 +188,55 @@ async def test_cancel_requires_original_command_and_is_scoped_to_admin(api_env):
         db.add(User(username="operator", password_hash=password_hash, is_admin=True))
     token = create_access_token("operator", password_hash=password_hash)
     operator = {"Authorization": f"Bearer {token}"}
-    other = await _api(env, CANCEL, ORIGINAL, headers=operator)
+    other = await _api(env, CANCEL, body, headers=operator)
     assert other["cancelled"] and not other["replayed"]
-    assert (await _patch(env, ORIGINAL))["push_applied"]
-    assert not (await _api(env, CANCEL, ORIGINAL))["cancelled"]
-    again = await _api(env, CANCEL, ORIGINAL, headers=operator)
+    assert (await _patch(env, body, GENERAL if mixed else PUSH))["push_applied"]
+    receipt = await _api(env, CANCEL, body)
+    assert not receipt["cancelled"] and "x_api_bearer" not in receipt
+    again = await _api(env, CANCEL, body, headers=operator)
     assert again["cancelled"] and again["replayed"] and not again["push_applied"]
     assert again[TIMEOUT] == 0 and again["push_version"] == 2
+    if mixed:
+        await _api(env, CANCEL, {**body, "x_api_bearer": ""}, status=409)
+        async with env["dispatcher"].session() as db:
+            rows = (await db.scalars(select(PushCommand))).all()
+            assert len(rows) == 2
+            assert all(
+                row.result in ({"cancelled": True}, {"version": 2}) for row in rows
+            )
+            assert all(len(row.request_signature) == 64 for row in rows)
+
+
+@pytest.mark.parametrize(
+    "partial, explicit",
+    [
+        ({"triggers": ["changed_alias"]}, {"enabled": True}),
+        ({"enabled": False}, {"triggers": []}),
+    ],
+)
+async def test_mixed_command_distinguishes_omitted_alias_fields(
+    api_env, partial, explicit
+):
+    env = api_env
+    await _patch(
+        env,
+        {TIMEOUT: 90, "command_aliases": {"status": {"enabled": False}}, "legacy": 1},
+        GENERAL,
+    )
+    body = {**ORIGINAL, "command_aliases": {"status": partial}}
+    changed = {**ORIGINAL, "command_aliases": {"status": {**partial, **explicit}}}
+    saved = await _patch(env, body, GENERAL)
+    alias = saved["command_aliases"]["status"]
+    assert not alias["enabled"] and alias["triggers"]
+    await _api(env, CANCEL, changed, status=409)
+    await _patch(env, changed, GENERAL, status=409)
+    replay = await _api(env, CANCEL, {**body, "log_level": None})
+    assert replay["replayed"] and not replay["cancelled"]
+    assert replay["command_version"] == saved["command_version"]
+    updated = await _patch(
+        env, {**changed, "command_id": "new", "expected": {TIMEOUT: 0}}, GENERAL
+    )
+    expected = {**alias, **explicit}
+    assert updated["command_aliases"]["status"] == expected
+    prior = await _patch(env, body, GENERAL)
+    assert prior["replayed"] and prior["command_aliases"]["status"] == expected

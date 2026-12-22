@@ -8,6 +8,7 @@ type ConfirmDialogProps = {
   cancelLabel?: string
   error?: string
   loading?: boolean
+  allowCloseWhileLoading?: boolean
   confirmDisabled?: boolean
   onConfirm: () => void
   onCancel: () => void
@@ -21,6 +22,7 @@ export function ConfirmDialog({
   cancelLabel = '取消',
   error,
   loading = false,
+  allowCloseWhileLoading = false,
   confirmDisabled = false,
   onConfirm,
   onCancel,
@@ -42,6 +44,7 @@ export function ConfirmDialog({
   }, [open])
 
   if (!open) return null
+  const canClose = !loading || allowCloseWhileLoading
 
   return (
     <dialog
@@ -50,10 +53,10 @@ export function ConfirmDialog({
       className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-md overflow-visible bg-transparent backdrop:bg-background/80 backdrop:backdrop-blur-xs"
       onCancel={(event) => {
         event.preventDefault()
-        if (!loading) onCancel()
+        if (canClose) onCancel()
       }}
       onClick={(event) => {
-        if (!loading && event.target === event.currentTarget) onCancel()
+        if (canClose && event.target === event.currentTarget) onCancel()
       }}
     >
       <div className="card max-h-[90dvh] space-y-5 overflow-y-auto shadow-xl">
@@ -65,7 +68,7 @@ export function ConfirmDialog({
         </div>
         {error && <p role="alert" className="break-words text-sm text-red-600 dark:text-red-400">{error}</p>}
         <div className="flex justify-end gap-3">
-          <button type="button" className="btn-secondary" disabled={loading} onClick={onCancel}>
+          <button type="button" className="btn-secondary" disabled={!canClose} onClick={onCancel}>
             {cancelLabel}
           </button>
           <button type="button" className="btn-danger" disabled={loading || confirmDisabled} onClick={onConfirm}>

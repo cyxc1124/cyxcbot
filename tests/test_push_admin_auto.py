@@ -8,6 +8,7 @@ from test_push_admin_api import _claim_request, _SimpleHandler
 from test_push_admin_api import api_env as _api_env
 from test_push_admin_contract import _api, _selection
 
+from admin.services.push import queries
 from shared.db.models import PushDispatchJob
 from shared.push import (
     CHANNEL_OFFICIAL_QQ,
@@ -16,9 +17,18 @@ from shared.push import (
     TargetSendResult,
     dispatcher,
     execution,
+    outbox,
+    policy,
+    queue_store,
 )
 
 api_env = _api_env
+
+
+def _job_clock(monkeypatch, clock):
+    # Admission, execution, lease recovery and the admin projection share UTC.
+    for module in (dispatcher, execution, outbox, policy, queue_store, queries):
+        monkeypatch.setattr(module, "utcnow", clock)
 
 
 async def _settings(env, minutes, *, limited=True):
@@ -99,7 +109,7 @@ async def test_deadline_inclusive_for_online_posts_only(api_env, monkeypatch, ki
     await _settings(api_env, 240)
     request = replace(_claim_request("10001"), event_type=kind)
     now = request.event_time + timedelta(minutes=240)
-    monkeypatch.setattr(dispatcher, "utcnow", lambda: now)
+    _job_clock(monkeypatch, lambda: now)
     staged = await _stage(api_env, request)
     assert not staged.batch_id
     row = await _api(api_env, f"queue/{staged.item_id}")
@@ -122,9 +132,10 @@ async def test_timeout_before_prepare_or_before_next_part_never_replays(
 ):
     await _settings(api_env, 1, limited=False)
     req = _claim_request("10001")
-    now = req.event_time
-    deadline = now + timedelta(minutes=1)
-    monkeypatch.setattr(execution, "utcnow", lambda: now)
+    deadline = req.event_time + timedelta(minutes=1)
+    # Advance through the cutoff without also simulating a missed worker heartbeat.
+    now = deadline - timedelta(seconds=1)
+    _job_clock(monkeypatch, lambda: now)
     starts = []
     rendered = []
 
@@ -241,7 +252,7 @@ async def test_approved_deadline_survives_relaxation_before_claim(
     async with d.session() as db:
         job = await db.get(PushDispatchJob, staged.batch_id)
         assert ensure_utc(job.auto_deadline_at) == deadline
-    monkeypatch.setattr(execution, "utcnow", lambda: deadline)
+    _job_clock(monkeypatch, lambda: deadline)
     await _settings(api_env, updated)
     await d.start_auto(staged)
     row = await _api(api_env, f"queue/{staged.item_id}")
@@ -272,11 +283,11 @@ async def test_tightening_interrupts_queued_render_and_never_revives_it(
     d.register_handler("dynamic_monitor", handler)
     await _settings(api_env, 0)
     request = _claim_request("10001")
+    now = request.event_time + timedelta(minutes=2)
+    _job_clock(monkeypatch, lambda: now)
     staged = await _stage(api_env, request)
     task = d.start_auto(staged)
     await asyncio.wait_for(entered.wait(), 3)
-    now = request.event_time + timedelta(minutes=2)
-    monkeypatch.setattr(execution, "utcnow", lambda: now)
     await _settings(api_env, 1)
     await _settings(api_env, 0)
     await asyncio.wait_for(task, 3)

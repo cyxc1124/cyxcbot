@@ -203,7 +203,6 @@ class ConfigService:
         self._push_loaded_version: int | None = None
         self.push_active_timeout = DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES
         self._push_write_version = 0
-        self.push_reload_complete = False
         self._reload_callbacks: List[ReloadCallback] = []
         self._reload_lock = asyncio.Lock()
         self._reload_task: asyncio.Task[AppConfigSnapshot] | None = None
@@ -534,7 +533,6 @@ class ConfigService:
             ),
         )
         self._push_loaded_version = settings[policy.VERSION_KEY]
-        self.push_reload_complete = False
         bilibili_account_pool.configure(bilibili_accounts)
         apply_nonebot_superusers(self._snapshot.nonebot_superusers)
         warn_rust_rcon_command_alias_conflicts(
@@ -558,7 +556,6 @@ class ConfigService:
             return
         self.push_effective_version = self._push_loaded_version
         self.push_effective = {k: getattr(self._snapshot, k) for k in policy.FIELDS}
-        self.push_reload_complete = True
         self.push_active_timeout = self._snapshot.dynamic_online_push_timeout_minutes
 
     def observe_push_policy(self, version: int, minutes: int) -> None:
@@ -566,7 +563,6 @@ class ConfigService:
         if version <= (self.push_effective_version or 0):
             return
         self._push_write_version = max(self._push_write_version, version)
-        self.push_reload_complete = False
         self.push_active_timeout = policy.stricter_timeout(
             self.push_active_timeout, minutes
         )

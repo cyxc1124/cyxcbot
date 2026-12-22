@@ -19,12 +19,12 @@ from admin.schemas.push import (
     PushRecordListResponse,
     PushReleaseRequest,
     PushReleaseResponse,
-    PushSettingsCancelRequest,
     PushSettingsCancelResponse,
     PushSettingsResponse,
     PushSettingsUpdateRequest,
     PushSummaryResponse,
 )
+from admin.schemas.settings import PushSettingsCancelRequest
 from admin.services.push.commands import (
     abort_push_batch,
     ignore_push_items,

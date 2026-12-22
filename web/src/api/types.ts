@@ -1140,6 +1140,7 @@ export interface PushSettingsValues {
 }
 
 export interface PushSettings extends PushSettingsValues {
+  release_interval_seconds?: number
   push_version: number
   push_effective_version: number | null
   push_effective: PushSettingsValues

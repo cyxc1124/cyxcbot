@@ -17,8 +17,13 @@ type Draft = {
   [K in Field]?: {
     raw: K extends typeof rate ? boolean : string
     original: PushSettingsValues[K]
-    restoring: boolean
   }
+}
+
+function matches(value: string | boolean, saved: number | boolean) {
+  return typeof value === 'boolean'
+    ? value === saved
+    : /^\d+$/.test(value) && Number(value) === saved
 }
 
 function pick(values: PushSettingsValues, keys: readonly Field[]): Partial<PushSettingsValues> {
@@ -37,8 +42,10 @@ export function usePushSettingsEditor() {
   const pending = requests.current?.command
   const cancelling = requests.current?.cancelling
   const client = useQueryClient()
-  // A detached editor may settle its own command, never another editor's read baseline.
-  const [queryKey] = useState(() => ['push-settings-editor', createCommandId()])
+  // A detached receipt may predate a later admin's update. Fetch a new snapshot
+  // even if the previous read is still in flight, keeping the draft's own baselines.
+  const [editor, setEditor] = useState(() => ({ id: createCommandId(), revision: requests.revision }))
+  const queryKey = ['push-settings-editor', editor.id, requests.revision]
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
@@ -47,15 +54,17 @@ export function usePushSettingsEditor() {
   const query = useQuery({
     queryKey,
     queryFn: ({ signal }) => getPushSettings(signal),
+    networkMode: 'always',
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     retry: false,
   })
   const mutation = useMutation({
     mutationFn: (command: PushSettingsCommand) => updatePushSettings(command),
+    networkMode: 'always',
     retry: false,
   })
-  const cancellation = useMutation({ mutationFn: cancelPushSettingsCommand, retry: false })
+  const cancellation = useMutation({ mutationFn: cancelPushSettingsCommand, networkMode: 'always', retry: false })
   const saved = query.data
   const [draft, setDraft] = useState<Draft>({})
   const [warning, setWarning] = useState<'read' | 'confirm'>()
@@ -68,10 +77,7 @@ export function usePushSettingsEditor() {
   const values = { [interval]: Number(intervalRaw), [timeout]: Number(timeoutRaw), [rate]: autoRateLimit }
   const edited = fields.filter(key => draft[key] && values[key] !== saved?.[key])
   const changed = edited.some(key => draft[key]?.original !== saved?.[key])
-  // A detached command can finish while its field is explicitly being reverted.
-  // Its receipt must not make the displayed pre-write value look verified.
-  const needsRead = !pending && fields.some(key => draft[key]?.restoring && values[key] === saved?.[key])
-  const conflict = needsRead ? 'read' : warning ?? (changed ? 'confirm' : undefined)
+  const conflict = warning ?? (changed ? 'confirm' : undefined)
   const reloading = pending?.expected_version !== undefined
   const retry = pending && !cancelling && (reloading || (
     fields.every(key => pending[key] === undefined || pending[key] === values[key]) &&
@@ -80,16 +86,12 @@ export function usePushSettingsEditor() {
 
   function edit(key: Field, value: string | boolean) {
     if (!saved) return
-    const same = typeof value === 'boolean'
-      ? value === saved[key]
-      : /^\d+$/.test(value) && Number(value) === saved[key]
-    const reset = !locked.current && pending?.[key] === undefined && same
+    const reset = !locked.current && pending?.[key] === undefined && matches(value, saved[key])
     setDraft(previous => ({
       ...previous,
       [key]: reset ? undefined : {
         raw: value,
         original: previous[key]?.original ?? saved[key],
-        restoring: same && pending?.[key] !== undefined,
       },
     }))
     setError('')
@@ -103,18 +105,29 @@ export function usePushSettingsEditor() {
         const field = previous[key]
         if (field === draft[key]) delete next[key]
         else if (field && applied?.[key] !== undefined) {
-          Object.assign(next, { [key]: { ...field, original: applied[key], restoring: false } })
+          Object.assign(next, { [key]: { ...field, original: applied[key] } })
         }
       }
       return next
     })
   }
 
+  function acceptMatching(current: PushSettings) {
+    accept(fields.filter(key => draft[key] && matches(draft[key].raw, current[key])))
+  }
+
+  // A matching draft has been fulfilled. Keeping it would silently reapply it
+  // if another admin later restores that field to the original value.
+  if (saved && editor.revision !== requests.revision) {
+    setEditor({ ...editor, revision: requests.revision })
+    acceptMatching(saved)
+  }
+
   async function verify() {
     const result = await query.refetch()
     if (!mounted.current || result.isError || !result.data || pending) return
     const current = result.data
-    accept(fields.filter(key => values[key] === current[key]))
+    acceptMatching(current)
     if (warning) setWarning('confirm')
     else if (!edited.some(key => values[key] !== current[key] && draft[key]?.original !== current[key]) &&
       isSynced(current)) showToast('info', '已核实，数据库与当前生效设置一致')
@@ -132,10 +145,10 @@ export function usePushSettingsEditor() {
         setError('撤销回执与请求不匹配，请重试撤销。')
         return
       }
-      finish()
+      finish(!mounted.current)
       if (!mounted.current) return
       client.setQueryData(queryKey, current)
-      accept(fields.filter(key => values[key] === current[key]))
+      acceptMatching(current)
       const superseded = !current.cancelled && fields.some(key =>
         command[key] !== undefined && command[key] !== current[key])
       setWarning(superseded ? 'confirm' : undefined)
@@ -156,7 +169,7 @@ export function usePushSettingsEditor() {
     } catch (err) {
       // A rejected retry cannot rule out an earlier attempt still waiting to commit.
       if (!pending && err instanceof ApiClientError && err.status >= 400 && err.status < 500 && err.status !== 408) {
-        finish()
+        finish(!mounted.current)
         if (err.status === 409) {
           setWarning('read')
           return
@@ -173,7 +186,7 @@ export function usePushSettingsEditor() {
     const changed = submitted.some(key => result[key] !== command[key])
     const applied = result.push_applied === true && isSynced(result)
     const superseded = result.replayed && result.command_version !== result.push_version
-    if (changed || applied || superseded) finish()
+    if (changed || applied || superseded) finish(!mounted.current)
     if (!mounted.current) return
     client.setQueryData(queryKey, result)
     if (changed) {
@@ -222,6 +235,7 @@ export function usePushSettingsEditor() {
 
   return {
     saved, busy, error, conflict, pending, retry, reloading, cancelling,
+    rechecking: !saved && requests.revision !== editor.revision,
     loadError: query.isError ? formatApiError(query.error, '加载推送设置失败') : '',
     intervalRaw, timeoutRaw, autoRateLimit,
     setInterval: (value: string) => edit(interval, value),
