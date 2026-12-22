@@ -89,6 +89,9 @@ async def test_new_mixed_command_validates_persisted_prefix_and_rolls_back(api_e
     cfg = env["cfg"]
     await cfg.set_settings({"command_extra_prefixes": '["~"]'})
     assert "~" not in cfg.get_snapshot().command_extra_prefixes
+    # Setting the prefix materializes the command guard on a fresh DB.
+    previous = await cfg.get_setting("command_aliases")
+    assert json.loads(previous) == {}
     push = {TIMEOUT: 5, "command_id": "prefix"}
     await _patch(
         env,
@@ -96,7 +99,7 @@ async def test_new_mixed_command_validates_persisted_prefix_and_rolls_back(api_e
         GENERAL,
         status=400,
     )
-    assert await cfg.get_setting("command_aliases") is None
+    assert await cfg.get_setting("command_aliases") == previous
     assert (await _read(env))["push_version"] == 0
     saved = await _patch(env, push, PUSH)
     assert not saved["replayed"] and saved["command_version"] == 1

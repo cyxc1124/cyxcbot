@@ -1,3 +1,5 @@
+import { QueryClientProvider } from '@tanstack/react-query'
+import { createPushClient } from './queries'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { PushBacklogModal } from '../../components/PushBacklogModal'
@@ -47,7 +49,7 @@ describe('Push Management Center UI components & navigation', () => {
   })
 
   it('renders ActiveBatchBanner progress and abort control for running batches only', () => {
-    const html = renderToStaticMarkup(
+    const banner = (
       <ActiveBatchBanner
         batches={[
           {
@@ -69,7 +71,10 @@ describe('Push Management Center UI components & navigation', () => {
           },
         ]}
         onUpdated={() => {}}
-      />,
+      />
+    )
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={createPushClient()}>{banner}</QueryClientProvider>,
     )
     expect(html).toContain('补发批次 #7')
     expect(html).toContain('中止批次')

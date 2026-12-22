@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Settings } from '../../api/types'
-import { COMMAND_FIELDS } from '../../constants/commandAliases'
-import { buildForm } from './commandsForm'
+import { COMMAND_FIELDS, RUST_PLAYER_COMMAND_FIELDS } from '../../constants/commandAliases'
+import { buildCommandPatch, buildForm } from './commandsForm'
 
 function baseSettings(commandAliases: Settings['command_aliases']): Settings {
   return {
@@ -79,5 +79,49 @@ describe('buildForm', () => {
       baseSettings({ [status.id]: { enabled: true, triggers: ['自定义'] } }),
     )
     expect(form[status.id]).toEqual({ enabled: true, text: '自定义' })
+  })
+})
+
+describe('buildCommandPatch', () => {
+  const saved = {
+    ...baseSettings({ status: { enabled: true, triggers: ['status'] } }),
+    command_extra_prefixes: ['!', '.'],
+  }
+
+  it('keeps the switch, triggers and prefixes independent for two editors of the same snapshot', () => {
+    const first = buildForm(saved)
+    const second = buildForm(saved)
+    first.status!.enabled = false
+    second.status!.text = '新状态'
+    second.live_status!.text = '直播中'
+    expect(buildCommandPatch(saved, first, COMMAND_FIELDS, '!')).toEqual({
+      command_aliases: { status: { enabled: false } },
+      command_extra_prefixes: ['!'],
+    })
+    expect(buildCommandPatch(saved, second, COMMAND_FIELDS, '!\n.')).toEqual({
+      command_aliases: { status: { triggers: ['新状态'] }, live_status: { triggers: ['直播中'] } },
+    })
+  })
+
+  it('keeps explicit prefix clearing and ignores formatting-only edits', () => {
+    const form = buildForm(saved)
+    form.status!.text = '\n status \nstatus\n'
+    expect(buildCommandPatch(saved, form, COMMAND_FIELDS, '  ')).toEqual({ command_extra_prefixes: [] })
+    expect(buildCommandPatch(saved, form, COMMAND_FIELDS, ' ! \n.\n')).toMatchObject({ type: 'info' })
+  })
+
+  it('only sends the changed Rust command and uses the saved result as the next baseline', () => {
+    const fields = RUST_PLAYER_COMMAND_FIELDS
+    const form = buildForm(saved, fields)
+    form.rust_player_bind!.enabled = false
+    expect(buildCommandPatch(saved, form, fields)).toEqual({
+      command_aliases: { rust_player_bind: { enabled: false } },
+    })
+    const updated = baseSettings({ rust_player_bind: { enabled: false, triggers: ['新绑定'] } })
+    const next = buildForm(updated, fields)
+    next.rust_player_bind!.text = ''
+    expect(buildCommandPatch(updated, next, fields)).toEqual({
+      command_aliases: { rust_player_bind: { triggers: [] } },
+    })
   })
 })

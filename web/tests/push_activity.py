@@ -139,6 +139,67 @@ async def check_activity(page: Page, view: str) -> None:
         await page.close()
 
 
+async def check_abort_navigation(page: Page, status: int) -> None:
+    sent = asyncio.Event()
+    release = asyncio.Event()
+    batch = running_batch(7)
+    writes = []
+
+    async def serve(route: Route) -> None:
+        path = urlsplit(route.request.url).path
+        if not path.startswith("/api/v1/"):
+            asset = path[1:] if path.startswith("/assets/") else "index.html"
+            await route.fulfill(path=DIST / asset)
+            return
+        key = path.removeprefix("/api/v1/")
+        if key == "push/batches/7/abort":
+            writes.append(key)
+            sent.set()
+            await release.wait()
+            result = dict(batch, abort_requested=True)
+            if status == 200:
+                result.update(status="aborted", execution_phase="finished")
+            await route.fulfill(status=status, json=dict(batch=result, pending_count=0))
+            return
+        if key == "push/batches" and sent.is_set() and not release.is_set():
+            await route.fulfill(status=503, json={})
+            return
+        data = {
+            "setup/status": dict(initialized=True),
+            "auth/me": dict(username="review", is_admin=True),
+            "connections/bots": dict(
+                qq=dict(connected=True), official_qq=dict(connected=False)
+            ),
+            "push/summary": dict(pending_count=0, active_batches=1),
+            # A stale poll after the acknowledgement cannot re-enable the button.
+            "push/batches": dict(items=[batch]),
+            "push/settings": dict(push_target_interval_seconds=15),
+        }
+        await route.fulfill(json=data.get(key, dict(items=[], total=0)))
+
+    await page.route("**/*", serve)
+    await page.goto("http://push.test/push/records")
+    abort = page.get_by_role("button", name="中止批次", exact=True)
+    pending = page.get_by_role("button", name="提交中止请求…", exact=True)
+    try:
+        await abort.click(timeout=4000)
+        await asyncio.wait_for(sent.wait(), 3)
+        await page.get_by_role("link", name="待发送", exact=True).click()
+        await expect(page.get_by_text("运行批次列表不完整")).to_be_visible()
+        await expect(pending).to_be_disabled()
+        async with page.expect_response("**/push/batches?status=running*"):
+            release.set()
+        await expect(pending).to_have_count(0)
+        await expect(abort).to_have_count(0)
+        await expect(page.get_by_text("正在中止…", exact=True)).to_have_count(
+            int(status == 202)
+        )
+        assert len(writes) == 1
+    finally:
+        release.set()
+        await page.close()
+
+
 async def check_paging(page: Page, view: str) -> None:
     tail_started = asyncio.Event()
     release_tail = asyncio.Event()
@@ -215,6 +276,8 @@ async def main():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(channel="chromium")
         try:
+            for status in (200, 202):
+                await check_abort_navigation(await browser.new_page(), status)
             for view in ("queue", "records"):
                 await check_activity(await browser.new_page(), view)
                 await check_paging(await browser.new_page(), view)

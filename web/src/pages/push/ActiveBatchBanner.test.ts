@@ -1,28 +1,28 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Children, isValidElement, type ReactNode } from 'react'
+import { MutationObserver, type MutationObserverOptions } from '@tanstack/react-query'
+import { createPushClient, keys } from './queries'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
 import { abortPushBatch, getPushBatch } from '../../api/client'
 import type { PushBatch } from '../../api/types'
 const hooks = vi.hoisted(() => ({
-  values: [] as unknown[],
-  cursor: 0,
   effect: () => () => {},
 }))
 
 vi.mock('react', async (original) => ({
   ...await original<typeof import('react')>(),
   useEffect(effect: () => () => void) { hooks.effect = effect },
-  useState(initial: unknown) {
-    const i = hooks.cursor++
-    if (!(i in hooks.values)) hooks.values[i] = typeof initial === 'function' ? initial() : initial
-    return [hooks.values[i], (next: unknown) => {
-      hooks.values[i] = typeof next === 'function' ? next(hooks.values[i]) : next
-    }]
+  useRef: (current: unknown) => ({ current }),
+}))
+let client: ReturnType<typeof createPushClient>
+vi.mock('@tanstack/react-query', async original => ({
+  ...await original<typeof import('@tanstack/react-query')>(),
+  useQueryClient: () => client,
+  useMutation(options: MutationObserverOptions) {
+    const observer = new MutationObserver(client, options)
+    return { mutateAsync: observer.mutate }
   },
-  useRef(initial: unknown) {
-    const i = hooks.cursor++
-    return hooks.values[i] ??= { current: initial }
-  },
+  useMutationState: () => [],
 }))
 vi.mock('../../api/client', () => ({
   ApiClientError: class extends Error {},
@@ -37,11 +37,15 @@ const batch = { id: 5, status: 'running' } as PushBatch
 beforeEach(() => {
   vi.useFakeTimers()
   vi.resetAllMocks()
-  hooks.cursor = 0
-  hooks.values = []
+  client = createPushClient()
+  client.setQueryDefaults(keys.running, { gcTime: Infinity })
+  client.setQueryData(keys.running, [batch])
 })
 
-afterEach(() => vi.useRealTimers())
+afterEach(() => {
+  client.clear()
+  vi.useRealTimers()
+})
 
 function abortButton(node: ReactNode): (() => void) | undefined {
   for (const child of Children.toArray(node)) {
@@ -70,6 +74,17 @@ it.each([
   expect(onUpdating).toHaveBeenCalledOnce()
   expect(showToast).toHaveBeenCalledWith(kind, expect.stringContaining(message))
   expect(onUpdated).toHaveBeenCalledWith(status === 'unknown' ? undefined : returned)
+})
+
+it('does not start a verification request under a new admin after leaving the route', async () => {
+  vi.mocked(abortPushBatch).mockRejectedValue(new Error('登录状态已更新'))
+  const click = abortButton(ActiveBatchBanner({ batches: [batch], onUpdated: vi.fn() }))!
+  const unmount = hooks.effect()
+  click()
+  unmount()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(getPushBatch).not.toHaveBeenCalled()
+  expect(showToast).not.toHaveBeenCalled()
 })
 
 it('allows abort retry immediately after a failed POST while page reconciliation is pending', async () => {

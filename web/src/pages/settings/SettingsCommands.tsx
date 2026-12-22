@@ -1,7 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { patchSettings } from '../../api/client'
-import type { Settings } from '../../api/types'
 import { CommandAliasCard } from '../../components/CommandAliasCard'
 import {
   COMMAND_FIELDS,
@@ -12,9 +11,9 @@ import {
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import {
+  buildCommandPatch,
   buildExtraPrefixesText,
   buildForm,
-  parseLines,
   type CommandForm,
   type CommandFormValue,
 } from './commandsForm'
@@ -97,25 +96,13 @@ export function SettingsCommandsPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
 
-    const payload: Settings['command_aliases'] = {}
-    for (const field of COMMAND_FIELDS) {
-      const value = form[field.id]
-      if (!value) continue
-      const triggers = parseLines(value.text)
-      if (value.enabled && triggers.length === 0) {
-        showToast('error', `「${field.label}」已启用但未填写触发词`)
-        return
-      }
-      payload[field.id] = { enabled: value.enabled, triggers }
-    }
-    const extraPrefixes = parseLines(extraPrefixesText)
+    if (!syncedSettings) return
+    const patch = buildCommandPatch(syncedSettings, form, COMMAND_FIELDS, extraPrefixesText)
+    if ('message' in patch) return showToast(patch.type, patch.message)
 
     setSaving(true)
     try {
-      const updated = await patchSettings({
-        command_aliases: payload,
-        command_extra_prefixes: extraPrefixes,
-      })
+      const updated = await patchSettings(patch)
       setSettings(updated)
       setForm(buildForm(updated))
       setExtraPrefixesText(buildExtraPrefixesText(updated))

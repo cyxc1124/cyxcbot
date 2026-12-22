@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { CommandAliasCard } from '../../components/CommandAliasCard'
 import { AI_IMAGE_COMMAND_FIELDS } from '../../constants/commandAliases'
 import { useToast } from '../../contexts/ToastContext'
-import { buildForm, parseLines } from './commandsForm'
+import { buildCommandPatch, buildForm } from './commandsForm'
 import { useSettingsForm } from './SettingsContext'
 
 const FIELD = AI_IMAGE_COMMAND_FIELDS[0]
@@ -24,12 +24,10 @@ export function SettingsAiImageCommandPage() {
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
-    const triggers = parseLines(value.text)
-    if (value.enabled && triggers.length === 0) {
-      showToast('error', `「${FIELD.label}」已启用但未填写触发词`)
-      return
-    }
-    void savePartial({ command_aliases: { [FIELD.id]: { enabled: value.enabled, triggers } } })
+    if (!syncedSettings) return
+    const patch = buildCommandPatch(syncedSettings, form, AI_IMAGE_COMMAND_FIELDS)
+    if ('message' in patch) return showToast(patch.type, patch.message)
+    void savePartial(patch)
   }
 
   return (

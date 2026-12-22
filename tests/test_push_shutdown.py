@@ -361,6 +361,38 @@ async def test_repeated_cancel_cannot_interrupt_manual_handoff(
     assert len(handler.sent_log) == 1
 
 
+async def test_late_manual_commit_after_shutdown_scan_returns_to_pending(
+    dispatcher_env, monkeypatch
+):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    store, d, *_ = dispatcher_env
+    handler = _FakeHandler(active_groups={"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    iid = (await store.enqueue(_part_request("705"))).item_id
+    saving, resume = asyncio.Event(), asyncio.Event()
+    commit = AsyncSession.commit
+
+    async def pause_before_commit(db):
+        saving.set()
+        await resume.wait()
+        await commit(db)
+
+    monkeypatch.setattr(AsyncSession, "commit", pause_before_commit)
+    pending = asyncio.create_task(d.release_items([iid], command_id="late"))
+    try:
+        await asyncio.wait_for(saving.wait(), 2)
+        await asyncio.wait_for(d.shutdown(timeout=0.1), 2)
+        assert not pending.done() and not await d.list_batches()
+    finally:
+        resume.set()
+        result = await pending
+    assert result.accepted_ids == [iid]
+    assert not handler.sent_log and not d._active_batches
+    assert (await d.get_batch(result.batch_id)).status == "aborted"
+    assert (await store.get_item(iid)).status == "pending"
+
+
 async def test_abort_unstarted_manual_batch_without_local_worker(dispatcher_env):
     _, dispatcher, *_ = dispatcher_env
     async with dispatcher.session() as db, db.begin():

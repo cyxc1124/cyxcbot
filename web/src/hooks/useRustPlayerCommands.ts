@@ -9,8 +9,8 @@ import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
 import { createRetryHandler } from '../utils/retryLoad'
 import {
+  buildCommandPatch,
   buildForm,
-  parseLines,
   type CommandForm,
   type CommandFormValue,
 } from '../pages/settings/commandsForm'
@@ -21,13 +21,13 @@ export function useRustPlayerCommands() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [form, setForm] = useState<CommandForm>(() =>
-    buildForm(null, RUST_PLAYER_COMMAND_FIELDS),
-  )
+  const [syncedSettings, setSyncedSettings] = useState<Settings | null>(null)
+  const [form, setForm] = useState<CommandForm>({})
 
   const load = useCallback(async () => {
     try {
       const settings = await getSettings()
+      setSyncedSettings(settings)
       setForm(buildForm(settings, RUST_PLAYER_COMMAND_FIELDS))
       setError('')
     } catch (err) {
@@ -58,21 +58,14 @@ export function useRustPlayerCommands() {
     async (event: FormEvent) => {
       event.preventDefault()
 
-      const payload: Settings['command_aliases'] = {}
-      for (const field of RUST_PLAYER_COMMAND_FIELDS) {
-        const value = form[field.id]
-        if (!value) continue
-        const triggers = parseLines(value.text)
-        if (value.enabled && triggers.length === 0) {
-          showToast('error', `「${field.label}」已启用但未填写触发词`)
-          return
-        }
-        payload[field.id] = { enabled: value.enabled, triggers }
-      }
+      if (!syncedSettings) return
+      const patch = buildCommandPatch(syncedSettings, form, RUST_PLAYER_COMMAND_FIELDS)
+      if ('message' in patch) return showToast(patch.type, patch.message)
 
       setSaving(true)
       try {
-        const updated = await patchSettings({ command_aliases: payload })
+        const updated = await patchSettings(patch)
+        setSyncedSettings(updated)
         setForm(buildForm(updated, RUST_PLAYER_COMMAND_FIELDS))
         showToast('success', '群管命令已保存')
       } catch (err) {
@@ -81,7 +74,7 @@ export function useRustPlayerCommands() {
         setSaving(false)
       }
     },
-    [form, showToast],
+    [form, syncedSettings, showToast],
   )
 
   return {

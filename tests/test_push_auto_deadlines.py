@@ -7,7 +7,7 @@ from datetime import timedelta
 import pytest
 from test_push_admin_api import _claim_request, _SimpleHandler
 from test_push_admin_api import api_env as _api_env
-from test_push_admin_auto import _settings, _stage
+from test_push_admin_auto import _job_clock, _settings, _stage
 from test_push_admin_contract import _api, _onebot, _selection
 
 from shared.db.defaults import utcnow
@@ -55,15 +55,25 @@ async def test_ready_expires_without_waiting_for_predecessor_receipt(
         return {"message_id": len(sends)}
 
     _onebot(api_env, monkeypatch, send)
-    post = replace(_claim_request("10001"), event_time=utcnow() - timedelta(seconds=59))
+    # Keep the one-second window intact until the predecessor has actually
+    # entered transport and both plans are staged. Then let real timers run.
+    now = utcnow()
+    started = None
+
+    def clock():
+        return now if started is None else now + (utcnow() - started)
+
+    _job_clock(monkeypatch, clock)
+    post = replace(_claim_request("10001"), event_time=now - timedelta(seconds=59))
     first = await _stage(api_env, post)
     task = d.start_auto(first)
     try:
-        await asyncio.wait_for(submitted.wait(), 2)
+        await asyncio.wait_for(submitted.wait(), 5)
         second = await _stage(
             api_env, replace(post, event_type="video", event_id="202")
         )
         assert second.ticket
+        started = utcnow()
         # No polling sweep: the READY plan must wake up by itself.
         row = await _pending(api_env, second.item_id)
         await d.reconcile()

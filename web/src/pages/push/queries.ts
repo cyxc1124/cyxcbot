@@ -8,6 +8,7 @@ export const IDLE_DELAY = 30000
 export const keys = {
   root: ['push'],
   running: ['push', 'running'],
+  abort: ['push', 'abort'],
   progress: ['push', 'progress'],
   recent: ['push', 'recent'],
   summary: ['push', 'summary'],
@@ -138,16 +139,38 @@ export function reconcileRelease(client: QueryClient, result: PushReleaseRespons
   return { ...result, batch: latestRunning(active, batch) }
 }
 
-// Explicit retries must replace even a stuck initial read. Signal cancellation
-// protects the next request when an older response arrives after a mutation.
-export function refreshPush(client: QueryClient, scope: QueryKey = keys.root, batch?: PushBatch | null) {
+// 手动刷新可以替换卡住的首次读取。
+export function refreshPush(client: QueryClient) {
+  void client.cancelQueries({ queryKey: keys.root })
+  void client.invalidateQueries({ queryKey: keys.root })
+}
+
+// 每个在途请求最多挂一次补读。不能等待整组查询，一页卡住时其他页仍需更新。
+const queued = new WeakSet<Promise<unknown>>()
+
+export function invalidatePush(client: QueryClient, scope: QueryKey = keys.root) {
+  const filters = { queryKey: scope, type: 'active' as const }
+  for (const query of client.getQueryCache().findAll({ ...filters, fetchStatus: 'fetching' })) {
+    const request = query.promise
+    if (!request || queued.has(request)) continue
+    queued.add(request)
+    const followUp = () => {
+      if (query.isActive() && query.state.fetchStatus === 'idle') {
+        void client.refetchQueries({ queryKey: query.queryKey, exact: true, type: 'active' }, { cancelRefetch: false })
+      }
+    }
+    void request.then(followUp, followUp)
+  }
+  void client.invalidateQueries({ ...filters, fetchStatus: 'idle' }, { cancelRefetch: false })
+}
+
+export function finishPushWrite(client: QueryClient, batch?: PushBatch | null) {
   if (batch?.status === 'running') {
     const active = client.getQueryData<PushBatch[]>(keys.running)?.find(b => b.id === batch.id)
     const recent = client.getQueryData<PushBatchListResponse>(keys.recent)?.items.find(b => b.id === batch.id)
     if (progress(client).settled.has(batch.id) || (recent && recent.status !== 'running')) return
     if ((!active && isStopping(batch)) || latestRunning(active, batch) !== batch) return
   }
-  void client.cancelQueries({ queryKey: scope })
   if (batch) {
     if (batch.status !== 'running') markSettled(client, [batch.id])
     else client.setQueryData<PushBatch[]>(keys.running, current => mergeBatch(current ?? [], batch))
@@ -155,5 +178,5 @@ export function refreshPush(client: QueryClient, scope: QueryKey = keys.root, ba
       ...current, items: current.items.map(row => row.id === batch.id ? batch : row),
     }))
   }
-  void client.invalidateQueries({ queryKey: scope })
+  invalidatePush(client)
 }

@@ -8,7 +8,7 @@ import type { PushBatch } from '../../api/types'
 import { formatApiError } from '../../utils/apiError'
 import {
   ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, applyRecentPage, applyRunningPage,
-  initialProgress, keys, reconcileRelease, refreshPush,
+  finishPushWrite, initialProgress, invalidatePush, keys, reconcileRelease, refreshPush,
 } from './queries'
 
 const empty: PushBatch[] = []
@@ -53,13 +53,13 @@ function useActivity(hint: boolean) {
     if (prior.some(batch => !current.has(batch.id))) {
       // Polls started before settlement can contain the old queue or records.
       for (const key of [keys.queue, keys.summary, keys.records, keys.recent, keys.detail]) {
-        refreshPush(client, key)
+        invalidatePush(client, key)
       }
     }
   }, [client, batches])
 
   const refresh = () => refreshPush(client)
-  const finishWrite = (batch?: PushBatch | null) => refreshPush(client, keys.root, batch)
+  const finishWrite = (batch?: PushBatch | null) => finishPushWrite(client, batch)
   const release = useMutation({
     networkMode: 'always',
     mutationFn: async (args: Parameters<typeof releasePushItems>) =>
@@ -69,7 +69,7 @@ function useActivity(hint: boolean) {
   const ignore = useMutation({
     networkMode: 'always',
     mutationFn: (args: Parameters<typeof ignorePushItems>) => ignorePushItems(...args),
-    onSettled: () => refreshPush(client),
+    onSettled: () => finishWrite(),
   })
   return {
     runningBatches: batches, batchNotice, settings: settings.data, refresh, finishWrite,

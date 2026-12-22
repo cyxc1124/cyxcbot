@@ -21,7 +21,8 @@ from shared.config.rust_rcon_custom import (
     RustRconCustomCommandRecord,
     custom_command_name_conflict,
 )
-from shared.config.service import get_config_service
+from shared.config.service import get_config_service, lock_command_settings
+from shared.config.types import AppConfigSnapshot
 from shared.db.models import (
     RustRconBinding,
     RustRconCustomCommand,
@@ -77,9 +78,13 @@ async def _sync_allowed_users(
 
 
 def _ensure_name_available(
-    name: str, *, binding_id: int, enabled: bool, exclude_id: int | None = None
+    snap: AppConfigSnapshot,
+    name: str,
+    *,
+    binding_id: int,
+    enabled: bool,
+    exclude_id: int | None = None,
 ) -> None:
-    snap = get_config_service().get_snapshot()
     conflict = custom_command_name_conflict(
         name,
         snap,
@@ -140,11 +145,14 @@ async def create_rust_rcon_custom_command(
     body: RustRconCustomCommandCreateRequest,
     _: AdminUser,
 ) -> RustRconCustomCommandResponse:
-    _ensure_name_available(body.name, binding_id=body.binding_id, enabled=body.enabled)
-
     try:
         async with get_session() as session:
             async with session.begin():
+                await lock_command_settings(session)
+                snap = await get_config_service().read_command_settings(session)
+                _ensure_name_available(
+                    snap, body.name, binding_id=body.binding_id, enabled=body.enabled
+                )
                 await _ensure_binding_exists(session, body.binding_id)
                 row = RustRconCustomCommand(
                     name=body.name,
@@ -179,6 +187,7 @@ async def update_rust_rcon_custom_command(
     try:
         async with get_session() as session:
             async with session.begin():
+                await lock_command_settings(session)
                 row = (
                     await session.scalars(
                         select(RustRconCustomCommand)
@@ -191,6 +200,7 @@ async def update_rust_rcon_custom_command(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail="自定义指令不存在",
                     )
+                snap = await get_config_service().read_command_settings(session)
                 old_name, old_binding_id, was_enabled = (
                     row.name,
                     row.binding_id,
@@ -214,6 +224,7 @@ async def update_rust_rcon_custom_command(
                     and (not was_enabled or row.binding_id != old_binding_id)
                 ):
                     _ensure_name_available(
+                        snap,
                         row.name,
                         binding_id=row.binding_id,
                         enabled=row.enabled,
@@ -237,6 +248,7 @@ async def update_rust_rcon_custom_command(
 async def delete_rust_rcon_custom_command(command_id: int, _: AdminUser) -> None:
     async with get_session() as session:
         async with session.begin():
+            await lock_command_settings(session)
             row = await session.get(RustRconCustomCommand, command_id)
             if row is None:
                 raise HTTPException(

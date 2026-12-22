@@ -40,7 +40,7 @@ export function RustPlayerCommandsTab() {
         )
       })}
 
-      <button type="submit" className="btn-primary" disabled={saving}>
+      <button type="submit" className="btn-primary" disabled={saving || loading || !!error}>
         {saving ? '保存中…' : '保存群管命令'}
       </button>
     </form>

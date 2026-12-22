@@ -50,7 +50,7 @@ describe('AI image detection command', () => {
     } as unknown as ReturnType<typeof useSettingsForm>)
   })
 
-  it('shows the saved trigger and only patches this command', () => {
+  it('shows the saved trigger and only patches edited triggers', () => {
     const html = renderToStaticMarkup(renderPage())
     expect(html).toContain('鉴图')
     expect(html).toContain('不区分英文大小写')
@@ -58,7 +58,20 @@ describe('AI image detection command', () => {
     ;(card().onTextChange as (text: string) => void)('鉴图\n 是AI吗 \n')
     submit()
     expect(savePartial).toHaveBeenCalledWith({
-      command_aliases: { ai_image_detect: { enabled: true, triggers: ['鉴图', '是AI吗'] } },
+      command_aliases: { ai_image_detect: { triggers: ['鉴图', '是AI吗'] } },
+    })
+  })
+
+  it('omits untouched triggers and skips a reverted edit', () => {
+    ;(card().onToggle as (enabled: boolean) => void)(false)
+    ;(card().onToggle as (enabled: boolean) => void)(true)
+    submit()
+    expect(savePartial).not.toHaveBeenCalled()
+    expect(showToast).toHaveBeenCalledWith('info', '命令设置没有变化')
+    ;(card().onToggle as (enabled: boolean) => void)(false)
+    submit()
+    expect(savePartial).toHaveBeenCalledWith({
+      command_aliases: { ai_image_detect: { enabled: false } },
     })
   })
 

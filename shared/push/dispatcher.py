@@ -230,6 +230,7 @@ class PushDispatcher:
         self._approval_lock = asyncio.Lock()
         self._checks: dict[tuple[int, int, int], asyncio.Task] = {}
         self._network = asyncio.Semaphore(16)
+        self._network_turn = asyncio.Lock()
         self._uploads = asyncio.Semaphore(16)
         self._role_queries = asyncio.Semaphore(16)
 
@@ -593,7 +594,13 @@ class PushDispatcher:
                     closing=lambda: self._closing,
                 )
                 if result.ticket:
-                    self._launch(result.batch_id, result.ticket, automatic=False)
+                    if self._closing:
+                        # A COMMIT reply can arrive after the shutdown scan.
+                        await self._return_unstarted(
+                            [(self, result.batch_id, result.ticket)]
+                        )
+                    else:
+                        self._launch(result.batch_id, result.ticket, automatic=False)
                 return replace(result, ticket=None)
 
         result = await finish_handoff(approve())
@@ -626,7 +633,7 @@ class PushDispatcher:
         if not ticket or self._closing or active.abort_event.is_set():
             return None
         bid = active.batch_id
-        async with self.session() as db, db.begin():
+        async with self.session() as db, self.store.worker_transaction(db):
             claim = await outbox.take_job(
                 db, bid, self._run_id, self._run_id, ticket=ticket
             )
@@ -688,7 +695,7 @@ class PushDispatcher:
             if active.channels_lost:
                 return
             try:
-                async with self.session() as db, db.begin():
+                async with self.session() as db, self.store.worker_transaction(db):
                     live = await outbox.renew(db, active.claim)
                     abort = await db.scalar(
                         select(PushBatch.abort_requested).where(
@@ -837,7 +844,11 @@ class PushDispatcher:
             await asyncio.shield(asyncio.gather(active.task, return_exceptions=True))
 
     async def shutdown(self, *, timeout: float = 5.0) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, timeout)
         self._closing = True
+        for entry in self._active_batches.values():
+            entry.abort_event.set()
         for bid in list(self._deadlines):
             self._cancel_deadline(bid)
         if self._reapers:
@@ -845,12 +856,18 @@ class PushDispatcher:
         if self._sweeper:
             self._sweeper.cancel()
             await asyncio.gather(self._sweeper, return_exceptions=True)
-        for entry in self._active_batches.values():
-            entry.abort_event.set()
-        async with self._approval_lock:
-            tasks = [a.task for a in self._active_batches.values() if a.task]
+        # A slow approval and outstanding protocol receipts share one deadline.
+        # Only time out the lock waiter, never cancel an ambiguous COMMIT.
+        try:
+            async with asyncio.timeout_at(deadline), self._approval_lock:
+                pass
+        except TimeoutError:
+            pass
+        tasks = [a.task for a in self._active_batches.values() if a.task]
         if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=max(0.1, timeout))
+            _, pending = await asyncio.wait(
+                tasks, timeout=max(0, deadline - loop.time())
+            )
             for task in pending:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

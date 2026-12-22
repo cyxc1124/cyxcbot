@@ -56,7 +56,10 @@ export function usePushAction({ release, ignore, refresh }: Actions, onStart?: (
     } catch (err) {
       const message = formatApiError(err, kind === 'ignore' ? '忽略请求异常' : '放行请求异常')
       // 拒绝本次重试不能证明先前超时的请求未写入。
-      if (!pending && err instanceof ApiClientError && err.status >= 400 && err.status < 500 && err.status !== 408) {
+      if (kind !== 'ignore' && err instanceof ApiClientError && err.status === 409 && err.code === 'push_interval_conflict') {
+        // A replay can report an old interval. Only the refusal is final.
+        showToast('error', '因补发间隔变化，原放行请求已拒绝。请核对最新间隔后重新选择。')
+      } else if (!pending && err instanceof ApiClientError && err.status >= 400 && err.status < 500 && err.status !== 408) {
         showToast('error', message)
       } else {
         setPending({ command, error: message })

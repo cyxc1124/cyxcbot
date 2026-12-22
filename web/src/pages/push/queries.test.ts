@@ -2,7 +2,7 @@ import { QueryObserver } from '@tanstack/react-query'
 import { describe, expect, it, vi } from 'vitest'
 import type { PushBatch, PushReleaseResponse } from '../../api/types'
 import {
-  applyRecentPage, applyRunningPage, createPushClient, initialProgress,
+  applyRecentPage, applyRunningPage, createPushClient, finishPushWrite, initialProgress, invalidatePush,
   keys, markSettled, mergeBatch, reconcileRelease, refreshPush,
 } from './queries'
 
@@ -24,7 +24,7 @@ describe('push query isolation', () => {
     cache.setQueryData(keys.running, [one, two])
     cache.setQueryData(keys.recent, { items: [one, two] })
     const aborted = { ...one, status: 'aborted' }
-    refreshPush(cache, keys.root, aborted)
+    finishPushWrite(cache, aborted)
     expect(cache.getQueryData(keys.running)).toEqual([two])
     expect(cache.getQueryData(keys.recent)).toEqual({ items: [aborted, two] })
     cache.clear()
@@ -33,7 +33,7 @@ describe('push query isolation', () => {
   it('ignores a late 202 after a completed poll removed the batch, even without recent history', () => {
     const cache = createPushClient()
     cache.setQueryData(keys.running, [two])
-    refreshPush(cache, keys.root, { ...one, abort_requested: true })
+    finishPushWrite(cache, { ...one, abort_requested: true })
     expect(cache.getQueryData(keys.running)).toEqual([two])
     cache.clear()
   })
@@ -43,7 +43,7 @@ describe('push query isolation', () => {
     const stopped = { ...one, status: 'completed' }
     cache.setQueryData(keys.running, [one, two])
     cache.setQueryData(keys.recent, { items: [stopped, two] })
-    refreshPush(cache, keys.root, { ...one, abort_requested: true })
+    finishPushWrite(cache, { ...one, abort_requested: true })
     expect(cache.getQueryData(keys.recent)).toEqual({ items: [stopped, two] })
     cache.clear()
   })
@@ -59,6 +59,7 @@ describe('push query isolation', () => {
         },
       })
       const stop = query.subscribe(() => {})
+      invalidatePush(cache)
       refreshPush(cache)
       await vi.waitFor(() => expect(query.getCurrentResult().data).toBe('new'))
       expect(signals).toHaveLength(2)
@@ -68,6 +69,33 @@ describe('push query isolation', () => {
       cache.clear()
     },
   )
+
+  it.each([true, false])('coalesces settlements and writes behind a slow read (success: %s)', async success => {
+    const cache = createPushClient()
+    let settle!: () => void
+    const first = new Promise<string>((resolve, reject) => {
+      settle = () => success ? resolve('before') : reject(new Error('503'))
+    })
+    const signals: AbortSignal[] = []
+    const query = new QueryObserver(cache, {
+      queryKey: [...keys.records, 1], queryFn: ({ signal }) => {
+        signals.push(signal)
+        return signals.length === 1 ? first : Promise.resolve('fresh')
+      },
+    })
+    const stop = query.subscribe(() => {})
+    for (let i = 0; i < 5; i++) {
+      invalidatePush(cache, keys.records)
+      finishPushWrite(cache, { ...two, status: 'completed' })
+    }
+    expect(signals).toHaveLength(1)
+    expect(signals[0].aborted).toBe(false)
+    settle()
+    await vi.waitFor(() => expect(query.getCurrentResult().data).toBe('fresh'))
+    expect(signals).toHaveLength(2)
+    stop()
+    cache.clear()
+  })
 
   it('ignores an old filter response after changing filters', async () => {
     const cache = createPushClient()
@@ -81,6 +109,7 @@ describe('push query isolation', () => {
       },
     })
     const stop = query.subscribe(() => {})
+    invalidatePush(cache)
     query.setOptions({ queryKey: [...keys.queue, 'x'], queryFn: async () => 'x' })
     expect(old.aborted).toBe(true)
     finish('all')
@@ -98,7 +127,7 @@ describe('push query isolation', () => {
     const stop = stall.subscribe(() => {})
     const active = await cache.fetchQuery({ queryKey: keys.running, queryFn: async () => [one, two] })
     expect(active).toHaveLength(2)
-    refreshPush(cache, keys.running, { ...one, status: 'aborted' })
+    finishPushWrite(cache, { ...one, status: 'aborted' })
     expect(cache.getQueryData(keys.running)).toEqual([two])
     expect(stall.getCurrentResult().isFetching).toBe(true)
     stop()
@@ -116,9 +145,9 @@ describe('running batch pages', () => {
     applyRunningPage(cache, undefined, { items: [two, ...other], next_before_id: null })
     applyRunningPage(cache, undefined, { items: other, next_before_id: null })
     expect(reconcileRelease(cache, release)).toEqual({ ...release, batch: null })
-    refreshPush(cache, keys.root, two)
+    finishPushWrite(cache, two)
     expect(cache.getQueryData(keys.running)).toEqual(other)
-    refreshPush(cache, keys.root, three)
+    finishPushWrite(cache, three)
     expect(cache.getQueryData(keys.running)).toEqual([three, ...other])
     cache.clear()
   })
@@ -147,7 +176,7 @@ describe('running batch pages', () => {
     applyRunningPage(cache, 2, { items: [one], next_before_id: null })
     applyRunningPage(cache, undefined, { items: [two], next_before_id: 2 })
     expect(cache.getQueryData(keys.running)).toEqual([two, one])
-    refreshPush(cache, keys.root, three)
+    finishPushWrite(cache, three)
     expect(cache.getQueryData(keys.running)).toEqual([two, one])
     applyRunningPage(cache, 2, { items: [], next_before_id: null })
     expect(cache.getQueryData(keys.running)).toEqual([two])
@@ -178,7 +207,7 @@ describe('running batch pages', () => {
     const running = (batch: PushBatch) => applyRunningPage(cache, undefined, { items: [batch], next_before_id: null })
     running(newer)
     expect(recent(previous).items).toEqual([newer])
-    refreshPush(cache, keys.root, previous)
+    finishPushWrite(cache, previous)
     expect(cache.getQueryData(keys.running)).toEqual([newer])
     recent(stopping)
     running(newer)
@@ -205,6 +234,36 @@ describe('running batch pages', () => {
     expect(cursors()).toEqual([2])
     applyRunningPage(cache, 2, { items: [one], next_before_id: null })
     expect(cache.getQueryData<PushBatch[]>(keys.running)?.at(-1)).toEqual(one)
+    stop()
+    cache.clear()
+  })
+
+  it('lets a slow tail finish during repeated local aborts and follows up with fresh data', async () => {
+    const cache = createPushClient()
+    cache.setQueryDefaults(keys.progress, { gcTime: Infinity })
+    cache.setQueryDefaults(keys.running, { gcTime: Infinity })
+    applyRunningPage(cache, undefined, { items: [three, two], next_before_id: 2 })
+    let finish!: () => void
+    const first = new Promise<void>(resolve => { finish = resolve })
+    const signals: AbortSignal[] = []
+    const tail = new QueryObserver(cache, {
+      queryKey: [...keys.running, 2],
+      queryFn: async ({ signal }) => {
+        signals.push(signal)
+        if (signals.length === 1) await first
+        signal.throwIfAborted()
+        applyRunningPage(cache, 2, { items: [one], next_before_id: null })
+        return null
+      },
+    })
+    const stop = tail.subscribe(() => {})
+    finishPushWrite(cache, { ...three, status: 'aborted' })
+    finishPushWrite(cache, { ...two, abort_requested: true })
+    expect(signals).toHaveLength(1)
+    expect(signals[0].aborted).toBe(false)
+    finish()
+    await vi.waitFor(() => expect(signals).toHaveLength(2))
+    expect(cache.getQueryData(keys.running)).toEqual([{ ...two, abort_requested: true }, one])
     stop()
     cache.clear()
   })

@@ -104,7 +104,8 @@ async def capture_subscriptions(
         for kind, ids in (("group", groups), ("user", users))
         for target in ids
     ]
-    if not recipients:
+    # A poll can still advance a pin round with an empty recipient list.
+    if not recipients and not lock:
         return {}
     if session is None:
         from shared.push.queue_store import get_session

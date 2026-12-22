@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import defaultdict
 from collections.abc import Callable
@@ -68,6 +69,7 @@ from shared.push.plan_store import (
     reserve_part,
 )
 from shared.push.receipts import checkpoint, outcome, reservation
+from shared.push.tasks import bounded_priority
 from shared.push.types import (
     ACTION_EXPIRE,
     ACTION_IGNORE,
@@ -182,6 +184,35 @@ def _same_subscription(target: PushQueueTarget, members: dict[str, str] | None) 
 class PushQueueStore:
     """CRUD, deduplication, atomic transitions, and cleanup for push queue items."""
 
+    def __init__(self):
+        self._sqlite_writer = asyncio.Lock()
+
+    @asynccontextmanager
+    async def write_turn(self, db: AsyncSession):
+        # A new SQLite writer racing the previous COMMIT enters the driver's
+        # non-FIFO busy loop. Prefer finishing the short local transaction
+        # first. Never queue a transport request or an admin abort here.
+        if db.get_bind(mapper=PushQueueTarget).dialect.name != "sqlite":
+            yield
+            return
+        await self._sqlite_writer.acquire()
+        with bounded_priority(self._sqlite_writer):
+            yield
+
+    @asynccontextmanager
+    async def worker_transaction(self, db: AsyncSession):
+        async with self.write_turn(db), db.begin():
+            yield
+
+    @asynccontextmanager
+    async def _writer(self, session: AsyncSession | None):
+        if session is not None:
+            # Caller-owned transactions may already hold SQLite's writer lock.
+            yield session
+        else:
+            async with get_session() as db, self.worker_transaction(db):
+                yield db
+
     async def enqueue(
         self,
         request: PushEnqueueRequest,
@@ -191,7 +222,7 @@ class PushQueueStore:
         reopen_terminal: bool = False,
     ) -> EnqueueOutcome:
         """Capture original recipients and immutable contents in the cursor transaction."""
-        async with _use_session(session) as db:
+        async with self._writer(session) as db:
             return await ingest(
                 db,
                 request,
@@ -560,7 +591,7 @@ class PushQueueStore:
     ) -> bool:
         """Move a queued item into ``sending`` status."""
         now = utcnow()
-        async with _use_session(session) as db:
+        async with self._writer(session) as db:
             res = await db.execute(
                 update(PushQueueItem)
                 .where(
@@ -594,7 +625,7 @@ class PushQueueStore:
         total_parts: int | None = None,
     ) -> bool:
         """Bind the prepared body before the first packet, even if the process dies mid-send."""
-        async with _use_session(None) as db:
+        async with get_session() as db, self.worker_transaction(db):
             t = PushQueueTarget
             res = await db.execute(
                 update(t)
@@ -708,7 +739,7 @@ class PushQueueStore:
         part_key: str | None = None,
         on_reserved: Callable[[int], None] | None = None,
     ) -> int | None:
-        async with _use_session(None) as db:
+        async with get_session() as db, self.worker_transaction(db):
             attempt_id = await reserve_part(
                 db, batch_id, target_pk, part, epoch, part_key=part_key
             )
@@ -736,7 +767,7 @@ class PushQueueStore:
         part_key: str | None = None,
     ) -> None:
         """Persist a transport result or a missing-media cursor step."""
-        async with _use_session(session) as db:
+        async with self._writer(session) as db:
             await checkpoint(
                 db,
                 item_id,
@@ -773,7 +804,7 @@ class PushQueueStore:
         standalone: bool = False,
     ) -> None:
         """Settle an unknown post or project the handler result without rewriting receipts."""
-        async with _use_session(session) as db:
+        async with self._writer(session) as db:
             await outcome(
                 db,
                 item_id,
@@ -802,7 +833,7 @@ class PushQueueStore:
     ) -> None:
         """Persist updated media status/note discovered during manual release preparation."""
         now = utcnow()
-        async with _use_session(session) as db:
+        async with self._writer(session) as db:
             stmt = update(PushQueueItem).where(PushQueueItem.id == item_id)
             if batch_id is not None:
                 stmt = stmt.where(
@@ -873,7 +904,7 @@ class PushQueueStore:
         """Project this plan's result, or return None if it no longer owns the item."""
         from shared.push.settlement import finalize_item
 
-        async with _use_session(session) as db:
+        async with self._writer(session) as db:
             return await finalize_item(
                 db,
                 item_id,
@@ -1051,16 +1082,19 @@ class PushQueueStore:
             )
             if row is None or row.status in TERMINAL_QUEUE_STATUSES:
                 return False
-            if batch_id is not None and not any(
-                t.owner_batch_id == batch_id for t in row.targets
-            ):
-                return False
+            # Expiration stops the whole item. A batch audit only describes
+            # its own recipients, captured before releasing their ownership.
+            members = row.targets
+            if batch_id is not None:
+                members = [t for t in row.targets if t.owner_batch_id == batch_id]
+                if not members:
+                    return False
 
             invalidate(db, item_id=item_id)
             row_version = int(row.version)
             entry = self._item_record(
                 row,
-                row.targets,
+                members,
                 trigger_mode=(
                     await db.scalar(
                         select(PushBatch.trigger_mode).where(PushBatch.id == batch_id)
@@ -1375,7 +1409,7 @@ class PushQueueStore:
     ) -> int:
         """Append one audit record to ``shared_db_pushdeliveryrecord``."""
         row = PushDeliveryRecord(**self._record_values(entry, utcnow()))
-        async with _use_session(session) as db:
+        async with self._writer(session) as db:
             db.add(row)
             await db.flush()
             return row.id

@@ -322,25 +322,27 @@ async def ingest(
         for k, v in plans.items()
         if k in scope and (captured is None or captured.get(k) == scope[k])
     }
-    if not plans:
-        await preserve_observation(db, request, cutoff, replaced)
-        return EnqueueOutcome("skipped", 0, key)
+    # A pin transition belongs to the event, even if the first channel lost
+    # all its recipients. Rotate the old decisions before recording the cutoff.
+    if plans or (reopen_terminal and request.event_type == EVENT_TYPE_PINNED):
+        event_rows = await _event_rows(db, request)
+        new_cycle = reopen_terminal and all(
+            row.status in TERMINAL_QUEUE_STATUSES for row in event_rows
+        )
+        decisions, original_cutoff = await read_decisions(
+            db, request, reopen_terminal=new_cycle, scope=scope
+        )
+        if new_cycle and not decisions:
+            for row in event_rows:
+                row.dedupe_key = f"archived:{row.id}"
+                row.version += 1
+            await db.flush()
+            event_rows = []
 
-    event_rows = await _event_rows(db, request)
-    new_cycle = reopen_terminal and all(
-        row.status in TERMINAL_QUEUE_STATUSES for row in event_rows
-    )
-    decisions, original_cutoff = await read_decisions(
-        db, request, reopen_terminal=new_cycle, scope=scope
-    )
-    if replaced:
+    if not plans or replaced:
         await preserve_observation(db, request, cutoff, replaced)
-    if new_cycle and not decisions:
-        for row in event_rows:
-            row.dedupe_key = f"archived:{row.id}"
-            row.version += 1
-        await db.flush()
-        event_rows = []
+    if not plans:
+        return EnqueueOutcome("skipped", 0, key)
 
     # Live aliases share the observation boundary, never the original subscription
     # or its snapshot. Keep each row attached to its own subscription owner.

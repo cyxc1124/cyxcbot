@@ -33,6 +33,7 @@ from shared.push.lifecycle import (
     pending_receipt,
     recovery_deadline,
 )
+from shared.push.permit import retire_reservations
 from shared.push.types import (
     BATCH_STATUS_RUNNING,
     SENDABLE_TARGET_STATUSES,
@@ -441,7 +442,8 @@ async def take_for_recovery(
 async def close_jobs(db: AsyncSession, batch_ids: Iterable[int] | None = None) -> None:
     stmt = update(Job).where(Job.phase != CLOSED)
     if batch_ids is not None:
-        stmt = stmt.where(Job.batch_id.in_(list(batch_ids)))
+        batch_ids = tuple(batch_ids)
+        stmt = stmt.where(Job.batch_id.in_(batch_ids))
     await db.execute(
         stmt.values(
             phase=CLOSED,
@@ -451,6 +453,7 @@ async def close_jobs(db: AsyncSession, batch_ids: Iterable[int] | None = None) -
             updated_at=utcnow(),
         )
     )
+    retire_reservations(db, batch_ids)
 
 
 async def due_jobs(

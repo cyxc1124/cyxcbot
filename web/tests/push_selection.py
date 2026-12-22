@@ -191,7 +191,7 @@ def check_page(
     page.close()
 
 
-def check_stalled_write(page: Page, action: str):
+def check_stalled_write(page: Page, action: str, *, interval_conflict=False):
     """Leave a pending POST, abort independently and replay only the original body."""
     records = action == "retry"
     ignore = action == "ignore"
@@ -229,7 +229,15 @@ def check_stalled_write(page: Page, action: str):
             if len(writes) == 1:
                 held.append(route)
                 return
-            if ignore:
+            if interval_conflict:
+                route.fulfill(
+                    status=409,
+                    json=dict(
+                        code="push_interval_conflict",
+                        detail="该命令最初被拒绝时的间隔为 25 秒",
+                    ),
+                )
+            elif ignore:
                 route.fulfill(json=dict(results=[], ignored_ids=[201]))
             elif records:
                 route.fulfill(json=dict(results=[], accepted_ids=[]))
@@ -333,6 +341,9 @@ def check_stalled_write(page: Page, action: str):
     confirm.click()
     expect(dialog).to_have_count(0)
     expect(review).to_have_count(0)
+    if interval_conflict:
+        expect(page.get_by_text("原放行请求已拒绝", exact=False)).to_be_visible()
+        expect(page.get_by_text("25 秒", exact=False)).to_have_count(0)
     assert len(writes) == 2 and writes[0] == writes[1]
     assert writes[0][1]["command_id"] and writes[0][1]["items"] == [
         dict(id=201, version=2)
@@ -356,6 +367,7 @@ if __name__ == "__main__":
             check_stalled_write(browser.new_page(), action)
             check_page(browser.new_page(), action, fail=True)
             check_page(browser.new_page(), action, refresh=True)
+        check_stalled_write(browser.new_page(), "retry", interval_conflict=True)
         check_page(browser.new_page(), "retry", auto_refresh=True)
         check_page(browser.new_page(), "retry", auto_refresh=True, filtered=True)
         browser.close()

@@ -115,11 +115,13 @@ let authVersion = 0
 
 export class ApiClientError extends Error {
   status: number
+  code?: string
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message)
     this.name = 'ApiClientError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -245,12 +247,14 @@ async function requestResponse(
   }
 
   if (!response.ok) {
+    let code: string | undefined
     let message = `请求失败 (${response.status})`
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       message = '后端服务暂不可用，数据暂时无法加载'
     } else {
       try {
         const data = await response.json()
+        if (typeof data?.code === 'string') code = data.code
         if (typeof data.detail === 'string') {
           message = data.detail
         } else if (Array.isArray(data.detail)) {
@@ -261,7 +265,7 @@ async function requestResponse(
       }
     }
     if (session && session !== adminSession) throw new AdminChangedError()
-    throw new ApiClientError(message, response.status)
+    throw new ApiClientError(message, response.status, code)
   }
   return response
 }
@@ -909,7 +913,7 @@ export const triggerXCheck = () =>
 
 // Unified Push Management
 export const getPushSummary = (signal?: AbortSignal) =>
-  request<PushSummary>('/push/summary', { signal })
+  pushRequest<PushSummary>('/push/summary', { signal }, '读取积压数量超时，请稍后重试')
 
 export const getPushQueue = (params: {
   status?: string
@@ -923,9 +927,9 @@ export const getPushQueue = (params: {
   page?: number
   page_size?: number
 } = {}, signal?: AbortSignal) =>
-  request<PushQueueListResponse>(
+  pushRequest<PushQueueListResponse>(
     `/push/queue${buildQuery(params as Record<string, string | number | undefined>)}`,
-    { signal },
+    { signal }, '读取待发送列表超时，请稍后重试',
   )
 
 export const getPushQueueItem = (itemId: number, signal?: AbortSignal) =>
@@ -1013,9 +1017,9 @@ export const getPushRecords = (params: {
   page?: number
   page_size?: number
 } = {}, signal?: AbortSignal) =>
-  request<PushRecordListResponse>(
+  pushRequest<PushRecordListResponse>(
     `/push/records${buildQuery(params as Record<string, string | number | undefined>)}`,
-    { signal },
+    { signal }, '读取发送记录超时，请稍后重试',
   )
 
 export const getPushSettings = (signal?: AbortSignal) =>
