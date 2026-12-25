@@ -70,7 +70,7 @@ function ExtraPrefixesCard({
 export function SettingsCommandsPage() {
   const { showToast } = useToast()
   const { settings, setSettings, formDisabled } = useSettingsForm()
-  const { busy: saving, unconfirmed, submit, verify } = useCommandSave(setSettings, '命令设置已保存')
+  const { busy: saving, unconfirmed, submit, verify, reload } = useCommandSave(setSettings, '命令设置已保存')
   const [syncedSettings, setSyncedSettings] = useState(settings)
   const [form, setForm] = useState<CommandForm>(() => buildForm(settings))
   const [extraPrefixesText, setExtraPrefixesText] = useState(() =>
@@ -125,7 +125,7 @@ export function SettingsCommandsPage() {
         </p>
       )}
 
-      <CommandSettingsNotice uncertain={!!unconfirmed} differs={commandSettingsDiffer(settings, COMMAND_FIELDS, true)} busy={saving} verify={verify} />
+      <CommandSettingsNotice uncertain={!!unconfirmed} differs={commandSettingsDiffer(settings, COMMAND_FIELDS, true)} busy={saving} verify={verify} reload={reload} />
 
       <ExtraPrefixesCard
         text={extraPrefixesText}

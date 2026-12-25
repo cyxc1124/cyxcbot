@@ -29,7 +29,7 @@ export function useRustPlayerCommands() {
     setSyncedSettings(settings)
     setForm(buildForm(settings, RUST_PLAYER_COMMAND_FIELDS))
   }, [])
-  const { busy: saving, unconfirmed, submit, verify } = useCommandSave(onRead, '群管命令已保存')
+  const { busy: saving, unconfirmed, submit, verify, reload } = useCommandSave(onRead, '群管命令已保存')
 
   const load = useCallback(async () => {
     try {
@@ -75,6 +75,7 @@ export function useRustPlayerCommands() {
     unconfirmed: !!unconfirmed,
     differs: commandSettingsDiffer(syncedSettings, RUST_PLAYER_COMMAND_FIELDS),
     verify,
+    reload,
     retryLoad,
     updateField,
     handleReset,

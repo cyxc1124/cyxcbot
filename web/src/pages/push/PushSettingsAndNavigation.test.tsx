@@ -81,7 +81,8 @@ vi.mock('@tanstack/react-query', () => ({
 vi.mock('../../api/client', () => ({
   ApiClientError: class extends Error {
     status: number
-    constructor(message: string, status: number) { super(message); this.status = status }
+    code?: string
+    constructor(message: string, status: number, code?: string) { super(message); this.status = status; this.code = code }
   },
   cancelPushSettingsCommand: vi.fn(),
   getPushSettings: vi.fn(),
@@ -537,7 +538,7 @@ it('rechecks the baseline before an explicit restore entered after a detached sa
   hooks.detach()
   hooks.state = []
   hooks.isPending = false
-  expect(Form().timeoutRaw).toBe('90')
+  expect(Form().timeoutRaw).toBe('0')
   finish(success(write.mock.calls[0][0], { [timeout]: 0 }))
   await first
   expect(Form().saved).toBeUndefined()
@@ -601,4 +602,49 @@ it('retires a matching remounted draft so a later verify adopts another admin’
   await Form().save()
   expect(write).toHaveBeenLastCalledWith({ [interval]: 7, expected: { [interval]: 2 }, command_id: commandId })
   expect(Form().timeoutRaw).toBe('90')
+})
+
+it.each([false, true])('restores the submitted draft on remount, superseded=%s', async superseded => {
+  write.mockRejectedValueOnce(new ApiClientError('没有回包', 504))
+  Form().setInterval('42')
+  await Form().save()
+  const command = write.mock.calls[0][0]
+  hooks.state = []
+  hooks.data = superseded ? snapshot({ [interval]: 77 }, 3) : snapshot()
+  expect(Form().intervalRaw).toBe('42')
+  expect(Form().saved?.[interval]).toBe(superseded ? 77 : 2)
+  expect(Form().retry).toBe(true)
+
+  if (superseded) write.mockResolvedValueOnce({
+    ...hooks.data, command_id: command.command_id, command_version: 2, replayed: true, push_applied: false,
+  })
+  await Form().save()
+  expect(write.mock.calls[1][0]).toBe(command)
+  expect(Form().pending).toBeUndefined()
+  expect(Form().intervalRaw).toBe('42')
+  if (superseded) {
+    expect(Form().conflict).toBe('confirm')
+    await Form().save()
+    expect(write).toHaveBeenLastCalledWith({ [interval]: 42, expected: { [interval]: 77 }, command_id: commandId })
+    expect(write.mock.calls[2][0].command_id).not.toBe(command.command_id)
+  }
+})
+
+it('keeps the submitted draft when a retry returns a durable rejection', async () => {
+  write.mockRejectedValueOnce(new Error('没有回包'))
+    .mockRejectedValueOnce(new ApiClientError('版本冲突', 409, 'push_settings_rejected'))
+  Form().setInterval('42')
+  await Form().save()
+  hooks.state = []
+  hooks.data = snapshot({ [interval]: 77 }, 3)
+  await Form().save()
+  expect(Form().pending).toBeUndefined()
+  expect(Form().conflict).toBe('read')
+  expect(Form().intervalRaw).toBe('42')
+  read.mockResolvedValueOnce(hooks.data)
+  await Form().verify()
+  expect(Form().conflict).toBe('confirm')
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [interval]: 42, expected: { [interval]: 77 }, command_id: commandId })
+  expect(write.mock.calls[2][0].command_id).not.toBe(write.mock.calls[0][0].command_id)
 })

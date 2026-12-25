@@ -247,7 +247,7 @@ async function requestResponse(
   }
 
   if (!response.ok) {
-    let code: string | undefined
+    let code = response.headers.get('X-Cyxcbot-Error-Code') ?? undefined
     let message = `请求失败 (${response.status})`
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       message = '后端服务暂不可用，数据暂时无法加载'
@@ -353,6 +353,9 @@ export const getSettings = () => request<Settings>('/settings')
 
 export const patchSettings = (data: SettingsUpdate) =>
   request<Settings>('/settings', { method: 'PATCH', body: JSON.stringify(data) })
+
+export const reloadCommandSettings = () =>
+  request<Settings>('/settings/commands/reload', { method: 'POST' })
 
 export const testCookie = () =>
   request<CookieTestResult>('/settings/test-cookie', { method: 'POST' })

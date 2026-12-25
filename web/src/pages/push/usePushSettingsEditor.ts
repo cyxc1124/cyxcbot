@@ -30,6 +30,17 @@ function pick(values: PushSettingsValues, keys: readonly Field[]): Partial<PushS
   return Object.fromEntries(keys.map(key => [key, values[key]]))
 }
 
+function restoreDraft(command?: PushSettingsCommand): Draft {
+  // A reload command carries saved settings, not edits made by this administrator.
+  if (!command?.expected || command.expected_version !== undefined) return {}
+  return Object.fromEntries(fields.flatMap(key => {
+    const value = command[key]
+    const original = command.expected?.[key]
+    if (value === undefined || original === undefined) return []
+    return [[key, { raw: key === rate ? value : String(value), original }]]
+  }))
+}
+
 export function isSynced(settings: PushSettings) {
   return settings.push_synced && settings.push_version === settings.push_effective_version &&
     fields.every(key => settings[key] === settings.push_effective[key])
@@ -66,7 +77,7 @@ export function usePushSettingsEditor() {
   })
   const cancellation = useMutation({ mutationFn: cancelPushSettingsCommand, networkMode: 'always', retry: false })
   const saved = query.data
-  const [draft, setDraft] = useState<Draft>({})
+  const [draft, setDraft] = useState<Draft>(() => restoreDraft(pending))
   const [warning, setWarning] = useState<'read' | 'confirm'>()
   const [error, setError] = useState('')
   const locked = useRef(false)
@@ -167,8 +178,10 @@ export function usePushSettingsEditor() {
     try {
       result = await mutation.mutateAsync(command)
     } catch (err) {
-      // A rejected retry cannot rule out an earlier attempt still waiting to commit.
-      if (!pending && err instanceof ApiClientError && err.status >= 400 && err.status < 500 && err.status !== 408) {
+      // Only a persisted refusal rules out an earlier attempt still waiting to commit.
+      const terminal = err instanceof ApiClientError && err.code === 'push_settings_rejected'
+      if (err instanceof ApiClientError && (terminal ||
+        (!pending && err.status >= 400 && err.status < 500 && err.status !== 408))) {
         finish(!mounted.current)
         if (err.status === 409) {
           setWarning('read')

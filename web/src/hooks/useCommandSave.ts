@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { ApiClientError, getSettings, patchSettings } from '../api/client'
+import { ApiClientError, getSettings, patchSettings, reloadCommandSettings } from '../api/client'
 import type { Settings } from '../api/types'
 import { useToast } from '../contexts/ToastContext'
 import type { CommandPatch } from '../pages/settings/commandsForm'
@@ -49,5 +49,20 @@ export function useCommandSave(onRead: (settings: Settings) => void, success: st
     }
   }
 
-  return { busy, submit, verify, unconfirmed }
+  const reload = async () => {
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
+    try {
+      onRead(await reloadCommandSettings())
+      showToast('info', '已重新加载数据库中的设置，请核对当前状态')
+    } catch (error) {
+      showToast('error', formatApiError(error, '重新加载命令设置失败'))
+    } finally {
+      busyRef.current = false
+      setBusy(false)
+    }
+  }
+
+  return { busy, submit, verify, reload, unconfirmed }
 }
