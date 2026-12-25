@@ -4,11 +4,13 @@ import asyncio
 import secrets
 
 import pytest
+from sqlalchemy import select, text
 from test_push_admin_api import api_env as _api_env
 from test_push_policy import GENERAL, TIMEOUT, _patch, _read
 
 from admin.api.v1 import rust_rcon, rust_rcon_custom
 from shared.config import service
+from shared.db.models import SystemSetting
 
 api_env = _api_env
 BINDINGS = "/api/v1/rust-rcon/bindings"
@@ -217,11 +219,30 @@ async def test_new_prefix_cannot_redirect_binding_to_custom_command(commands):
     assert allowed["command_extra_prefixes"] == ["^"]
 
 
+async def test_loading_default_commands_does_not_create_the_writer_guard(api_env):
+    cfg = api_env["cfg"]
+    assert cfg.get_snapshot().command_aliases["live_status"].enabled
+    async with api_env["dispatcher"].session() as db:
+        assert (
+            await db.scalar(
+                select(SystemSetting).where(SystemSetting.key == "command_aliases")
+            )
+            is None
+        )
+
+
+@pytest.mark.parametrize("stage", ["command_routes", "other_settings"])
 async def test_reload_keeps_aliases_and_rcon_routes_in_one_snapshot(
-    commands, monkeypatch
+    commands, monkeypatch, stage
 ):
     env = commands
     cfg = env["cfg"]
+    if stage == "command_routes":
+        async with env["dispatcher"].session() as db:
+            if db.get_bind().dialect.name == "sqlite":
+                # Allow the concurrent writer to commit while the reader
+                # still holds the earlier settings snapshot.
+                assert await db.scalar(text("PRAGMA journal_mode=WAL")) == "wal"
     binding = await _binding(env, "server")
     assert binding.status_code == 201
     await _patch(
@@ -231,11 +252,16 @@ async def test_reload_keeps_aliases_and_rcon_routes_in_one_snapshot(
     )
     entered, release = asyncio.Event(), asyncio.Event()
     queued = asyncio.Queue()
-    original = cfg._load_dynamic_target_data
+    method = (
+        "_load_rust_rcon_bindings"
+        if stage == "command_routes"
+        else "_load_dynamic_target_data"
+    )
+    original = getattr(cfg, method)
     reload = cfg.reload
     observed = []
 
-    async def slow_other_settings(db):
+    async def pause_reader(db):
         if not entered.is_set():
             entered.set()
             await release.wait()
@@ -255,7 +281,7 @@ async def test_reload_keeps_aliases_and_rcon_routes_in_one_snapshot(
         )
 
     cfg.register_reload_callback(observe)
-    monkeypatch.setattr(cfg, "_load_dynamic_target_data", slow_other_settings)
+    monkeypatch.setattr(cfg, method, pause_reader)
     monkeypatch.setattr(cfg, "reload", track_reload)
     async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
         tasks.create_task(cfg.reload())

@@ -275,9 +275,20 @@ class ConfigService:
         self._check_open()
         async with get_session() as session:
             async with session.begin():
-                # Use the same short lock as command writers. Publish aliases,
-                # prefixes and RCON routes from one committed configuration.
-                await lock_command_settings(session)
+                # Read one consistent version without writing the command
+                # guard or holding a writer lock during startup and reload.
+                dialect = session.get_bind(mapper=SystemSetting).dialect.name
+                if dialect == "sqlite":
+                    connection = await session.connection()
+                    raw = await connection.get_raw_connection()
+                    # In legacy SQLite mode SELECT does not open a transaction.
+                    if not raw.driver_connection.in_transaction:
+                        await connection.exec_driver_sql("BEGIN")
+                else:
+                    await session.connection(
+                        execution_options={"isolation_level": "REPEATABLE READ"},
+                        bind_arguments={"mapper": SystemSetting},
+                    )
                 settings = await self._load_settings(session)
                 commands = await self.read_command_settings(session, settings)
             async with session.begin():
@@ -880,7 +891,7 @@ class ConfigService:
         }
 
     async def read_command_settings(self, session, settings=None) -> AppConfigSnapshot:
-        """Read a common pre-edit state inside the caller's locked transaction."""
+        """Read the command namespace inside the caller's transaction."""
         if settings is None:
             settings = await self._load_settings(session)
         return AppConfigSnapshot(
