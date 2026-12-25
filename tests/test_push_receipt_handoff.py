@@ -198,3 +198,32 @@ async def test_shutdown_cancels_queued_sqlite_cleanup(dispatcher_env, monkeypatc
     async with dispatcher.session() as db:
         assert (await db.scalars(select(PushAttempt.status))).all() == ["not_sent"]
         assert await db.scalar(select(PushTargetClock)) is None
+
+
+@pytest.mark.parametrize(
+    "envelope, expected",
+    [
+        (b'{"status":"ok","retcode":0,"data":{"message_id":19}}', "confirmed"),
+        (b'{"status":"async","retcode":1,"data":{"message_id":19}}', "unknown"),
+        (b'{"status":"ok","retcode":100,"data":{"message_id":19}}', "unknown"),
+        (b'{"status":"failed","retcode":100,"data":{"message_id":19}}', "unknown"),
+    ],
+)
+async def test_native_onebot_records_only_consistent_envelopes(
+    dispatcher_env, monkeypatch, envelope, expected
+):
+    _, dispatcher, *_ = dispatcher_env
+    calls = []
+    bot = _http_bot(monkeypatch, calls)
+
+    async def send(request):
+        calls.append(request.url.path)
+        return Response(200, content=envelope)
+
+    bot.adapter.driver.request.side_effect = send
+    target = await _dispatch_text(dispatcher_env, "group", "10001")
+    assert calls == ["/send_group_msg"]
+    assert target.status == ("sent" if expected == "confirmed" else "uncertain")
+    async with dispatcher.session() as db:
+        assert await db.scalar(select(PushAttempt.status)) == expected
+        assert await db.scalar(select(PushTargetClock)) is not None

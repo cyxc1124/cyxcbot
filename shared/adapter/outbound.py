@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import re
 import time
 from asyncio import TaskGroup, timeout
@@ -25,7 +26,7 @@ from nonebot.adapters.onebot.v11.message import Message
 from nonebot.adapters.qq import Bot as QQBot
 from nonebot.adapters.qq.exception import NetworkError as QQNetworkError
 from nonebot.adapters.qq.exception import UnauthorizedException
-from nonebot.drivers import Request, Response
+from nonebot.drivers import HTTPClientMixin, Request, Response
 from nonebot.exception import MockApiException
 from nonebot.log import logger
 
@@ -297,6 +298,49 @@ class _PushHooks:
             logger.opt(exception=True).warning("推送后置钩子运行失败")
 
 
+def _onebot_explicit_rejection(result: dict) -> bool:
+    data = result.get("data")
+    return (
+        result.get("status") == "failed"
+        and result.get("retcode") not in (0, "0")
+        and (not isinstance(data, dict) or data.get("message_id") is None)
+    )
+
+
+def _validate_onebot_envelope(result: Any) -> None:
+    # The SDK strips the envelope. Check it before an async or contradictory
+    # response can look like a successful message number in the returned data.
+    if isinstance(result, dict) and (
+        _onebot_explicit_rejection(result)
+        or (result.get("status") == "ok" and result.get("retcode", 0) in (0, "0"))
+    ):
+        return
+    raise RuntimeError("OneBot 回执状态无法确认，送达待核实")
+
+
+class _OneBotHttpReceipt(HTTPClientMixin):
+    def __init__(self, driver: HTTPClientMixin, take: Callable[[], None]):
+        self.driver = driver
+        self.take = take
+
+    @property
+    def type(self):
+        return self.driver.type
+
+    def get_session(self, *args, **kwargs):
+        return self.driver.get_session(*args, **kwargs)
+
+    def stream_request(self, *args, **kwargs):
+        return self.driver.stream_request(*args, **kwargs)
+
+    async def request(self, setup: Request) -> Response:
+        self.take()
+        response = await self.driver.request(setup)
+        if 200 <= response.status_code < 300 and response.content:
+            _validate_onebot_envelope(json.loads(response.content))
+        return response
+
+
 class _OneBotPostAdapter:
     """单次推送使用的 SDK 视图。调用钩子和其他消息仍使用在线 Bot。"""
 
@@ -321,8 +365,19 @@ class _OneBotPostAdapter:
             native = (
                 getattr(adapter._call_api, "__func__", None) is OneBotAdapter._call_api
             )
-            if native and (socket := adapter.connections.get(self.bot.self_id)):
-                # SDK 先序列化，再在这次调用的 WebSocket.send 入口消费许可。
+            if not native:
+                self._take()
+                return await adapter._call_api(self.bot, api, **data)
+            socket = adapter.connections.get(self.bot.self_id)
+            if socket:
+                # SDK 先序列化，再在 WebSocket.send 入口消费许可。
+                store = adapter._result_store
+
+                async def fetch(seq, wait):
+                    result = await store.fetch(seq, wait)
+                    _validate_onebot_envelope(result)
+                    return result
+
                 view = SimpleNamespace(
                     connections={
                         self.bot.self_id: SimpleNamespace(
@@ -330,14 +385,19 @@ class _OneBotPostAdapter:
                         )
                     },
                     config=adapter.config,
-                    _result_store=adapter._result_store,
+                    _result_store=SimpleNamespace(get_seq=store.get_seq, fetch=fetch),
                 )
-                result = await OneBotAdapter._call_api(view, self.bot, api, **data)
             else:
-                # HTTP 由 SDK 构造带凭据的请求，进入 driver.request 前没有异步等待。
-                self._take()
-                result = await adapter._call_api(self.bot, api, **data)
-            return result
+                driver = adapter.driver
+                view = SimpleNamespace(
+                    connections={},
+                    config=adapter.config,
+                    onebot_config=adapter.onebot_config,
+                    driver=_OneBotHttpReceipt(driver, self._take)
+                    if isinstance(driver, HTTPClientMixin)
+                    else driver,
+                )
+            return await OneBotAdapter._call_api(view, self.bot, api, **data)
         finally:
             if not self.submitted and self.guard.in_flight:
                 await self.guard.not_sent()
@@ -372,7 +432,9 @@ async def _send_onebot_part(
                 raise DeliveryCancelledError("发送许可已失效")
             receipt = await send(**params)
     except OneBotActionFailed as exc:
-        if getattr(can_send, "in_flight", False) and exc.info.get("status") == "failed":
+        if getattr(can_send, "in_flight", False) and _onebot_explicit_rejection(
+            exc.info
+        ):
             await can_send.not_sent(attempted=True)
         raise
     if not getattr(can_send, "in_flight", False):

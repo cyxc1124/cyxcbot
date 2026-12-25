@@ -183,6 +183,13 @@ def _merge_progress(
         current.plan_fingerprint = planned.plan_fingerprint
 
 
+def _allows_late_recipients(item: PushQueueItem) -> bool:
+    return item.recipients_retired and item.event_type in (
+        EVENT_TYPE_LIVE_END,
+        EVENT_TYPE_PINNED,
+    )
+
+
 async def _merge(
     db: AsyncSession,
     item: PushQueueItem,
@@ -199,11 +206,7 @@ async def _merge(
     if previous == QUEUE_STATUS_COMPLETED and not additions:
         return EnqueueOutcome("already_completed", item.id, item.dedupe_key)
     if previous == QUEUE_STATUS_EXPIRED and not (
-        new_pending
-        and (
-            allow_reopen_expired
-            or (item.recipients_retired and item.event_type == EVENT_TYPE_LIVE_END)
-        )
+        new_pending and (allow_reopen_expired or _allows_late_recipients(item))
     ):
         return EnqueueOutcome("already_expired", item.id, item.dedupe_key)
 
@@ -299,23 +302,34 @@ async def ingest(
         ):
             plans[name] = target
 
+    captured = request.subscription_scope
+
     async def subscriptions(at: datetime, *, lock: bool) -> dict[str, str]:
+        names = plans.keys()
+        if captured is not None and request.event_type == EVENT_TYPE_PINNED:
+            # A split enqueue must also remember a replacement in the original
+            # roster if this call only carries the other protocol's targets.
+            names = names | captured.keys()
         return await capture_subscriptions(
             request.source_plugin,
             str(request.source_key),
-            (t.target_id for t in plans.values() if t.target_type == "group"),
-            (t.target_id for t in plans.values() if t.target_type == "user"),
+            (
+                name.removeprefix("group:")
+                for name in names
+                if name.startswith("group:")
+            ),
+            (name.removeprefix("user:") for name in names if name.startswith("user:")),
             session=db,
             lock=lock,
             event_time=at,
         )
 
     scope = await subscriptions(cutoff, lock=True)
-    captured = request.subscription_scope
     replaced = {
         name: identity
         for name, identity in (captured or {}).items()
-        if name in scope and identity != scope[name]
+        if scope.get(name) != identity
+        and (name in scope or request.event_type == EVENT_TYPE_PINNED)
     }
     plans = {
         k: v
@@ -387,13 +401,7 @@ async def ingest(
     if (
         original
         and original.status == QUEUE_STATUS_EXPIRED
-        and not (
-            allow_reopen_expired
-            or (
-                original.recipients_retired
-                and request.event_type == EVENT_TYPE_LIVE_END
-            )
-        )
+        and not (allow_reopen_expired or _allows_late_recipients(original))
     ):
         return EnqueueOutcome("already_expired", original_id, key)
     if not plans:

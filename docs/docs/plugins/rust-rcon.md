@@ -56,3 +56,5 @@ sidebar_position: 9
 - 触发词与 [Rust 群管命令](./rust-player)、其它命令别名冲突时，保存时会校验；启动日志也可能 warning
 - 签到 / 商城兑换**不受**绑定级 QQ 白名单限制，但仍须开启 Rust 远控总开关
 - 无 QQ 环境可用仓库脚本 `scripts/rust_rcon_probe.py` 探测绑定与 `giveto` 链路
+
+在 Web Admin 修改系统命令的习惯性前缀时，后台会检查现有 RCON 绑定和自定义指令是否会新增触发词重叠。遇到冲突时，请先调整相关触发词再保存前缀。

@@ -231,6 +231,7 @@ class PushDispatcher:
         self._checks: dict[tuple[int, int, int], asyncio.Task] = {}
         self._network = asyncio.Semaphore(16)
         self._network_turn = asyncio.Lock()
+        self._validated_turn = asyncio.Lock()
         self._uploads = asyncio.Semaphore(16)
         self._role_queries = asyncio.Semaphore(16)
 
@@ -869,8 +870,9 @@ class PushDispatcher:
                 tasks, timeout=max(0, deadline - loop.time())
             )
             for task in pending:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+                if not task.cancelling():
+                    task.cancel()
+            await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
         checks = list(self._checks.values())
         for task in checks:
             task.cancel()
