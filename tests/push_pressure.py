@@ -273,6 +273,7 @@ async def test_continuous_mixed_minute(traffic):
     assert max(fairness["max_no_progress_ms"].values()) < sample * 1000
     assert fairness["batch_max_no_progress_ms"] < sample * 1000
     assert fairness["probe_max_wait_ms"] < sample * 1000
+    assert fairness["batch_max_later_targets_ahead"] < cap
     assert fairness["probe_max_later_targets_ahead"] < cap
     assert max_outstanding <= cap
     assert traffic.dispatcher._network._value == 16
