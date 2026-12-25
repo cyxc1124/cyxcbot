@@ -138,6 +138,7 @@ class BatchExecution:
         self.at_all = at_all
         self.interval = interval
         self.epochs: dict[int, int] = {}
+        self.validation_channels: dict[int, str | None] = {}
         self.prepared: dict[
             int,
             tuple[
@@ -180,6 +181,7 @@ class BatchExecution:
                         continue
             # A message can have other pending recipients and even other active plans.
             item.current_batch_id = self.batch_id
+            channels = set()
             for t in item.targets:
                 if (
                     t.id in self.epochs
@@ -190,6 +192,10 @@ class BatchExecution:
                         t.channel, t.target_type, normalize_target_id(t.target_id)
                     ].append((item, t))
                     self.remaining[item_id] += 1
+                    channels.add(t.channel)
+            self.validation_channels[item_id] = (
+                next(iter(channels)) if len(channels) == 1 else None
+            )
         return pipelines
 
     async def run(self):
@@ -505,8 +511,7 @@ class BatchExecution:
             # in-flight check may describe the source before the slot was granted.
             return await fetch()
 
-        channels = {t.channel for t in item.targets if t.id in self.epochs}
-        channel = next(iter(channels)) if len(channels) == 1 else None
+        channel = self.validation_channels[item.id]
         key = (item.id, id(registration), item.version, channel)
         checks = self.dispatcher._checks
         waiters = self.dispatcher._check_waiters
