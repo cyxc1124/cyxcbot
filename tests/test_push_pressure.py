@@ -44,6 +44,7 @@ class Traffic:
         self.dispatcher = env["dispatcher"]
         self.batches: list[Batch] = []
         self.by_group: dict[str, Batch] = {}
+        self.eligible: dict[str, float] = {}
         self.roles = Counter()
         self.mentions = Counter()
         _onebot(env, monkeypatch, None)
@@ -58,6 +59,7 @@ class Traffic:
         acquire = BatchExecution._acquire_network
 
         async def observe_contention(run, stack, target, revalidate):
+            self.eligible.setdefault(target.target_id, monotonic())
             if run.dispatcher._network.locked():
                 self.by_group[target.target_id].waiting.set()
             return await acquire(run, stack, target, revalidate)
@@ -324,3 +326,49 @@ async def test_contended_reservation_retries_only_before_handoff(
         async with dispatcher.session() as db:
             assert (await db.scalars(select(PushAttempt.status))).all() == ["not_sent"]
             assert (await db.scalars(select(PushTargetClock))).all() == []
+
+
+@pytest.mark.parametrize("shutdown_timeout", [0.1, 0.5])
+async def test_shutdown_persists_receipts_after_send_deadline(
+    traffic, monkeypatch, shutdown_timeout
+):
+    from sqlalchemy import text
+
+    from shared.push.execution import _PartGuard
+
+    dispatcher = traffic.dispatcher
+    async with dispatcher.session() as db:
+        if db.get_bind().dialect.name != "sqlite":
+            pytest.skip("requires a SQLite writer lock")
+    all_received = asyncio.Event()
+    received = set()
+    finish = _PartGuard.finish_part
+
+    async def observe(guard, *args, **kwargs):
+        if kwargs.get("receipt") == "confirmed":
+            received.add(guard.target.id)
+            if len(received) == 16:
+                all_received.set()
+        return await finish(guard, *args, **kwargs)
+
+    monkeypatch.setattr(_PartGuard, "finish_part", observe)
+    async with asyncio.timeout(15):
+        onebot = await traffic.submit("onebot", 8, hold=8)
+        official = await traffic.submit("qq", 8, hold=8)
+        await asyncio.gather(onebot.full.wait(), official.full.wait())
+        async with dispatcher.session() as db, db.begin():
+            await db.execute(text("BEGIN IMMEDIATE"))
+            onebot.resume.set()
+            official.resume.set()
+            await all_received.wait()
+            first_stop = asyncio.create_task(
+                dispatcher.shutdown(timeout=shutdown_timeout)
+            )
+            await asyncio.sleep(shutdown_timeout + 0.1)
+            assert not first_stop.done()
+            second_stop = asyncio.create_task(dispatcher.shutdown(timeout=0.1))
+            await asyncio.sleep(0.15)
+        await asyncio.gather(first_stop, second_stop)
+        await traffic.verify()
+        assert await dispatcher.store.recover_interrupted_items() == (0, 0)
+        assert dispatcher._network._value == 16

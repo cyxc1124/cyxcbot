@@ -9,7 +9,10 @@ from shared.config.command_aliases import (
 )
 from shared.config.rust_player import parse_shop_list_page, parse_shop_redeem_args
 from shared.config.rust_rcon import match_rust_rcon_binding
-from shared.config.rust_rcon_custom import match_rust_rcon_custom_command
+from shared.config.rust_rcon_custom import (
+    match_rust_rcon_custom_command,
+    triggers_conflict,
+)
 from shared.group_special_title import parse_title_command
 
 
@@ -117,4 +120,25 @@ def new_rcon_command_conflict(
                         if collisions == [False, True]:
                             kind = "自定义指令" if custom else "绑定"
                             return f"命令设置变更使触发词「{trigger}」与RCON {kind}「{name}」冲突"
+    return None
+
+
+def new_rcon_prefix_conflict(snapshot, extra_prefixes) -> str | None:
+    """Use the same RCON overlap rule as edits to bindings and custom commands."""
+    old = command_prefixes(snapshot.command_extra_prefixes)
+    new = command_prefixes(extra_prefixes)
+    if old == new:
+        return None
+    bindings = [item for item in snapshot.rust_rcon_bindings if item.enabled]
+    commands = snapshot.rust_rcon_custom_commands
+    names = [command.name for command in commands]
+    pairs = [(item.alias, name) for item in bindings for name in names]
+    pairs.extend(
+        (left, right) for i, left in enumerate(names) for right in names[i + 1 :]
+    )
+    for left, right in pairs:
+        if not triggers_conflict(left, right, old) and triggers_conflict(
+            left, right, new
+        ):
+            return f"习惯性前缀使 RCON 触发词「{left}」与「{right}」冲突"
     return None

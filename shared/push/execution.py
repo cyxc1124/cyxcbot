@@ -166,6 +166,7 @@ class BatchExecution:
         self.budgets: dict[int, _PartBudget] = defaultdict(_PartBudget)
         self.finish_lock = asyncio.Lock()
         self._batch_turn = asyncio.Lock()
+        self._batch_validated_turn = asyncio.Lock()
         self.completed_count = self.failed_count = self.aborted_count = 0
 
     async def _initialize(self):
@@ -208,17 +209,22 @@ class BatchExecution:
             self._initialize, (self.active.abort_event, self.deadline_reached)
         )
         tasks = []
+        group = None
         try:
             self.active.initialized = True
             check_deadline(self.active)
             for work in pipelines.values():
                 tasks.append(asyncio.create_task(self._pipeline(work)))
-            await asyncio.gather(*tasks)
+            group = asyncio.gather(*tasks)
+            await asyncio.shield(group)
         except BaseException as exc:
             self.active.abort_event.set()
             for task in tasks:
-                task.cancel()
+                if not task.done() and not task.cancelling():
+                    task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if group is not None and group.done() and not group.cancelled():
+                group.exception()
             if isinstance(exc, asyncio.CancelledError):
                 raise
             logger.opt(exception=True).error("批次 {} 执行异常", self.batch_id)
@@ -577,12 +583,13 @@ class BatchExecution:
     async def _acquire_network(
         self, stack: AsyncExitStack, target, revalidate: Callable[[], Awaitable[bool]]
     ) -> bool:
-        """Keep capacity only if the latest check is still fresh."""
+        """Queue for a recheck, then keep FIFO ordering among validated batches."""
         events = self._stop_events(target)
         network = self.dispatcher._network
-        turn = self.dispatcher._network_turn
+        turn = self.dispatcher._validated_turn
         if (
-            not turn.locked()
+            not self.dispatcher._network_turn.locked()
+            and not turn.locked()
             and not network.locked()
             and not any(ev.is_set() for ev in events)
         ):
@@ -590,15 +597,21 @@ class BatchExecution:
             return True
 
         async def wait_for_turn():
-            # A queued grant invalidates the last check. Only retain an
-            # immediately available slot after checking outside the semaphore.
-            while True:
-                async with self._submission_turn():
-                    if not await revalidate():
-                        return False
-                    if not network.locked():
-                        await stack.enter_async_context(network)
-                        return True
+            # Start the remote check when capacity has moved. A slow check
+            # relinquishes its turn, even while peers in the same batch wait.
+            async with self._submission_turn():
+                if not await revalidate():
+                    return False
+                if not turn.locked() and not network.locked():
+                    await stack.enter_async_context(network)
+                    return True
+
+            # A completed check queues for a slot instead of repeatedly
+            # racing the faster checkers. The submission permit and the
+            # subscription check still run after the grant.
+            async with self._batch_validated_turn, turn:
+                await stack.enter_async_context(network)
+            return True
 
         return await wait_with_abort(wait_for_turn, events)
 
@@ -1312,6 +1325,18 @@ class _PartGuard:
         return False
 
     async def finish_part(self, next_part, *, receipt, **details):
+        async def record_known_receipt():
+            # The send deadline cancels requests that still lack a response.
+            # Give an already known receipt a separate, finite write window.
+            async with asyncio.timeout(12):
+                await self._finish_part(next_part, receipt=receipt, **details)
+
+        if receipt in ("confirmed", "rejected"):
+            await finish_handoff(record_known_receipt())
+        else:
+            await self._finish_part(next_part, receipt=receipt, **details)
+
+    async def _finish_part(self, next_part, *, receipt, **details):
         run = self.execution
         key = self.part_key
         if receipt in ("confirmed", "rejected"):
@@ -1348,10 +1373,13 @@ class _PartGuard:
 
         try:
             await _retry_write(persist, on_retry=self.release_network)
-        except Exception, asyncio.CancelledError:
+        except (Exception, asyncio.CancelledError) as exc:
             self.write_failed = True
             run.deferred.add(self.item.id)
-            if receipt in ("confirmed", "rejected"):
+            if not isinstance(exc, asyncio.CancelledError) and receipt in (
+                "confirmed",
+                "rejected",
+            ):
                 # The clock table alone may be blocked. A retained reservation
                 # lets recovery rebuild the deadline without replaying the part.
                 await checkpoint(keep_in_flight=True)

@@ -39,7 +39,10 @@ from shared.config.command_aliases import (
     serialize_command_aliases,
     validation_error,
 )
-from shared.config.command_conflicts import new_rcon_command_conflict
+from shared.config.command_conflicts import (
+    new_rcon_command_conflict,
+    new_rcon_prefix_conflict,
+)
 from shared.config.douyin_link_parser_policy import (
     DouyinLinkParserGroupPolicyRecord,
     DouyinLinkParserUserPolicyRecord,
@@ -272,7 +275,12 @@ class ConfigService:
         self._check_open()
         async with get_session() as session:
             async with session.begin():
+                # Use the same short lock as command writers. Publish aliases,
+                # prefixes and RCON routes from one committed configuration.
+                await lock_command_settings(session)
                 settings = await self._load_settings(session)
+                commands = await self.read_command_settings(session, settings)
+            async with session.begin():
                 if settings[policy.VERSION_KEY] != (self.push_effective_version or 0):
                     # Never publish a later relaxation before recovering missed
                     # notifications for ready and running jobs.
@@ -315,10 +323,6 @@ class ConfigService:
                 )
                 x_link_parser_user_policies = (
                     await self._load_x_link_parser_user_policies(session)
-                )
-                rust_rcon_bindings = await self._load_rust_rcon_bindings(session)
-                rust_rcon_custom_commands = await self._load_rust_rcon_custom_commands(
-                    session
                 )
                 rust_rcon_group_policies = await self._load_rust_rcon_group_policies(
                     session
@@ -473,8 +477,8 @@ class ConfigService:
             command_extra_prefixes=settings.get(
                 "command_extra_prefixes", list(DEFAULT_EXTRA_PREFIXES)
             ),
-            rust_rcon_bindings=rust_rcon_bindings,
-            rust_rcon_custom_commands=rust_rcon_custom_commands,
+            rust_rcon_bindings=commands.rust_rcon_bindings,
+            rust_rcon_custom_commands=commands.rust_rcon_custom_commands,
             rust_rcon_group_policies=rust_rcon_group_policies,
             rust_rcon_user_policies=rust_rcon_user_policies,
             rust_checkin_points_min=settings.get("rust_checkin_points_min", 1),
@@ -861,9 +865,19 @@ class ConfigService:
         error = validation_error(aliases, prefixes) or new_rcon_command_conflict(
             aliases, current, prefixes
         )
+        if not error and "command_extra_prefixes" in values:
+            error = new_rcon_prefix_conflict(current, prefixes)
         if error:
             raise ValueError(error)
         return resolved
+
+    async def read_saved_command_settings(self) -> dict:
+        async with get_session() as session:
+            settings = await self._load_settings(session)
+        return {
+            "command_aliases": serialize_command_aliases(settings["command_aliases"]),
+            "command_extra_prefixes": settings["command_extra_prefixes"],
+        }
 
     async def read_command_settings(self, session, settings=None) -> AppConfigSnapshot:
         """Read a common pre-edit state inside the caller's locked transaction."""

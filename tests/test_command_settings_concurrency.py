@@ -188,3 +188,126 @@ async def test_failed_rcon_reload_still_blocks_settings_and_uses_saved_prefixes(
         )
     receipt = await _patch(env, request, GENERAL)
     assert receipt["replayed"] and receipt["command_version"] == 1
+
+
+async def test_new_prefix_cannot_redirect_binding_to_custom_command(commands):
+    env = commands
+    left, right = await _binding(env, "~server"), await _binding(env, "other")
+    assert left.status_code == right.status_code == 201
+    command = await env["client"].post(
+        CUSTOM,
+        headers=env["admin_headers"],
+        json={
+            "name": "server",
+            "binding_id": right.json()["id"],
+            "template": "status",
+            "allowed_qq_ids": ["10001"],
+        },
+    )
+    assert command.status_code == 201
+    await _patch(
+        env,
+        {"command_extra_prefixes": ["~"], TIMEOUT: 10, "command_id": "mixed-prefix"},
+        GENERAL,
+        status=400,
+    )
+    row = await _read(env, GENERAL)
+    assert "~" not in row["command_extra_prefixes"] and row["push_version"] == 0
+    allowed = await _patch(env, {"command_extra_prefixes": ["^"]}, GENERAL)
+    assert allowed["command_extra_prefixes"] == ["^"]
+
+
+async def test_reload_keeps_aliases_and_rcon_routes_in_one_snapshot(
+    commands, monkeypatch
+):
+    env = commands
+    cfg = env["cfg"]
+    binding = await _binding(env, "server")
+    assert binding.status_code == 201
+    await _patch(
+        env,
+        {"command_aliases": {"live_status": {"enabled": True, "triggers": ["watch"]}}},
+        GENERAL,
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+    queued = asyncio.Queue()
+    original = cfg._load_dynamic_target_data
+    reload = cfg.reload
+    observed = []
+
+    async def slow_other_settings(db):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await original(db)
+
+    async def track_reload():
+        queued.put_nowait(None)
+        return await reload()
+
+    async def observe(snapshot):
+        assert cfg.get_snapshot() is snapshot
+        observed.append(
+            (
+                snapshot.command_aliases["live_status"].enabled,
+                [row.name for row in snapshot.rust_rcon_custom_commands],
+            )
+        )
+
+    cfg.register_reload_callback(observe)
+    monkeypatch.setattr(cfg, "_load_dynamic_target_data", slow_other_settings)
+    monkeypatch.setattr(cfg, "reload", track_reload)
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        tasks.create_task(cfg.reload())
+        try:
+            await queued.get()
+            await entered.wait()
+            tasks.create_task(
+                _patch(
+                    env,
+                    {"command_aliases": {"live_status": {"enabled": False}}},
+                    GENERAL,
+                )
+            )
+            await queued.get()
+            create = tasks.create_task(
+                env["client"].post(
+                    CUSTOM,
+                    headers=env["admin_headers"],
+                    json={
+                        "name": "watch",
+                        "binding_id": binding.json()["id"],
+                        "template": "status",
+                        "allowed_qq_ids": ["10001"],
+                    },
+                )
+            )
+            await queued.get()
+        finally:
+            release.set()
+    assert create.result().status_code == 201
+    assert observed == [(True, []), (False, ["watch"])]
+
+
+@pytest.mark.parametrize("alias", ["status", "ai_image_detect", "rust_player_bind"])
+async def test_general_settings_reads_saved_and_effective_commands_after_reload_failure(
+    commands, monkeypatch, alias
+):
+    env = commands
+
+    async def fail():
+        raise RuntimeError("test reload failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(env["cfg"], "load", fail)
+        await _patch(
+            env, {"command_aliases": {alias: {"enabled": True}}}, GENERAL, status=503
+        )
+        row = await _read(env, GENERAL)
+        assert row["command_saved"]["command_aliases"][alias]["enabled"]
+        assert not row["command_aliases"][alias]["enabled"]
+    recovered = await _patch(
+        env, {"command_aliases": {alias: {"enabled": False}}}, GENERAL
+    )
+    assert not recovered["command_saved"]["command_aliases"][alias]["enabled"]
+    assert not recovered["command_aliases"][alias]["enabled"]

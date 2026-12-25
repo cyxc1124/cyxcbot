@@ -20,7 +20,7 @@ from admin.services.push.settings import get_push_settings, update_push_settings
 from shared.adapter.ids import is_qq_user_id
 from shared.config.message_templates import MESSAGE_TEMPLATE_KEYS
 from shared.config.proxies import FEATURE_PROXY_KEYS
-from shared.config.service import get_config_service
+from shared.config.service import ConfigService, get_config_service
 from shared.security.crypto import encrypt_value
 
 router = APIRouter(
@@ -30,11 +30,15 @@ router = APIRouter(
 )
 
 
+async def _settings_response(svc: ConfigService, push: dict) -> SettingsResponse:
+    commands = await svc.read_saved_command_settings()
+    return SettingsResponse(**(svc.settings_for_api() | push), command_saved=commands)
+
+
 @router.get("", response_model=SettingsResponse)
 async def get_settings(_: AdminUser):
     svc = get_config_service()
-    push = await get_push_settings(svc)
-    return SettingsResponse(**(svc.settings_for_api() | push))
+    return await _settings_response(svc, await get_push_settings(svc))
 
 
 @router.patch("", response_model=SettingsResponse)
@@ -148,7 +152,7 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
     push = await update_push_settings(
         svc, body, admin.username if body.command_id else "", other_settings=updates
     )
-    return SettingsResponse(**(svc.settings_for_api() | push))
+    return await _settings_response(svc, push)
 
 
 @router.post("/test-cookie", response_model=CookieTestResultResponse)

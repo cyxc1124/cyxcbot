@@ -63,6 +63,11 @@ class AiImageVisionProviderResponse(BaseModel):
     api_key_configured: bool = False
 
 
+class SavedCommandSettings(BaseModel):
+    command_aliases: dict[str, CommandAliasEntryModel]
+    command_extra_prefixes: list[str]
+
+
 class SettingsResponse(PushSettingsResponse):
     log_level: LogLevel = "INFO"
     log_file_level: LogLevel = "INFO"
@@ -134,6 +139,7 @@ class SettingsResponse(PushSettingsResponse):
     )
     status_check_allowed_qq: list[str] = Field(default_factory=list)
     nonebot_superusers: list[str] = Field(default_factory=list)
+    command_saved: SavedCommandSettings | None = None
     command_aliases: dict[str, CommandAliasEntryModel] = Field(default_factory=dict)
     command_extra_prefixes: list[str] = Field(default_factory=list)
     command_prefixes: list[str] = Field(default_factory=list)

@@ -27,6 +27,53 @@ def _progress(batch):
     }
 
 
+def _fairness(traffic, batches, *, since):
+    # A group competes only after reaching the network scheduler. Measuring
+    # from enqueue would include unrelated approval, preparation and rate waits.
+    submissions = {
+        group: post
+        for batch in traffic.batches
+        for group, post in zip(batch.posts, batch.times, strict=True)
+    }
+    metrics = {}
+    for channel in ("qq", "onebot"):
+        events = []
+        for group, post in submissions.items():
+            if group.startswith("OPENID_") != (channel == "qq") or post < since:
+                continue
+            events.extend(((max(since, traffic.eligible[group]), 1), (post, -1)))
+        waiting = 0
+        last_progress = since
+        max_gap = 0.0
+        for at, delta in sorted(events, key=lambda event: (event[0], -event[1])):
+            if delta < 0:
+                max_gap = max(max_gap, at - last_progress)
+                last_progress = at
+            elif not waiting:
+                last_progress = at
+            waiting += delta
+        assert waiting == 0
+        metrics[channel] = round(max_gap * 1000)
+    delays, overtakes = [], []
+    for batch in batches:
+        group = batch.posts[0]
+        joined = max(since, traffic.eligible[group])
+        submitted = submissions[group]
+        delays.append(submitted - joined)
+        overtakes.append(
+            sum(
+                joined < traffic.eligible[g] <= t < submitted
+                for g, t in submissions.items()
+            )
+        )
+    return {
+        "max_no_progress_ms": metrics,
+        "probe_max_wait_ms": round(max(delays) * 1000),
+        "probe_max_later_targets_ahead": max(overtakes),
+        "probe_total_later_targets_ahead": sum(overtakes),
+    }
+
+
 @pytest.mark.parametrize(
     "channel,peer,at_all",
     [("qq", "onebot", False), ("onebot", "qq", False), ("onebot", "qq", True)],
@@ -158,6 +205,7 @@ async def test_continuous_mixed_minute(traffic):
             if 0 <= t - start < duration:
                 series[channel][int((t - start) // sample)] += 1
     delays = sorted(batch.times[0] - batch.started for batch in probes if batch.times)
+    fairness = _fairness(traffic, probes, since=start)
     print(
         "PUSH_MINUTE",
         json.dumps(
@@ -166,6 +214,7 @@ async def test_continuous_mixed_minute(traffic):
                 "drain_s": round(drained - end, 3),
                 "sample_s": sample,
                 "by_protocol": series,
+                **fairness,
                 "batches": len(traffic.batches),
                 "posts_in_window": sum(map(sum, series.values())),
                 "posts_total": sum(len(b.posts) for b in traffic.batches),
@@ -184,8 +233,79 @@ async def test_continuous_mixed_minute(traffic):
     )
     assert all(min(samples) > 0 for samples in series.values())
     assert len(delays) == len(probes) and len(delays) >= 2
-    assert any(
-        p.last_receipt < b.times[-1] for p, b in zip(probes, large[::2], strict=True)
-    )
+    # The producer caps unfinished work at 192. A probe must make progress
+    # within one sampling window and before an entire later queue overtakes it.
+    assert max(fairness["max_no_progress_ms"].values()) < sample * 1000
+    assert fairness["probe_max_wait_ms"] < sample * 1000
+    assert fairness["probe_max_later_targets_ahead"] < 192
     assert traffic.dispatcher._network._value == 16
     await traffic.verify()
+
+
+@pytest.mark.parametrize(
+    "bulk,peer,delay",
+    [("qq", "onebot", 0.015), ("qq", "onebot", 0.085), ("onebot", "qq", 0.085)],
+)
+async def test_slow_batch_competes_for_last_slot(traffic, bulk, peer, delay):
+    dispatcher = traffic.dispatcher
+    async with asyncio.timeout(25):
+        held = await traffic.submit("qq", 15, hold=15)
+        await held.full.wait()
+        post = traffic._post
+        older = await traffic.enqueue(bulk, 10, hold=1)
+        probe = await traffic.enqueue(peer, 1)
+
+        async def steady(group):
+            if group not in probe.groups:
+                await asyncio.sleep(0.09)
+            await post(group)
+
+        traffic._post = steady
+        older.batch_id = (await dispatcher.release_items([older.item_id])).batch_id
+        await older.full.wait()
+        recheck = traffic.handler.validate_before_release
+        recheck_finished = 0.0
+
+        async def slower(item):
+            nonlocal recheck_finished
+            if item.id == probe.item_id and probe.waiting.is_set():
+                await asyncio.sleep(delay)
+                recheck_finished = monotonic()
+            return await recheck(item)
+
+        traffic.handler.validate_before_release = slower
+        probe.batch_id = (await dispatcher.release_items([probe.item_id])).batch_id
+        await asyncio.gather(older.waiting.wait(), probe.waiting.wait())
+        start = monotonic()
+        older.resume.set()
+        later = []
+        for _ in range(4):
+            await asyncio.sleep(0.32)
+            later.append(await traffic.submit(bulk, 5))
+        await traffic.wait(probe, older, *later)
+        assert not held.receipts
+        held.resume.set()
+        await traffic.wait(held)
+    await traffic.verify()
+    targets_ahead = sum(t < probe.times[0] for batch in later for t in batch.times)
+    metrics = _fairness(traffic, [probe], since=start)
+    print(
+        "PUSH_LAST_SLOT",
+        json.dumps(
+            {
+                "bulk": bulk,
+                "peer": peer,
+                "recheck_ms": round(delay * 1000),
+                "later_targets_ahead": targets_ahead,
+                "eligible_to_first_ms": metrics["probe_max_wait_ms"],
+                "recheck_to_first_ms": round(
+                    (probe.times[0] - recheck_finished) * 1000
+                ),
+                "max_no_progress_ms": metrics["max_no_progress_ms"],
+            }
+        ),
+    )
+    assert recheck_finished > start
+    assert targets_ahead <= 4
+    assert metrics["probe_max_wait_ms"] < 2000
+    assert dispatcher._network._value == 16
