@@ -337,3 +337,50 @@ async def test_general_settings_reads_saved_and_effective_commands_after_reload_
     )
     assert not recovered["command_saved"]["command_aliases"][alias]["enabled"]
     assert not recovered["command_aliases"][alias]["enabled"]
+
+
+@pytest.mark.parametrize("kind", ["binding", "custom"])
+async def test_longer_prefix_cannot_redirect_an_existing_rcon_route(commands, kind):
+    env = commands
+    await _patch(env, {"command_extra_prefixes": ["!"]}, GENERAL)
+    for index, name in enumerate(("~fixture", "fixture")):
+        parent = await _binding(env, name if kind == "binding" else f"parent{index}")
+        assert parent.status_code == 201
+        if kind == "custom":
+            response = await env["client"].post(
+                CUSTOM,
+                headers=env["admin_headers"],
+                json={
+                    "binding_id": parent.json()["id"],
+                    "name": name,
+                    "template": "status",
+                    "allowed_qq_ids": ["10001"],
+                },
+            )
+            assert response.status_code == 201
+    await _patch(env, {"command_extra_prefixes": ["!", "!~"]}, GENERAL, status=400)
+    row = await _patch(env, {"command_extra_prefixes": ["!", "^"]}, GENERAL)
+    assert set(row["command_extra_prefixes"]) == {"!", "^"}
+
+
+async def test_reload_saved_command_settings_without_patching(commands, monkeypatch):
+    env = commands
+
+    async def failure():
+        raise RuntimeError("reload failed")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(env["cfg"], "load", failure)
+        await _patch(env, ALIAS, GENERAL, status=503)
+    saved = await _read(env, GENERAL)
+    assert saved["command_saved"]["command_aliases"]["status"]["enabled"]
+    assert not saved["command_aliases"]["status"]["enabled"]
+    endpoint = f"{GENERAL}/commands/reload"
+    assert (
+        await env["client"].post(endpoint, headers=env["viewer_headers"])
+    ).status_code == 403
+    reloaded = await env["client"].post(endpoint, headers=env["admin_headers"])
+    assert reloaded.status_code == 200
+    result = reloaded.json()
+    assert result["command_aliases"] == saved["command_saved"]["command_aliases"]
+    assert result["push_version"] == saved["push_version"]

@@ -285,3 +285,20 @@ async def test_retired_recipients_cannot_move_first_observation(
     assert (await store.enqueue(retry)).action == "skipped"
     assert not await store.count_pending()
     assert (await store.enqueue(replace(retry, event_id="10"))).accepted
+
+
+async def test_cleaned_global_pin_expiration_excludes_late_targets(isolated_push_db):
+    store = PushQueueStore()
+    first = plan("pinned", "42", "55", groups=("1001",))
+    late = plan("pinned", "42", "55", groups=("1002",))
+    assert await store.expire_item(
+        (await store.enqueue(first)).item_id, reason="置顶失效"
+    )
+    assert (await store.enqueue(late)).action == "already_expired"
+    assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
+        0
+    ] == 1
+    restarted = PushQueueStore()
+    assert (await restarted.enqueue(late)).action == "already_expired"
+    assert await restarted.count_pending() == 0
+    assert (await restarted.enqueue(late, reopen_terminal=True)).action == "created"

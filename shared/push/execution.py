@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -64,7 +63,7 @@ from .contracts import (
     TargetSendResult,
     resolve_effective_start,
 )
-from .tasks import bounded_priority, finish_handoff
+from .tasks import bounded_priority, finish_handoff, sqlite_contention
 
 if TYPE_CHECKING:
     from .dispatcher import PushDispatcher, _ActiveBatchState, _HandlerRegistration
@@ -98,17 +97,6 @@ async def _retry_write[T](
                 await on_retry()
             await asyncio.sleep(delay)
     return await write()
-
-
-def _sqlite_contention(exc: Exception) -> bool:
-    if not isinstance(exc, OperationalError):
-        return False
-    # The low byte also matches extended BUSY codes (e.g. BUSY_SNAPSHOT).
-    code = getattr(exc.orig, "sqlite_errorcode", None)
-    return isinstance(code, int) and (code & 0xFF) in (
-        sqlite3.SQLITE_BUSY,
-        sqlite3.SQLITE_LOCKED,
-    )
 
 
 class _HandlerChanged(DeliveryCancelledError):
@@ -503,27 +491,33 @@ class BatchExecution:
             raise DispatchAbortedError("通道已变化")
         return task.result()
 
-    async def _validate(self, item, registration, target):
-        key = (item.id, id(registration), item.version)
+    async def _validate(self, item, registration, target, *, fresh):
+        async def fetch():
+            handler = self._require_handler(item, registration)
+            try:
+                return await handler.validate_before_release(item)
+            except Exception:
+                logger.opt(exception=True).warning("无法核实推送消息 {}", item.id)
+                return ReleaseValidationResult("unverifiable", "当前状态无法核实")
+
+        if fresh:
+            # The caller already owns bounded post-grant capacity. An older
+            # in-flight check may describe the source before the slot was granted.
+            return await fetch()
+
+        channels = {t.channel for t in item.targets if t.id in self.epochs}
+        channel = next(iter(channels)) if len(channels) == 1 else None
+        key = (item.id, id(registration), item.version, channel)
         checks = self.dispatcher._checks
         waiters = self.dispatcher._check_waiters
         check = checks.get(key)
         if check is None or check.done():
 
-            async def fetch():
-                async with self.dispatcher._validation_slots:
-                    handler = self._require_handler(item, registration)
-                    try:
-                        return await handler.validate_before_release(item)
-                    except Exception:
-                        logger.opt(exception=True).warning(
-                            "无法核实推送消息 {}", item.id
-                        )
-                        return ReleaseValidationResult(
-                            "unverifiable", "当前状态无法核实"
-                        )
+            async def limited_fetch():
+                async with self.dispatcher._validation_slots[channel]:
+                    return await fetch()
 
-            check = checks[key] = asyncio.create_task(fetch())
+            check = checks[key] = asyncio.create_task(limited_fetch())
             waiters[check] = 0
         waiters[check] += 1
         try:
@@ -541,9 +535,9 @@ class BatchExecution:
                     check.cancel()
                     await asyncio.gather(check, return_exceptions=True)
 
-    async def _valid(self, item, registration, target=None):
+    async def _valid(self, item, registration, target=None, *, fresh=False):
         self._require_handler(item, registration)
-        validation = await self._validate(item, registration, target)
+        validation = await self._validate(item, registration, target, fresh=fresh)
         self._require_handler(item, registration)
         if validation.status == "valid":
             return True
@@ -581,7 +575,7 @@ class BatchExecution:
             yield
 
     async def _acquire_network(
-        self, stack: AsyncExitStack, target, revalidate: Callable[[], Awaitable[bool]]
+        self, stack: AsyncExitStack, target, revalidate: Callable[..., Awaitable[bool]]
     ) -> bool:
         """Queue for a recheck, then keep FIFO ordering among validated batches."""
         events = self._stop_events(target)
@@ -606,12 +600,13 @@ class BatchExecution:
                     await stack.enter_async_context(network)
                     return True
 
-            # A completed check queues for a slot instead of repeatedly
-            # racing the faster checkers. The submission permit and the
-            # subscription check still run after the grant.
-            async with self._batch_validated_turn, turn:
-                await stack.enter_async_context(network)
-            return True
+            # Keep the queue position if a faster batch took the last slot.
+            # Check the source again after the grant, without holding either
+            # FIFO turn during remote I/O or exhausting transport capacity.
+            async with self.dispatcher._final_checks[target.channel]:
+                async with self._batch_validated_turn, turn:
+                    await stack.enter_async_context(network)
+                return await revalidate(fresh=True)
 
         return await wait_with_abort(wait_for_turn, events)
 
@@ -904,7 +899,7 @@ class BatchExecution:
         # Each attempt starts a new transaction and checks the original owner,
         # offset and fingerprint. Neither rendering nor delivery is replayed.
         if not await _retry_write(
-            bind_render, retryable=_sqlite_contention, on_retry=guard.release_network
+            bind_render, retryable=sqlite_contention, on_retry=guard.release_network
         ):
             self.reasons[item.id].append("无法核实原分段计划或投递回执，已停止发送")
             return False
@@ -985,7 +980,8 @@ class BatchExecution:
             self.aborted.add(item.id)
         # The final body checkpoint owns completion. An aggregate success or a
         # missing-media cursor cannot turn an unconfirmed request into a receipt.
-        if guard.completed:
+        if guard.completed or (guard.source_blocked and not guard.in_flight):
+            # An expired source may already have retired this target's owner.
             return False
         error = result.error
         if guard.in_flight or (
@@ -1036,6 +1032,7 @@ class _PartGuard:
         self.reservation: LocalReservation | None = None
         self.completed = False
         self.blocked = False
+        self.source_blocked = False
         self.unsubscribed = False
         self.write_failed = False
 
@@ -1158,10 +1155,12 @@ class _PartGuard:
         return True
 
     async def acquire_submission(self, *, checked: bool = False) -> bool:
-        async def validate():
-            return await self.execution._valid(
-                self.item, self.registration, self.target
+        async def validate(*, fresh=False):
+            valid = await self.execution._valid(
+                self.item, self.registration, self.target, fresh=fresh
             )
+            self.source_blocked = not valid
+            return valid
 
         if not checked and not await validate():
             return False
@@ -1260,7 +1259,7 @@ class _PartGuard:
                 if (
                     self.reservation is not None
                     or delay is None
-                    or not _sqlite_contention(exc)
+                    or not sqlite_contention(exc)
                 ):
                     raise
                 await self.release_network()

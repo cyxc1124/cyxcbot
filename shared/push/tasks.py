@@ -1,9 +1,25 @@
 """Cancellation contract for short, local transaction handoffs."""
 
 import asyncio
+import sqlite3
 from collections.abc import Coroutine
 from contextlib import contextmanager
 from typing import Any
+
+from sqlalchemy.exc import OperationalError
+
+
+def sqlite_contention(exc: Exception) -> bool:
+    # Extended BUSY/LOCKED codes still have the same low byte.
+    code = (
+        getattr(exc.orig, "sqlite_errorcode", None)
+        if isinstance(exc, OperationalError)
+        else None
+    )
+    return isinstance(code, int) and (code & 0xFF) in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
 
 
 async def finish_handoff[T](work: Coroutine[Any, Any, T]) -> T:

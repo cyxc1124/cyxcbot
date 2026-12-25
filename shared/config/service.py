@@ -663,7 +663,7 @@ class ConfigService:
             if entry.result is None:
                 entry.result = {"cancelled": True}
                 return None, False
-            if entry.result.get("cancelled"):
+            if entry.result.get("cancelled") or entry.result.get("rejected"):
                 return None, True
             return entry.result["version"], True
 
@@ -693,7 +693,7 @@ class ConfigService:
                     receipt = await policy.prepare_policy_update(
                         session, values, push_command, current=current
                     )
-                    if receipt.replayed:
+                    if receipt.replayed or receipt.rejection:
                         return receipt
                     values = {**values, policy.VERSION_KEY: str(receipt.version)}
 
@@ -882,10 +882,14 @@ class ConfigService:
             raise ValueError(error)
         return resolved
 
-    async def read_saved_command_settings(self) -> dict:
+    async def read_saved_admin_settings(self) -> tuple[policy.Policy, dict]:
         async with get_session() as session:
             settings = await self._load_settings(session)
-        return {
+        saved = policy.Policy(
+            version=settings[policy.VERSION_KEY],
+            **{key: settings[key] for key in policy.FIELDS},
+        )
+        return saved, {
             "command_aliases": serialize_command_aliases(settings["command_aliases"]),
             "command_extra_prefixes": settings["command_extra_prefixes"],
         }

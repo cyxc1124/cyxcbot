@@ -11,11 +11,24 @@ from shared.push.command_store import CommandConflict
 from shared.push.policy import FIELDS, PolicyConflict, PolicyUpdate
 
 
-async def get_push_settings(service: ConfigService) -> dict:
-    saved = await service.read_push_policy()
-    effective = service.push_effective
-    version = service.push_effective_version
+async def get_push_settings(
+    service: ConfigService, *, include_commands: bool = False
+) -> dict:
+    version, effective = service.push_effective_version, service.push_effective
+    general = {}
+    if include_commands:
+        general = service.settings_for_api()
+        saved, commands = await service.read_saved_admin_settings()
+        general["command_saved"] = commands
+    else:
+        saved = await service.read_push_policy()
+        # A reload may finish while SELECT is returning a previous version.
+        # Use the earlier process snapshot if the new one postdates that read.
+        latest = service.push_effective_version
+        if latest is not None and latest <= saved.version:
+            version, effective = latest, service.push_effective
     return {
+        **general,
         **saved.values(),
         "push_version": saved.version,
         "push_effective_version": version,
@@ -74,6 +87,7 @@ async def update_push_settings(
     actor: str,
     *,
     other_settings: dict[str, str] | None = None,
+    include_commands: bool = False,
 ) -> dict:
     changes = body.model_dump(include=set(FIELDS), exclude_none=True)
     updates = {
@@ -90,7 +104,7 @@ async def update_push_settings(
     ):
         raise HTTPException(status_code=400, detail="请提供要保存的推送设置")
     if not updates:
-        return await get_push_settings(service)
+        return await get_push_settings(service, include_commands=include_commands)
 
     try:
         receipt = await service.set_settings_with_proxy_check(
@@ -103,9 +117,15 @@ async def update_push_settings(
 
     # Retrying a committed command may finish a failed reload, never rewrite
     # or roll back changes made by another administrator in the meantime.
+    if receipt and receipt.rejection:
+        raise HTTPException(
+            status_code=409,
+            detail=receipt.rejection,
+            headers={"X-Cyxcbot-Error-Code": "push_settings_rejected"},
+        )
     result = None
     if receipt and receipt.replayed:
-        result = await get_push_settings(service)
+        result = await get_push_settings(service, include_commands=include_commands)
     if result is None or (
         not result["push_synced"] and result["push_version"] == receipt.version
     ):
@@ -115,7 +135,7 @@ async def update_push_settings(
             raise HTTPException(
                 status_code=503, detail="设置已写入数据库，热重载失败，请刷新后核实"
             ) from None
-        result = await get_push_settings(service)
+        result = await get_push_settings(service, include_commands=include_commands)
     if receipt:
         result.update(
             command_id=body.command_id,

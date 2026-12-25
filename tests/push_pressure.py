@@ -35,13 +35,13 @@ def _fairness(traffic, batches, *, since):
         for batch in traffic.batches
         for group, post in zip(batch.posts, batch.times, strict=True)
     }
-    metrics = {}
-    for channel in ("qq", "onebot"):
+
+    def no_progress(groups):
         events = []
-        for group, post in submissions.items():
-            if group.startswith("OPENID_") != (channel == "qq") or post < since:
-                continue
-            events.extend(((max(since, traffic.eligible[group]), 1), (post, -1)))
+        for group in groups:
+            post = submissions[group]
+            if post >= since:
+                events.extend(((max(since, traffic.eligible[group]), 1), (post, -1)))
         waiting = 0
         last_progress = since
         max_gap = 0.0
@@ -53,24 +53,45 @@ def _fairness(traffic, batches, *, since):
                 last_progress = at
             waiting += delta
         assert waiting == 0
-        metrics[channel] = round(max_gap * 1000)
-    delays, overtakes = [], []
-    for batch in batches:
-        group = batch.posts[0]
+        return round(max_gap * 1000)
+
+    def passed_by(group):
         joined = max(since, traffic.eligible[group])
         submitted = submissions[group]
-        delays.append(submitted - joined)
-        overtakes.append(
-            sum(
-                joined < traffic.eligible[g] <= t < submitted
-                for g, t in submissions.items()
-            )
+        return sum(
+            joined < traffic.eligible[other] <= post < submitted
+            for other, post in submissions.items()
+            if traffic.by_group[other] is not traffic.by_group[group]
         )
+
+    metrics = {
+        channel: no_progress(
+            group
+            for group in submissions
+            if group.startswith("OPENID_") == (channel == "qq")
+        )
+        for channel in ("qq", "onebot")
+    }
+    per_batch = [
+        {
+            "id": batch.batch_id,
+            "targets": len(batch.groups),
+            "max_no_progress_ms": no_progress(batch.groups),
+            "max_later_targets_ahead": max(map(passed_by, batch.groups)),
+        }
+        for batch in traffic.batches
+    ]
+    overtakes = [passed_by(batch.posts[0]) for batch in batches]
     return {
         "max_no_progress_ms": metrics,
-        "probe_max_wait_ms": round(max(delays) * 1000),
+        "batch_max_no_progress_ms": max(b["max_no_progress_ms"] for b in per_batch),
+        "batch_max_later_targets_ahead": max(
+            b["max_later_targets_ahead"] for b in per_batch
+        ),
+        "probe_max_wait_ms": max(no_progress(batch.groups) for batch in batches),
         "probe_max_later_targets_ahead": max(overtakes),
         "probe_total_later_targets_ahead": sum(overtakes),
+        "per_batch": per_batch,
     }
 
 
@@ -183,18 +204,28 @@ async def test_continuous_mixed_minute(traffic):
     duration, sample = 60, 10
     start = monotonic()
     large, probes = [], []
+    cap, max_outstanding = 192, 0
+    wave_size = 16 + 16 + 1
     async with asyncio.timeout(duration + 90):
         while monotonic() - start < duration:
             # Bound fixture memory and outstanding work, not the number of
             # batches that can complete. Continue producing before draining.
             outstanding = sum(len(b.groups) - len(b.receipts) for b in traffic.batches)
-            if outstanding >= 192:
+            if outstanding + wave_size > cap:
                 await asyncio.sleep(0.05)
                 continue
+            max_outstanding = max(max_outstanding, outstanding + wave_size)
             wave = len(large) // 2
-            large.append(await traffic.submit("qq", 16))
-            large.append(await traffic.submit("onebot", 16, at_all=wave % 2 == 0))
-            probes.append(await traffic.submit("onebot" if wave % 2 else "qq", 1))
+            try:
+                large.append(await traffic.submit("qq", 16))
+                large.append(await traffic.submit("onebot", 16, at_all=wave % 2 == 0))
+                probes.append(await traffic.submit("onebot" if wave % 2 else "qq", 1))
+            except Exception:
+                print(
+                    "PUSH_INGRESS_FAILED",
+                    json.dumps({"wave": wave, "outstanding": outstanding}),
+                )
+                raise
         end = monotonic()
         await traffic.wait(*traffic.batches)
         drained = monotonic()
@@ -205,6 +236,7 @@ async def test_continuous_mixed_minute(traffic):
             if 0 <= t - start < duration:
                 series[channel][int((t - start) // sample)] += 1
     delays = sorted(batch.times[0] - batch.started for batch in probes if batch.times)
+    await traffic.verify()
     fairness = _fairness(traffic, probes, since=start)
     print(
         "PUSH_MINUTE",
@@ -217,6 +249,9 @@ async def test_continuous_mixed_minute(traffic):
                 **fairness,
                 "batches": len(traffic.batches),
                 "posts_in_window": sum(map(sum, series.values())),
+                "posts_per_s": round(sum(map(sum, series.values())) / duration, 2),
+                "max_reserved_outstanding": max_outstanding,
+                "ingress_failures": 0,
                 "posts_total": sum(len(b.posts) for b in traffic.batches),
                 "target_total": sum(len(b.groups) for b in traffic.batches),
                 "probes": len(probes),
@@ -236,10 +271,11 @@ async def test_continuous_mixed_minute(traffic):
     # The producer caps unfinished work at 192. A probe must make progress
     # within one sampling window and before an entire later queue overtakes it.
     assert max(fairness["max_no_progress_ms"].values()) < sample * 1000
+    assert fairness["batch_max_no_progress_ms"] < sample * 1000
     assert fairness["probe_max_wait_ms"] < sample * 1000
-    assert fairness["probe_max_later_targets_ahead"] < 192
+    assert fairness["probe_max_later_targets_ahead"] < cap
+    assert max_outstanding <= cap
     assert traffic.dispatcher._network._value == 16
-    await traffic.verify()
 
 
 @pytest.mark.parametrize(

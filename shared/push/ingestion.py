@@ -14,7 +14,12 @@ from sqlalchemy.orm import selectinload
 
 from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushPlanTarget, PushQueueItem, PushQueueTarget
-from shared.push.decisions import preserve_observation, read_decisions
+from shared.push.decisions import (
+    preserve_observation,
+    preserve_pin_scope,
+    read_decisions,
+    read_pin_scope,
+)
 from shared.push.live_sources import _event_ids, live_room_variants
 from shared.push.plan_store import active_status, can_submit
 from shared.push.subscriptions import capture_subscriptions
@@ -338,7 +343,8 @@ async def ingest(
     }
     # A pin transition belongs to the event, even if the first channel lost
     # all its recipients. Rotate the old decisions before recording the cutoff.
-    if plans or (reopen_terminal and request.event_type == EVENT_TYPE_PINNED):
+    pinned = request.event_type == EVENT_TYPE_PINNED
+    if plans or pinned:
         event_rows = await _event_rows(db, request)
         new_cycle = reopen_terminal and all(
             row.status in TERMINAL_QUEUE_STATUSES for row in event_rows
@@ -352,6 +358,26 @@ async def ingest(
                 row.version += 1
             await db.flush()
             event_rows = []
+
+        if pinned:
+            if decisions.get("*") == QUEUE_STATUS_EXPIRED or any(
+                row.status == QUEUE_STATUS_EXPIRED and not row.recipients_retired
+                for row in event_rows
+            ):
+                return EnqueueOutcome(
+                    "already_expired", event_rows[0].id if event_rows else 0, key
+                )
+            original_scope = await read_pin_scope(db, request)
+            if original_scope is None and not event_rows and original_cutoff is None:
+                if captured is not None:
+                    original_scope = captured
+                    await preserve_pin_scope(db, request, cutoff, captured)
+            if original_scope is not None:
+                plans = {
+                    name: plan
+                    for name, plan in plans.items()
+                    if original_scope.get(name) == scope[name]
+                }
 
     if not plans or replaced:
         await preserve_observation(db, request, cutoff, replaced)
