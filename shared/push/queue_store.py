@@ -69,7 +69,7 @@ from shared.push.plan_store import (
     reserve_part,
 )
 from shared.push.receipts import checkpoint, outcome, reservation
-from shared.push.tasks import bounded_priority
+from shared.push.tasks import bounded_priority, sqlite_contention
 from shared.push.types import (
     ACTION_EXPIRE,
     ACTION_IGNORE,
@@ -222,13 +222,27 @@ class PushQueueStore:
         reopen_terminal: bool = False,
     ) -> EnqueueOutcome:
         """Capture original recipients and immutable contents in the cursor transaction."""
-        async with self._writer(session) as db:
-            return await ingest(
-                db,
-                request,
-                allow_reopen_expired=allow_reopen_expired,
-                reopen_terminal=reopen_terminal,
-            )
+
+        async def persist():
+            async with self._writer(session) as db:
+                return await ingest(
+                    db,
+                    request,
+                    allow_reopen_expired=allow_reopen_expired,
+                    reopen_terminal=reopen_terminal,
+                )
+
+        if session is None:
+            for delay in (0.05, 0.15, 0.35):
+                try:
+                    return await persist()
+                except Exception as exc:
+                    if not sqlite_contention(exc):
+                        raise
+                    # Roll back and release the writer's turn before racing again.
+                    await asyncio.sleep(delay)
+        # Only the transaction owner can retry the source cursor and event together.
+        return await persist()
 
     @staticmethod
     def _pending_count():

@@ -20,7 +20,7 @@ from admin.services.push.settings import get_push_settings, update_push_settings
 from shared.adapter.ids import is_qq_user_id
 from shared.config.message_templates import MESSAGE_TEMPLATE_KEYS
 from shared.config.proxies import FEATURE_PROXY_KEYS
-from shared.config.service import ConfigService, get_config_service
+from shared.config.service import get_config_service
 from shared.security.crypto import encrypt_value
 
 router = APIRouter(
@@ -30,15 +30,10 @@ router = APIRouter(
 )
 
 
-async def _settings_response(svc: ConfigService, push: dict) -> SettingsResponse:
-    commands = await svc.read_saved_command_settings()
-    return SettingsResponse(**(svc.settings_for_api() | push), command_saved=commands)
-
-
 @router.get("", response_model=SettingsResponse)
 async def get_settings(_: AdminUser):
     svc = get_config_service()
-    return await _settings_response(svc, await get_push_settings(svc))
+    return SettingsResponse(**await get_push_settings(svc, include_commands=True))
 
 
 @router.patch("", response_model=SettingsResponse)
@@ -150,9 +145,25 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
             raise HTTPException(status_code=400, detail="共享媒体目录路径无效")
         updates["link_parser_shared_media_dir"] = raw
     push = await update_push_settings(
-        svc, body, admin.username if body.command_id else "", other_settings=updates
+        svc,
+        body,
+        admin.username if body.command_id else "",
+        other_settings=updates,
+        include_commands=True,
     )
-    return await _settings_response(svc, push)
+    return SettingsResponse(**push)
+
+
+@router.post("/commands/reload", response_model=SettingsResponse)
+async def reload_commands(_: AdminUser):
+    svc = get_config_service()
+    try:
+        await svc.reload()
+    except Exception:
+        raise HTTPException(
+            status_code=503, detail="命令设置热重载失败，可以稍后重试"
+        ) from None
+    return SettingsResponse(**await get_push_settings(svc, include_commands=True))
 
 
 @router.post("/test-cookie", response_model=CookieTestResultResponse)

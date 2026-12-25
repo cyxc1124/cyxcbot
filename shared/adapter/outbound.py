@@ -227,7 +227,7 @@ class _PushHooks:
         wait = getattr(self.guard, "wait_for_calling_hook", None)
         await (wait(call) if wait else call())
 
-    async def _record(self, _, exc, api, data, result):
+    def _record(self, hooks, exc, api, data, result):
         # 外层还会用原异常判定限流及是否允许切换账号。
         if exc is not None:
             try:
@@ -235,16 +235,17 @@ class _PushHooks:
             except Exception:
                 exc = RuntimeError(str(exc))
         self.pending.extend(
-            partial(hook, self.bot, exc, api, data, result)
-            for hook in self.bot._called_api_hook
+            partial(hook, self.bot, exc, api, data, result) for hook in hooks
         )
 
     async def invoke(self, post, api: str, params: dict[str, Any]) -> Any:
         called = False
+        hook_data = params
 
         async def submit(_, api, **data):
-            nonlocal called
+            nonlocal called, hook_data
             called = True
+            hook_data = data
             # 前置钩子可调整正文，但不能更换接收人、分片地址或让上传直接发消息。
             missing = object()
             for key in (
@@ -260,6 +261,8 @@ class _PushHooks:
                     raise DeliveryCancelledError("调用钩子更改了推送目标或上传参数")
             return await post(api, **data)
 
+        # 在 SDK 返回结果与回执交接之间保持同步路径，避免停机取消钩子任务。
+        called_hooks = tuple(self.bot._called_api_hook)
         calling = {partial(self._calling, h) for h in self.bot._calling_api_hook}
         if isinstance(self.bot, OneBot):
             if calling or self.bot._called_api_hook:
@@ -270,9 +273,16 @@ class _PushHooks:
         view = SimpleNamespace(
             adapter=SimpleNamespace(_call_api=submit),
             _calling_api_hook=calling,
-            _called_api_hook={self._record} if self.bot._called_api_hook else set(),
+            _called_api_hook=set(),
         )
-        result = await BaseBot.call_api(view, api, **params)
+        try:
+            result = await BaseBot.call_api(view, api, **params)
+        except Exception as exc:
+            if called_hooks:
+                self._record(called_hooks, exc, api, hook_data, None)
+            raise
+        if called_hooks:
+            self._record(called_hooks, None, api, hook_data, result)
         if not called:
             raise DeliveryCancelledError("调用钩子阻止了消息提交")
         return result

@@ -110,6 +110,7 @@ class PolicyReceipt:
     version: int
     replayed: bool = False
     timeout_minutes: int = 0
+    rejection: str | None = None
 
 
 class PolicyConflict(ValueError):
@@ -178,20 +179,32 @@ async def prepare_policy_update(
             if entry.result is not None:
                 if entry.result.get("cancelled"):
                     raise PolicyConflict("该推送设置请求已撤销，请使用新的操作标识")
+                if rejection := entry.result.get("rejected"):
+                    return PolicyReceipt(
+                        current.version, replayed=True, rejection=rejection
+                    )
                 return PolicyReceipt(entry.result["version"], replayed=True)
+        rejection = None
         if (
             command.expected_version is not None
             and command.expected_version != current.version
         ):
-            raise PolicyConflict("推送设置版本已变化，请刷新后重新确认")
+            rejection = "推送设置版本已变化，请刷新后重新确认"
         if command.expected is not None:
             if command.expected.keys() != (values.keys() & set(FIELDS)):
                 raise ValueError("请仅提供本次修改的全部推送字段的原值")
-            if any(
+            if rejection is None and any(
                 getattr(current, key) != value
                 for key, value in command.expected.items()
             ):
-                raise PolicyConflict("所修改的推送设置已变化，请刷新后重新确认")
+                rejection = "所修改的推送设置已变化，请刷新后重新确认"
+
+        if rejection is not None:
+            if entry is None:
+                raise PolicyConflict(rejection)
+            # Commit the refusal under the same policy lock as a successful write.
+            entry.result = {"rejected": rejection}
+            return PolicyReceipt(current.version, rejection=rejection)
 
     from shared.push.permit import invalidate
 

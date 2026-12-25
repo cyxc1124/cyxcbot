@@ -141,4 +141,31 @@ def new_rcon_prefix_conflict(snapshot, extra_prefixes) -> str | None:
             left, right, new
         ):
             return f"习惯性前缀使 RCON 触发词「{left}」与「{right}」冲突"
+    enabled_ids = {item.id for item in bindings}
+    custom = [c for c in commands if c.enabled and c.binding_id in enabled_ids]
+
+    def route(text, prefixes, group):
+        if group:
+            match = match_rust_rcon_custom_command(text, custom, prefixes=prefixes)
+            if match:
+                return "自定义指令", match[0].id, match[0].name, match[1]
+        match = match_rust_rcon_binding(text, bindings, prefixes=prefixes)
+        if match:
+            return "绑定", match[0].id, match[0].alias, match[1]
+        return None
+
+    # 最长前缀可能吞掉触发词的一部分。要核对旧输入的实际解析结果，
+    # 触发词本身没有新增冲突也可能被改派给另一条配置。
+    triggers = {binding.alias for binding in bindings} | {c.name for c in custom}
+    inputs = {
+        f"{prefix}{sep}{trigger}"
+        for prefix in old
+        for sep in ("", " ")
+        for trigger in triggers
+    }
+    for text in sorted(inputs):
+        for group in (False, True):
+            before, after = (route(text, prefixes, group) for prefixes in (old, new))
+            if before and after and before != after:
+                return f"习惯性前缀会更改已有 RCON 输入「{text}」的匹配：{before[2]} → {after[2]}"
     return None

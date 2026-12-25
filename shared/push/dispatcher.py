@@ -222,13 +222,17 @@ class PushDispatcher:
         self._sweeper: asyncio.Task | None = None
         self._deadlines: dict[int, tuple[datetime, asyncio.TimerHandle]] = {}
         self._reapers: set[asyncio.Task] = set()
-        self._validation_slots = asyncio.Semaphore(16)
+        self._validation_slots = {
+            ch: asyncio.Semaphore(16) for ch in (*KNOWN_CHANNELS, None)
+        }
+        # A second check after a delayed grant owns a transport slot.
+        self._final_checks = {ch: asyncio.Semaphore(2) for ch in KNOWN_CHANNELS}
         self._preparation_slots = asyncio.Semaphore(16)
         self._check_waiters: dict[asyncio.Task, int] = {}
 
         self._closing = False
         self._approval_lock = asyncio.Lock()
-        self._checks: dict[tuple[int, int, int], asyncio.Task] = {}
+        self._checks: dict[tuple[int, int, int, str | None], asyncio.Task] = {}
         self._network = asyncio.Semaphore(16)
         self._network_turn = asyncio.Lock()
         self._validated_turn = asyncio.Lock()

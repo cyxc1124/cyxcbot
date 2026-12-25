@@ -180,7 +180,10 @@ class Traffic:
         )
         assert not dispatcher._active_batches and not dispatcher._checks
         assert dispatcher._role_queries._value == dispatcher._uploads._value == 16
-        assert dispatcher._validation_slots._value == 16
+        assert all(
+            slots._value == 16 for slots in dispatcher._validation_slots.values()
+        )
+        assert all(slots._value == 2 for slots in dispatcher._final_checks.values())
         # With immediate validation and no transport errors, a single recipient
         # should never cause hundreds of fresh checks while waiting for one slot.
         for batch in self.batches:

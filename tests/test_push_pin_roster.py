@@ -13,13 +13,21 @@ from shared.db.defaults import utcnow
 from shared.push import PlannedTarget
 from shared.push.subscriptions import capture_subscriptions
 
-A, B = "10001", "10002"
+A, B, C = "10001", "10002", "10003"
 URL = "/api/v1/dynamic-targets"
 
 
 @pytest.mark.parametrize(
     "case",
-    ["replaced", "replaced_cleanup", "retired", "retired_new_body", "retired_cleanup"],
+    [
+        "replaced",
+        "replaced_cleanup",
+        "retired",
+        "retired_new_body",
+        "retired_cleanup",
+        "joined_during_fetch",
+        "joined_during_fetch_cleanup",
+    ],
 )
 async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
     dispatcher = api_env["dispatcher"]
@@ -52,7 +60,7 @@ async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
             )
 
     async def scope():
-        return await capture_subscriptions("dynamic_monitor", "100", [A, B], [])
+        return await capture_subscriptions("dynamic_monitor", "100", [A, B, C], [])
 
     async def approve(item_id):
         row = await _api(api_env, f"queue/{item_id}")
@@ -72,6 +80,9 @@ async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
     _onebot(api_env, monkeypatch, send)
     captured = await scope()
     replaced = case.startswith("replaced")
+    joined = case.startswith("joined")
+    if joined:
+        await change([A, B, C])
     if replaced:
         await change([A])
         await change([A, B])
@@ -82,11 +93,11 @@ async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
         subscription_scope=captured,
     )
     first = await stage(request, first=True)
-    if not replaced:
+    if not replaced and not joined:
         await change([B])
         item = await dispatcher.store.get_item(first.item_id)
         assert item.recipients_retired
-    if case == "replaced_cleanup":
+    if case in ("replaced_cleanup", "joined_during_fetch_cleanup"):
         await approve(first.item_id)
     if case.endswith("cleanup"):
         await dispatcher.store.cleanup_terminal_items(now=utcnow() + timedelta(days=31))
@@ -94,7 +105,9 @@ async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
     assert (current[f"group:{B}"] != captured[f"group:{B}"]) == replaced
     late = replace(
         request,
-        targets=[PlannedTarget("group", B)],
+        targets=[
+            PlannedTarget("group", group) for group in ((B, C) if joined else (B,))
+        ],
         observed_at=utcnow(),
         subscription_scope=current,
         payload={"updated": True} if case == "retired_new_body" else request.payload,
@@ -104,5 +117,5 @@ async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
     pending = (await _api(api_env, "queue"))["items"]
     for row in pending:
         await approve(row["id"])
-    assert posts == ([A] if replaced else [B])
+    assert sorted(posts) == ([A] if replaced else [A, B] if joined else [B])
     assert await dispatcher.store.recover_interrupted_items() == (0, 0)

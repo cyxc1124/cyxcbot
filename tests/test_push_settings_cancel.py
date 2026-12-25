@@ -133,7 +133,9 @@ async def test_cancel_committed_command_never_restores_old_values(api_env):
     restore = {TIMEOUT: 90, "expected": {TIMEOUT: 0}, "command_id": "restore"}
     await _patch(env, restore, status=409)
     assert (await _read(env))["push_version"] == 4
-    confirmed = await _patch(env, {**restore, "expected": {TIMEOUT: 5}})
+    confirmed = await _patch(
+        env, {**restore, "expected": {TIMEOUT: 5}, "command_id": "restore_confirmed"}
+    )
     assert confirmed[TIMEOUT] == 90 and confirmed[RATE]
 
 
@@ -240,3 +242,26 @@ async def test_mixed_command_distinguishes_omitted_alias_fields(
     assert updated["command_aliases"]["status"] == expected
     prior = await _patch(env, body, GENERAL)
     assert prior["replayed"] and prior["command_aliases"]["status"] == expected
+
+
+@pytest.mark.parametrize("path", [PUSH, GENERAL])
+@pytest.mark.parametrize("precondition", ["expected", "expected_version"])
+async def test_rejected_command_remains_terminal(api_env, path, precondition):
+    env = api_env
+    beginning = await _patch(env, {TIMEOUT: 90})
+    original = {TIMEOUT: 0, "command_id": "terminal-refusal"}
+    original[precondition] = (
+        {TIMEOUT: 90} if precondition == "expected" else beginning["push_version"]
+    )
+    await _patch(env, {TIMEOUT: 5})
+    response = await env["client"].patch(
+        path, headers=env["admin_headers"], json=original
+    )
+    assert response.status_code == 409
+    assert response.headers["X-Cyxcbot-Error-Code"] == "push_settings_rejected"
+    restored = await _patch(env, {TIMEOUT: 90})
+    await _patch(env, original, path, status=409)
+    current = await _read(env, path)
+    assert (
+        current["push_version"] == restored["push_version"] and current[TIMEOUT] == 90
+    )

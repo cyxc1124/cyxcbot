@@ -29,6 +29,7 @@ from shared.push.types import (
 )
 
 _OBSERVED = "observed"
+_PIN_SCOPE = "pin_scope"
 
 
 def _event_key(platform: str, event_type: str, source: str, event: str) -> str:
@@ -108,6 +109,8 @@ async def read_decisions(
     for key, target, identity, decision, at in rows:
         at = ensure_utc(at)
         cutoff = min(cutoff, at) if cutoff else at
+        if decision == _PIN_SCOPE:
+            continue
         if decision == _OBSERVED:
             # A replacement may already have joined before the poll returned.
             # Compare IDs only within the source that captured this subscription.
@@ -125,6 +128,43 @@ async def read_decisions(
         ):
             decisions[target] = decision
     return decisions, cutoff
+
+
+async def read_pin_scope(
+    db: AsyncSession, request: PushEnqueueRequest
+) -> dict[str, str] | None:
+    key = _event_key(
+        request.platform, request.event_type, request.source_key, request.event_id
+    )
+    scope = dict(
+        (
+            await db.execute(
+                select(PushDecision.target_key, PushDecision.subscription_id).where(
+                    PushDecision.event_key == key, PushDecision.decision == _PIN_SCOPE
+                )
+            )
+        ).all()
+    )
+    if scope.pop("*", None) is None:
+        return None
+    return scope
+
+
+async def preserve_pin_scope(
+    db: AsyncSession,
+    request: PushEnqueueRequest,
+    cutoff: datetime,
+    captured: dict[str, str],
+) -> None:
+    key = _event_key(
+        request.platform, request.event_type, request.source_key, request.event_id
+    )
+    entries = {
+        (key, name, identity, _PIN_SCOPE, None): cutoff
+        for name, identity in captured.items()
+    }
+    entries[key, "*", "", _PIN_SCOPE, None] = cutoff
+    await _write_decisions(db, entries)
 
 
 async def preserve_observation(
@@ -161,6 +201,7 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
             item.event_time,
             item.event_time_reliable,
             item.status.label("item_status"),
+            item.recipients_retired,
             target.target_type,
             target.target_id,
             target.subscription_id,
@@ -207,6 +248,13 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
             at = min(at, ensure_utc(row.event_time))
         if row.item_status == QUEUE_STATUS_IGNORED:
             marker = (key, "*", "", QUEUE_STATUS_IGNORED, pin_id)
+            entries[marker] = min(at, entries.get(marker, at))
+        elif (
+            row.event_type == EVENT_TYPE_PINNED
+            and row.item_status == QUEUE_STATUS_EXPIRED
+            and not row.recipients_retired
+        ):
+            marker = (key, "*", "", QUEUE_STATUS_EXPIRED, pin_id)
             entries[marker] = min(at, entries.get(marker, at))
         elif row.target_status is None:
             # All recipients may have been retired. Keep their original cutoff
