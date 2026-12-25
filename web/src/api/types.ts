@@ -240,6 +240,11 @@ export interface Settings {
   status_check_allowed_qq: string[]
   nonebot_superusers: string[]
   command_aliases: Record<string, CommandAliasEntry>
+  /** 已写入数据库的命令配置。顶层命令字段仍为当前生效值。 */
+  command_saved?: {
+    command_aliases: Record<string, CommandAliasEntry>
+    command_extra_prefixes: string[]
+  } | null
   /** 习惯性前缀（如 !、。），与 COMMAND_START 无关，可编辑，保存后立即生效 */
   command_extra_prefixes: string[]
   /** 只读：当前生效的完整前缀集合 = COMMAND_START ∪ command_extra_prefixes */

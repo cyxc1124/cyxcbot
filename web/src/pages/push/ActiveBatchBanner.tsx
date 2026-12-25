@@ -1,12 +1,12 @@
 import { useEffect, useRef } from 'react'
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query'
-import { abortPushBatch, getPushBatch } from '../../api/client'
+import { abortPushBatch } from '../../api/client'
 import type { PushBatch } from '../../api/types'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
 import { batchStatusMeta } from './pushHelpers'
-import { isStopping, keys } from './queries'
+import { isStopping, keys, rememberUnconfirmedAbort } from './queries'
 
 interface ActiveBatchBannerProps {
   batches: PushBatch[]
@@ -20,7 +20,9 @@ export function ActiveBatchBanner({ batches, notice, onUpdating, onUpdated }: Ac
   const client = useQueryClient()
   const abort = useMutation({
     mutationKey: keys.abort, networkMode: 'always', mutationFn: abortPushBatch,
-    onSettled: result => {
+    onSettled: (result, error, batchId) => {
+      const active = client.getQueryData<PushBatch[]>(keys.running)?.find(b => b.id === batchId)
+      if (error && active && !isStopping(active)) rememberUnconfirmedAbort(client, batchId)
       const batch = result?.batch
       // 切换页面后仍向原路由的客户端交付回执，提示只留在发起页面。
       void onUpdated(batch && ['running', 'aborted', 'completed', 'partial', 'failed'].includes(batch.status)
@@ -73,11 +75,6 @@ export function ActiveBatchBanner({ batches, notice, onUpdating, onUpdated }: Ac
       const active = current()
       if (!active || isStopping(active)) return
       if (mounted.current) showToast('error', formatApiError(err, '中止结果未知，请刷新后核实'))
-      else if (!client.getQueryCache().find({ queryKey: keys.running })?.getObserversCount()) return
-      // 单批次复核独立于列表轮询；即使复核也卡住，仍允许手动重试。
-      void getPushBatch(batchId).then(checked => {
-        if (checked.status !== 'running' || isStopping(checked)) void onUpdated(checked)
-      }, () => { /* 列表继续轮询 */ })
     }
   }
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Settings } from '../../api/types'
-import { COMMAND_FIELDS, RUST_PLAYER_COMMAND_FIELDS } from '../../constants/commandAliases'
-import { buildCommandPatch, buildForm } from './commandsForm'
+import { AI_IMAGE_COMMAND_FIELDS, COMMAND_FIELDS, RUST_PLAYER_COMMAND_FIELDS } from '../../constants/commandAliases'
+import { buildCommandPatch, buildForm, commandSettingsDiffer } from './commandsForm'
 
 function baseSettings(commandAliases: Settings['command_aliases']): Settings {
   return {
@@ -125,3 +125,31 @@ describe('buildCommandPatch', () => {
     })
   })
 })
+
+it.each([
+  { fields: COMMAND_FIELDS }, { fields: AI_IMAGE_COMMAND_FIELDS }, { fields: RUST_PLAYER_COMMAND_FIELDS },
+])(
+  'resends an explicit reversal after an uncertain write in the %j form', ({ fields }) => {
+    const { id } = fields[0]!
+    const effective = baseSettings({ [id]: { enabled: false, triggers: ['触发'] } })
+    const prior = { command_aliases: { [id]: { enabled: true } } }
+    const unchanged = buildForm(effective, fields)
+    expect(buildCommandPatch(effective, unchanged, fields, undefined, prior)).toEqual({
+      command_aliases: { [id]: { enabled: false } },
+    })
+    const afterRefresh = {
+      ...effective,
+      command_saved: {
+        command_aliases: { [id]: { enabled: true, triggers: ['并发修改'] } },
+        command_extra_prefixes: [],
+      },
+    }
+    const loaded = buildForm(afterRefresh, fields)
+    expect(loaded[id]).toEqual({ enabled: true, text: '并发修改' })
+    expect(commandSettingsDiffer(afterRefresh, fields)).toBe(true)
+    loaded[id]!.enabled = false
+    expect(buildCommandPatch(afterRefresh, loaded, fields)).toEqual({
+      command_aliases: { [id]: { enabled: false } },
+    })
+  },
+)

@@ -9,6 +9,8 @@ export const keys = {
   root: ['push'],
   running: ['push', 'running'],
   abort: ['push', 'abort'],
+  unconfirmedAborts: ['push', 'unconfirmedAborts'],
+  abortCheck: ['push', 'abortCheck'],
   progress: ['push', 'progress'],
   recent: ['push', 'recent'],
   summary: ['push', 'summary'],
@@ -19,7 +21,7 @@ export const keys = {
 } as const
 
 export function createPushClient() {
-  return new QueryClient({
+  const client = new QueryClient({
     defaultOptions: {
       queries: {
         gcTime: 0, retry: false, refetchOnWindowFocus: true,
@@ -28,6 +30,8 @@ export function createPushClient() {
       mutations: { retry: false },
     },
   })
+  client.setQueryDefaults(keys.unconfirmedAborts, { gcTime: Infinity })
+  return client
 }
 
 export function mergeBatch(list: PushBatch[], changed: PushBatch) {
@@ -37,6 +41,14 @@ export function mergeBatch(list: PushBatch[], changed: PushBatch) {
 
 export function isStopping(batch: PushBatch) {
   return batch.abort_requested || batch.execution_phase === 'stopping'
+}
+
+export function rememberUnconfirmedAbort(client: QueryClient, id: number) {
+  client.setQueryData<number[]>(keys.unconfirmedAborts, ids => ids?.includes(id) ? ids : [...(ids ?? []), id])
+}
+
+export function resolveAbort(client: QueryClient, id: number) {
+  client.setQueryData<number[]>(keys.unconfirmedAborts, ids => ids?.filter(value => value !== id))
 }
 
 // 运行列表、最近批次、写入回执可能乱序到达。中止不可逆，其他进度以更新时间为准。
@@ -57,6 +69,8 @@ function progress(client: QueryClient) {
 export function markSettled(client: QueryClient, ids: number[]) {
   const { settled, cursors } = progress(client)
   if (!ids.some(id => !settled.has(id))) return
+  const ended = new Set(ids)
+  client.setQueryData<number[]>(keys.unconfirmedAborts, pending => pending?.filter(id => !ended.has(id)))
   const next = new Set([...settled, ...ids])
   client.setQueryData(keys.progress, { cursors, settled: next })
   client.setQueryData<PushBatch[]>(keys.running, rows => rows?.filter(b => !next.has(b.id)))
@@ -172,6 +186,7 @@ export function finishPushWrite(client: QueryClient, batch?: PushBatch | null) {
     if ((!active && isStopping(batch)) || latestRunning(active, batch) !== batch) return
   }
   if (batch) {
+    if (isStopping(batch)) resolveAbort(client, batch.id)
     if (batch.status !== 'running') markSettled(client, [batch.id])
     else client.setQueryData<PushBatch[]>(keys.running, current => mergeBatch(current ?? [], batch))
     client.setQueryData<PushBatchListResponse>(keys.recent, current => current && ({

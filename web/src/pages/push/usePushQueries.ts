@@ -1,14 +1,14 @@
 import { useEffect, useRef } from 'react'
 import { queryOptions, skipToken, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  getPushBatches, getPushQueue, getPushRecords, getPushSettings,
+  getPushBatch, getPushBatches, getPushQueue, getPushRecords, getPushSettings,
   getPushSummary, getRunningPushBatchPage, ignorePushItems, releasePushItems,
 } from '../../api/client'
 import type { PushBatch } from '../../api/types'
 import { formatApiError } from '../../utils/apiError'
 import {
   ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, applyRecentPage, applyRunningPage,
-  finishPushWrite, initialProgress, invalidatePush, keys, reconcileRelease, refreshPush,
+  finishPushWrite, initialProgress, invalidatePush, isStopping, keys, reconcileRelease, refreshPush, resolveAbort,
 } from './queries'
 
 const empty: PushBatch[] = []
@@ -19,6 +19,28 @@ function useActivity(hint: boolean) {
   const { data: batches = empty } = useQuery<PushBatch[]>({
     queryKey: keys.running, queryFn: skipToken, gcTime: Infinity,
   })
+  const { data: unconfirmedAborts = [] } = useQuery<number[]>({
+    queryKey: keys.unconfirmedAborts, queryFn: skipToken, gcTime: Infinity,
+  })
+  const checked = useQueries({
+    queries: unconfirmedAborts.map(id => queryOptions({
+      queryKey: [...keys.abortCheck, id],
+      queryFn: async ({ signal }) => {
+        const batch = await getPushBatch(id, signal)
+        signal.throwIfAborted()
+        return batch
+      },
+      refetchInterval: ACTIVE_DELAY,
+    })),
+  })
+  useEffect(() => {
+    for (const { data: batch } of checked) {
+      if (batch && (batch.status !== 'running' || isStopping(batch))) {
+        finishPushWrite(client, batch)
+        resolveAbort(client, batch.id)
+      }
+    }
+  }, [checked, client])
   const { data: { cursors } = initialProgress } = useQuery<typeof initialProgress>({
     queryKey: keys.progress, queryFn: skipToken, gcTime: Infinity,
   })

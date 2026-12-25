@@ -2,14 +2,17 @@ import { useState, type FormEvent } from 'react'
 import { CommandAliasCard } from '../../components/CommandAliasCard'
 import { AI_IMAGE_COMMAND_FIELDS } from '../../constants/commandAliases'
 import { useToast } from '../../contexts/ToastContext'
-import { buildCommandPatch, buildForm } from './commandsForm'
+import { buildCommandPatch, buildForm, commandSettingsDiffer } from './commandsForm'
+import { useCommandSave } from '../../hooks/useCommandSave'
+import { CommandSettingsNotice } from '../../components/CommandSettingsNotice'
 import { useSettingsForm } from './SettingsContext'
 
 const FIELD = AI_IMAGE_COMMAND_FIELDS[0]
 
 export function SettingsAiImageCommandPage() {
   const { showToast } = useToast()
-  const { settings, formDisabled, saving, savePartial } = useSettingsForm()
+  const { settings, formDisabled, setSettings } = useSettingsForm()
+  const { busy: saving, unconfirmed, submit, verify } = useCommandSave(setSettings, '设置已保存')
   const [form, setForm] = useState(() => buildForm(settings, AI_IMAGE_COMMAND_FIELDS))
   const [syncedSettings, setSyncedSettings] = useState(settings)
   const value = form[FIELD.id]!
@@ -25,9 +28,9 @@ export function SettingsAiImageCommandPage() {
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
     if (!syncedSettings) return
-    const patch = buildCommandPatch(syncedSettings, form, AI_IMAGE_COMMAND_FIELDS)
+    const patch = buildCommandPatch(syncedSettings, form, AI_IMAGE_COMMAND_FIELDS, undefined, unconfirmed)
     if ('message' in patch) return showToast(patch.type, patch.message)
-    void savePartial(patch)
+    void submit(patch)
   }
 
   return (
@@ -46,6 +49,8 @@ export function SettingsAiImageCommandPage() {
           </p>
         )}
       </div>
+
+      <CommandSettingsNotice uncertain={!!unconfirmed} differs={commandSettingsDiffer(settings, AI_IMAGE_COMMAND_FIELDS)} busy={saving} verify={verify} />
 
       <CommandAliasCard
         field={FIELD}

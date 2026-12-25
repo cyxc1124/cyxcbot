@@ -23,7 +23,7 @@ export function buildForm(
 ): CommandForm {
   const result: CommandForm = {}
   for (const field of fields) {
-    const entry = settings?.command_aliases?.[field.id]
+    const entry = (settings?.command_saved ?? settings)?.command_aliases?.[field.id]
     const triggers = entry ? entry.triggers : field.defaultTriggers
     result[field.id] = {
       enabled: entry?.enabled ?? true,
@@ -34,7 +34,7 @@ export function buildForm(
 }
 
 export function buildExtraPrefixesText(settings: Settings | null): string {
-  return (settings?.command_extra_prefixes ?? DEFAULT_EXTRA_PREFIXES).join('\n')
+  return ((settings?.command_saved ?? settings)?.command_extra_prefixes ?? DEFAULT_EXTRA_PREFIXES).join('\n')
 }
 
 function changedLines(text: string, original: string): string[] | undefined {
@@ -43,13 +43,14 @@ function changedLines(text: string, original: string): string[] | undefined {
   if (lines.join('\n') !== parseLines(original).join('\n')) return lines
 }
 
-type CommandPatch = Pick<SettingsUpdate, 'command_aliases' | 'command_extra_prefixes'>
+export type CommandPatch = Pick<SettingsUpdate, 'command_aliases' | 'command_extra_prefixes'>
 
 export function buildCommandPatch(
   saved: Settings,
   form: CommandForm,
   fields: readonly CommandField[],
   extraPrefixesText?: string,
+  unconfirmed?: CommandPatch,
 ): CommandPatch | { type: 'info' | 'error'; message: string } {
   const baseline = buildForm(saved, fields)
   const patch: CommandPatch = {}
@@ -63,9 +64,10 @@ export function buildCommandPatch(
     }
     // 开关和触发词可由不同管理员分别修改，未改动的字段留给服务端合并。
     const changes: Partial<CommandAliasEntry> = {}
-    if (value.enabled !== original.enabled) changes.enabled = value.enabled
+    const prior = unconfirmed?.command_aliases?.[id]
+    if (value.enabled !== original.enabled || prior?.enabled !== undefined) changes.enabled = value.enabled
     const triggers = changedLines(value.text, original.text)
-    if (triggers) changes.triggers = triggers
+    if (triggers || prior?.triggers) changes.triggers = triggers ?? parseLines(value.text)
     if (Object.keys(changes).length) {
       patch.command_aliases ??= {}
       patch.command_aliases[id] = changes
@@ -73,10 +75,21 @@ export function buildCommandPatch(
   }
   if (extraPrefixesText !== undefined) {
     const prefixes = changedLines(extraPrefixesText, buildExtraPrefixesText(saved))
-    if (prefixes) patch.command_extra_prefixes = prefixes
+    if (prefixes || unconfirmed?.command_extra_prefixes) patch.command_extra_prefixes = prefixes ?? parseLines(extraPrefixesText)
   }
   if (!patch.command_aliases && !patch.command_extra_prefixes) {
     return { type: 'info', message: '命令设置没有变化' }
   }
   return patch
+}
+
+
+export function commandSettingsDiffer(settings: Settings | null, fields: readonly CommandField[], includePrefixes = false) {
+  if (!settings?.command_saved) return false
+  const committed = settings.command_saved
+  return fields.some(({ id }) => {
+    const saved = committed.command_aliases[id]
+    const effective = settings.command_aliases[id]
+    return saved?.enabled !== effective?.enabled || saved?.triggers.join('\n') !== effective?.triggers.join('\n')
+  }) || (includePrefixes && committed.command_extra_prefixes.join('\n') !== settings.command_extra_prefixes.join('\n'))
 }

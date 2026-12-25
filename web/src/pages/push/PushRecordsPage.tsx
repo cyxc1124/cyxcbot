@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { getPushQueueItem } from '../../api/client'
-import type { PushCategory, PushRecordListResponse } from '../../api/types'
+import type { PushCategory, PushRecordListResponse, PushSettings } from '../../api/types'
 import { useQueryClient } from '@tanstack/react-query'
 import { keys } from './queries'
 import { PushActionDialog } from './PushActionDialog'
@@ -84,7 +84,8 @@ export function PushRecordsPage() {
   }
 
   const openReRelease = async (recordId: number, id: number | null) => {
-    if (!id || action.pending || detailRequest.current) return
+    if (!id || action.pending) return
+    cancelDetail()
     const history = recordHistory(data, id)
     const listedVersion = data?.items.find(row => row.id === recordId)?.queue_item_version
     const request = {
@@ -113,7 +114,12 @@ export function PushRecordsPage() {
         void refresh()
         return
       }
-      action.open('retry', [item], settings?.release_interval_seconds ?? settings?.push_target_interval_seconds ?? 15)
+      const policy = client.getQueryData<PushSettings>(keys.settings)
+      if (!policy) {
+        showToast('error', '推送设置尚未读到，请刷新后重试')
+        return
+      }
+      action.open('retry', [item], policy.release_interval_seconds ?? policy.push_target_interval_seconds)
     } catch (err) {
       if (!request.controller.signal.aborted) showToast('error', formatApiError(err, '读取待发送消息失败'))
     } finally {
@@ -326,7 +332,7 @@ export function PushRecordsPage() {
                       <button
                         type="button"
                         className="btn-primary min-h-9 px-3 py-1.5 text-xs"
-                        disabled={!settings || !!action.pending || loadingRecordId !== null}
+                        disabled={!settings || !!action.pending || loadingRecordId === rec.id}
                         aria-busy={loadingRecordId === rec.id}
                         onClick={() => void openReRelease(rec.id, rec.queue_item_id)}
                       >

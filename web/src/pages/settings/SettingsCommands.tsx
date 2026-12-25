@@ -1,6 +1,5 @@
 import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
-import { patchSettings } from '../../api/client'
 import { CommandAliasCard } from '../../components/CommandAliasCard'
 import {
   COMMAND_FIELDS,
@@ -9,11 +8,13 @@ import {
   type CoreCommandId,
 } from '../../constants/commandAliases'
 import { useToast } from '../../contexts/ToastContext'
-import { formatApiError } from '../../utils/apiError'
+import { useCommandSave } from '../../hooks/useCommandSave'
+import { CommandSettingsNotice } from '../../components/CommandSettingsNotice'
 import {
   buildCommandPatch,
   buildExtraPrefixesText,
   buildForm,
+  commandSettingsDiffer,
   type CommandForm,
   type CommandFormValue,
 } from './commandsForm'
@@ -68,8 +69,8 @@ function ExtraPrefixesCard({
 
 export function SettingsCommandsPage() {
   const { showToast } = useToast()
-  const { settings, setSettings, formDisabled, load } = useSettingsForm()
-  const [saving, setSaving] = useState(false)
+  const { settings, setSettings, formDisabled } = useSettingsForm()
+  const { busy: saving, unconfirmed, submit, verify } = useCommandSave(setSettings, '命令设置已保存')
   const [syncedSettings, setSyncedSettings] = useState(settings)
   const [form, setForm] = useState<CommandForm>(() => buildForm(settings))
   const [extraPrefixesText, setExtraPrefixesText] = useState(() =>
@@ -97,22 +98,10 @@ export function SettingsCommandsPage() {
     e.preventDefault()
 
     if (!syncedSettings) return
-    const patch = buildCommandPatch(syncedSettings, form, COMMAND_FIELDS, extraPrefixesText)
+    const patch = buildCommandPatch(syncedSettings, form, COMMAND_FIELDS, extraPrefixesText, unconfirmed)
     if ('message' in patch) return showToast(patch.type, patch.message)
 
-    setSaving(true)
-    try {
-      const updated = await patchSettings(patch)
-      setSettings(updated)
-      setForm(buildForm(updated))
-      setExtraPrefixesText(buildExtraPrefixesText(updated))
-      showToast('success', '命令设置已保存')
-      await load()
-    } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
-    } finally {
-      setSaving(false)
-    }
+    await submit(patch)
   }
 
   return (
@@ -135,6 +124,8 @@ export function SettingsCommandsPage() {
           环境变量（改需重启）与下方「习惯性前缀」（改后立即生效）。
         </p>
       )}
+
+      <CommandSettingsNotice uncertain={!!unconfirmed} differs={commandSettingsDiffer(settings, COMMAND_FIELDS, true)} busy={saving} verify={verify} />
 
       <ExtraPrefixesCard
         text={extraPrefixesText}

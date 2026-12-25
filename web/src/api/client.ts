@@ -933,7 +933,7 @@ export const getPushQueue = (params: {
   )
 
 export const getPushQueueItem = (itemId: number, signal?: AbortSignal) =>
-  request<PushQueueDetailResponse>(`/push/queue/${itemId}`, { signal })
+  pushRequest<PushQueueDetailResponse>(`/push/queue/${itemId}`, { signal }, '读取待发送消息超时，请重试')
 
 type PushSelection = Pick<PushQueueItem, 'id' | 'version'>
 
@@ -998,8 +998,8 @@ export async function getRunningPushBatchPage(beforeId?: number, signal?: AbortS
   return page
 }
 
-export const getPushBatch = (batchId: number) =>
-  pushRequest<PushBatch>(`/push/batches/${batchId}`)
+export const getPushBatch = (batchId: number, signal?: AbortSignal) =>
+  pushRequest<PushBatch>(`/push/batches/${batchId}`, { signal })
 
 export const abortPushBatch = (batchId: number) =>
   pushRequest<PushBatchAbortResponse>(`/push/batches/${batchId}/abort`, { method: 'POST' }, '中止请求超时，结果未确认，请核实后重试')

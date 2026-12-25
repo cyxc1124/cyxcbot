@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Children, isValidElement, type ReactNode } from 'react'
 import { MutationObserver, type MutationObserverOptions } from '@tanstack/react-query'
-import { createPushClient, keys } from './queries'
+import { createPushClient, finishPushWrite, keys } from './queries'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
 import { abortPushBatch, getPushBatch } from '../../api/client'
 import type { PushBatch } from '../../api/types'
@@ -89,14 +89,13 @@ it('does not start a verification request under a new admin after leaving the ro
 
 it('allows abort retry immediately after a failed POST while page reconciliation is pending', async () => {
   vi.mocked(abortPushBatch).mockRejectedValue(new Error('503'))
-  vi.mocked(getPushBatch).mockReturnValue(new Promise(() => {}))
   const onUpdated = vi.fn(() => new Promise<void>(() => {}))
   const click = abortButton(ActiveBatchBanner({ batches: [batch], onUpdated }))!
   click()
   click()
   await vi.advanceTimersByTimeAsync(0)
   expect(abortPushBatch).toHaveBeenCalledOnce()
-  expect(getPushBatch).toHaveBeenCalledWith(batch.id)
+  expect(client.getQueryData(keys.unconfirmedAborts)).toEqual([batch.id])
   expect(onUpdated).toHaveBeenCalledWith(undefined)
   expect(showToast).toHaveBeenCalledWith('error', '503')
   click()
@@ -107,12 +106,16 @@ it('allows abort retry immediately after a failed POST while page reconciliation
 it.each([
   { ...batch, abort_requested: true },
   { ...batch, status: 'completed' },
-])('applies a confirmed batch after an ambiguous POST without waiting for the list', async checked => {
+])('keeps an ambiguous abort across page unmount until the batch is checked', async checked => {
   vi.mocked(abortPushBatch).mockRejectedValue(new Error('结果未确认'))
-  vi.mocked(getPushBatch).mockResolvedValue(checked)
-  const onUpdated = vi.fn(() => new Promise<void>(() => {}))
-  abortButton(ActiveBatchBanner({ batches: [batch], onUpdated }))!()
+  const click = abortButton(ActiveBatchBanner({ batches: [batch], onUpdated: vi.fn() }))!
+  const unmount = hooks.effect()
+  click()
+  unmount()
   await vi.advanceTimersByTimeAsync(0)
-  expect(onUpdated).toHaveBeenLastCalledWith(checked)
+  expect(client.getQueryData(keys.unconfirmedAborts)).toEqual([batch.id])
+  expect(showToast).not.toHaveBeenCalled()
+  finishPushWrite(client, checked)
+  expect(client.getQueryData(keys.unconfirmedAborts)).toEqual([])
   expect(abortPushBatch).toHaveBeenCalledOnce()
 })

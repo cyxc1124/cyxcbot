@@ -8,6 +8,9 @@ vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(), useState: vi.fn(),
 }))
 vi.mock('./SettingsContext', () => ({ useSettingsForm: vi.fn() }))
+vi.mock('../../hooks/useCommandSave', () => ({
+  useCommandSave: () => ({ busy: false, submit: savePartial }),
+}))
 const showToast = vi.fn()
 vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ showToast }) }))
 
