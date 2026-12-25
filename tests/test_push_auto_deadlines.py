@@ -123,17 +123,29 @@ async def test_claimed_initialization_does_not_hold_an_expired_plan(
 
     monkeypatch.setattr(source, step, blocked)
     req = _claim_request("10001")
+    started = None
     if not missed_wakeup:
-        # A claimed worker must stop its own read even if the sweeper is delayed.
+        # Start the real one-second deadline only when the claimed read is
+        # actually blocked. Setup and claim may be slow on a busy test host.
+        now = utcnow()
+
+        def clock():
+            return now if started is None else now + (utcnow() - started)
+
+        _job_clock(monkeypatch, clock)
+
         async def delayed_reaper(*args, **kwargs):
             await resume.wait()
 
         monkeypatch.setattr(d, "_recover_due", delayed_reaper)
-        req = replace(req, event_time=utcnow() - timedelta(seconds=59))
+        req = replace(req, event_time=now - timedelta(seconds=59))
     plan = await _stage(api_env, req)
+    assert plan.ticket
     task = d.start_auto(plan)
     try:
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 5)
+        if not missed_wakeup:
+            started = utcnow()
         if missed_wakeup:
             async with d.session() as db, db.begin():
                 job = await db.get(PushDispatchJob, plan.batch_id)
