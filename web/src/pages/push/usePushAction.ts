@@ -4,7 +4,7 @@ import { ApiClientError } from '../../api/client'
 import type { PushQueueItem } from '../../api/types'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
-import { actionStatusSummary, createCommandId, releaseFeedback } from './pushHelpers'
+import { createCommandId, ignoreFeedback, releaseFeedback } from './pushHelpers'
 import type { useQueue } from './usePushQueries'
 
 type Command = {
@@ -41,14 +41,7 @@ export function usePushAction({ release, ignore, refresh }: Actions, onStart?: (
     try {
       if (kind === 'ignore') {
         const res = await ignore.mutateAsync([items, '', id])
-        const conflicts = res.results.filter(r => r.status !== 'ignored')
-        if (res.ignored_ids.length) {
-          const summary = `已忽略 ${res.ignored_ids.length} 条消息的待处理目标${actionStatusSummary(res.results)}`
-          if (conflicts.length) showToast('info', `${summary}。${conflicts.length} 条状态已变化（${conflicts[0].message}）`)
-          else showToast('success', summary)
-        } else {
-          showToast('error', conflicts[0]?.message || '所选消息已处理，请核对发送记录')
-        }
+        showToast(...ignoreFeedback(res, !!pending))
       } else {
         const res = await release.mutateAsync([items, id, command.allowUncertain, intervalSeconds])
         showToast(...releaseFeedback(res))

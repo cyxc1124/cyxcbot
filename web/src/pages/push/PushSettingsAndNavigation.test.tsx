@@ -662,3 +662,112 @@ it('keeps the submitted draft when a retry returns a durable rejection', async (
   expect(write).toHaveBeenLastCalledWith({ [interval]: 42, expected: { [interval]: 77 }, command_id: commandId })
   expect(write.mock.calls[2][0].command_id).not.toBe(write.mock.calls[0][0].command_id)
 })
+
+function remountDuringSave() {
+  let finish!: (value: PushSettings) => void
+  write.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  hooks.data = snapshot({ [interval]: 15 }, 0)
+  Form().setInterval('24')
+  hooks.effects = true
+  const first = Form().save()
+  hooks.detach()
+  hooks.state = []
+  hooks.isPending = false
+  hooks.data = snapshot({ [interval]: 24 }, 1)
+  const command = write.mock.calls[0][0]
+  expect(Form().pending).toBe(command)
+  return async (latest: number) => {
+    finish({ ...snapshot({ [interval]: 24 }, 1), command_id: command.command_id, command_version: 1, push_applied: true })
+    await first
+    expect(Form().rechecking).toBe(true)
+    hooks.data = snapshot({ [interval]: latest }, 2)
+    expect(Form().rechecking).toBe(false)
+  }
+}
+
+it.each([15, 34, 24])('drops the acknowledged field when a later administrator saved %i', async latest => {
+  const acknowledge = remountDuringSave()
+  Form().setTimeout('5')
+  await acknowledge(latest)
+  expect(Form().intervalRaw).toBe(String(latest))
+  expect(Form().timeoutRaw).toBe('5')
+  expect(Form().conflict).toBeUndefined()
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [timeout]: 5, expected: { [timeout]: 90 }, command_id: commandId })
+})
+
+it.each([15, 34, 24])('compares later edits with the value read on remount, latest=%i', async latest => {
+  const acknowledge = remountDuringSave()
+  Form().setInterval('27')
+  await acknowledge(latest)
+  expect(Form().intervalRaw).toBe('27')
+  expect(Form().conflict).toBe(latest === 24 ? undefined : 'confirm')
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [interval]: 27, expected: { [interval]: latest }, command_id: commandId })
+})
+
+it.each(['committed', 'cancelled', 'rejected'] as const)(
+  'reconciles a persisted request after a detached %s receipt and a failed read', async outcome => {
+    const command = { [interval]: 24, expected: { [interval]: 15 }, command_id: 'c'.repeat(32) }
+    const key = 'cyxcbot_push_settings_' + hooks.account
+    const removeItem = vi.fn()
+    vi.stubGlobal('sessionStorage', {
+      getItem: (name: string) => name === key ? JSON.stringify({ command, cancelling: outcome === 'cancelled' }) : null,
+      setItem: vi.fn(), removeItem,
+    })
+    const latest = snapshot({ [interval]: 15 }, 3)
+    hooks.data = latest
+    hooks.effects = true
+    expect(Form().intervalRaw).toBe('24')
+    if (outcome === 'cancelled') {
+      cancel.mockResolvedValueOnce({ ...latest, command_id: command.command_id, command_version: null, cancelled: true })
+    } else if (outcome === 'rejected') {
+      write.mockRejectedValueOnce(new ApiClientError('版本冲突', 409, 'push_settings_rejected'))
+    } else {
+      write.mockResolvedValueOnce({
+        ...snapshot({ [interval]: 24 }, 1), command_id: command.command_id, command_version: 1, replayed: true, push_applied: true,
+      })
+    }
+    const retry = Form().save()
+    expect(outcome === 'cancelled' ? cancel : write).toHaveBeenCalledExactlyOnceWith(command)
+    hooks.detach()
+    hooks.state = []
+    hooks.isPending = false
+    Form().setTimeout('5')
+    await retry
+    expect(removeItem).toHaveBeenCalledWith(key)
+    expect(Form().rechecking).toBe(true)
+    read.mockRejectedValueOnce(new Error('读取失败')).mockResolvedValueOnce(latest)
+    await Form().verify()
+    expect(Form().loadError).toBe('读取失败')
+    await Form().verify()
+    expect(Form().rechecking).toBe(false)
+    expect(Form().intervalRaw).toBe(outcome === 'committed' ? '15' : '24')
+    expect(Form().timeoutRaw).toBe('5')
+    expect(Form().conflict).toBe(outcome === 'rejected' ? 'confirm' : undefined)
+    await Form().save()
+    expect(write).toHaveBeenLastCalledWith({
+      [timeout]: 5, ...(outcome === 'committed' ? {} : { [interval]: 24 }),
+      expected: { [timeout]: 90, ...(outcome === 'committed' ? {} : { [interval]: 15 }) },
+      command_id: commandId,
+    })
+    expect(write.mock.lastCall?.[0].command_id).not.toBe(command.command_id)
+  },
+)
+
+it('retires only untouched fields when cancellation confirms a superseded write', async () => {
+  write.mockRejectedValueOnce(new Error('保存超时'))
+  Form().setInterval('24')
+  Form().setTimeout('0')
+  await Form().save()
+  hooks.state = []
+  hooks.data = snapshot({ [interval]: 24, [timeout]: 0 }, 2)
+  Form().setTimeout('5')
+  cancel.mockResolvedValueOnce(resolved(snapshot({ [timeout]: 0 }, 3), false))
+  await Form().save()
+  expect(Form().intervalRaw).toBe('2')
+  expect(Form().timeoutRaw).toBe('5')
+  expect(Form().conflict).toBeUndefined()
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [timeout]: 5, expected: { [timeout]: 0 }, command_id: commandId })
+})

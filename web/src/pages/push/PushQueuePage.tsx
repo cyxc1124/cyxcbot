@@ -55,7 +55,7 @@ export function PushQueuePage() {
   }
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
 
-  const { queue, summary, pendingTotal, settings, runningBatches, batchNotice, loading, error, refresh, finishWrite, release, ignore } =
+  const { queue, summary, pendingTotal, outdated, settings, runningBatches, batchNotice, loading, error, refresh, finishWrite, release, ignore } =
     useQueue({
       status: 'pending',
       category,
@@ -79,6 +79,8 @@ export function PushQueuePage() {
     if (page > last && !queue.items.length) setPage(last)
   }
   const items = queue?.items ?? []
+  const filtered = category !== 'all' || !!(appliedSearch || appliedStartTime || appliedEndTime)
+  const waitingForList = outdated && (!filtered || items.length > 0)
   const selectedItems = items.filter((item) => selection.get(item.id) === item.version)
 
   const handleCategoryChange = (next: PushCategory) => {
@@ -248,7 +250,7 @@ export function PushQueuePage() {
 
       {loading && <PageLoading />}
 
-      {items.length > 0 && (
+      {!waitingForList && items.length > 0 && (
         <div className="card flex flex-wrap items-center justify-between gap-3 py-4">
           <div className="flex flex-wrap items-center gap-3 text-sm">
             <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-foreground">
@@ -297,11 +299,17 @@ export function PushQueuePage() {
         </div>
       )}
 
-      {queue && items.length === 0 ? (
+      {waitingForList ? (
+        <p role="status" className="card text-center text-sm text-muted-foreground">
+          {error ? '待处理数量已变化，请刷新列表后核对。' : '待处理数量已变化，正在更新列表…'}
+        </p>
+      ) : queue && items.length === 0 ? (
         <div className="card space-y-2 text-center py-10">
-          <p className="text-base font-medium text-foreground">当前没有待发送的消息</p>
+          <p className="text-base font-medium text-foreground">
+            {filtered && (pendingTotal ?? 0) > 0 ? '当前筛选条件下没有待发送的消息' : '当前没有待发送的消息'}
+          </p>
           <p className="text-sm text-muted-foreground">
-            {(pendingTotal ?? 0) > 0
+            {filtered && (pendingTotal ?? 0) > 0
               ? `当前筛选条件下无匹配结果（全部待处理共 ${pendingTotal} 条），可尝试重置筛选条件。`
               : '机器草离线积压或超时的历史消息会自动暂存在这里，等待你处理。'}
           </p>
@@ -493,7 +501,7 @@ export function PushQueuePage() {
         </div>
       )}
 
-      {queue && queue.total > 0 && (
+      {!waitingForList && queue && queue.total > 0 && (
         <Pagination
           page={page}
           pageSize={PAGE_SIZE}

@@ -17,6 +17,7 @@ type Draft = {
   [K in Field]?: {
     raw: K extends typeof rate ? boolean : string
     original: PushSettingsValues[K]
+    restoredFrom?: string
   }
 }
 
@@ -37,7 +38,7 @@ function restoreDraft(command?: PushSettingsCommand): Draft {
     const value = command[key]
     const original = command.expected?.[key]
     if (value === undefined || original === undefined) return []
-    return [[key, { raw: key === rate ? value : String(value), original }]]
+    return [[key, { raw: key === rate ? value : String(value), original, restoredFrom: command.command_id }]]
   }))
 }
 
@@ -102,7 +103,8 @@ export function usePushSettingsEditor() {
       ...previous,
       [key]: reset ? undefined : {
         raw: value,
-        original: previous[key]?.original ?? saved[key],
+        // A new edit uses the value seen here, not the old request's precondition.
+        original: previous[key]?.restoredFrom ? saved[key] : previous[key]?.original ?? saved[key],
       },
     }))
     setError('')
@@ -123,15 +125,22 @@ export function usePushSettingsEditor() {
     })
   }
 
-  function acceptMatching(current: PushSettings) {
-    accept(fields.filter(key => draft[key] && matches(draft[key].raw, current[key])))
+  function acceptMatching(current: PushSettings, committedId?: string) {
+    accept(fields.filter(key => {
+      const field = draft[key]
+      return field && (matches(field.raw, current[key]) || (committedId && field.restoredFrom === committedId))
+    }))
   }
 
-  // A matching draft has been fulfilled. Keeping it would silently reapply it
-  // if another admin later restores that field to the original value.
+  // The fresh read may already contain another admin's rollback. A committed
+  // field must retire even then, while a rejected edit still needs confirmation.
   if (saved && editor.revision !== requests.revision) {
+    const { receipt } = requests
     setEditor({ ...editor, revision: requests.revision })
-    acceptMatching(saved)
+    acceptMatching(saved, receipt?.outcome === 'committed' ? receipt.id : undefined)
+    if (receipt?.outcome === 'conflict' && edited.some(key => draft[key]?.restoredFrom === receipt.id)) {
+      setWarning('confirm')
+    }
   }
 
   async function verify() {
@@ -158,12 +167,12 @@ export function usePushSettingsEditor() {
         setError('撤销回执与请求不匹配，请重试撤销。')
         return
       }
-      finish(!mounted.current)
+      finish(!mounted.current, current.cancelled ? 'unwritten' : 'committed')
       if (!mounted.current) return
       client.setQueryData(queryKey, current)
-      acceptMatching(current)
+      acceptMatching(current, current.cancelled ? undefined : command.command_id)
       const superseded = !current.cancelled && fields.some(key =>
-        command[key] !== undefined && command[key] !== current[key])
+        command[key] !== undefined && command[key] !== current[key] && draft[key]?.restoredFrom !== command.command_id)
       setWarning(superseded ? 'confirm' : undefined)
       showToast('info', current.cancelled
         ? '已撤销上次请求。请核对输入后保存新修改。'
@@ -184,7 +193,7 @@ export function usePushSettingsEditor() {
       const terminal = err instanceof ApiClientError && err.code === 'push_settings_rejected'
       if (err instanceof ApiClientError && (terminal ||
         (!pending && err.status >= 400 && err.status < 500 && err.status !== 408))) {
-        finish(!mounted.current)
+        finish(!mounted.current, err.status === 409 ? 'conflict' : 'unwritten')
         if (err.status === 409) {
           setWarning('read')
           return
@@ -201,7 +210,7 @@ export function usePushSettingsEditor() {
     const changed = submitted.some(key => result[key] !== command[key])
     const applied = result.push_applied === true && isSynced(result)
     const superseded = result.replayed && result.command_version !== result.push_version
-    if (changed || applied || superseded) finish(!mounted.current)
+    if (changed || applied || superseded) finish(!mounted.current, 'committed')
     if (!mounted.current) return
     client.setQueryData(queryKey, result)
     if (changed) {

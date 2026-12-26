@@ -7,6 +7,7 @@ import {
   dismissBacklogModal,
   enqueueReasonLabel,
   handleBacklogQueryError,
+  ignoreFeedback,
   isRecordExpired,
   outcomeMeta,
   reconcileSelection,
@@ -254,6 +255,21 @@ it('separates the action from the resulting status when only some recipients are
   expect(outcomeMeta('partial', 'ignore').label).toBe('已忽略剩余待处理目标')
   expect(outcomeMeta('ignored', 'ignore').label).toBe('已忽略整条消息')
   expect(outcomeMeta('partial', 'release').label).toBe('部分完成')
+})
+
+it('distinguishes the original ignore decision from current delivery progress on replay', () => {
+  const res = {
+    ignored_ids: [1],
+    results: [{ item_id: 1, status: 'ignored' as const, current_status: 'sending', message: '' }],
+  }
+  expect(ignoreFeedback(res, false)).toEqual(['success', expect.stringContaining('受理时有 1 条投递中')])
+  const [level, feedback] = ignoreFeedback(res, true)
+  expect(level).toBe('info')
+  expect(feedback).toContain('首次受理时已忽略 1 条消息的待处理目标')
+  expect(feedback).not.toContain('投递中')
+  const conflict = { item_id: 2, status: 'conflict' as const, current_status: null, message: '版本变化' }
+  expect(ignoreFeedback({ ...res, results: [...res.results, conflict] }, true)[1]).toContain('1 条未执行（版本变化）')
+  expect(ignoreFeedback({ ignored_ids: [], results: [conflict] }, false)).toEqual(['error', '版本变化'])
 })
 
 it('notifies only for selected rows that leave the page', () => {

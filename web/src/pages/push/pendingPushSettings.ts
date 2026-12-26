@@ -2,10 +2,11 @@ import { useSyncExternalStore } from 'react'
 import type { PushSettingsCommand } from '../../api/types'
 
 type Pending = { command: PushSettingsCommand; cancelling: boolean }
-type Snapshot = { current?: Pending; revision: number }
+type Receipt = { id: string; outcome: 'committed' | 'conflict' | 'unwritten' }
+type Snapshot = { current?: Pending; revision: number; receipt?: Receipt }
 
 // Only the unresolved command survives a reload. The revision invalidates reads
-// started by another editor in this tab, without sharing either editor's values.
+// started by another editor in this tab. The ID retires only its restored fields.
 const requests = new Map<string, Snapshot>()
 const listeners = new Set<() => void>()
 
@@ -47,9 +48,12 @@ export function usePendingPushSettings(username: string) {
       const attempt = { command, cancelling }
       const { revision } = snapshot
       put(key, { current: attempt, revision })
-      return (detached: boolean) => {
+      return (detached: boolean, outcome: Receipt['outcome']) => {
         // A detached editor must not acknowledge a newer retry or cancellation.
-        if (read(key).current === attempt) put(key, { revision: detached ? revision + 1 : revision })
+        if (read(key).current !== attempt) return
+        put(key, detached
+          ? { revision: revision + 1, receipt: { id: command.command_id, outcome } }
+          : { revision })
       }
     },
   }

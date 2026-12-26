@@ -11,14 +11,18 @@ export function useCommandSave(onRead: (settings: Settings) => void, success: st
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
 
+  function adopt(settings: Settings) {
+    // Each explicit read replaces the entire form, including the basis for the next patch.
+    setUnconfirmed(undefined)
+    onRead(settings)
+  }
+
   const submit = async (patch: CommandPatch) => {
     if (busyRef.current) return
     busyRef.current = true
     setBusy(true)
     try {
-      const result = await patchSettings(patch)
-      setUnconfirmed(undefined)
-      onRead(result)
+      adopt(await patchSettings(patch))
       showToast('success', success)
     } catch (error) {
       if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) {
@@ -40,7 +44,7 @@ export function useCommandSave(onRead: (settings: Settings) => void, success: st
     busyRef.current = true
     setBusy(true)
     try {
-      onRead(await getSettings())
+      adopt(await getSettings())
     } catch (error) {
       showToast('error', formatApiError(error, '读取命令设置失败'))
     } finally {
@@ -54,7 +58,7 @@ export function useCommandSave(onRead: (settings: Settings) => void, success: st
     busyRef.current = true
     setBusy(true)
     try {
-      onRead(await reloadCommandSettings())
+      adopt(await reloadCommandSettings())
       showToast('info', '已重新加载数据库中的设置，请核对当前状态')
     } catch (error) {
       showToast('error', formatApiError(error, '重新加载命令设置失败'))

@@ -5,13 +5,21 @@ export const ACTIVE_DELAY = 2000
 export const DISCOVERY_DELAY = 10000
 export const IDLE_DELAY = 30000
 
-// A failed refresh retains the previous response and its last success time.
+// 列表与摘要并行读取，按发起顺序比较成功快照。慢响应和失败重试都不能刷新旧快照的顺序。
+let pendingReadOrder = 0
+type PendingSnapshot<T> = { order: number, value: T }
+
+export async function readPendingSnapshot<T>(read: () => Promise<T>): Promise<PendingSnapshot<T>> {
+  const order = ++pendingReadOrder
+  return { order, value: await read() }
+}
+
 export function latestPendingCount(
-  queue: { data?: { pending_total: number }, dataUpdatedAt: number },
-  summary: { data?: { pending_count: number }, dataUpdatedAt: number },
+  queue: PendingSnapshot<{ pending_total: number }> | undefined,
+  summary: PendingSnapshot<{ pending_count: number }> | undefined,
 ) {
-  if (queue.data && (!summary.data || queue.dataUpdatedAt > summary.dataUpdatedAt)) return queue.data.pending_total
-  return summary.data?.pending_count
+  if (queue && (!summary || queue.order > summary.order)) return queue.value.pending_total
+  return summary?.value.pending_count
 }
 
 export const keys = {
@@ -56,8 +64,10 @@ export function rememberUnconfirmedAbort(client: QueryClient, id: number) {
   client.setQueryData<number[]>(keys.unconfirmedAborts, ids => ids?.includes(id) ? ids : [...(ids ?? []), id])
 }
 
-export function resolveAbort(client: QueryClient, id: number) {
-  client.setQueryData<number[]>(keys.unconfirmedAborts, ids => ids?.filter(value => value !== id))
+export function resolveAbort(client: QueryClient, ...ids: number[]) {
+  if (!ids.length) return
+  const resolved = new Set(ids)
+  client.setQueryData<number[]>(keys.unconfirmedAborts, pending => pending?.filter(id => !resolved.has(id)))
 }
 
 // 运行列表、最近批次、写入回执可能乱序到达。中止不可逆，其他进度以更新时间为准。
@@ -77,9 +87,8 @@ function progress(client: QueryClient) {
 // 中止或分页响应覆盖已确认的终态，即使该批次已移出最近十条记录。
 export function markSettled(client: QueryClient, ids: number[]) {
   const { settled, cursors } = progress(client)
+  resolveAbort(client, ...ids)
   if (!ids.some(id => !settled.has(id))) return
-  const ended = new Set(ids)
-  client.setQueryData<number[]>(keys.unconfirmedAborts, pending => pending?.filter(id => !ended.has(id)))
   const next = new Set([...settled, ...ids])
   client.setQueryData(keys.progress, { cursors, settled: next })
   client.setQueryData<PushBatch[]>(keys.running, rows => rows?.filter(b => !next.has(b.id)))
@@ -143,6 +152,7 @@ export function applyRunningPage(
     else rows.set(batch.id, row ? latestRunning(batch, row) : batch)
   }
   const updated = advanceCursors(client, cursors, index, next)
+  resolveAbort(client, ...ended)
   if (updated !== cursors || ended.length) {
     client.setQueryData(keys.progress, {
       cursors: updated,

@@ -1,4 +1,4 @@
-import type { PushCategory, PushExecutionPhase, PushItemActionResult, PushQueueItem, PushReleaseResponse } from '../../api/types'
+import type { PushCategory, PushExecutionPhase, PushIgnoreResponse, PushItemActionResult, PushQueueItem, PushReleaseResponse } from '../../api/types'
 import type { ToastType } from '../../contexts/ToastContext'
 
 export interface BacklogModalState {
@@ -112,7 +112,21 @@ export function actionStatusSummary(results: PushItemActionResult[]): string {
     if (!current_status || (status !== 'accepted' && status !== 'ignored')) continue
     counts.set(current_status, (counts.get(current_status) ?? 0) + 1)
   }
-  return [...counts].map(([key, count]) => `，${count} 条${labels[key] ?? key}`).join('')
+  return [...counts].map(([key, count]) => `${count} 条${labels[key] ?? key}`).join('，')
+}
+
+export function ignoreFeedback(response: PushIgnoreResponse, retry: boolean): [ToastType, string] {
+  const { ignored_ids, results } = response
+  const conflicts = results.filter(r => r.status !== 'ignored')
+  if (!ignored_ids.length) {
+    return ['error', conflicts[0]?.message || '所选消息已处理，请核对发送记录']
+  }
+  const summary = `已忽略 ${ignored_ids.length} 条消息的待处理目标`
+  const rejected = conflicts.length ? `。${conflicts.length} 条未执行（${conflicts[0].message}）` : ''
+  // 重试只返回首次决定。当前目标状态由提交后的队列和记录查询核实。
+  if (retry) return ['info', `首次受理时${summary}${rejected}。请在待发送和发送记录中核对最新状态。`]
+  const statuses = actionStatusSummary(results)
+  return [conflicts.length ? 'info' : 'success', `${summary}${statuses ? `（受理时有 ${statuses}）` : ''}${rejected}`]
 }
 
 export function releaseFeedback(response: PushReleaseResponse): [ToastType, string] {

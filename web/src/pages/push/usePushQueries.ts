@@ -8,7 +8,8 @@ import type { PushBatch } from '../../api/types'
 import { formatApiError } from '../../utils/apiError'
 import {
   ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, applyRecentPage, applyRunningPage,
-  finishPushWrite, initialProgress, invalidatePush, isStopping, keys, latestPendingCount, reconcileRelease, refreshPush, resolveAbort,
+  finishPushWrite, initialProgress, invalidatePush, isStopping, keys, latestPendingCount, readPendingSnapshot,
+  reconcileRelease, refreshPush, resolveAbort,
 } from './queries'
 
 const empty: PushBatch[] = []
@@ -103,18 +104,25 @@ function useActivity(hint: boolean) {
 export function useQueue(params: Parameters<typeof getPushQueue>[0]) {
   const summary = useQuery({
     queryKey: keys.summary,
-    queryFn: ({ signal }) => getPushSummary(signal),
-    refetchInterval: q => q.state.data?.active_batches ? ACTIVE_DELAY : DISCOVERY_DELAY,
+    queryFn: ({ signal }) => readPendingSnapshot(() => getPushSummary(signal)),
+    refetchInterval: q => q.state.data?.value.active_batches ? ACTIVE_DELAY : DISCOVERY_DELAY,
   })
-  const activity = useActivity(!!summary.data?.active_batches)
+  const activity = useActivity(!!summary.data?.value.active_batches)
   const queue = useQuery({
     queryKey: [...keys.queue, params],
-    queryFn: ({ signal }) => getPushQueue(params, signal),
+    queryFn: ({ signal }) => readPendingSnapshot(() => getPushQueue(params, signal)),
     refetchInterval: activity.delay,
   })
+  const pendingTotal = latestPendingCount(queue.data, summary.data)
+  const outdated = !!queue.data && pendingTotal !== queue.data.value.pending_total
+  const { refetch } = queue
+  useEffect(() => {
+    // 不取消慢请求。旧列表返回后仍与新摘要不符才补读，失败则等下一次轮询。
+    if (outdated) void refetch({ cancelRefetch: false })
+  }, [outdated, queue.data?.order, summary.data?.order, refetch])
   const error = queue.error || summary.error || activity.error
   return {
-    ...activity, queue: queue.data, summary: summary.data, pendingTotal: latestPendingCount(queue, summary),
+    ...activity, queue: queue.data?.value, summary: summary.data?.value, pendingTotal, outdated,
     loading: queue.isPending, error: error ? formatApiError(error, '加载待发送队列失败') : '',
   }
 }

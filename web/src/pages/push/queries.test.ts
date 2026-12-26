@@ -3,19 +3,43 @@ import { describe, expect, it, vi } from 'vitest'
 import type { PushBatch, PushReleaseResponse } from '../../api/types'
 import {
   applyRecentPage, applyRunningPage, createPushClient, finishPushWrite, initialProgress, invalidatePush,
-  keys, latestPendingCount, markSettled, mergeBatch, reconcileRelease, refreshPush,
+  keys, latestPendingCount, markSettled, mergeBatch, readPendingSnapshot, reconcileRelease, refreshPush,
+  rememberUnconfirmedAbort,
 } from './queries'
 
 const one = { id: 1, status: 'running' } as PushBatch
 const two = { ...one, id: 2 }
 
-it('uses the freshest successful global count, even when it is zero', () => {
-  const queue = { data: { pending_total: 1 }, dataUpdatedAt: 1 }
-  const summary = { data: { pending_count: 0 }, dataUpdatedAt: 2 }
+it('does not let a late summary replace a newer queue count', async () => {
+  let finish!: () => void
+  const delayed = new Promise<{ pending_count: number }>(resolve => {
+    finish = () => resolve({ pending_count: 1 })
+  })
+  const first = readPendingSnapshot(() => delayed)
+  const queue = await readPendingSnapshot(async () => ({ pending_total: 0 }))
+  finish()
+  const summary = await first
   expect(latestPendingCount(queue, summary)).toBe(0)
-  expect(latestPendingCount({ ...queue, dataUpdatedAt: 3 }, summary)).toBe(1)
-  expect(latestPendingCount(queue, { dataUpdatedAt: 0 })).toBe(1)
-  expect(latestPendingCount({ dataUpdatedAt: 0 }, summary)).toBe(0)
+  expect(latestPendingCount(queue, undefined)).toBe(0)
+  expect(latestPendingCount(undefined, summary)).toBe(1)
+})
+
+it('uses a successful summary during a failed list refresh and lets the list catch up', async () => {
+  const cache = createPushClient()
+  const key = [...keys.queue, 'x_tweet']
+  const first = await cache.fetchQuery({
+    queryKey: key, queryFn: () => readPendingSnapshot(async () => ({ pending_total: 0 })),
+  })
+  const summary = await readPendingSnapshot(async () => ({ pending_count: 2 }))
+  await expect(cache.fetchQuery({
+    queryKey: key, queryFn: () => readPendingSnapshot(async () => { throw new Error('503') }),
+  })).rejects.toThrow('503')
+  const cached = cache.getQueryData<typeof first>(key)
+  expect(cached).toBe(first)
+  expect(latestPendingCount(cached, summary)).toBe(2)
+  const recovered = await readPendingSnapshot(async () => ({ pending_total: 1 }))
+  expect(latestPendingCount(recovered, summary)).toBe(1)
+  cache.clear()
 })
 
 describe('push query isolation', () => {
@@ -147,6 +171,20 @@ describe('push query isolation', () => {
 describe('running batch pages', () => {
   const three = { ...one, id: 3 }
   const release = { batch: two, accepted_ids: [9], interval_seconds: 15, at_all: false, results: [] } satisfies PushReleaseResponse
+
+  it('stops abort checks only for settled batches across running and recent pages', () => {
+    const cache = createPushClient()
+    applyRunningPage(cache, undefined, { items: [three, two], next_before_id: 2 })
+    applyRunningPage(cache, 2, { items: [one], next_before_id: null })
+    for (const batch of [one, two, three]) rememberUnconfirmedAbort(cache, batch.id)
+    applyRunningPage(cache, undefined, { items: [two], next_before_id: 2 })
+    expect(cache.getQueryData(keys.unconfirmedAborts)).toEqual([1, 2])
+    applyRecentPage(cache, { items: [{ ...two, status: 'aborted' }], next_before_id: null })
+    expect(cache.getQueryData(keys.unconfirmedAborts)).toEqual([1])
+    applyRunningPage(cache, 2, { items: [], next_before_id: null })
+    expect(cache.getQueryData(keys.unconfirmedAborts)).toEqual([])
+    cache.clear()
+  })
 
   it.each([false, true])('keeps a settled release out of the running list (parallel batch: %s)', parallel => {
     const cache = createPushClient()
