@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 from nonebot.adapters import Bot as BaseBot
+from nonebot.adapters.onebot.store import ResultStore
 from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter
 from nonebot.adapters.onebot.v11 import Bot as OneBot
 from nonebot.adapters.onebot.v11.exception import ActionFailed as OneBotActionFailed
@@ -55,6 +56,8 @@ _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _OFFICIAL_MIN_INTERVAL = 3.0
 _CALLED_HOOK_TIMEOUT = 1.0
 _ROLE_QUERY_TIMEOUT = 3.0
+_PUSH_REQUEST_TIMEOUT = 15.0
+_PUSH_UPLOAD_TIMEOUT = 60.0
 _OFFICIAL_STARTED_AT = time.monotonic()
 OFFICIAL_REPLY_LIMIT = 5
 OFFICIAL_C2C_REPLY_LIMIT = 4
@@ -310,9 +313,11 @@ class _PushHooks:
 
 def _onebot_explicit_rejection(result: dict) -> bool:
     data = result.get("data")
+    code = result.get("retcode")
     return (
         result.get("status") == "failed"
-        and result.get("retcode") not in (0, "0")
+        and type(code) is int
+        and code not in (0, 1)
         and (not isinstance(data, dict) or data.get("message_id") is None)
     )
 
@@ -364,9 +369,59 @@ class _OneBotPostAdapter:
             raise DeliveryCancelledError("发送许可已失效")
         self.submitted = True
 
-    async def _send(self, socket, data: str) -> None:
-        self._take()
-        await socket.send(data)
+    async def _websocket(self, adapter, socket, api, data):
+        store = adapter._result_store
+        waiter = None
+        seq = store.get_seq()
+
+        async def send(frame):
+            nonlocal waiter
+            self._take()
+            if isinstance(store, ResultStore):
+                # The SDK installs its echo listener on entry to fetch(). Run
+                # that step synchronously before the socket can yield a reply.
+                waiter = asyncio.create_task(
+                    store.fetch(seq, data.get("_timeout", adapter.config.api_timeout)),
+                    eager_start=True,
+                )
+            try:
+                await socket.send(frame)
+            except Exception, asyncio.CancelledError:
+                if (
+                    waiter is None
+                    or not waiter.done()
+                    or waiter.cancelled()
+                    or waiter.exception()
+                ):
+                    raise
+
+        async def fetch(number, wait):
+            if waiter is None:
+                result = await store.fetch(number, wait)
+            else:
+                try:
+                    result = await asyncio.shield(waiter)
+                except asyncio.CancelledError:
+                    if not waiter.done() or waiter.cancelled():
+                        raise
+                    result = waiter.result()
+            _validate_onebot_envelope(result)
+            return result
+
+        view = SimpleNamespace(
+            connections={self.bot.self_id: SimpleNamespace(send=send)},
+            config=adapter.config,
+            _result_store=SimpleNamespace(get_seq=lambda: seq, fetch=fetch),
+        )
+        try:
+            return await OneBotAdapter._call_api(view, self.bot, api, **data)
+        finally:
+            if waiter is not None:
+                if not waiter.done():
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
+                elif not waiter.cancelled():
+                    waiter.exception()
 
     async def post(self, api, **data):
         try:
@@ -377,26 +432,12 @@ class _OneBotPostAdapter:
             )
             if not native:
                 self._take()
-                return await adapter._call_api(self.bot, api, **data)
+                async with timeout(_PUSH_REQUEST_TIMEOUT):
+                    return await adapter._call_api(self.bot, api, **data)
             socket = adapter.connections.get(self.bot.self_id)
             if socket:
-                # SDK 先序列化，再在 WebSocket.send 入口消费许可。
-                store = adapter._result_store
-
-                async def fetch(seq, wait):
-                    result = await store.fetch(seq, wait)
-                    _validate_onebot_envelope(result)
-                    return result
-
-                view = SimpleNamespace(
-                    connections={
-                        self.bot.self_id: SimpleNamespace(
-                            send=partial(self._send, socket)
-                        )
-                    },
-                    config=adapter.config,
-                    _result_store=SimpleNamespace(get_seq=store.get_seq, fetch=fetch),
-                )
+                async with timeout(_PUSH_REQUEST_TIMEOUT):
+                    return await self._websocket(adapter, socket, api, data)
             else:
                 driver = adapter.driver
                 view = SimpleNamespace(
@@ -407,7 +448,8 @@ class _OneBotPostAdapter:
                     if isinstance(driver, HTTPClientMixin)
                     else driver,
                 )
-            return await OneBotAdapter._call_api(view, self.bot, api, **data)
+            async with timeout(_PUSH_REQUEST_TIMEOUT):
+                return await OneBotAdapter._call_api(view, self.bot, api, **data)
         finally:
             if not self.submitted and self.guard.in_flight:
                 await self.guard.not_sent()
@@ -440,7 +482,8 @@ async def _send_onebot_part(
             if take is not None and not take():
                 await can_send.not_sent()
                 raise DeliveryCancelledError("发送许可已失效")
-            receipt = await send(**params)
+            async with timeout(_PUSH_REQUEST_TIMEOUT if take is not None else None):
+                receipt = await send(**params)
     except OneBotActionFailed as exc:
         if getattr(can_send, "in_flight", False) and _onebot_explicit_rejection(
             exc.info
@@ -555,7 +598,10 @@ class _QQPostAdapter:
             # SDK 分片上传会自行并发及重鉴权，断线后不能继续提交新分片。
             if self._can_send is not None and not self._can_send():
                 raise DeliveryCancelledError("推送目标已取消")
-            return await self._adapter.request(request)
+            async with timeout(
+                _PUSH_UPLOAD_TIMEOUT if self._can_send is not None else None
+            ):
+                return await self._adapter.request(request)
         if self._slot is None:
             raise DeliveryCancelledError("上传阶段不能提交消息")
         target = getattr(self._can_send, "target", None)
@@ -568,7 +614,12 @@ class _QQPostAdapter:
                 raise DeliveryCancelledError("官方 QQ 最终请求与推送目标不符")
         # SDK 可以在首次发送前等待就绪，也可能在明确拒绝后自行再次提交。
         async with self._slot():
-            response = await self._adapter.request(request)
+            # Limit only the actual POST, never the queue, rate or permit waits.
+            if self._can_send is None:
+                return await self._adapter.request(request)
+            request.timeout = _PUSH_REQUEST_TIMEOUT
+            async with timeout(_PUSH_REQUEST_TIMEOUT):
+                response = await self._adapter.request(request)
         if response.status_code == 401:
             not_sent = getattr(self._can_send, "not_sent", None)
             if not_sent is not None:
@@ -725,7 +776,7 @@ async def _official_post_bot(
                 raise DeliveryCancelledError("推送目标已取消")
             yield _QQPostBot(bot, can_send, slot, hooks)
             return
-    async with slot():
+    async with slot(), timeout(_PUSH_REQUEST_TIMEOUT if can_send is not None else None):
         yield bot
 
 

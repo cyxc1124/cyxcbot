@@ -117,6 +117,9 @@ def check_deadline(active: _ActiveBatchState) -> None:
         active.deadline_reached.set()
 
 
+_PIPELINES_PER_CHANNEL = 32
+
+
 class BatchExecution:
     """One committed plan. Every pipeline is keyed by recipient, never by plugin."""
 
@@ -154,6 +157,7 @@ class BatchExecution:
         self.deferred: set[int] = set()
         self.budgets: dict[int, _PartBudget] = defaultdict(_PartBudget)
         self.finish_lock = asyncio.Lock()
+        self._channel_turn = defaultdict(asyncio.Lock)
         self._batch_turn = asyncio.Lock()
         self._batch_validated_turn = asyncio.Lock()
         self.completed_count = self.failed_count = self.aborted_count = 0
@@ -207,8 +211,15 @@ class BatchExecution:
         try:
             self.active.initialized = True
             check_deadline(self.active)
-            for work in pipelines.values():
-                tasks.append(asyncio.create_task(self._pipeline(work)))
+            # A mixed plan must keep making progress when one channel stalls.
+            # Workers take an entire recipient history in chronological order.
+            channels = defaultdict(list)
+            for (channel, _, _), work in pipelines.items():
+                channels[channel].append(work)
+            for queue in channels.values():
+                remaining = iter(queue)
+                for _ in range(min(len(queue), _PIPELINES_PER_CHANNEL)):
+                    tasks.append(asyncio.create_task(self._drain(remaining)))
             group = asyncio.gather(*tasks)
             await asyncio.shield(group)
         except BaseException as exc:
@@ -226,6 +237,12 @@ class BatchExecution:
             for item_id in list(self.prepared):
                 await self._release_prepared(item_id)
             await self.finish()
+
+    async def _drain(self, remaining):
+        for work in remaining:
+            if self.active.abort_event.is_set() or self.deadline_reached.is_set():
+                break
+            await self._pipeline(work)
 
     async def _release_prepared(self, item_id):
         entry = self.prepared.pop(item_id, None)
@@ -584,6 +601,21 @@ class BatchExecution:
     ) -> bool:
         """Queue for a recheck, then keep FIFO ordering among validated batches."""
         events = self._stop_events(target)
+        channel = self.dispatcher._channel_network[target.channel]
+        channel_turn = self._channel_turn[target.channel]
+        # Never queue for one protocol while holding the shared FIFO. At
+        # most one recipient per batch waits in the channel's semaphore.
+        if channel.locked() or channel_turn.locked():
+
+            async def wait_for_channel():
+                async with channel_turn:
+                    await stack.enter_async_context(channel)
+                return await revalidate(fresh=True)
+
+            if not await wait_with_abort(wait_for_channel, events):
+                return False
+        else:
+            await stack.enter_async_context(channel)
         network = self.dispatcher._network
         turn = self.dispatcher._validated_turn
         if (

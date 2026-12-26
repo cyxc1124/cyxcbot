@@ -111,6 +111,7 @@ class PolicyReceipt:
     replayed: bool = False
     timeout_minutes: int = 0
     rejection: str | None = None
+    rejection_status: int = 409
 
 
 class PolicyConflict(ValueError):
@@ -164,14 +165,14 @@ async def read_policy(session: AsyncSession, *, lock: bool = False) -> Policy:
     return parse_policy(dict((await session.execute(query)).all()))
 
 
-async def prepare_policy_update(
+async def check_policy_update(
     session: AsyncSession,
     values: dict[str, str],
     command: PolicyUpdate | None,
     *,
     current: Policy,
-) -> PolicyReceipt:
-    """Apply preconditions and tighten existing jobs in the caller's transaction."""
+) -> PushCommand | PolicyReceipt | None:
+    """Resolve a replay or refusal before validating other fields in the patch."""
     entry = None
     if command:
         if command.command_id:
@@ -181,7 +182,10 @@ async def prepare_policy_update(
                     raise PolicyConflict("该推送设置请求已撤销，请使用新的操作标识")
                 if rejection := entry.result.get("rejected"):
                     return PolicyReceipt(
-                        current.version, replayed=True, rejection=rejection
+                        current.version,
+                        replayed=True,
+                        rejection=rejection,
+                        rejection_status=entry.result.get("status", 409),
                     )
                 return PolicyReceipt(entry.result["version"], replayed=True)
         rejection = None
@@ -206,6 +210,17 @@ async def prepare_policy_update(
             entry.result = {"rejected": rejection}
             return PolicyReceipt(current.version, rejection=rejection)
 
+    return entry
+
+
+async def apply_policy_update(
+    session: AsyncSession,
+    values: dict[str, str],
+    entry: PushCommand | None,
+    *,
+    current: Policy,
+) -> PolicyReceipt:
+    """Tighten jobs only after all fields in a combined request are valid."""
     from shared.push.permit import invalidate
 
     invalidate(session, policy=True)

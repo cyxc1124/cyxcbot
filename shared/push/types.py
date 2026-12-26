@@ -226,6 +226,8 @@ class PushEnqueueRequest:
     at_all_configured: bool = False
     dedupe_key: Optional[str] = None
     subscription_scope: dict[str, str] | None = None
+    # Monotone source cursor, captured before fetching this pin's content.
+    pin_round: int | None = None
 
     def resolved_dedupe_key(self) -> str:
         if self.dedupe_key:

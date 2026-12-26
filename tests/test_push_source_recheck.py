@@ -48,7 +48,9 @@ async def test_remote_unpin_after_check_before_final_slot(
     observations = []
 
     async with asyncio.timeout(12):
-        steady = await traffic.submit("qq", 15, hold=15)
+        steady = await traffic.submit("qq", 8, hold=8)
+        extra = await traffic.submit("onebot", 7, hold=7)
+        await extra.full.wait()
         await steady.full.wait()
         gate = await traffic.submit(peer, 1, hold=1)
         await gate.full.wait()
@@ -94,7 +96,8 @@ async def test_remote_unpin_after_check_before_final_slot(
         overtaker.resume.set()
         await traffic.wait(probe, gate, overtaker)
         steady.resume.set()
-        await traffic.wait(steady)
+        extra.resume.set()
+        await traffic.wait(steady, extra)
 
     row = await run.store.get_item(probe.item_id)
     assert row.event_type == EVENT_TYPE_PINNED

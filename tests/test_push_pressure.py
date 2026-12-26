@@ -60,7 +60,10 @@ class Traffic:
 
         async def observe_contention(run, stack, target, revalidate):
             self.eligible.setdefault(target.target_id, monotonic())
-            if run.dispatcher._network.locked():
+            if (
+                run.dispatcher._network.locked()
+                or run.dispatcher._channel_network[target.channel].locked()
+            ):
                 self.by_group[target.target_id].waiting.set()
             return await acquire(run, stack, target, revalidate)
 

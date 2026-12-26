@@ -219,7 +219,11 @@ async def approve_release(
                 from shared.config.service import get_config_service
 
                 saved = await read_policy(session, lock=True)
-                interval = saved.release_interval(get_config_service().push_effective)
+                config = get_config_service()
+                interval = max(
+                    saved.release_interval(config.push_effective),
+                    config.pending_release_interval,
+                )
             else:
                 interval = resolve_interval(interval_seconds)
             batch = PushBatch(

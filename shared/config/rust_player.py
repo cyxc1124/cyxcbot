@@ -88,9 +88,9 @@ def _match_shop_list_command(
         return None
     text = text.strip()
     candidates = [text]
-    from shared.config.command_aliases import _strip_command_prefix
+    from shared.config.command_aliases import _strip_command_prefix, event_prefixes
 
-    stripped = _strip_command_prefix(text, prefixes)
+    stripped = _strip_command_prefix(text, event_prefixes(command_aliases, prefixes))
     if stripped is not None:
         candidates.append(stripped.strip())
     for candidate in candidates:

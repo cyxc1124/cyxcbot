@@ -101,7 +101,8 @@ async def test_new_mixed_command_validates_persisted_prefix_and_rolls_back(api_e
     )
     assert await cfg.get_setting("command_aliases") == previous
     assert (await _read(env))["push_version"] == 0
-    saved = await _patch(env, push, PUSH)
+    await _patch(env, push, PUSH, status=409)
+    saved = await _patch(env, {**push, "command_id": "revised"}, PUSH)
     assert not saved["replayed"] and saved["command_version"] == 1
 
 

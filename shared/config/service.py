@@ -218,6 +218,7 @@ class ConfigService:
         self._push_loaded_version: int | None = None
         self.push_active_timeout = DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES
         self._push_write_version = 0
+        self.pending_release_interval = 0
         self._reload_callbacks: List[ReloadCallback] = []
         self._reload_lock = asyncio.Lock()
         self._reload_task: asyncio.Task[AppConfigSnapshot] | None = None
@@ -584,12 +585,14 @@ class ConfigService:
         self.push_effective_version = self._push_loaded_version
         self.push_effective = {k: getattr(self._snapshot, k) for k in policy.FIELDS}
         self.push_active_timeout = self._snapshot.dynamic_online_push_timeout_minutes
+        self.pending_release_interval = 0
 
-    def observe_push_policy(self, version: int, minutes: int) -> None:
+    def observe_push_policy(self, version: int, minutes: int, interval: int) -> None:
         """Also called on DB reads: a successful COMMIT can lose its reply."""
         if version <= (self.push_effective_version or 0):
             return
         self._push_write_version = max(self._push_write_version, version)
+        self.pending_release_interval = max(self.pending_release_interval, interval)
         self.push_active_timeout = policy.stricter_timeout(
             self.push_active_timeout, minutes
         )
@@ -683,33 +686,55 @@ class ConfigService:
             async with session.begin():
                 if values.keys() & COMMAND_KEYS:
                     await lock_command_settings(session)
+                entry = None
+                current = None
                 if values.keys() & set(policy.FIELDS):
                     current = await policy.read_policy(session, lock=True)
                     # A prior writer may have lost its COMMIT acknowledgement.
                     # Observe its restrictions before replacing them under this lock.
                     self.observe_push_policy(
-                        current.version, current.dynamic_online_push_timeout_minutes
+                        current.version,
+                        current.dynamic_online_push_timeout_minutes,
+                        current.push_target_interval_seconds,
                     )
-                    receipt = await policy.prepare_policy_update(
+                    entry = await policy.check_policy_update(
                         session, values, push_command, current=current
                     )
-                    if receipt.replayed or receipt.rejection:
-                        return receipt
+                    if isinstance(entry, policy.PolicyReceipt):
+                        return entry
+                if patch:
+                    try:
+                        values = await self._resolve_settings_patch(session, values)
+                    except ValueError as exc:
+                        if entry is None:
+                            raise
+                        # A validated command ID owns this decision even if a
+                        # future configuration would make the same patch valid.
+                        entry.result = {"rejected": str(exc), "status": 400}
+                        return policy.PolicyReceipt(
+                            current.version, rejection=str(exc), rejection_status=400
+                        )
+                if current is not None:
+                    receipt = await policy.apply_policy_update(
+                        session, values, entry, current=current
+                    )
+                    interval = (
+                        policy.parse_policy(values).push_target_interval_seconds
+                        if "push_target_interval_seconds" in values
+                        else current.push_target_interval_seconds
+                    )
                     values = {**values, policy.VERSION_KEY: str(receipt.version)}
 
                     # Retain even a short-lived restriction across coalesced or
                     # failed reloads. Only a fresh successful load can relax it.
                     def committed(_):
                         self.observe_push_policy(
-                            receipt.version, receipt.timeout_minutes
+                            receipt.version, receipt.timeout_minutes, interval
                         )
 
                     event.listen(
                         session.sync_session, "after_commit", committed, once=True
                     )
-                # 先确认原命令的决定，再用当前配置校验新写入。
-                if patch:
-                    values = await self._resolve_settings_patch(session, values)
                 # 并发首次保存由数据库按主键裁决，多键写入按固定顺序取锁。
                 rows = [{"key": k, "value": v} for k, v in sorted(values.items())]
                 dialect = session.get_bind(mapper=SystemSetting).dialect.name

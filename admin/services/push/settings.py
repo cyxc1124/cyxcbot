@@ -15,6 +15,7 @@ async def get_push_settings(
     service: ConfigService, *, include_commands: bool = False
 ) -> dict:
     version, effective = service.push_effective_version, service.push_effective
+    interval_floor = service.pending_release_interval
     general = {}
     if include_commands:
         general = service.settings_for_api()
@@ -27,13 +28,16 @@ async def get_push_settings(
         latest = service.push_effective_version
         if latest is not None and latest <= saved.version:
             version, effective = latest, service.push_effective
+            interval_floor = service.pending_release_interval
     return {
         **general,
         **saved.values(),
         "push_version": saved.version,
         "push_effective_version": version,
         "push_effective": effective,
-        "release_interval_seconds": saved.release_interval(effective),
+        "release_interval_seconds": max(
+            saved.release_interval(effective), interval_floor
+        ),
         "push_synced": saved.version == version and saved.values() == effective,
     }
 
@@ -119,7 +123,7 @@ async def update_push_settings(
     # or roll back changes made by another administrator in the meantime.
     if receipt and receipt.rejection:
         raise HTTPException(
-            status_code=409,
+            status_code=receipt.rejection_status,
             detail=receipt.rejection,
             headers={"X-Cyxcbot-Error-Code": "push_settings_rejected"},
         )
