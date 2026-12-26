@@ -8,7 +8,7 @@ import type { PushBatch } from '../../api/types'
 import { formatApiError } from '../../utils/apiError'
 import {
   ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, applyRecentPage, applyRunningPage,
-  finishPushWrite, initialProgress, invalidatePush, isStopping, keys, reconcileRelease, refreshPush, resolveAbort,
+  finishPushWrite, initialProgress, invalidatePush, isStopping, keys, latestPendingCount, reconcileRelease, refreshPush, resolveAbort,
 } from './queries'
 
 const empty: PushBatch[] = []
@@ -114,7 +114,7 @@ export function useQueue(params: Parameters<typeof getPushQueue>[0]) {
   })
   const error = queue.error || summary.error || activity.error
   return {
-    ...activity, queue: queue.data, summary: summary.data,
+    ...activity, queue: queue.data, summary: summary.data, pendingTotal: latestPendingCount(queue, summary),
     loading: queue.isPending, error: error ? formatApiError(error, '加载待发送队列失败') : '',
   }
 }

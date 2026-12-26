@@ -139,8 +139,10 @@ export function usePushSettingsEditor() {
     if (!mounted.current || result.isError || !result.data || pending) return
     const current = result.data
     acceptMatching(current)
-    if (warning) setWarning('confirm')
-    else if (!edited.some(key => values[key] !== current[key] && draft[key]?.original !== current[key]) &&
+    if (warning) {
+      const differs = fields.some(key => draft[key] && !matches(draft[key].raw, current[key]))
+      setWarning(differs ? 'confirm' : undefined)
+    } else if (!edited.some(key => values[key] !== current[key] && draft[key]?.original !== current[key]) &&
       isSynced(current)) showToast('info', '已核实，数据库与当前生效设置一致')
   }
 

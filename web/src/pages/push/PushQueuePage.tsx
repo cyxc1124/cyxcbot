@@ -55,7 +55,7 @@ export function PushQueuePage() {
   }
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
 
-  const { queue, summary, settings, runningBatches, batchNotice, loading, error, refresh, finishWrite, release, ignore } =
+  const { queue, summary, pendingTotal, settings, runningBatches, batchNotice, loading, error, refresh, finishWrite, release, ignore } =
     useQueue({
       status: 'pending',
       category,
@@ -134,7 +134,6 @@ export function PushQueuePage() {
   }
 
   const offlineChannels = Object.values(summary?.channels ?? {}).filter((ch) => !ch.available)
-  const pendingTotal = queue?.pending_total ?? summary?.pending_count
   const allVisibleSelected = items.length > 0 && selectedItems.length === items.length
   const intervalSeconds = settings?.release_interval_seconds ?? settings?.push_target_interval_seconds ?? 15
 

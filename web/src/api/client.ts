@@ -275,7 +275,7 @@ async function request<T>(
   options: RequestInit = {},
   auth = true,
 ): Promise<T> {
-  const guarded = path.startsWith('/push/') || path === '/settings'
+  const guarded = path.startsWith('/push/') || path === '/settings' || path === '/settings/commands/reload'
   const session = guarded ? adminSession : undefined
   if (guarded && !session) throw new AdminChangedError()
   const method = (options.method ?? 'GET').toUpperCase()

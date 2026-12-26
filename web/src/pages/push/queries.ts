@@ -5,6 +5,15 @@ export const ACTIVE_DELAY = 2000
 export const DISCOVERY_DELAY = 10000
 export const IDLE_DELAY = 30000
 
+// A failed refresh retains the previous response and its last success time.
+export function latestPendingCount(
+  queue: { data?: { pending_total: number }, dataUpdatedAt: number },
+  summary: { data?: { pending_count: number }, dataUpdatedAt: number },
+) {
+  if (queue.data && (!summary.data || queue.dataUpdatedAt > summary.dataUpdatedAt)) return queue.data.pending_total
+  return summary.data?.pending_count
+}
+
 export const keys = {
   root: ['push'],
   running: ['push', 'running'],

@@ -3,11 +3,20 @@ import { describe, expect, it, vi } from 'vitest'
 import type { PushBatch, PushReleaseResponse } from '../../api/types'
 import {
   applyRecentPage, applyRunningPage, createPushClient, finishPushWrite, initialProgress, invalidatePush,
-  keys, markSettled, mergeBatch, reconcileRelease, refreshPush,
+  keys, latestPendingCount, markSettled, mergeBatch, reconcileRelease, refreshPush,
 } from './queries'
 
 const one = { id: 1, status: 'running' } as PushBatch
 const two = { ...one, id: 2 }
+
+it('uses the freshest successful global count, even when it is zero', () => {
+  const queue = { data: { pending_total: 1 }, dataUpdatedAt: 1 }
+  const summary = { data: { pending_count: 0 }, dataUpdatedAt: 2 }
+  expect(latestPendingCount(queue, summary)).toBe(0)
+  expect(latestPendingCount({ ...queue, dataUpdatedAt: 3 }, summary)).toBe(1)
+  expect(latestPendingCount(queue, { dataUpdatedAt: 0 })).toBe(1)
+  expect(latestPendingCount({ dataUpdatedAt: 0 }, summary)).toBe(0)
+})
 
 describe('push query isolation', () => {
   it.each(['aborted', 'failed', 'partial', 'completed'])('removes only the %s batch', status => {

@@ -406,6 +406,20 @@ it('conditionally reloads persisted values without applying or losing the draft'
   expect(page()).not.toContain('尚未同步')
 })
 
+it('clears the conflict when another admin has saved the entire draft', async () => {
+  write.mockRejectedValueOnce(new ApiClientError('已变化', 409))
+  Form().setInterval('24')
+  await Form().save()
+  expect(Form().conflict).toBe('read')
+  read.mockResolvedValueOnce(snapshot({ [interval]: 24 }, 2))
+  await Form().verify()
+  expect(Form().intervalRaw).toBe('24')
+  expect(Form().conflict).toBeUndefined()
+  expect(page()).not.toContain('确认覆盖并保存')
+  await Form().save()
+  expect(write).toHaveBeenCalledOnce()
+})
+
 it('requires a fresh read and explicit confirmation after 409', async () => {
   write.mockRejectedValueOnce(new ApiClientError('已变化', 409))
   Form().setTimeout('5')

@@ -4,7 +4,7 @@ import {
   getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken,
   getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin,
   pollDouyinQrcodeLogin, putPassword, streamLogs,
-  getPushSettings, updatePushSettings, getSettings, patchSettings,
+  getPushSettings, updatePushSettings, getSettings, patchSettings, reloadCommandSettings,
   updateDynamicTarget, updateLiveTarget, updateXTarget,
   deleteDynamicTarget, deleteLiveTarget, deleteXTarget, refreshXTargetProfile,
 } from './client'
@@ -164,11 +164,12 @@ describe('admin page ownership', () => {
     fetchMock.mockImplementation(async () => Response.json({}))
     await getSettings()
     await patchSettings({})
+    await reloadCommandSettings()
     await getPushSettings()
     await abortPushBatch(5)
     await getMe()
     expect(fetchMock.mock.calls.map(([, init]) => init.headers.get('X-Cyxcbot-Expected-Admin')))
-      .toEqual(['admin', 'admin', 'admin', 'admin', null])
+      .toEqual(['admin', 'admin', 'admin', 'admin', 'admin', null])
   })
 
   it('keeps ordinary version conflicts distinct from identity changes', async () => {
