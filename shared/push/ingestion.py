@@ -407,6 +407,7 @@ async def ingest(
             request.event_type == EVENT_TYPE_DYNAMIC
             and captured is None
             and bool(event_rows)
+            and all(row.status == QUEUE_STATUS_EXPIRED for row in event_rows)
         )
         new_cycle = (
             reopen_terminal

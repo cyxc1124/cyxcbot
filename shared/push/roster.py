@@ -60,6 +60,20 @@ def index_targets(request: PushEnqueueRequest) -> dict[str, PlannedTarget]:
     for target in request.targets:
         name = member_name(target)
         current = plans.get(name)
+        # A proven body receipt wins over an alias with the same pending body.
+        # Bare duplicate rows from old callers have no such evidence.
+        if (
+            current is not None
+            and current.status == TARGET_STATUS_PENDING
+            and target.status == TARGET_STATUS_SENT
+            and target.sent_at is not None
+            and target.total_parts
+            and not _invalid_completion(target)
+            and target.plan_fingerprint
+            and target.plan_fingerprint == current.plan_fingerprint
+        ):
+            plans[name] = target
+            continue
         # Legacy pending lists may include multiple spellings of the same ID.
         if current is None or (
             legacy

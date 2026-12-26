@@ -1720,7 +1720,20 @@ class PushQueueStore:
                     PushQueueTarget.owner_batch_id.is_not(None),
                 )
             )
+            # Recovery still needs the queue identity of an already settled
+            # member until the entire batch has closed.
+            uncounted = exists(
+                select(1)
+                .select_from(PushDeliveryRecord)
+                .join(PushBatch, PushBatch.id == PushDeliveryRecord.batch_id)
+                .where(
+                    PushDeliveryRecord.queue_item_id == PushQueueItem.id,
+                    PushBatch.status == BATCH_STATUS_RUNNING,
+                )
+                .correlate(PushQueueItem)
+            )
             eligible = (
+                ~uncounted,
                 PushQueueItem.status.in_(TERMINAL_QUEUE_STATUSES),
                 PushQueueItem.resolved_at < cutoff,
                 ~outstanding,
