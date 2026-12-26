@@ -403,6 +403,7 @@ async def take_for_recovery(
     owner_id: str,
     *,
     cancel_ready: bool = False,
+    live_token: str | None = None,
     run_id: str | None = None,
 ) -> Claim | None:
     """Atomically fence the old worker. An unexpired running job cannot be taken."""
@@ -413,7 +414,19 @@ async def take_for_recovery(
         db, batch_id, now, run_id=run_id
     ):
         return None
-    allowed = [recovery_deadline() <= now]
+    # A local handler may already have written the part receipt but still
+    # owe its final disposition. Only expiry of its lease allows a takeover.
+    due = recovery_deadline() <= now
+    if live_token is not None:
+        due = and_(
+            due,
+            or_(
+                Job.phase != CLAIMED,
+                Job.claim_token != live_token,
+                Job.expires_at <= now,
+            ),
+        )
+    allowed = [due]
     if cancel_ready:
         ready = Job.phase == READY
         if run_id is not None:

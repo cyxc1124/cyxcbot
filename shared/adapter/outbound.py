@@ -709,6 +709,7 @@ class _QQPostAdapter:
     ) -> None:
         self._adapter = adapter
         self._can_send = can_send
+        self._managed = hasattr(can_send, "wait_before_part")
         self._slot = slot
 
     def __getattr__(self, name: str) -> Any:
@@ -719,9 +720,7 @@ class _QQPostAdapter:
             # SDK 分片上传会自行并发及重鉴权，断线后不能继续提交新分片。
             if self._can_send is not None and not self._can_send():
                 raise DeliveryCancelledError("推送目标已取消")
-            async with timeout(
-                _PUSH_UPLOAD_TIMEOUT if self._can_send is not None else None
-            ):
+            async with timeout(_PUSH_UPLOAD_TIMEOUT if self._managed else None):
                 return await self._adapter.request(request)
         if self._slot is None:
             raise DeliveryCancelledError("上传阶段不能提交消息")
@@ -736,11 +735,15 @@ class _QQPostAdapter:
         # SDK 可以在首次发送前等待就绪，也可能在明确拒绝后自行再次提交。
         async with self._slot(request=request):
             # Limit only the actual POST, never the queue, rate or permit waits.
-            managed = self._can_send is not None
+            managed = self._managed
             if managed:
                 request.timeout = _PUSH_REQUEST_TIMEOUT
             async with timeout(_PUSH_REQUEST_TIMEOUT if managed else None):
                 response = await self._adapter.request(request)
+        if self._can_send is not None and not self._managed:
+            # Old monitors retry on exceptions and lack an unknown-outcome
+            # state. Keep their SDK semantics until they adopt the queue.
+            return response
         # SDK 遇 401 会主动重发，遇 404/405 会丢弃响应体。先保留矛盾回执和频控证据。
         if response.status_code in {201, 202} or not 200 <= response.status_code < 300:
             failure = QQActionFailed(response)
@@ -811,7 +814,11 @@ class _QQPostBot(QQBot):
                 raise exc.__cause__ from None
             raise
         # SDK 的返回模型会丢弃 code，先核对原始消息响应。
-        if request.method == "POST" and request.url.path.endswith("/messages"):
+        if (
+            (self.adapter._can_send is None or self.adapter._managed)
+            and request.method == "POST"
+            and request.url.path.endswith("/messages")
+        ):
             _check_qq_receipt(result)
         return result
 
@@ -912,7 +919,7 @@ async def _official_post_bot(
                 raise DeliveryCancelledError("推送目标已取消")
             yield _QQPostBot(bot, can_send, slot, hooks)
             return
-    async with slot(), timeout(_PUSH_REQUEST_TIMEOUT if can_send is not None else None):
+    async with slot(), timeout(_PUSH_REQUEST_TIMEOUT if hooks is not None else None):
         yield bot
 
 

@@ -93,6 +93,33 @@ def invalidate(
             gate.open.clear()
 
 
+def retry_policy_miss(operation):
+    """Repeat only an empty result from a stale policy comparison.
+
+    The called operation must close its own session and have no side effects on
+    a miss. Do not replay successful writes, exceptions or transport calls.
+    """
+    from functools import wraps
+
+    @wraps(operation)
+    async def checked(*args, **kwargs):
+        from shared.config.service import get_config_service
+
+        service = get_config_service()
+        while True:
+            version = service.push_observed_version
+            result = await operation(*args, **kwargs)
+            if result:
+                return result
+            gate = _fence(("policy", True))
+            while gate.writers:
+                await gate.open.wait()
+            if service.push_observed_version == version:
+                return result
+
+    return checked
+
+
 async def read_current_policy[T](read: Callable[[], Awaitable[T]]) -> T:
     """Retry a stale read even when the concurrent COMMIT never gets an ACK."""
     gate = _fence(("policy", True))

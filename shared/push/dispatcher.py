@@ -238,6 +238,7 @@ class PushDispatcher:
         # A second check after a delayed grant owns a transport slot.
         self._final_checks = {ch: asyncio.Semaphore(2) for ch in KNOWN_CHANNELS}
         self._preparation_slots = asyncio.Semaphore(16)
+        self._preparation_changed = asyncio.Event()
         # No single class of renders (including dual-channel messages) may
         # consume the entire shared preparation budget.
         self._channel_preparation = {
@@ -452,11 +453,17 @@ class PushDispatcher:
         self, batch_id, *, staged_only=False, local_only=True
     ):
         async with self.session() as db, db.begin():
+            active = self._active_batches.get(batch_id)
+            token = None
+            if active and active.claim and active.task and not active.task.done():
+                check_deadline(active)
+                token = active.claim.token
             claim = await outbox.take_for_recovery(
                 db,
                 batch_id,
                 self._run_id,
                 cancel_ready=staged_only,
+                live_token=token,
                 run_id=self._run_id if local_only else None,
             )
             if claim is not None:
@@ -897,6 +904,15 @@ class PushDispatcher:
                     )
                 ):
                     return False
+                cutoff = ensure_utc(
+                    await db.scalar(
+                        select(PushDispatchJob.auto_deadline_at).where(
+                            PushDispatchJob.batch_id == batch_id
+                        )
+                    )
+                )
+                if cutoff is not None and cutoff <= utcnow():
+                    await record_stop(db, batch_id, "deadline", now=cutoff)
                 await record_stop(db, batch_id, "aborted")
                 if await db.get(PushDispatchJob, batch_id) is None:
                     # Legacy empty plans have no worker or receipts to drain.

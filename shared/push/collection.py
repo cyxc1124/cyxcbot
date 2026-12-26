@@ -24,7 +24,20 @@ class CollectionContext:
             request.source_key,
         ):
             raise ValueError("推送采集上下文与来源不符")
+        from shared.push.roster import legacy_request, member_name
+
         members = dict(self.members)
+        if legacy_request(request) and request.subscription_scope is None:
+            # Today's poll may narrow a historical import, never supply its
+            # missing identity. Ingestion checks dates and membership history.
+            return replace(
+                request,
+                targets=[
+                    target
+                    for target in request.targets
+                    if member_name(target) in members
+                ],
+            )
         if request.subscription_scope is not None:
             from shared.push.subscriptions import canonical_scope
 

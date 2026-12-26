@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -597,6 +598,26 @@ class BatchExecution:
         check_deadline(self.active)
         return not self.deadline_reached.is_set()
 
+    @asynccontextmanager
+    async def _prepare_slot(self, channel):
+        # Wait for all three budgets without holding a partial allocation.
+        # With no semaphore waiters, acquire() cannot suspend between checks.
+        dispatcher = self.dispatcher
+        slots = (
+            self._batch_preparation,
+            dispatcher._channel_preparation[channel],
+            dispatcher._preparation_slots,
+        )
+        changed = dispatcher._preparation_changed
+        while any(slot.locked() for slot in slots):
+            changed.clear()
+            await changed.wait()
+        try:
+            async with slots[0], slots[1], slots[2]:
+                yield
+        finally:
+            changed.set()
+
     async def _prepare(self, item, registration):
 
         # Last-waiter cancellation must let a local SQLite write finish before
@@ -607,11 +628,7 @@ class BatchExecution:
             return None
         if not await self._valid(item, registration):
             return None
-        async with (
-            self._batch_preparation,
-            self.dispatcher._channel_preparation[self.validation_channels[item.id]],
-            self.dispatcher._preparation_slots,
-        ):
+        async with self._prepare_slot(self.validation_channels[item.id]):
             handler = self._require_handler(item, registration)
             groups, users = await self._active_targets(item, registration)
             eligible = [
@@ -942,7 +959,8 @@ class BatchExecution:
             result = await handler.send_to_target(
                 item,
                 prepared,
-                target,
+                # A source handler must never mutate our receipt destination.
+                copy(target),
                 at_all=at_all,
                 effective_start=start,
                 on_part_sent=checkpoint,
@@ -1171,6 +1189,8 @@ class _PartGuard:
     def ready_to_submit(self) -> bool:
         return (
             self.permit is not None
+            and self.lease.key
+            == (self.target.channel, self.target.target_type, self.target.target_id)
             and self.permit.valid(self.attempt_id)
             and self.reservation is not None
             and self.reservation.pending()

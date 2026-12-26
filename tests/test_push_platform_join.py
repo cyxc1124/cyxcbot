@@ -27,7 +27,11 @@ from test_push_transport_gateway import (
 from shared.adapter import outbound
 from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushDispatchJob, PushTargetClock
-from shared.push import TargetSendResult, build_request_from_legacy_dynamic_entry
+from shared.push import (
+    TargetSendResult,
+    build_request_from_legacy_dynamic_entry,
+    ensure_utc,
+)
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -116,14 +120,7 @@ async def test_clock(platform_env, duration):
     await d.start_auto(one)
     async with d.session() as db:
         first = await db.scalar(select(PushTargetClock))
-        assert (
-            abs(
-                (
-                    first.last_sent_at.replace(tzinfo=base.tzinfo) - sent[0]
-                ).total_seconds()
-            )
-            < 0.3
-        )
+        assert abs((ensure_utc(first.last_sent_at) - sent[0]).total_seconds()) < 0.3
     await d.start_auto(two)
     assert len(sent) == 2
 

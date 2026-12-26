@@ -59,7 +59,7 @@ from shared.push.live_sources import (
     removable_live_items,
 )
 from shared.push.media import collect_referenced_media_names, prune_unreferenced_media
-from shared.push.permit import invalidate
+from shared.push.permit import invalidate, retry_policy_miss
 from shared.push.pin_origins import (
     load_pin_facts,
     preserve_pin_origins,
@@ -666,6 +666,7 @@ class PushQueueStore:
             )
             return bool(res.rowcount == 1)
 
+    @retry_policy_miss
     async def freeze_render(
         self,
         target_pk: int,
@@ -714,6 +715,7 @@ class PushQueueStore:
             )
             return True
 
+    @retry_policy_miss
     async def get_claimed_target(
         self,
         item_id: int,
@@ -800,6 +802,7 @@ class PushQueueStore:
                 ).all()
             )
 
+    @retry_policy_miss
     async def reserve_part(
         self,
         batch_id: int,

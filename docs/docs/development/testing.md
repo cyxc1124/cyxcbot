@@ -60,3 +60,5 @@ node ../scripts/secure_npm.cjs start       # 本地预览（http://localhost:300
 - 异步代码使用 `pytest.mark.asyncio`
 - 命令测试应使用 `monkeypatch` 显式设置 NoneBot 的 `command_start` 及配置快照中的额外前缀，测试结束后恢复；不要依赖开发机 `.env` 中的 `COMMAND_START`。自定义前缀与未配置前缀均应按影响覆盖。
 - 测试配置见 `tests/conftest.py`
+
+推送平台的跨模块回归包括 `tests/test_push_boundary_races.py`、`test_push_retention_join.py`、`test_push_deadline_join.py`、`test_push_protocol_capacity.py` 和 `test_push_legacy_compat.py`。分别覆盖配置变更和接收范围、运行批次的清理、截止后的回执归属、双通道竞争及旧插件重试。外部协议使用本地模拟传输。
