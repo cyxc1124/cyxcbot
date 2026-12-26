@@ -302,3 +302,45 @@ async def test_cleaned_global_pin_expiration_excludes_late_targets(isolated_push
     assert (await restarted.enqueue(late)).action == "already_expired"
     assert await restarted.count_pending() == 0
     assert (await restarted.enqueue(late, reopen_terminal=True)).action == "created"
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+async def test_pin_round_rejects_late_capture_after_repin(isolated_push_db, cleanup):
+    store = PushQueueStore()
+    first = plan(
+        "pinned",
+        "42",
+        "55",
+        groups=("1001",),
+        pin_round=1,
+        observed_at=utcnow(),
+        payload={"body": "old"},
+    )
+    pending = await store.enqueue(first, reopen_terminal=True)
+    assert pending.action == "created"
+    assert await store.expire_item(pending.item_id, reason="取消置顶")
+    if cleanup:
+        assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
+            0
+        ] == 1
+    second = replace(first, pin_round=2, observed_at=utcnow(), payload={"body": "new"})
+    current = await store.enqueue(second, reopen_terminal=True)
+    assert current.action == "created"
+    late = replace(
+        first, targets=[PlannedTarget("group", "1002")], observed_at=utcnow()
+    )
+    for old in (late, replace(late, pin_round=None), replace(late, pin_round=3)):
+        assert (await store.enqueue(old)).action == "skipped"
+    assert await store.count_pending() == 1
+    merged = await store.enqueue(replace(late, pin_round=2, payload=second.payload))
+    assert merged.item_id == current.item_id and merged.added_targets == 1
+    assert (await store.ignore_items([current.item_id]))[0]
+    if cleanup:
+        await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31))
+    restarted = PushQueueStore()
+    assert (await restarted.enqueue(late, reopen_terminal=True)).action == "skipped"
+    assert (await restarted.enqueue(second, reopen_terminal=True)).action == "ignored"
+    assert await restarted.count_pending() == 0
+    assert (
+        await restarted.enqueue(replace(second, pin_round=3), reopen_terminal=True)
+    ).action == "created"

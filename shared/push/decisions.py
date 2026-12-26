@@ -30,6 +30,7 @@ from shared.push.types import (
 
 _OBSERVED = "observed"
 _PIN_SCOPE = "pin_scope"
+_PIN_ROUND = "pin_round"
 
 
 def _event_key(platform: str, event_type: str, source: str, event: str) -> str:
@@ -107,6 +108,8 @@ async def read_decisions(
     decisions = {}
     cutoff = None
     for key, target, identity, decision, at in rows:
+        if decision == _PIN_ROUND:
+            continue
         at = ensure_utc(at)
         cutoff = min(cutoff, at) if cutoff else at
         if decision == _PIN_SCOPE:
@@ -128,6 +131,64 @@ async def read_decisions(
         ):
             decisions[target] = decision
     return decisions, cutoff
+
+
+async def pin_transition(
+    db: AsyncSession, request: PushEnqueueRequest, observed: datetime, *, may_open: bool
+) -> bool | None:
+    """Return True for rotation, False for the current round, None for stale input.
+
+    Called under the subscription source lock. Only an explicitly newer cursor
+    may replace a numbered round, even after its last snapshot was collected.
+    """
+    key = _event_key(
+        request.platform,
+        request.event_type,
+        str(request.source_key),
+        str(request.event_id),
+    )
+    prior = (
+        await db.execute(
+            select(PushDecision.target_key, PushDecision.created_at).where(
+                PushDecision.event_key == key, PushDecision.decision == _PIN_ROUND
+            )
+        )
+    ).one_or_none()
+    number = request.pin_round
+    if number is not None and (type(number) is not int or not 0 < number < 2**63):
+        raise ValueError("置顶轮次必须是正整数且小于 2^63")
+    current = int(prior.target_key) if prior else 0
+    if number is None and not current:
+        # A legacy poll can only identify an older round by observation time.
+        if prior and observed < ensure_utc(prior.created_at):
+            return None
+        return may_open
+    if number is None or number < current:
+        return None
+    if number == current:
+        return False
+    return True if may_open else None
+
+
+async def remember_pin_round(
+    db: AsyncSession, request: PushEnqueueRequest, observed: datetime
+) -> None:
+    key = _event_key(
+        request.platform,
+        request.event_type,
+        str(request.source_key),
+        str(request.event_id),
+    )
+    db.add(
+        PushDecision(
+            event_key=key,
+            target_key=str(request.pin_round or 0),
+            subscription_id="",
+            decision=_PIN_ROUND,
+            created_at=observed,
+        )
+    )
+    await db.flush()
 
 
 async def read_pin_scope(

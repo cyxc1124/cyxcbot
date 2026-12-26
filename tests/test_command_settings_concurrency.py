@@ -183,6 +183,8 @@ async def test_failed_rcon_reload_still_blocks_settings_and_uses_saved_prefixes(
     await _patch(env, {"enabled": False}, custom_url)
     with monkeypatch.context() as mp:
         mp.setattr(cfg, "load", fail)
+        await _patch(env, request, GENERAL, status=400)
+        request = {**request, "command_id": "after-disabling-custom-command"}
         await _patch(env, request, GENERAL, status=503)
         await _patch(env, {"enabled": True}, custom_url, status=409)
         await _patch(

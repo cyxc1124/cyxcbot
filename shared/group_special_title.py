@@ -8,6 +8,7 @@ from nonebot.adapters.onebot.v11.message import Message
 
 from shared.config.command_aliases import (
     CommandAliasEntry,
+    event_prefixes,
     prefix_alternation,
     trigger_alternation,
 )
@@ -25,7 +26,7 @@ def _build_title_pattern(
     if alternation is None:
         return None
     return re.compile(
-        rf"^(?:{prefix_alternation(prefixes)})(?P<trigger>{alternation})\s+(?P<title>.+)$"
+        rf"^(?:{prefix_alternation(event_prefixes(command_aliases, prefixes))})(?P<trigger>{alternation})\s+(?P<title>.+)$"
     )
 
 

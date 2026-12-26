@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from bisect import bisect_left, bisect_right
 from itertools import pairwise
 from time import monotonic
 
@@ -55,12 +56,18 @@ def _fairness(traffic, batches, *, since):
         assert waiting == 0
         return round(max_gap * 1000)
 
+    # Search only the submissions inside this target's wait window.
+    timeline = sorted((post, name) for name, post in submissions.items())
+    times = [post for post, _ in timeline]
+
     def passed_by(group):
         joined = max(since, traffic.eligible[group])
         submitted = submissions[group]
         return sum(
             joined < traffic.eligible[other] <= post < submitted
-            for other, post in submissions.items()
+            for post, other in timeline[
+                bisect_right(times, joined) : bisect_left(times, submitted)
+            ]
             if traffic.by_group[other] is not traffic.by_group[group]
         )
 
@@ -104,17 +111,17 @@ async def test_sustained_submission_and_abort(traffic, channel, peer, at_all):
     dispatcher = traffic.dispatcher
     assert dispatcher._network._value == 16
     async with asyncio.timeout(90):
-        head = await traffic.submit(channel, 96, at_all=at_all, hold=16)
+        head = await traffic.submit(channel, 96, at_all=at_all, hold=15)
         await head.full.wait()
-        small = await traffic.submit(peer, 1)
+        small = await traffic.submit(peer, 1, hold=1)
+        await small.full.wait()
         other = await traffic.submit(peer, 96)
-        await asyncio.gather(
-            head.waiting.wait(), small.waiting.wait(), other.waiting.wait()
-        )
+        await asyncio.gather(head.waiting.wait(), other.waiting.wait())
         await asyncio.sleep(1)
-        assert len(head.posts) == 16 and not small.posts and not other.posts
+        assert len(head.posts) == 15 and len(small.posts) == 1 and not other.posts
         assert dispatcher._network.locked()
         start = monotonic()
+        small.resume.set()
         head.resume.set()
 
         # Keep producing while older work drains, without waiting for prior batches.
@@ -151,6 +158,7 @@ async def test_sustained_submission_and_abort(traffic, channel, peer, at_all):
             )
         ack = monotonic()
         assert response["batch"]["execution_phase"] == "stopping"
+        assert ack - requested < 1
         submitted = stopped.posts.copy()
         assert 4 <= len(submitted) < len(stopped.groups)
         assert not set(submitted[:4]).intersection(stopped.receipts)
@@ -172,7 +180,7 @@ async def test_sustained_submission_and_abort(traffic, channel, peer, at_all):
                 "channel": channel,
                 "at_all": at_all,
                 "ingress_s": round(end - start, 3),
-                "probe_first_after_resume_s": round(small.times[0] - start, 3),
+                "peer_while_saturated_s": round(small.times[0] - small.started, 3),
                 "checks": sum(b.checks for b in traffic.batches),
                 "role_queries": sum(traffic.roles.values()),
                 "mentions": sum(traffic.mentions.values()),
@@ -196,12 +204,12 @@ async def test_sustained_submission_and_abort(traffic, channel, peer, at_all):
     # Earlier probes must not be postponed until all later traffic has drained.
     assert max(p.last_receipt for p in probes[:-1]) < tail.times[-1]
     assert small.last_receipt < max(head.times[-1], other.times[-1])
-    assert max(head.times[16], other.times[0]) < min(head.times[-1], other.times[-1])
+    assert max(head.times[15], other.times[0]) < min(head.times[-1], other.times[-1])
 
 
-async def test_continuous_mixed_minute(traffic):
+async def test_continuous_mixed_five_minutes(traffic):
     """Keep both protocols busy across a full lease and several polling cycles."""
-    duration, sample = 60, 10
+    duration, sample = 300, 10
     start = monotonic()
     large, probes = [], []
     cap, max_outstanding = 192, 0
@@ -286,7 +294,9 @@ async def test_continuous_mixed_minute(traffic):
 async def test_slow_batch_competes_for_last_slot(traffic, bulk, peer, delay):
     dispatcher = traffic.dispatcher
     async with asyncio.timeout(25):
-        held = await traffic.submit("qq", 15, hold=15)
+        held = await traffic.submit("qq", 8, hold=8)
+        extra = await traffic.submit("onebot", 7, hold=7)
+        await extra.full.wait()
         await held.full.wait()
         post = traffic._post
         older = await traffic.enqueue(bulk, 10, hold=1)
@@ -322,7 +332,8 @@ async def test_slow_batch_competes_for_last_slot(traffic, bulk, peer, delay):
         await traffic.wait(probe, older, *later)
         assert not held.receipts
         held.resume.set()
-        await traffic.wait(held)
+        extra.resume.set()
+        await traffic.wait(held, extra)
     await traffic.verify()
     targets_ahead = sum(t < probe.times[0] for batch in later for t in batch.times)
     metrics = _fairness(traffic, [probe], since=start)

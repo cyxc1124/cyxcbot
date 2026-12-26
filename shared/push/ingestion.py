@@ -15,10 +15,12 @@ from sqlalchemy.orm import selectinload
 from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushPlanTarget, PushQueueItem, PushQueueTarget
 from shared.push.decisions import (
+    pin_transition,
     preserve_observation,
     preserve_pin_scope,
     read_decisions,
     read_pin_scope,
+    remember_pin_round,
 )
 from shared.push.live_sources import _event_ids, live_room_variants
 from shared.push.plan_store import active_status, can_submit
@@ -349,10 +351,17 @@ async def ingest(
         new_cycle = reopen_terminal and all(
             row.status in TERMINAL_QUEUE_STATUSES for row in event_rows
         )
+        if pinned:
+            transition = await pin_transition(db, request, observed, may_open=new_cycle)
+            if transition is None:
+                return EnqueueOutcome("skipped", 0, key)
+            new_cycle = transition
         decisions, original_cutoff = await read_decisions(
             db, request, reopen_terminal=new_cycle, scope=scope
         )
         if new_cycle and not decisions:
+            if pinned:
+                await remember_pin_round(db, request, observed)
             for row in event_rows:
                 row.dedupe_key = f"archived:{row.id}"
                 row.version += 1

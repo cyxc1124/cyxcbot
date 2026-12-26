@@ -233,6 +233,8 @@ class PushDispatcher:
         self._closing = False
         self._approval_lock = asyncio.Lock()
         self._checks: dict[tuple[int, int, int, str | None], asyncio.Task] = {}
+        # Leave room for a healthy peer even when a channel stops replying.
+        self._channel_network = {ch: asyncio.Semaphore(15) for ch in KNOWN_CHANNELS}
         self._network = asyncio.Semaphore(16)
         self._network_turn = asyncio.Lock()
         self._validated_turn = asyncio.Lock()
@@ -444,7 +446,9 @@ class PushDispatcher:
         snapshot = await read_policy(session, lock=bool(auto_targets))
         config = get_config_service()
         config.observe_push_policy(
-            snapshot.version, snapshot.dynamic_online_push_timeout_minutes
+            snapshot.version,
+            snapshot.dynamic_online_push_timeout_minutes,
+            snapshot.push_target_interval_seconds,
         )
         interval_seconds, auto_rate_limit_enabled = snapshot.automatic_rate(
             config.push_effective,

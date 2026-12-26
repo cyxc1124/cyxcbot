@@ -173,6 +173,20 @@ def merge_partial_command_aliases(current: dict, patch: Dict[str, dict]) -> dict
 _EVENT_CACHE_ATTR = "_command_aliases_cache"
 
 
+class _EventAliases(dict[str, CommandAliasEntry]):
+    """Keep the prefix set from the same snapshot as the event's scoped aliases."""
+
+    def __init__(self, aliases, prefixes: frozenset[str]):
+        super().__init__(aliases)
+        self.prefixes = prefixes
+
+
+def event_prefixes(config, prefixes: frozenset[str] | None) -> frozenset[str] | None:
+    if prefixes is None and isinstance(config, _EventAliases):
+        return config.prefixes
+    return prefixes
+
+
 async def command_aliases_for_event(
     snapshot: AppConfigSnapshot, bot: object, event: object
 ) -> Dict[str, CommandAliasEntry]:
@@ -248,12 +262,16 @@ async def _scope_command_aliases(
     # 引用图片依赖 OneBot 的 reply 与 get_image，官方 Bot 暂不支持。
     if isinstance(event, GroupMessageEvent | PrivateMessageEvent):
         allowed.add("ai_image_detect")
-    scoped = {
-        cid: entry
-        if cid in allowed
-        else CommandAliasEntry(enabled=False, triggers=entry.triggers)
-        for cid, entry in config.items()
-    }
+    prefixes = command_prefixes(snapshot.command_extra_prefixes)
+    scoped = _EventAliases(
+        {
+            cid: entry
+            if cid in allowed
+            else CommandAliasEntry(enabled=False, triggers=entry.triggers)
+            for cid, entry in config.items()
+        },
+        prefixes,
+    )
     text = plaintext_of(event)
     message = getattr(event, "message", None)
     title_text = (
@@ -308,12 +326,15 @@ async def _scope_command_aliases(
     )
     owner = exact_owner or (ranked[0][0] if ranked else None)
     if owner is not None:
-        scoped = {
-            cid: entry
-            if cid == owner
-            else CommandAliasEntry(enabled=False, triggers=entry.triggers)
-            for cid, entry in scoped.items()
-        }
+        scoped = _EventAliases(
+            {
+                cid: entry
+                if cid == owner
+                else CommandAliasEntry(enabled=False, triggers=entry.triggers)
+                for cid, entry in scoped.items()
+            },
+            prefixes,
+        )
     return scoped
 
 
@@ -382,7 +403,7 @@ def _match_extract_command(
     if alternation is None:
         return None
     match = re.match(
-        rf"^(?:{prefix_alternation(prefixes)})(?P<trigger>{alternation})(?:"
+        rf"^(?:{prefix_alternation(event_prefixes(config, prefixes))})(?P<trigger>{alternation})(?:"
         r"https?://(?:www\.)?bilibili\.com/opus/(\d+)|"
         r"https?://t\.bilibili\.com/(\d+)|"
         r"(\d{10,})"
@@ -665,7 +686,7 @@ def match_plain(
     # 存量带前缀触发词优先于剥离前缀后的触发词，避免旧配置重复响应。
     if _shadowed_by_exact_trigger_elsewhere(text, command_id, config):
         return False
-    stripped = _strip_command_prefix(text, prefixes)
+    stripped = _strip_command_prefix(text, event_prefixes(config, prefixes))
     return stripped is not None and stripped.strip() in entry.triggers
 
 
@@ -710,7 +731,7 @@ def _match_command_arg(
     ):
         return None
     candidates = [text]
-    stripped = _strip_command_prefix(text, prefixes)
+    stripped = _strip_command_prefix(text, event_prefixes(config, prefixes))
     if stripped is not None:
         candidates.append(stripped.strip())
     for candidate in candidates:
