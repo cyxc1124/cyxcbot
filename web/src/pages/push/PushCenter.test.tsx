@@ -5,12 +5,46 @@ import { describe, expect, it, vi } from 'vitest'
 import { PushBacklogModal } from '../../components/PushBacklogModal'
 import { findNavigation, navigationSections } from '../../constants/navigation'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
+import type { PushQueueItem } from '../../api/types'
+import { ReleaseDialog } from './ReleaseDialog'
 
 vi.mock('../../contexts/ToastContext', () => ({
   useToast: () => ({ showToast: vi.fn() }),
 }))
 
 describe('Push Management Center UI components & navigation', () => {
+  it.each([
+    [undefined, true, true],
+    [false, true, true],
+    [true, true, false],
+    [undefined, false, false],
+  ] as const)('keeps uncertain delivery separate from failed targets (original=%s, failed online=%s)', (
+    original, failedOnline, enabled,
+  ) => {
+    const item = {
+      id: 7, targets: [
+        { id: 1, target_id: '10001', status: 'sent' },
+        { id: 2, target_id: '10002', status: 'uncertain', channel_available: true },
+        { id: 3, target_id: '10003', status: 'failed', channel_available: failedOnline },
+      ],
+    } as PushQueueItem
+    const html = renderToStaticMarkup(
+      <ReleaseDialog
+        selection={[item]} intervalSeconds={15} submitting={false}
+        originalAllowUncertain={original} error={original === undefined ? undefined : '回执丢失'}
+        onCancel={() => {}} onConfirm={() => {}}
+      />,
+    )
+    expect(html).not.toContain('10001')
+    expect(html).toContain('10002')
+    expect(html).toContain('10003')
+    expect(html.includes('本次不发')).toBe(original !== true)
+    expect(html.includes('type="checkbox"')).toBe(original !== false)
+    const confirm = html.match(/<button[^>]*>确认放行<\/button>/)?.[0]
+    expect(confirm).toBeDefined()
+    expect(confirm?.includes('disabled')).toBe(!enabled)
+  })
+
   it('registers independent 推送管理 navigation section with queue, records, and settings', () => {
     const section = navigationSections.find((s) => s.section === '推送管理')
     expect(section).toBeDefined()

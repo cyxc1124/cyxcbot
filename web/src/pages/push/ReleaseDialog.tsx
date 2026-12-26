@@ -8,19 +8,28 @@ type ReleaseDialogProps = {
   selection: PushQueueItem[]
   intervalSeconds: number
   submitting: boolean
+  originalAllowUncertain?: boolean
   error?: string
   retry?: boolean
   onCancel: () => void
   onConfirm: (allowUncertain: boolean) => void
 }
 
-export function ReleaseDialog({ selection, intervalSeconds, submitting, error, retry, onCancel, onConfirm }: ReleaseDialogProps) {
+export function ReleaseDialog({
+  selection, intervalSeconds, submitting, originalAllowUncertain, error, retry, onCancel, onConfirm,
+}: ReleaseDialogProps) {
   const [confirmed, setConfirmed] = useState(false)
   const { itemCount, uniqueTargetCount, recipients } = summarizeSelection(selection)
   const uncertain = recipients.filter(({ target }) => target.status === 'uncertain')
   const offline = recipients.filter(({ target }) => target.channel_available === false)
-  const disabled = uniqueTargetCount === 0 || offline.length === recipients.length ||
-    selection.some((item) => item.handler_available === false || !!item.release_blocked_reason) || (uncertain.length > 0 && !confirmed)
+  // 重放不能扩大原命令范围。原来包含待核实项时，即使另有失败目标，也必须重新核实。
+  const includeUncertain = originalAllowUncertain ?? confirmed
+  const canRelease = recipients.some(({ target }) =>
+    target.channel_available !== false && (includeUncertain || target.status !== 'uncertain'),
+  )
+  const disabled = !canRelease ||
+    selection.some((item) => item.handler_available === false || !!item.release_blocked_reason) ||
+    (originalAllowUncertain === true && !confirmed)
 
   return (
     <ConfirmDialog
@@ -32,10 +41,10 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, error, r
             retry && <p className="line-clamp-3 break-words">{selection[0]?.summary || selection[0]?.event_id}</p>
           )}
           <p>
-            {error ? '原命令' : '即将'}按原始时间从早到晚补发 <strong className="text-foreground">{itemCount}</strong> 条消息，
+            {uncertain.length ? (error ? '原命令选择' : '已选') : '按原始时间从早到晚补发'} <strong className="text-foreground">{itemCount}</strong> 条消息，
             涉及 <strong className="text-foreground">{uniqueTargetCount}</strong> 个群或好友，共 <strong className="text-foreground">{recipients.length}</strong> 次待投递。
           </p>
-          <p>同一目标跨插件发送间隔为 {intervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。</p>
+          <p>{uncertain.length > 0 && '按原始时间从早到晚补发。'}同一目标跨插件发送间隔为 {intervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。</p>
           {offline.length > 0 && (
             <p className="text-amber-700 dark:text-amber-300">
               {offline.length === recipients.length
@@ -45,7 +54,7 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, error, r
           )}
           {(retry || error || uncertain.length > 0 || offline.length > 0) && (
             <div className="space-y-1">
-              <p className="font-medium text-foreground">{error ? '原命令确认的目标' : '本次按当前待决范围放行'}</p>
+              <p className="font-medium text-foreground">{error ? '原命令的待决目标' : '待决目标'}</p>
               <ul className="max-h-32 divide-y divide-border overflow-auto rounded-lg border border-border px-3">
                 {recipients.map(({ item, target }) => (
                   <li key={`${item.id}-${target.id}`} className="break-all py-2">
@@ -53,6 +62,7 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, error, r
                     {channelLabel(target.channel)} · {targetTypeLabel(target.target_type)} {target.target_id}
                     <span className="ml-2 font-medium">{targetStatusMeta(target.status).label}</span>
                     {target.channel_available === false && <span> · 离线</span>}
+                    {target.status === 'uncertain' && !includeUncertain && <span> · 本次不发</span>}
                   </li>
                 ))}
               </ul>
@@ -61,11 +71,20 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, error, r
           {uncertain.length > 0 && (
             <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
               <p>有 {uncertain.length} 次投递未获得完整回执，消息可能已送达。请先核实，避免重复发送。</p>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input type="checkbox" checked={submitting || confirmed} disabled={submitting}
-                  onChange={(event) => setConfirmed(event.target.checked)} />
-                我已核实，确认重发这些消息
-              </label>
+              {error && originalAllowUncertain === false ? (
+                <p>原命令未放行待核实目标，重试时仍会跳过。</p>
+              ) : (
+                <>
+                  {error && originalAllowUncertain === true
+                    ? <p>原命令包含待核实目标，重试前须再次确认。</p>
+                    : uncertain.length < recipients.length && <p>不勾选时，仅放行待发送和明确失败的目标。</p>}
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" checked={submitting ? includeUncertain : confirmed} disabled={submitting}
+                      onChange={(event) => setConfirmed(event.target.checked)} />
+                    我已核实，确认重发这些消息
+                  </label>
+                </>
+              )}
             </div>
           )}
           {submitting && <p role="status">返回列表不会撤销请求。可在列表核实进度或中止批次。</p>}
@@ -81,7 +100,7 @@ export function ReleaseDialog({ selection, intervalSeconds, submitting, error, r
       onConfirm={() => {
         if (disabled || submitting) return
         setConfirmed(false)
-        onConfirm(confirmed)
+        onConfirm(includeUncertain)
       }}
     />
   )

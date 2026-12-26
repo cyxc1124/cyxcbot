@@ -12,6 +12,7 @@ def check_page(
     *,
     opened: bool = False,
     fail: bool = False,
+    skip_uncertain: bool = False,
     refresh: bool = False,
     auto_refresh: bool = False,
     filtered: bool = False,
@@ -170,11 +171,23 @@ def check_page(
 
     submit = dialog.get_by_text(confirm, exact=True)
     if fail:
-        for _ in range(2):
+        for attempt in range(2):
             if not ignore:
-                expect(submit).to_be_disabled()
-                expect(dialog.get_by_role("checkbox")).not_to_be_checked()
-                dialog.get_by_role("checkbox").check()
+                checkbox = dialog.get_by_role("checkbox")
+                if not records and (not attempt or skip_uncertain):
+                    # The mixed batch can still deliver 202 while leaving 201 for review.
+                    expect(submit).to_be_enabled()
+                    expect(dialog).to_contain_text("本次不发")
+                else:
+                    expect(submit).to_be_disabled()
+                if attempt and skip_uncertain:
+                    expect(checkbox).to_have_count(0)
+                    expect(dialog).to_contain_text("重试时仍会跳过")
+                else:
+                    expect(checkbox).not_to_be_checked()
+                    if not skip_uncertain:
+                        checkbox.check()
+                        expect(submit).to_be_enabled()
             submit.click()
             expect(dialog.get_by_role("alert")).to_contain_text("后端服务暂不可用")
             expect(dialog.get_by_text("取消", exact=True)).to_be_enabled()
@@ -185,6 +198,7 @@ def check_page(
         if ignore:
             dialog.get_by_text("取消", exact=True).click()
         else:
+            assert writes[0][1]["allow_uncertain"] is not skip_uncertain
             page.keyboard.press("Escape")
     else:
         submit.click()
@@ -383,6 +397,7 @@ if __name__ == "__main__":
             check_stalled_write(browser.new_page(), action)
             check_page(browser.new_page(), action, fail=True)
             check_page(browser.new_page(), action, refresh=True)
+        check_page(browser.new_page(), "release", fail=True, skip_uncertain=True)
         check_stalled_write(browser.new_page(), "retry", interval_conflict=True)
         check_page(browser.new_page(), "retry", switch=True)
         check_page(browser.new_page(), "retry", auto_refresh=True)

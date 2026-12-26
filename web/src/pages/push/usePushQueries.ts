@@ -8,7 +8,7 @@ import type { PushBatch } from '../../api/types'
 import { formatApiError } from '../../utils/apiError'
 import {
   ACTIVE_DELAY, DISCOVERY_DELAY, IDLE_DELAY, applyRecentPage, applyRunningPage,
-  finishPushWrite, initialProgress, invalidatePush, isStopping, keys, latestPendingCount, readPendingSnapshot,
+  finishPushWrite, initialProgress, invalidatePush, isStopping, keys, type PendingSnapshot, readPendingSnapshot,
   reconcileRelease, refreshPush, resolveAbort,
 } from './queries'
 
@@ -102,19 +102,23 @@ function useActivity(hint: boolean) {
 }
 
 export function useQueue(params: Parameters<typeof getPushQueue>[0]) {
+  const client = useQueryClient()
+  const { data: total } = useQuery<PendingSnapshot<number>>({
+    queryKey: keys.pendingTotal, queryFn: skipToken, gcTime: Infinity,
+  })
   const summary = useQuery({
     queryKey: keys.summary,
-    queryFn: ({ signal }) => readPendingSnapshot(() => getPushSummary(signal)),
+    queryFn: ({ signal }) => readPendingSnapshot(client, signal, () => getPushSummary(signal)),
     refetchInterval: q => q.state.data?.value.active_batches ? ACTIVE_DELAY : DISCOVERY_DELAY,
   })
   const activity = useActivity(!!summary.data?.value.active_batches)
   const queue = useQuery({
     queryKey: [...keys.queue, params],
-    queryFn: ({ signal }) => readPendingSnapshot(() => getPushQueue(params, signal)),
+    queryFn: ({ signal }) => readPendingSnapshot(client, signal, () => getPushQueue(params, signal)),
     refetchInterval: activity.delay,
   })
-  const pendingTotal = latestPendingCount(queue.data, summary.data)
-  const outdated = !!queue.data && pendingTotal !== queue.data.value.pending_total
+  const pendingTotal = total?.value
+  const outdated = queue.data?.value.pending_total != null && pendingTotal !== queue.data.value.pending_total
   const { refetch } = queue
   useEffect(() => {
     // 不取消慢请求。旧列表返回后仍与新摘要不符才补读，失败则等下一次轮询。

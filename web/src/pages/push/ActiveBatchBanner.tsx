@@ -60,13 +60,13 @@ export function ActiveBatchBanner({ batches, notice, onUpdating, onUpdated }: Ac
       } else if (batch.status === 'aborted') {
         showToast(
           'success',
-          `批次 #${batchId} 已中止，请在待发送中核对剩余目标及送达待核实的消息（全局待处理 ${res.pending_count} 条）`,
+          `批次 #${batchId} 已中止，请在待发送中核对剩余目标及送达待核实的消息`,
         )
       } else if (['completed', 'partial', 'failed'].includes(batch.status)) {
         const meta = batchStatusMeta(batch.status)
         showToast(
           'info',
-          `批次 #${batchId} 已结束（当前状态：${meta.label}，待处理 ${res.pending_count} 条）`,
+          `批次 #${batchId} 已结束（${meta.label}）`,
         )
       } else {
         showToast('error', `批次 #${batchId} 状态未知，请刷新后核实中止结果`)

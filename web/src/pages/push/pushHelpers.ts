@@ -115,10 +115,15 @@ export function actionStatusSummary(results: PushItemActionResult[]): string {
   return [...counts].map(([key, count]) => `${count} 条${labels[key] ?? key}`).join('，')
 }
 
+function originalRefusal(action: '忽略' | '放行', reason?: string): [ToastType, string] {
+  return ['error', `原命令首次处理时未${action}${reason ? `（${reason}）` : ''}。请核对最新状态后重新选择。`]
+}
+
 export function ignoreFeedback(response: PushIgnoreResponse, retry: boolean): [ToastType, string] {
   const { ignored_ids, results } = response
   const conflicts = results.filter(r => r.status !== 'ignored')
   if (!ignored_ids.length) {
+    if (retry) return originalRefusal('忽略', conflicts[0]?.message)
     return ['error', conflicts[0]?.message || '所选消息已处理，请核对发送记录']
   }
   const summary = `已忽略 ${ignored_ids.length} 条消息的待处理目标`
@@ -129,15 +134,16 @@ export function ignoreFeedback(response: PushIgnoreResponse, retry: boolean): [T
   return [conflicts.length ? 'info' : 'success', `${summary}${statuses ? `（受理时有 ${statuses}）` : ''}${rejected}`]
 }
 
-export function releaseFeedback(response: PushReleaseResponse): [ToastType, string] {
+export function releaseFeedback(response: PushReleaseResponse, retry = false): [ToastType, string] {
   const { accepted_ids, batch, results } = response
   const conflicts = results.filter(item => item.status !== 'accepted')
   if (!accepted_ids.length) {
+    if (retry) return originalRefusal('放行', conflicts[0]?.message)
     return ['error', conflicts[0]?.message || '所选消息当前无法放行，请刷新后重试']
   }
 
   // 幂等重试返回原始受理决议，只有 batch 反映本次查询时的执行状态。
-  const rejected = conflicts.length ? `。${conflicts.length} 条未执行（${conflicts[0].message}）` : ''
+  const rejected = conflicts.length ? `。${retry ? '首次处理时有 ' : ''}${conflicts.length} 条未执行（${conflicts[0].message}）` : ''
   const remaining = results.filter(item => item.status === 'accepted' && item.current_status === 'pending').length
   const pending = remaining ? `，受理时有 ${remaining} 条消息仍有待处理目标` : ''
   if (!batch) {

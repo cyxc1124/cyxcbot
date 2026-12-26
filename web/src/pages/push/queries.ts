@@ -7,19 +7,22 @@ export const IDLE_DELAY = 30000
 
 // 列表与摘要并行读取，按发起顺序比较成功快照。慢响应和失败重试都不能刷新旧快照的顺序。
 let pendingReadOrder = 0
-type PendingSnapshot<T> = { order: number, value: T }
+export type PendingSnapshot<T> = { order: number, value: T }
 
-export async function readPendingSnapshot<T>(read: () => Promise<T>): Promise<PendingSnapshot<T>> {
+export async function readPendingSnapshot<T extends { pending_total: number } | { pending_count: number }>(
+  client: QueryClient, signal: AbortSignal, read: () => Promise<T>,
+): Promise<PendingSnapshot<T>> {
   const order = ++pendingReadOrder
-  return { order, value: await read() }
-}
-
-export function latestPendingCount(
-  queue: PendingSnapshot<{ pending_total: number }> | undefined,
-  summary: PendingSnapshot<{ pending_count: number }> | undefined,
-) {
-  if (queue && (!summary || queue.order > summary.order)) return queue.value.pending_total
-  return summary?.value.pending_count
+  const value = await read()
+  signal.throwIfAborted()
+  // 切换筛选会回收旧列表，仅保留当前管理员最后一次成功读取的全局数量。
+  const count = 'pending_total' in value ? value.pending_total : value.pending_count
+  if (Number.isSafeInteger(count)) {
+    client.setQueryData<PendingSnapshot<number>>(keys.pendingTotal, last =>
+      last && last.order > order ? last : { order, value: count },
+    )
+  }
+  return { order, value }
 }
 
 export const keys = {
@@ -31,6 +34,7 @@ export const keys = {
   progress: ['push', 'progress'],
   recent: ['push', 'recent'],
   summary: ['push', 'summary'],
+  pendingTotal: ['push', 'pendingTotal'],
   settings: ['push', 'settings'],
   queue: ['push', 'queue'],
   records: ['push', 'records'],

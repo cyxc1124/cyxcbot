@@ -73,6 +73,7 @@ it.each([
   expect(abortPushBatch).toHaveBeenCalledOnce()
   expect(onUpdating).toHaveBeenCalledOnce()
   expect(showToast).toHaveBeenCalledWith(kind, expect.stringContaining(message))
+  expect(showToast.mock.calls[0][1]).not.toContain('待处理 3 条')
   expect(onUpdated).toHaveBeenCalledWith(status === 'unknown' ? undefined : returned)
 })
 

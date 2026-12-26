@@ -57,6 +57,10 @@ it('preserves unresolved recipients and rejection details even on replay or miss
   res.batch = null
   expect(releaseFeedback(res)).toEqual(['info', expect.stringContaining('批次状态未知')])
   expect(releaseFeedback({ ...res, accepted_ids: [], results: [conflict] })).toEqual(['error', '版本变化'])
+  expect(releaseFeedback(res, true)[1]).toContain('首次处理时有 1 条未执行（版本变化）')
+  const [, replayed] = releaseFeedback({ ...res, accepted_ids: [], results: [conflict] }, true)
+  expect(replayed).toContain('原命令首次处理时未放行（版本变化）')
+  expect(replayed).toContain('核对最新状态后重新选择')
 })
 
 it.each([
@@ -270,6 +274,7 @@ it('distinguishes the original ignore decision from current delivery progress on
   const conflict = { item_id: 2, status: 'conflict' as const, current_status: null, message: '版本变化' }
   expect(ignoreFeedback({ ...res, results: [...res.results, conflict] }, true)[1]).toContain('1 条未执行（版本变化）')
   expect(ignoreFeedback({ ignored_ids: [], results: [conflict] }, false)).toEqual(['error', '版本变化'])
+  expect(ignoreFeedback({ ignored_ids: [], results: [conflict] }, true)[1]).toContain('原命令首次处理时未忽略（版本变化）')
 })
 
 it('notifies only for selected rows that leave the page', () => {

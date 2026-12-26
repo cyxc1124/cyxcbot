@@ -38,6 +38,7 @@ export function PushActionDialog({ action }: Props) {
         selection={draft.items}
         intervalSeconds={draft.intervalSeconds}
         submitting={submitting}
+        originalAllowUncertain={pending?.command.allowUncertain}
         retry={draft.kind === 'retry'}
         error={error}
         onCancel={close}

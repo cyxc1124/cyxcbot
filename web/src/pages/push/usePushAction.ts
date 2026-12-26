@@ -44,7 +44,7 @@ export function usePushAction({ release, ignore, refresh }: Actions, onStart?: (
         showToast(...ignoreFeedback(res, !!pending))
       } else {
         const res = await release.mutateAsync([items, id, command.allowUncertain, intervalSeconds])
-        showToast(...releaseFeedback(res))
+        showToast(...releaseFeedback(res, !!pending))
       }
     } catch (err) {
       const message = formatApiError(err, kind === 'ignore' ? '忽略请求异常' : '放行请求异常')

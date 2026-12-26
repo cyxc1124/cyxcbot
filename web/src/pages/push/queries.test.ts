@@ -3,42 +3,74 @@ import { describe, expect, it, vi } from 'vitest'
 import type { PushBatch, PushReleaseResponse } from '../../api/types'
 import {
   applyRecentPage, applyRunningPage, createPushClient, finishPushWrite, initialProgress, invalidatePush,
-  keys, latestPendingCount, markSettled, mergeBatch, readPendingSnapshot, reconcileRelease, refreshPush,
+  keys, type PendingSnapshot, markSettled, mergeBatch, readPendingSnapshot, reconcileRelease, refreshPush,
   rememberUnconfirmedAbort,
 } from './queries'
 
 const one = { id: 1, status: 'running' } as PushBatch
 const two = { ...one, id: 2 }
+const signal = new AbortController().signal
+const pending = (cache: ReturnType<typeof createPushClient>) =>
+  cache.getQueryData<PendingSnapshot<number>>(keys.pendingTotal)?.value
 
 it('does not let a late summary replace a newer queue count', async () => {
+  const cache = createPushClient()
   let finish!: () => void
   const delayed = new Promise<{ pending_count: number }>(resolve => {
     finish = () => resolve({ pending_count: 1 })
   })
-  const first = readPendingSnapshot(() => delayed)
-  const queue = await readPendingSnapshot(async () => ({ pending_total: 0 }))
+  const first = readPendingSnapshot(cache, signal, () => delayed)
+  await readPendingSnapshot(cache, signal, async () => ({ pending_total: 0 }))
+  expect(pending(cache)).toBe(0)
   finish()
-  const summary = await first
-  expect(latestPendingCount(queue, summary)).toBe(0)
-  expect(latestPendingCount(queue, undefined)).toBe(0)
-  expect(latestPendingCount(undefined, summary)).toBe(1)
+  await first
+  expect(pending(cache)).toBe(0)
+  const other = createPushClient()
+  expect(pending(other)).toBeUndefined()
+  await readPendingSnapshot(other, signal, () => delayed)
+  expect(pending(other)).toBe(1)
+  expect(pending(cache)).toBe(0)
+  other.clear()
+  cache.clear()
 })
 
 it('uses a successful summary during a failed list refresh and lets the list catch up', async () => {
   const cache = createPushClient()
   const key = [...keys.queue, 'x_tweet']
   const first = await cache.fetchQuery({
-    queryKey: key, queryFn: () => readPendingSnapshot(async () => ({ pending_total: 0 })),
+    queryKey: key, queryFn: () => readPendingSnapshot(cache, signal, async () => ({ pending_total: 0 })),
   })
-  const summary = await readPendingSnapshot(async () => ({ pending_count: 2 }))
+  await readPendingSnapshot(cache, signal, async () => ({ pending_count: 2 }))
   await expect(cache.fetchQuery({
-    queryKey: key, queryFn: () => readPendingSnapshot(async () => { throw new Error('503') }),
+    queryKey: key, queryFn: () => readPendingSnapshot(cache, signal, async () => { throw new Error('503') }),
   })).rejects.toThrow('503')
   const cached = cache.getQueryData<typeof first>(key)
   expect(cached).toBe(first)
-  expect(latestPendingCount(cached, summary)).toBe(2)
-  const recovered = await readPendingSnapshot(async () => ({ pending_total: 1 }))
-  expect(latestPendingCount(recovered, summary)).toBe(1)
+  expect(pending(cache)).toBe(2)
+  await readPendingSnapshot(cache, signal, async () => ({ pending_total: 1 }))
+  expect(pending(cache)).toBe(1)
+  cache.clear()
+})
+
+it.each([[0, 1], [1, 0]])('retains the newest global count (%i to %i) across filter failures', async (before, after) => {
+  const cache = createPushClient()
+  const key = [...keys.queue, 'bilibili_dynamic']
+  await readPendingSnapshot(cache, signal, async () => ({ pending_count: before }))
+  await cache.fetchQuery({
+    queryKey: key, queryFn: () => readPendingSnapshot(cache, signal, async () => ({ pending_total: after })),
+  })
+  cache.removeQueries({ queryKey: key })
+  for (const next of [[...keys.queue, 'bilibili_live'], keys.summary]) {
+    await expect(cache.fetchQuery({
+      queryKey: next, queryFn: () => readPendingSnapshot(cache, signal, async () => { throw new Error('503') }),
+    })).rejects.toThrow('503')
+    expect(pending(cache)).toBe(after)
+  }
+  const canceled = new AbortController()
+  const late = readPendingSnapshot(cache, canceled.signal, async () => ({ pending_total: before }))
+  canceled.abort()
+  await expect(late).rejects.toMatchObject({ name: 'AbortError' })
+  expect(pending(cache)).toBe(after)
   cache.clear()
 })
 
