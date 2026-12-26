@@ -16,6 +16,10 @@ sidebar_position: 2
 
 使用隔离数据库和测试目标。不要把启动 `bot.py` 当作无副作用的检查：启动会连接配置的数据库、执行迁移并加载监控任务。
 
+### 推送队列与恢复
+
+在独立临时库运行 `./.venv/bin/pytest tests/test_push_roster.py tests/test_push_asset_*.py tests/test_push_execution_counts.py tests/test_push_recovery_contract.py`。重点核对同事件两份正文、实际订阅、清理前后与中断重启的结果。按实际升级版本验证空库、旧计划、有历史记录的草稿库和重复升级，检查原始成员、媒体、目标时钟及批次审计。禁止将真实账号作为投递测试目标。
+
 ## 代码检查
 
 ```bash

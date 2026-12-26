@@ -11,7 +11,7 @@ from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushBatch, PushDispatchJob, PushTargetClock
 from shared.push import PushQueueStore
 from shared.push.outbox import executing, stage_job, take_job
-from shared.push.receipts import StaleReceiptError
+from shared.push.receipts import StaleReceiptError, discard_unsubmitted
 
 isolated_push_db = _isolated_push_db
 GROUP = "OPENID_A"
@@ -105,6 +105,10 @@ async def test_late_receipt_rolls_back_clock_and_preserves_new_attempt(
                 job.phase = "settling"
         stale = first if lost == "attempt" else second
         assert await store.get_claimed_target(item, bid, tid, stale) is None
+        target = (await store.get_item(item)).targets[0]
+        with pytest.raises(StaleReceiptError):
+            async with session() as db, db.begin():
+                await discard_unsubmitted(db, bid, target, stale)
         with pytest.raises(StaleReceiptError):
             async with session() as db, db.begin():
                 db.add(

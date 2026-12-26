@@ -3,48 +3,63 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import exists, or_, select, update
+from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushPlanTarget, PushQueueItem, PushQueueTarget
-from shared.push.decisions import preserve_observation, read_decisions
+from shared.push.decisions import (
+    pin_transition,
+    preserve_observation,
+    preserve_retired_receipts,
+    read_decisions,
+    remember_pin_round,
+    resolve_original_scope,
+)
+from shared.push.legacy_compat import X_ROSTER_PREFIX
 from shared.push.live_sources import _event_ids, live_room_variants
-from shared.push.plan_store import can_submit
-from shared.push.subscriptions import capture_subscriptions
+from shared.push.media import retain_snapshot_media
+from shared.push.permit import invalidate
+from shared.push.plan_store import active_status, can_submit
+from shared.push.roster import (
+    Roster,
+    evidence_for,
+    index_targets,
+    legacy_request,
+    member_name,
+    resolve_roster,
+)
+from shared.push.settlement import record_stop
+from shared.push.subscriptions import canonical_scope, capture_subscriptions
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
     EVENT_TYPE_DYNAMIC,
     EVENT_TYPE_LIVE_END,
+    EVENT_TYPE_LIVE_START,
     EVENT_TYPE_PINNED,
+    EVENT_TYPE_TWEET,
     EVENT_TYPE_VIDEO,
     PLUGIN_LIVE_MONITOR,
     QUEUE_STATUS_COMPLETED,
     QUEUE_STATUS_EXPIRED,
     QUEUE_STATUS_IGNORED,
     QUEUE_STATUS_PENDING,
-    REASON_LEGACY_PENDING,
     SENDABLE_TARGET_STATUSES,
-    TARGET_STATUS_PENDING,
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
-    TARGET_STATUS_UNSUBSCRIBED,
     TERMINAL_QUEUE_STATUSES,
     EnqueueOutcome,
     PlannedTarget,
     PushEnqueueRequest,
     ensure_utc,
 )
-
-
-def _name(target: PlannedTarget | PushQueueTarget) -> str:
-    return f"{target.target_type}:{target.target_id}"
 
 
 def _cutoff(event: PushEnqueueRequest | PushQueueItem, observed: datetime) -> datetime:
@@ -69,6 +84,15 @@ def _signature(payload: dict[str, Any]) -> str:
     # Legacy PendingDelivery timestamps describe capture, not message contents.
     if payload.get("snapshot_kind") == "pending_delivery" and payload.get("segments"):
         payload = {k: v for k, v in payload.items() if k != "snapshot_created_at"}
+    raw_fp = payload.get("legacy_fingerprint")
+    if payload.get("snapshot_kind") in ("x_legacy_pending", "x_tweet") and isinstance(
+        raw_fp, str
+    ):
+        # The legacy roster flag describes the target list, not the body plan.
+        payload = {
+            **payload,
+            "legacy_fingerprint": raw_fp.removeprefix(X_ROSTER_PREFIX).strip(),
+        }
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
@@ -90,11 +114,8 @@ def _matches(item: PushQueueItem, request: PushEnqueueRequest, signature: str) -
     return bool(saved.get("segments")) and saved.get("_rendered_from") == signature
 
 
-async def _event_rows(
-    db: AsyncSession, request: PushEnqueueRequest
-) -> list[PushQueueItem]:
-    # Older databases have used several spellings of the dedupe key. The
-    # archived prefix is only used for an explicitly superseded pin cycle.
+def same_event(model, request: PushEnqueueRequest | PushQueueItem):
+    """Match an event across legacy spellings in both the queue and its audit log."""
     kinds = (EVENT_TYPE_DYNAMIC, EVENT_TYPE_VIDEO)
     source = str(request.source_key)
     sources = [source]
@@ -102,17 +123,26 @@ async def _event_rows(
     if request.source_plugin == PLUGIN_LIVE_MONITOR:
         sources = live_room_variants(source)
         events = _event_ids(source, str(request.event_id))
+    return and_(
+        model.source_plugin == request.source_plugin,
+        model.source_key.in_(sources),
+        model.event_id.in_(events),
+        model.platform == request.platform,
+        model.event_type.in_(
+            kinds if request.event_type in kinds else (request.event_type,)
+        ),
+    )
+
+
+async def _event_rows(
+    db: AsyncSession, request: PushEnqueueRequest
+) -> list[PushQueueItem]:
+    # The archived prefix is only used for an explicitly superseded pin cycle.
     rows = await db.scalars(
         select(PushQueueItem)
         .options(selectinload(PushQueueItem.targets))
         .where(
-            PushQueueItem.source_plugin == request.source_plugin,
-            PushQueueItem.source_key.in_(sources),
-            PushQueueItem.event_id.in_(events),
-            PushQueueItem.platform == request.platform,
-            PushQueueItem.event_type.in_(
-                kinds if request.event_type in kinds else (request.event_type,)
-            ),
+            same_event(PushQueueItem, request),
             ~PushQueueItem.dedupe_key.startswith("archived:"),
         )
         .order_by(PushQueueItem.id)
@@ -139,94 +169,123 @@ def _target(planned: PlannedTarget, identity: str, now: datetime) -> PushQueueTa
     )
 
 
-def _merge_progress(
-    current: PushQueueTarget, planned: PlannedTarget, now: datetime
+async def _merge_evidence(
+    db: AsyncSession,
+    item: PushQueueItem,
+    request: PushEnqueueRequest,
+    observations: dict[str, PlannedTarget],
+    now: datetime,
 ) -> None:
-    """Only backfill a compatible legacy plan before the first approval."""
-    if (
-        current.status != TARGET_STATUS_PENDING
-        or current.owner_batch_id is not None
-        or current.in_flight_part is not None
-        or current.channel != planned.resolved_channel()
-        or (
-            current.plan_fingerprint
-            and current.plan_fingerprint != planned.plan_fingerprint
-        )
-        or (
-            current.total_parts is not None
-            and planned.total_parts not in (None, current.total_parts)
-        )
-        or (
-            current.part_progress
-            and planned.part_progress
-            and current.had_at_all_prefix != planned.had_at_all_prefix
-        )
-    ):
+    if not observations:
         return
-    if planned.status == TARGET_STATUS_SENT:
-        current.status = TARGET_STATUS_SENT
-        current.sent_at = ensure_utc(planned.sent_at) or now
-    if planned.part_progress > current.part_progress:
-        current.part_progress = planned.part_progress
-        current.had_at_all_prefix = (
-            current.had_at_all_prefix or planned.had_at_all_prefix
+    t = PushQueueTarget
+    # The item lock serializes approvals. The target lock also serializes a
+    # concurrent reservation, renderer freeze or protocol checkpoint.
+    rows = await db.execute(
+        select(
+            t,
+            or_(
+                exists().where(PushPlanTarget.target_pk == t.id),
+                exists().where(PushAttempt.target_pk == t.id),
+            ),
         )
-    if current.total_parts is None and planned.total_parts is not None:
-        current.total_parts = planned.total_parts
-    if planned.plan_fingerprint and not current.plan_fingerprint:
-        current.plan_fingerprint = planned.plan_fingerprint
+        .where(t.item_id == item.id)
+        .order_by(t.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for current, sealed in rows:
+        plan = observations.get(member_name(current))
+        if plan is None:
+            continue
+        sealed = (
+            sealed
+            or current.owner_batch_id is not None
+            or current.in_flight_part is not None
+        )
+        action = evidence_for(current, plan, request, sealed=sealed)
+        if action == "skip":
+            continue
+        if current.owner_batch_id is not None:
+            invalidate(db, target_pk=current.id)
+            with db.no_autoflush:
+                await record_stop(
+                    db,
+                    current.owner_batch_id,
+                    {
+                        "confirm": "legacy_confirmed",
+                        "advance": "legacy_progress",
+                        "conflict": "legacy_conflict",
+                    }[action],
+                    target_pk=current.id,
+                    now=now,
+                )
+        if action == "conflict":
+            if (
+                current.in_flight_part is not None
+                and current.owner_batch_id is not None
+            ):
+                # A checkpoint from the already reserved part cannot resolve
+                # a newer, independent conflict about a different offset.
+                from shared.push.receipts import mark_import_conflict
+
+                await mark_import_conflict(db, current)
+            current.status = TARGET_STATUS_UNCERTAIN
+            current.last_error = "历史回执与原分段计划冲突，送达待核实"
+        elif action == "confirm":
+            current.status = TARGET_STATUS_SENT
+            current.sent_at = ensure_utc(plan.sent_at) or now
+            current.last_error = None
+        # The approved cursor and any reservation still describe the actual
+        # transport. Importing a completion must never advance either of them.
+        if action in ("advance", "metadata") or (action == "confirm" and not sealed):
+            if plan.part_progress > current.part_progress:
+                current.part_progress = plan.part_progress
+                current.had_at_all_prefix |= plan.had_at_all_prefix
+            if current.total_parts is None:
+                current.total_parts = plan.total_parts
+            if not current.plan_fingerprint:
+                current.plan_fingerprint = plan.plan_fingerprint
+        if db.is_modified(current):
+            current.updated_at = now
+
+
+def _allows_late_recipients(item: PushQueueItem) -> bool:
+    return item.recipients_retired and item.event_type in (
+        EVENT_TYPE_LIVE_END,
+        EVENT_TYPE_PINNED,
+    )
 
 
 async def _merge(
     db: AsyncSession,
     item: PushQueueItem,
     request: PushEnqueueRequest,
-    plans: dict[str, PlannedTarget],
+    roster: Roster,
     scope: dict[str, str],
     now: datetime,
-    allow_reopen_expired: bool,
 ) -> EnqueueOutcome:
-    existing = {_name(t): t for t in item.targets}
-    additions = [plan for name, plan in plans.items() if name not in existing]
+    additions = list(roster.additions.values())
     new_pending = any(t.status in SENDABLE_TARGET_STATUSES for t in additions)
     previous = item.status
     if previous == QUEUE_STATUS_COMPLETED and not additions:
         return EnqueueOutcome("already_completed", item.id, item.dedupe_key)
-    if previous == QUEUE_STATUS_EXPIRED and not (
-        new_pending
-        and (
-            allow_reopen_expired
-            or (item.recipients_retired and item.event_type == EVENT_TYPE_LIVE_END)
+    if previous == QUEUE_STATUS_EXPIRED:
+        # The last original recipient may have left before another channel
+        # supplied a confirmed receipt. Keep that fact without requiring a retry.
+        receipts_only = (
+            item.recipients_retired
+            and bool(additions)
+            and all(t.status == TARGET_STATUS_SENT for t in additions)
         )
-    ):
-        return EnqueueOutcome("already_expired", item.id, item.dedupe_key)
+        if not (new_pending or receipts_only):
+            return EnqueueOutcome("already_expired", item.id, item.dedupe_key)
 
-    if previous in ACTIVE_QUEUE_STATUSES and plans.keys() & existing.keys():
-        # Even if the owner has since been cleared, collection cannot amend
-        # delivery facts or reinterpret the offsets of an approved plan.
-        protected = set(
-            await db.scalars(
-                select(PushQueueTarget.id).where(
-                    PushQueueTarget.item_id == item.id,
-                    or_(
-                        exists().where(PushPlanTarget.target_pk == PushQueueTarget.id),
-                        exists().where(PushAttempt.target_pk == PushQueueTarget.id),
-                    ),
-                )
-            )
-        )
-        for name in plans.keys() & existing.keys():
-            target = existing[name]
-            if target.subscription_id != scope[name] or target.id in protected:
-                continue
-            _merge_progress(target, plans[name], now)
-            if db.is_modified(target):
-                target.updated_at = now
-
+    await _merge_evidence(db, item, request, roster.observations, now)
     changed = any(db.is_modified(t) for t in item.targets)
     if not additions and not changed:
         return EnqueueOutcome("merged", item.id, item.dedupe_key)
-    item.targets.extend(_target(t, scope[_name(t)], now) for t in additions)
+    item.targets.extend(_target(t, scope[member_name(t)], now) for t in additions)
     if new_pending:
         item.status = QUEUE_STATUS_PENDING
         if previous in TERMINAL_QUEUE_STATUSES:
@@ -236,11 +295,17 @@ async def _merge(
             item.status_reason = None
             item.last_outcome = None
             item.enqueue_reason = request.enqueue_reason
+    elif previous == QUEUE_STATUS_PENDING and (active := active_status(item.targets)):
+        item.status = active
     elif previous != QUEUE_STATUS_COMPLETED and all(
         t.status not in SENDABLE_TARGET_STATUSES and t.owner_batch_id is None
         for t in item.targets
     ):
         item.status = QUEUE_STATUS_COMPLETED
+        if previous == QUEUE_STATUS_EXPIRED:
+            item.recipients_retired = False
+            item.status_reason = None
+            item.last_outcome = None
         item.resolved_at = now
     item.version += 1
     item.updated_at = now
@@ -267,84 +332,144 @@ async def ingest(
     observed = ensure_utc(request.observed_at) or now
     cutoff = _cutoff(request, observed)
     payload_json = json.dumps(request.payload or {}, ensure_ascii=False)
-    plans: dict[str, PlannedTarget] = {}
-    legacy = (
-        request.enqueue_reason == REASON_LEGACY_PENDING
-        or "legacy_fingerprint" in (request.payload or {})
-    )
-    for target in request.targets:
-        name = _name(target)
-        current = plans.get(name)
-        # A legacy roster may list numeric aliases in either order. Completion
-        # dominates retry offsets. Only compare offsets from the same plan.
-        if current is None or (
-            legacy
-            and current.status == TARGET_STATUS_PENDING
-            and (
-                target.status == TARGET_STATUS_SENT
-                or (
-                    target.status == TARGET_STATUS_PENDING
-                    and current.plan_fingerprint == target.plan_fingerprint
-                    and current.part_progress < target.part_progress
-                )
+    retain_snapshot_media(db, request.payload, payload_json)
+    if request.subscription_scope is not None:
+        request = replace(
+            request,
+            subscription_scope=canonical_scope(request.subscription_scope.items()),
+        )
+    plans = index_targets(request)
+    for name, plan in plans.items():
+        if plan.status == TARGET_STATUS_SENT or plan.part_progress:
+            # Fence a concurrent handoff before even waiting for the SQLite
+            # writer. A rollback will require a fresh read of this membership.
+            if not db.in_transaction():
+                await db.begin()
+            invalidate(
+                db, membership=(request.source_plugin, str(request.source_key), name)
             )
-        ):
-            plans[name] = target
+
+    captured = request.subscription_scope
+    original_scope = None
+    pinned = request.event_type == EVENT_TYPE_PINNED
+    # Live ends are built incrementally from confirmed start receipts.
+    freeze_scope = request.event_type in (
+        EVENT_TYPE_PINNED,
+        EVENT_TYPE_DYNAMIC,
+        EVENT_TYPE_VIDEO,
+        EVENT_TYPE_TWEET,
+        EVENT_TYPE_LIVE_START,
+    )
 
     async def subscriptions(at: datetime, *, lock: bool) -> dict[str, str]:
+        names = plans.keys()
         return await capture_subscriptions(
             request.source_plugin,
             str(request.source_key),
-            (t.target_id for t in plans.values() if t.target_type == "group"),
-            (t.target_id for t in plans.values() if t.target_type == "user"),
+            (
+                name.removeprefix("group:")
+                for name in names
+                if name.startswith("group:")
+            ),
+            (name.removeprefix("user:") for name in names if name.startswith("user:")),
             session=db,
             lock=lock,
             event_time=at,
         )
 
     scope = await subscriptions(cutoff, lock=True)
-    captured = request.subscription_scope
+    if (
+        captured is None
+        and legacy_request(request)
+        and request.observed_at is None
+        and (pinned or not request.event_time_reliable or request.event_time is None)
+    ):
+        # A nonempty identity started after legacy tracking. Without an
+        # original timestamp or scope there is no proof this was its delivery.
+        scope = {name: identity for name, identity in scope.items() if not identity}
     replaced = {
         name: identity
         for name, identity in (captured or {}).items()
-        if name in scope and identity != scope[name]
+        if name in scope and scope[name] != identity
     }
     plans = {
         k: v
         for k, v in plans.items()
         if k in scope and (captured is None or captured.get(k) == scope[k])
     }
-    if not plans:
+    # A pin transition belongs to the event, even if the first channel lost
+    # all its recipients. Rotate the old decisions before recording the cutoff.
+    if plans or pinned or (freeze_scope and captured is not None):
+        event_rows = await _event_rows(db, request)
+        # Old pre-pin callers explicitly rotated an unscoped dynamic while
+        # the original item was still present. No room session can be rotated.
+        legacy_cycle = (
+            request.event_type == EVENT_TYPE_DYNAMIC
+            and captured is None
+            and bool(event_rows)
+        )
+        new_cycle = (
+            reopen_terminal
+            and (pinned or legacy_cycle)
+            and all(row.status in TERMINAL_QUEUE_STATUSES for row in event_rows)
+        )
+        if pinned:
+            transition = await pin_transition(db, request, observed, may_open=new_cycle)
+            if transition is None:
+                return EnqueueOutcome("skipped", 0, key)
+            new_cycle = transition
+        decisions, original_cutoff = await read_decisions(
+            db, request, reopen_terminal=new_cycle, scope=scope
+        )
+        if new_cycle and not decisions and (pinned or original_cutoff is None):
+            if pinned:
+                await remember_pin_round(db, request, observed)
+            for row in event_rows:
+                row.dedupe_key = f"archived:{row.id}"
+                row.version += 1
+            await db.flush()
+            event_rows = []
+
+        if decisions.get("*") == QUEUE_STATUS_EXPIRED or any(
+            row.status == QUEUE_STATUS_EXPIRED and not row.recipients_retired
+            for row in event_rows
+        ):
+            return EnqueueOutcome(
+                "already_expired", event_rows[0].id if event_rows else 0, key
+            )
+
+        # Aliases share a room but each subscription source owns its original body.
+        rows = [row for row in event_rows if row.source_key == str(request.source_key)]
+        if freeze_scope:
+            original_scope = await resolve_original_scope(
+                db,
+                request,
+                cutoff,
+                has_snapshot=bool(rows),
+                has_decisions=original_cutoff is not None,
+            )
+            if original_scope is not None:
+                plans = {
+                    name: plan
+                    for name, plan in plans.items()
+                    if original_scope.get(name) == scope[name]
+                }
+                if not plans:
+                    return EnqueueOutcome("skipped", 0, key)
+                replaced = {}
+
+    if not plans or replaced:
         await preserve_observation(db, request, cutoff, replaced)
+    if not plans:
         return EnqueueOutcome("skipped", 0, key)
 
-    event_rows = await _event_rows(db, request)
-    new_cycle = reopen_terminal and all(
-        row.status in TERMINAL_QUEUE_STATUSES for row in event_rows
-    )
-    decisions, original_cutoff = await read_decisions(
-        db, request, reopen_terminal=new_cycle, scope=scope
-    )
-    if replaced:
-        await preserve_observation(db, request, cutoff, replaced)
-    if new_cycle and not decisions:
-        for row in event_rows:
-            row.dedupe_key = f"archived:{row.id}"
-            row.version += 1
-        await db.flush()
-        event_rows = []
-
-    # Live aliases share the observation boundary, never the original subscription
-    # or its snapshot. Keep each row attached to its own subscription owner.
-    rows = [row for row in event_rows if row.source_key == str(request.source_key)]
     signature = _signature(json.loads(payload_json))
     match = next((row for row in rows if _matches(row, request, signature)), None)
     original = match or (rows[0] if rows else None)
     original_id = original.id if original else 0
-    ignored = next((row for row in rows if row.status == QUEUE_STATUS_IGNORED), None)
-    if ignored or "*" in decisions:
-        return EnqueueOutcome("ignored", ignored.id if ignored else original_id, key)
-
+    # A retired first channel does not close the event for a proven original member.
+    if original_scope is not None and original and original.recipients_retired:
+        allow_reopen_expired = True
     first = min(
         [
             cutoff,
@@ -358,35 +483,43 @@ async def ingest(
         if not plans:
             return EnqueueOutcome("skipped", original_id, key)
 
-    if plans.keys() <= decisions.keys():
-        statuses = {decisions[k] for k in plans}
-        action = "already_completed"
-        if statuses == {TARGET_STATUS_UNSUBSCRIBED}:
-            action = "skipped"
-        elif QUEUE_STATUS_IGNORED in statuses:
-            action = "ignored"
-        elif statuses & {QUEUE_STATUS_EXPIRED, TARGET_STATUS_UNCERTAIN}:
-            action = "already_expired"
-        return EnqueueOutcome(action, original_id, key)
-    # One event/recipient has only one original snapshot. Split *new* recipients
-    # with different contents; never graft them onto another recipient's body.
-    occupied = {_name(t) for row in rows if row is not match for t in row.targets}
-    plans = {k: v for k, v in plans.items() if k not in occupied and k not in decisions}
-    if match:
-        return await _merge(db, match, request, plans, scope, now, allow_reopen_expired)
+    # Old queue rows may have no original roster. A modern capture can
+    # substantiate a receipt for a known member, never reconstruct an old list.
+    roster = resolve_roster(
+        plans,
+        scope,
+        decisions,
+        # Modern captures bind a room recipient only once. Legacy snapshots
+        # with no roster retain their original owners for live conflict review.
+        event_rows if captured is not None else rows,
+        match,
+        missing_roster=freeze_scope and captured is not None and original_scope is None,
+    )
+    if roster.blocked:
+        if roster.blocked == "ignored":
+            original_id = next(
+                (row.id for row in rows if row.status == QUEUE_STATUS_IGNORED),
+                original_id,
+            )
+        return EnqueueOutcome(roster.blocked, original_id, key)
+    plans = roster.additions
     if (
         original
         and original.status == QUEUE_STATUS_EXPIRED
-        and not (
-            allow_reopen_expired
-            or (
-                original.recipients_retired
-                and request.event_type == EVENT_TYPE_LIVE_END
-            )
-        )
+        and not (allow_reopen_expired or _allows_late_recipients(original))
     ):
+        if original.recipients_retired:
+            receipts = {
+                k: scope[k] for k, v in plans.items() if v.status == TARGET_STATUS_SENT
+            }
+            if receipts:
+                await preserve_retired_receipts(db, request, first, receipts)
         return EnqueueOutcome("already_expired", original_id, key)
+    if match:
+        return await _merge(db, match, request, roster, scope, now)
     if not plans:
+        if original is None:
+            return EnqueueOutcome("skipped", 0, key)
         action = (
             "already_completed"
             if original.status == QUEUE_STATUS_COMPLETED
@@ -438,6 +571,7 @@ async def freeze_segments(
     """Freeze the first rendering only; stale, corrupt and unowned snapshots cannot change."""
     if not segments:
         return False
+    retain_snapshot_media(db, segments)
     conditions = [
         PushQueueItem.id == item_id,
         PushQueueItem.status.in_(ACTIVE_QUEUE_STATUSES),

@@ -382,8 +382,12 @@ async def test_restart_preserves_confirmation_after_expiration(isolated_push_db)
         )
         assert [(r.action, r.outcome, r.target_succeeded) for r in records] == [
             ("expire", "expired", 0),
-            ("release", "partial", 1),
+            ("release", "success", 1),
         ]
         batch = await db.get(PushBatch, bid)
-        assert batch.status == "failed" and not batch.abort_requested
-        assert (batch.failed_items, batch.aborted_items) == (1, 0)
+        assert batch.status == "completed" and not batch.abort_requested
+        assert (batch.completed_items, batch.failed_items, batch.aborted_items) == (
+            1,
+            0,
+            0,
+        )

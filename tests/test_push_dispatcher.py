@@ -1228,7 +1228,10 @@ async def test_failed_at_all_false_resume_preserves_had_at_all_prefix_on_zero_pr
         assert mid.targets[0].status == TARGET_STATUS_UNCERTAIN
         assert not (await dispatcher.release_items([o.item_id])).accepted_ids
     else:
-        assert mid.targets[0].status == TARGET_STATUS_FAILED
+        # The reservation was explicitly released without a submission.
+        assert mid.targets[0].status == "pending"
+        assert mid.targets[0].in_flight_part is None
+        assert mid.targets[0].last_error is None
 
     await vclock.drive_until(
         dispatcher.release_items(

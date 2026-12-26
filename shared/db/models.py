@@ -688,6 +688,19 @@ class PushChannelState(Model):
     )
 
 
+class PushCommand(Model):
+    """忽略与策略更新的首次决定，独立于队列正文和目标保留。"""
+
+    __tablename__ = "shared_db_pushcommand"
+
+    command_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_signature: Mapped[str] = mapped_column(String(64), nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
 class PushBatch(Model):
     """管理员人工放行批次状态与进度。"""
 
@@ -753,6 +766,9 @@ class PushDispatchJob(Model):
     owner_id: Mapped[Optional[str]] = mapped_column(String(64))
     claim_token: Mapped[Optional[str]] = mapped_column(String(64))
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    auto_deadline_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
     auto_rate_limit_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
@@ -918,6 +934,9 @@ class PushQueueTarget(Model):
     )
 
     pin_body_fact: Mapped[Optional[str]] = query_expression()
+    execution_phase: Mapped[Optional[str]] = query_expression()
+    progress_version: Mapped[Optional[int]] = query_expression()
+    submission_deadline: Mapped[Optional[datetime]] = query_expression()
     item: Mapped["PushQueueItem"] = relationship(back_populates="targets")
 
 
@@ -935,6 +954,10 @@ class PushPlanTarget(Model):
     )
     epoch: Mapped[int] = mapped_column(Integer, nullable=False)
     start_part: Mapped[int] = mapped_column(Integer, nullable=False)
+    failure_recorded: Mapped[Optional[bool]] = mapped_column(Boolean, default=False)
+    failure_reason: Mapped[Optional[str]] = mapped_column(Text)
+    stop_reason: Mapped[Optional[str]] = mapped_column(String(64))
+    stopped_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     approved_version: Mapped[int] = mapped_column(Integer, nullable=False)
     plan_fingerprint: Mapped[str] = mapped_column(
         String(128), nullable=False, default=""
@@ -999,6 +1022,7 @@ class PushDeliveryRecord(Model):
 
     __tablename__ = "shared_db_pushdeliveryrecord"
     __table_args__ = (
+        Index("uq_pushdeliveryrecord_execution_key", "execution_key", unique=True),
         Index("ix_pushdeliveryrecord_created_id", "created_at", "id"),
         Index(
             "ix_pushdeliveryrecord_mode_outcome_created",
@@ -1027,7 +1051,11 @@ class PushDeliveryRecord(Model):
     )
     trigger_mode: Mapped[str] = mapped_column(String(32), nullable=False)
     action: Mapped[str] = mapped_column(String(32), nullable=False)
+    execution_key: Mapped[Optional[str]] = mapped_column(String(64))
     counted_as_aborted: Mapped[Optional[bool]] = mapped_column(Boolean)
+    queue_item_version: Mapped[Optional[int]] = query_expression()
+    has_available_target: Mapped[Optional[bool]] = query_expression()
+    pending_payload: Mapped[Optional[str]] = query_expression()
     outcome: Mapped[str] = mapped_column(String(32), nullable=False)
     platform: Mapped[str] = mapped_column(String(32), nullable=False)
     source_plugin: Mapped[str] = mapped_column(String(32), nullable=False)

@@ -11,41 +11,26 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from nonebot.log import logger
-from sqlalchemy import select
 
 from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
-from shared.db.models import PushAttempt, PushBatch, PushDeliveryRecord
+from shared.db.models import PushBatch
 from shared.notify.delivery import DeliveryCancelledError
 from shared.push import outbox
 from shared.push.live_sources import route_live_item
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
-from shared.push.receipts import interrupt_attempts
-from shared.push.recovery import _audit_result
-from shared.push.settlement import (
-    counted_outcome,
-    interrupt_target,
-    restore_interrupted_clocks,
-    settle_batch,
-)
+from shared.push.settlement import record_stop, settle_batch, settle_execution
 from shared.push.types import (
-    ACTION_PUSH,
-    ACTION_RELEASE,
     BATCH_STATUS_RUNNING,
     CHANNEL_ONEBOT,
     OUTCOME_ABORTED,
-    OUTCOME_EXPIRED,
-    OUTCOME_PARTIAL,
     OUTCOME_SUCCESS,
     PLUGIN_LIVE_MONITOR,
-    QUEUE_STATUS_EXPIRED,
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_FAILED,
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
-    TRIGGER_MODE_AUTO,
-    TRIGGER_MODE_MANUAL,
 )
 
 from .contracts import (
@@ -120,6 +105,7 @@ class BatchExecution:
         self.remaining: dict[int, int] = defaultdict(int)
         self.reasons: dict[int, list[str]] = defaultdict(list)
         self.aborted: set[int] = set()
+        self.stops: dict[int, dict[int, str]] = defaultdict(dict)
         self.finished: dict[int, str] = {}
         self.deferred: set[int] = set()
         self.budgets: dict[int, _PartBudget] = defaultdict(_PartBudget)
@@ -203,7 +189,6 @@ class BatchExecution:
                 batch,
                 self.finished.values(),
                 utcnow(),
-                interrupted=self.active.abort_event.is_set(),
                 reason="批次已中止，未完成的有效消息等待人工决定",
             )
             await outbox.close_jobs(db, [self.batch_id])
@@ -214,6 +199,10 @@ class BatchExecution:
                 return
             aborted = item_id in self.aborted or self.active.abort_event.is_set()
             try:
+                # Join preparation before writing stops. Its transaction may
+                # still own the only SQLite writer while this task is cancelled.
+                if self.stops.get(item_id):
+                    await _retry_write(lambda: self._persist_stops(item_id))
                 outcome = await _retry_write(
                     lambda: self._settle_item(item_id, aborted)
                 )
@@ -238,103 +227,38 @@ class BatchExecution:
                 self.failed_count += 1
             await _retry_write(self._progress)
 
+    async def _persist_stops(self, item_id: int):
+        async with self.dispatcher.session() as db, self.store.worker_transaction(db):
+            if await outbox.lock_claim(db, self.batch_id, allow_legacy=False):
+                for target_pk, reason in self.stops[item_id].items():
+                    await record_stop(
+                        db, self.batch_id, reason, item_id=item_id, target_pk=target_pk
+                    )
+
+    async def _stop(self, item_id: int, reason: str, target_pk: int | None = None):
+        async with self.dispatcher.session() as db, self.store.worker_transaction(db):
+            if await outbox.lock_claim(db, self.batch_id, allow_legacy=False):
+                await record_stop(
+                    db, self.batch_id, reason, item_id=item_id, target_pk=target_pk
+                )
+
     async def _settle_item(self, item_id: int, aborted: bool) -> str | None:
-        reason = "；".join(dict.fromkeys(self.reasons[item_id])) or None
-        async with self.dispatcher.session() as db, db.begin():
+        async with self.dispatcher.session() as db, self.store.worker_transaction(db):
             if not await outbox.lock_claim(db, self.batch_id, allow_legacy=False):
                 self.active.abort_event.set()
                 return None
             batch = await db.get(PushBatch, self.batch_id, with_for_update=True)
             if batch is None or batch.status != BATCH_STATUS_RUNNING:
                 return None
-            aborted = aborted or batch.abort_requested
-            res = await self.store.finalize_item_after_attempt(
+            return await settle_execution(
+                self.store,
+                db,
+                batch,
                 item_id,
-                batch_id=self.batch_id,
-                aborted=aborted,
-                reason=reason,
-                session=db,
+                utcnow(),
+                stop="interrupted" if aborted and not self.stops.get(item_id) else None,
+                reason="；".join(dict.fromkeys(self.reasons[item_id])) or None,
             )
-            item = await self.store.get_item(item_id, session=db)
-            action = ACTION_PUSH if self.active.automatic else ACTION_RELEASE
-            if res is None:
-                # The previous commit may have succeeded despite losing its reply.
-                audit = PushDeliveryRecord
-                record = (
-                    await db.execute(
-                        select(audit.outcome, audit.counted_as_aborted)
-                        .where(
-                            audit.batch_id == self.batch_id,
-                            audit.queue_item_id == item_id,
-                            audit.action == action,
-                        )
-                        .order_by(audit.id.desc())
-                        .limit(1)
-                    )
-                ).first()
-                if record is not None:
-                    return counted_outcome(*record)
-                if item is None or item.status != QUEUE_STATUS_EXPIRED:
-                    return None
-                late = [t for t in item.targets if t.owner_batch_id == self.batch_id]
-                if not late:
-                    return OUTCOME_EXPIRED
-                outcome, counted, reason = await self._settle_expired(db, batch, late)
-            else:
-                _, outcome = res
-                counted = outcome == OUTCOME_ABORTED or (
-                    aborted and outcome == OUTCOME_PARTIAL
-                )
-                if aborted and not reason and outcome != OUTCOME_SUCCESS:
-                    reason = item.status_reason = "批次已中止"
-            await self.store.record_delivery(
-                self.store._item_record(
-                    item,
-                    [t for t in item.targets if t.id in self.epochs],
-                    trigger_mode=TRIGGER_MODE_AUTO
-                    if self.active.automatic
-                    else TRIGGER_MODE_MANUAL,
-                    action=action,
-                    outcome=outcome,
-                    counted_as_aborted=counted,
-                    actor=self.actor,
-                    batch_id=self.batch_id,
-                    reason=reason,
-                ),
-                session=db,
-            )
-            return counted_outcome(outcome, counted)
-
-    async def _settle_expired(self, db, batch, late):
-        # Expiration can only revoke future submissions. Use the same body
-        # evidence and interruption rules as recovery for outstanding requests.
-        pending = [t for t in late if t.in_flight_part is not None]
-        unknown = any(t.in_flight_part >= t.part_progress for t in pending)
-        if pending:
-            await interrupt_attempts(db, batch.id, [t.id for t in pending])
-            intervals = {}
-            for target in pending:
-                interrupt_target(target, batch, intervals)
-            await restore_interrupted_clocks(db, utcnow(), intervals)
-        confirmed = set(
-            await db.scalars(
-                select(PushAttempt.target_pk).where(
-                    PushAttempt.batch_id == batch.id,
-                    PushAttempt.target_pk.in_([t.id for t in late]),
-                    PushAttempt.status == "confirmed",
-                    PushAttempt.part_key.like("body:%"),
-                )
-            )
-        )
-        outcome, counted = _audit_result(late, batch, True, unknown, None, confirmed)
-        for target in late:
-            target.owner_batch_id = None
-        reason = (
-            "事件失效前已发出的请求送达情况待核实，不能重发"
-            if unknown or any(t.status == TARGET_STATUS_UNCERTAIN for t in late)
-            else "事件失效前已发出的请求收到回执"
-        )
-        return outcome, counted, reason
 
     def _sendable(self, target):
         return target.status in SENDABLE_TARGET_STATUSES and not (
@@ -419,6 +343,8 @@ class BatchExecution:
                     item.id, reason=reason, actor=self.actor, batch_id=self.batch_id
                 )
             )
+        else:
+            await self._stop(item.id, "unverifiable", target.id if target else None)
         return False
 
     async def _acquire_network(
@@ -508,6 +434,11 @@ class BatchExecution:
                 logger.opt(exception=True).warning("推送消息 {} 暂时无法处理", item.id)
                 self.reasons[item.id].append("执行失败，等待重新确认")
             finally:
+                if item.id in self.aborted and not self._online(target):
+                    lost = self.active.channel_abort_events[target.channel].is_set()
+                    self.stops[item.id][target.id] = (
+                        "channel_lost" if lost else "interrupted"
+                    )
                 self.remaining[item.id] -= 1
                 if not self.remaining[item.id]:
                     await self._release_prepared(item.id)
@@ -686,7 +617,9 @@ class BatchExecution:
             result = TargetSendResult(success=False, error=str(exc))
         except asyncio.CancelledError:
             if guard.in_flight and not guard.write_failed:
-                await outcome(TARGET_STATUS_UNCERTAIN, "送达待核实，重发可能重复")
+                # Settlement closes the ambiguous reservation in the same
+                # transaction as its audit, unlike an observed transport timeout.
+                lease.mark_sent()
             raise
         if guard.write_failed or not self._sendable(target):
             # Some plugin handlers convert a callback error into a failed send.
@@ -694,17 +627,21 @@ class BatchExecution:
             return False
         if not self._online(target):
             self.aborted.add(item.id)
+            if not (guard.in_flight or guard.rejected or result.terminal_rejected):
+                return False
         # The final body checkpoint owns completion. An aggregate success or a
         # missing-media cursor cannot turn an unconfirmed request into a receipt.
         if guard.completed:
             return False
         error = result.error
-        if guard.in_flight or (
-            target.status == TARGET_STATUS_UNCERTAIN and not guard.unsubscribed
-        ):
-            # A failed retry before its first acknowledgement cannot resolve the prior attempt.
+        if guard.in_flight:
             status = TARGET_STATUS_UNCERTAIN
             error = "送达待核实，重发可能重复"
+        elif not result.actually_attempted and not (
+            guard.unsubscribed or guard.rejected
+        ):
+            await self._stop(item.id, "not_sent", target.id)
+            return False
         elif result.terminal_rejected:
             status = TARGET_STATUS_REJECTED
         elif guard.unsubscribed:
@@ -742,6 +679,7 @@ class _PartGuard:
         self.total: int | None = None
         self.attempt_id: int | None = None
         self.completed = False
+        self.rejected = False
         self.blocked = False
         self.unsubscribed = False
         self.write_failed = False
@@ -936,12 +874,14 @@ class _PartGuard:
         except Exception, asyncio.CancelledError:
             self.write_failed = True
             run.deferred.add(self.item.id)
-            if receipt == "confirmed":
+            if receipt in ("confirmed", "rejected"):
                 # The clock table alone may be blocked. A retained reservation
                 # lets recovery rebuild the deadline without replaying the part.
                 await checkpoint(keep_in_flight=True)
             raise
         self.attempt_id = None
+        if receipt in ("confirmed", "rejected"):
+            self.rejected = receipt == "rejected"
         if receipt in ("rejected", "not_sent"):
             return
         if receipt == "missing" and (

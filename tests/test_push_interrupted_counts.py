@@ -14,13 +14,15 @@ from shared.push.outbox import executing
 isolated_push_db = _isolated_push_db
 
 
-@pytest.fixture(params=["failed", "aborted", "expired", "expired_in_flight"])
+@pytest.fixture(
+    params=["failed", "aborted", "expired", "expired_in_flight", "expired_abort"]
+)
 async def partial_delivery(isolated_push_db, request):
     session, _ = isolated_push_db
     store = PushQueueStore()
     case = request.param
     expired = case.startswith("expired")
-    groups = ["1001"] if case == "expired" else ["1001", "1002"]
+    groups = ["1001"] if case in {"expired", "expired_abort"} else ["1001", "1002"]
     event = push_request("100:123", *groups, event_type="live_end")
     item = (await store.enqueue(event)).item_id
     bid, _ = await claim(session, store, [item])
@@ -30,6 +32,9 @@ async def partial_delivery(isolated_push_db, request):
         epoch = (await store.plan_epochs(bid))[first.id]
         part = await store.reserve_part(bid, first.id, 0, epoch)
         assert part
+        if case == "expired_abort":
+            async with session() as db, db.begin():
+                (await db.get(PushBatch, bid)).abort_requested = True
         if expired:
             if others:
                 await reserve(store, bid, *others)
@@ -59,14 +64,20 @@ async def check_partial_delivery(partial_delivery):
     session, store, _, bid, item, case = partial_delivery
     await store.recover_interrupted_items()
     assert await store.recover_interrupted_items() == (0, 0)
+    requested = case in {"aborted", "expired_abort"}
+    # All required body parts were confirmed, even when the source was
+    # invalidated during the final send. A stop cannot undo that receipt.
+    completed = case in {"expired", "expired_abort"}
     aborted = case in {"aborted", "expired_in_flight"}
     async with session() as db:
         batch = await db.get(PushBatch, bid)
-        assert batch.abort_requested is (case == "aborted")
-        assert batch.status == ("aborted" if aborted else "failed")
+        assert batch.abort_requested is requested
+        assert batch.status == (
+            "completed" if completed else "aborted" if aborted else "failed"
+        )
         assert (batch.completed_items, batch.failed_items, batch.aborted_items) == (
-            0,
-            int(not aborted),
+            int(completed),
+            int(not aborted and not completed),
             int(aborted),
         )
         record = (
@@ -77,7 +88,8 @@ async def check_partial_delivery(partial_delivery):
                 )
             )
         ).one()
-        assert record.outcome == "partial" and record.counted_as_aborted is aborted
+        assert record.outcome == ("success" if completed else "partial")
+        assert record.counted_as_aborted is aborted
         assert record.target_succeeded == 1
         assert record.target_failed == int(not case.startswith("expired"))
     row = await store.get_item(item)

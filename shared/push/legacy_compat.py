@@ -16,7 +16,13 @@ from datetime import datetime
 from typing import Any, Optional
 
 from shared.adapter.ids import normalize_target_id, normalize_target_ids
-from shared.push.media import inspect_media_refs, promote_pending_segments
+from shared.push.media import (
+    EMPTY_MEDIA_NOTE,
+    inspect_media_refs,
+    only_missing_media,
+    prepare_media_items,
+    promote_pending_segments,
+)
 from shared.push.types import (
     CHANNEL_OFFICIAL_QQ,
     CHANNEL_ONEBOT,
@@ -25,8 +31,8 @@ from shared.push.types import (
     EVENT_TYPE_LIVE_START,
     EVENT_TYPE_PINNED,
     EVENT_TYPE_TWEET,
-    MEDIA_STATUS_AVAILABLE,
     MEDIA_STATUS_DEGRADED,
+    MEDIA_STATUS_MISSING,
     MEDIA_STATUS_NONE,
     PLATFORM_BILIBILI,
     PLATFORM_X,
@@ -90,7 +96,10 @@ def build_request_from_legacy_pending_delivery(
         raw_segments
     )
 
-    if stored_refs and missing_refs:
+    if missing_refs and only_missing_media(promoted_segments):
+        media_status = MEDIA_STATUS_MISSING
+        media_note = EMPTY_MEDIA_NOTE
+    elif stored_refs and missing_refs:
         media_status = MEDIA_STATUS_DEGRADED
         media_note = (
             f"历史快照中有 {len(missing_refs)} 项媒体已缺失，放行时将跳过缺失媒体段"
@@ -286,6 +295,21 @@ def build_request_from_legacy_live_entry(
     )
 
 
+def _x_entries(entries: list[tuple[str, int]]) -> dict[str, int]:
+    """Keep a completion or an existing handoff ahead of a stale alias retry."""
+    offsets: dict[str, int] = {}
+    for raw, value in entries:
+        name = normalize_target_id(raw)
+        pair = (offsets.get(name, 0), int(value))
+        if X_COMPLETED_TARGET in pair:
+            offsets[name] = X_COMPLETED_TARGET
+        elif X_QUEUED_TARGET in pair:
+            offsets[name] = X_QUEUED_TARGET
+        else:
+            offsets[name] = max(pair)
+    return offsets
+
+
 def build_request_from_legacy_x_pending(
     username: str,
     *,
@@ -304,7 +328,7 @@ def build_request_from_legacy_x_pending(
     clean_fp = (fingerprint or "").removeprefix(X_ROSTER_PREFIX).strip()
     targets: list[PlannedTarget] = []
 
-    for gid, offset in group_entries:
+    for gid, offset in _x_entries(group_entries).items():
         if offset == X_QUEUED_TARGET:
             continue
         is_done = offset == X_COMPLETED_TARGET
@@ -324,7 +348,7 @@ def build_request_from_legacy_x_pending(
                 ),
             )
         )
-    for uid, offset in user_entries:
+    for uid, offset in _x_entries(user_entries).items():
         if offset == X_QUEUED_TARGET:
             continue
         is_done = offset == X_COMPLETED_TARGET
@@ -356,11 +380,11 @@ def build_request_from_legacy_x_pending(
         if text:
             summary = text[:199] + "…" if len(text) > 200 else text
         media_items = tweet_payload.get("media_items") or []
+        media_note = None
         if media_items:
-            media_status = MEDIA_STATUS_AVAILABLE
-            media_note = None
-        else:
-            media_note = None
+            payload["media_items"], media_status, media_note = prepare_media_items(
+                media_items
+            )
 
     return PushEnqueueRequest(
         platform=PLATFORM_X,

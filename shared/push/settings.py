@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
+from shared.push.types import (
+    EVENT_TYPE_DYNAMIC,
+    EVENT_TYPE_VIDEO,
+    PLATFORM_BILIBILI,
+    ensure_utc,
+)
+
 DEFAULT_PUSH_TARGET_INTERVAL_SECONDS = 15
 MIN_PUSH_TARGET_INTERVAL_SECONDS = 1
 MAX_PUSH_TARGET_INTERVAL_SECONDS = 3600
@@ -41,3 +50,20 @@ def validate_dynamic_online_push_timeout(value: int) -> int:
             f"{MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES} 分钟之间"
         )
     return value
+
+
+def is_dynamic_post(event) -> bool:
+    return event.platform == PLATFORM_BILIBILI and event.event_type in (
+        EVENT_TYPE_DYNAMIC,
+        EVENT_TYPE_VIDEO,
+    )
+
+
+def online_deadline(event, minutes: int) -> datetime | None:
+    """Return the last automatic-delivery boundary in UTC, independent of job leases."""
+    if not minutes or not is_dynamic_post(event):
+        return None
+    published = ensure_utc(event.event_time)
+    if published is None or not event.event_time_reliable:
+        raise ValueError("无法确认原始发布时间")
+    return published + timedelta(minutes=minutes)

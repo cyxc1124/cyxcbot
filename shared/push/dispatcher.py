@@ -33,6 +33,7 @@ from shared.push.settings import (
     DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
     validate_push_target_interval,
 )
+from shared.push.settlement import record_stop
 from shared.push.types import (
     BATCH_STATUS_RUNNING,
     KNOWN_CHANNELS,
@@ -452,6 +453,8 @@ class PushDispatcher:
                     )
                     if not changed.rowcount:
                         return False
+
+                    await record_stop(db, batch_id, "aborted")
                     if await db.get(PushDispatchJob, batch_id) is None:
                         # Legacy empty plans have no worker or receipts to drain.
                         await db.execute(
