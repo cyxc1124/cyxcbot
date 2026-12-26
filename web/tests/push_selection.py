@@ -15,6 +15,7 @@ def check_page(
     refresh: bool = False,
     auto_refresh: bool = False,
     filtered: bool = False,
+    switch: bool = False,
 ):
     records = action == "retry"
     ignore = action == "ignore"
@@ -94,8 +95,23 @@ def check_page(
         with page.expect_request("**/push/queue/201"):
             retry.first.click()
         expect(page.get_by_role("button", name="读取中…")).to_be_disabled()
-        expect(retry.last).to_be_disabled()
+        expect(retry.last).to_be_enabled()
         assert len(details) == 1
+        if switch:
+            # The second selection supersedes the pending first read.
+            with page.expect_request("**/push/queue/202"):
+                retry.last.click()
+            expect(page.get_by_role("button", name="读取中…")).to_be_disabled()
+            details[1].fulfill(json=items[1])
+            expect(dialog).to_contain_text("消息 202")
+            details[0].fulfill(json=first)
+            page.wait_for_load_state("networkidle", timeout=4000)
+            expect(dialog).to_contain_text("消息 202")
+            expect(dialog).not_to_contain_text("消息 201")
+            assert not writes and not errors
+            page.unroute_all(behavior="wait")
+            page.close()
+            return
         if refresh or auto_refresh:
             if auto_refresh:
                 with page.expect_response("**/push/records?*"):
@@ -368,6 +384,7 @@ if __name__ == "__main__":
             check_page(browser.new_page(), action, fail=True)
             check_page(browser.new_page(), action, refresh=True)
         check_stalled_write(browser.new_page(), "retry", interval_conflict=True)
+        check_page(browser.new_page(), "retry", switch=True)
         check_page(browser.new_page(), "retry", auto_refresh=True)
         check_page(browser.new_page(), "retry", auto_refresh=True, filtered=True)
         browser.close()
