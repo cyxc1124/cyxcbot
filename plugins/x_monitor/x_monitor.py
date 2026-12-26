@@ -28,8 +28,13 @@ from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
 from shared.notify.delivery import (
     PENDING_DELIVERY_MAX_AGE_SECONDS,
     empty_delivery_result,
+    save_checkpoint,
 )
-from shared.notify.x_delivery import COMPLETED_TARGET, UNKNOWN_TARGET, pending_offsets
+from shared.notify.x_delivery import (
+    COMPLETED_TARGET,
+    retry_offsets,
+    saved_plan,
+)
 from utils.x_api import TweetItem, XApiClient, XUser, create_session
 from utils.x_api.client import TimelineCatchup
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
@@ -645,32 +650,48 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
             message = self.sender.build_tweet_message(tweet)
             at_all_enabled = self.config.x_at_all.get(username, False)
-            plan_fp = self.sender.plan_fingerprint(
-                message, at_all_enabled=at_all_enabled
-            )
+            try:
+                plan_fp = await asyncio.to_thread(
+                    self.sender.plan_fingerprint, message, at_all_enabled=at_all_enabled
+                )
+            except OSError:
+                if self._failure_expired(username, tweet.id):
+                    return await self._give_up_tweet(
+                        username, tweet, "无法读取媒体内容", check_generation
+                    )
+                logger.opt(exception=True).warning(
+                    "无法核对 X 推文媒体，保留待重试 username={} tweet_id={}",
+                    username,
+                    tweet.id,
+                )
+                return False
+            if check_generation is not None and not self._check_still_valid(
+                username, check_generation
+            ):
+                return False
+            plan = saved_plan(plan_fp)
             configured_groups = self.config.x_monitor_mapping.get(username, [])
             configured_users = self.config.x_monitor_user_mapping.get(username, [])
             group_starts: dict[str, int] = {}
             user_starts: dict[str, int] = {}
-            expected_fp = ""
             full_roster = True
             pending = self._pending_tweet_delivery.get(username)
             stopped_groups: dict[str, int] = {}
             stopped_users: dict[str, int] = {}
             if pending and pending[0] == tweet.id:
                 full_roster = pending[1].startswith(ROSTER_PREFIX)
-                expected_fp = pending[1].removeprefix(ROSTER_PREFIX)
+                previous = saved_plan(pending[1].removeprefix(ROSTER_PREFIX))
 
-                def starts(entries, configured):
-                    offsets = pending_offsets(entries)
+                def starts(entries, configured, *, group):
+                    offsets = retry_offsets(entries, previous, plan, group=group)
                     return {
                         name: offsets[key]
                         for name in configured
                         if (key := normalize_target_id(name)) in offsets
                     }
 
-                group_starts = starts(pending[2], configured_groups)
-                user_starts = starts(pending[3], configured_users)
+                group_starts = starts(pending[2], configured_groups, group=True)
+                user_starts = starts(pending[3], configured_users, group=False)
                 stopped_groups = {
                     gid: start for gid, start in group_starts.items() if start < 0
                 }
@@ -719,19 +740,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             ):
                 return False
 
-            # 旧指纹未记录群前缀策略，无法确认下标含义，按新计划从头重试。
-            if expected_fp != plan_fp:
-                # 未知结果仍禁发，已确认的旧段数不能继承新指纹。
-                for stopped in (stopped_groups, stopped_users):
-                    for target, marker in stopped.items():
-                        if marker < UNKNOWN_TARGET:
-                            stopped[target] = UNKNOWN_TARGET
-                group_starts = {}
-                user_starts = {}
-                expected_fp = ""
-            progress_fp = (ROSTER_PREFIX if full_roster else "") + (
-                expected_fp or plan_fp
-            )
+            progress_fp = (ROSTER_PREFIX if full_roster else "") + plan_fp
             self._pending_tweet_delivery[username] = (
                 tweet.id,
                 progress_fp,
@@ -765,7 +774,9 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     groups,
                     users,
                 )
-                await self._persist_state(username, check_generation=check_generation)
+                await save_checkpoint(
+                    self._persist_state(username, check_generation=check_generation)
+                )
 
             def is_target_active(kind: str, target: str) -> bool:
                 if check_generation is not None and not self._check_still_valid(
@@ -819,7 +830,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     at_all_enabled=at_all_enabled,
                     group_starts=group_starts,
                     user_starts=user_starts,
-                    expected_fingerprint=expected_fp,
+                    # 正文已在本轮核对过，发送器只需复核布局，避免反复读视频。
+                    expected_fingerprint=plan.layout,
                     on_progress=checkpoint,
                     is_target_active=is_target_active,
                 )

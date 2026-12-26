@@ -15,6 +15,7 @@ from shared.adapter.ids import (
     normalize_target_id,
     normalize_target_ids,
 )
+from shared.db.defaults import utcnow
 from shared.db.models import (
     LiveMonitorState,
     LiveTarget,
@@ -22,8 +23,15 @@ from shared.db.models import (
     PushQueueTarget,
     PushSubscriptionState,
 )
-from shared.push.decisions import read_decisions, sent_receipts
+from shared.notify.delivery import pending_outcomes
+from shared.push.decisions import (
+    _event_key,
+    _write_decisions,
+    read_decisions,
+    sent_receipts,
+)
 from shared.push.legacy_compat import build_request_from_legacy_live_entry
+from shared.push.permit import invalidate
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
     EVENT_TYPE_LIVE_END,
@@ -32,7 +40,9 @@ from shared.push.types import (
     PLUGIN_LIVE_MONITOR,
     QUEUE_STATUS_COMPLETED,
     SENDABLE_TARGET_STATUSES,
+    TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
+    TARGET_STATUS_UNCERTAIN,
 )
 
 
@@ -167,11 +177,14 @@ def _clear_pending(data: dict, prefix: str) -> None:
         data.pop(prefix + suffix, None)
 
 
-def _pending_progress(snapshot: dict | None, kind: str, ids: list[str]):
+def _pending_progress(
+    snapshot: dict | None, kind: str, ids: list[str], *, keep_outcomes: bool = False
+):
     starts = {}
+    outcomes = pending_outcomes(snapshot or {}) if keep_outcomes else {}
     for raw, offset in ((snapshot or {}).get(f"{kind}_starts") or {}).items():
         key = normalize_target_id(raw)
-        if key in ids:
+        if key in ids or f"{kind}:{key}" in outcomes:
             starts[key] = max(starts.get(key, 0), offset)
     return starts
 
@@ -202,12 +215,15 @@ def _transfer_pending(current: dict, old: dict, status: str) -> bool:
         field = f"{kind}s"
         right = normalize_target_ids(_pending_ids(old, prefix, kind))
         sent = normalize_target_ids(current.get(f"{status}_delivered_{field}") or [])
+        stopped = current.get(f"{status}_stopped") or {}
         recipients = [
-            key for key in normalize_target_ids(left + right) if key not in sent
+            key
+            for key in normalize_target_ids(left + right)
+            if key not in sent and f"{kind}:{key}" not in stopped
         ]
         current[f"{prefix}_{field}"] = recipients
         if first:
-            starts = _pending_progress(first, kind, left)
+            starts = _pending_progress(first, kind, left, keep_outcomes=True)
             for key, offset in _pending_progress(other, kind, right).items():
                 starts[key] = max(starts.get(key, 0), offset)
             first[f"{kind}_starts"] = starts
@@ -275,13 +291,15 @@ def _merge_receipts(
     data: dict, old: dict, members, original, *, imported: bool
 ) -> None:
     # 只有开播回执仍属于原订阅时，才能成为下播资格。退订重加不能继承旧身份。
+    for status in ("start", "end"):
+        stopped = old.get(f"{status}_stopped")
+        if stopped:
+            data.setdefault(f"{status}_stopped", {}).update(stopped)
     identities = old.get("start_subscriptions") or {}
     for kind in ("group", "user"):
         end = f"end_delivered_{kind}s"
         if old.get(end):
             data[end] = normalize_target_ids((data.get(end) or []) + old[end])
-        if not old.get("start_delivery_recorded"):
-            continue
         start = f"start_delivered_{kind}s"
         for recipient in old.get(start) or []:
             target = normalize_target_id(recipient)
@@ -290,7 +308,11 @@ def _merge_receipts(
             identity = _continuous_identity(
                 name, previous, original, members, imported=imported
             )
-            if identity is None or target in (data.get(start) or []):
+            if target in (data.get(start) or []):
+                continue
+            if not old.get("start_delivery_recorded") or identity is None:
+                # 仅证明同场已发，不能为另一个来源补造下播资格。
+                data.setdefault("start_stopped", {})[name] = "uncertain"
                 continue
             data.setdefault(start, []).append(target)
             data.setdefault("start_subscriptions", {})[name] = identity
@@ -364,6 +386,7 @@ async def merge_live_states(
         before = members.get(previous.room_id)
         if not before:
             continue
+        invalidate(db, live_room=row.room_id)
         data = json.loads(row.pending_notifications or "{}")
         old = json.loads(previous.pending_notifications or "{}")
         session = _session_id(row, data)
@@ -391,6 +414,12 @@ async def merge_live_states(
                     data[name] = old[name]
         if not session or original not in _event_ids(row.room_id, session):
             continue
+        for entry in (data, old):
+            for status in ("start", "end"):
+                snapshot = entry.get(f"pending_{status}_delivery") or {}
+                for name, outcome in pending_outcomes(snapshot).items():
+                    if outcome != "sent":
+                        entry.setdefault(f"{status}_stopped", {})[name] = outcome
         current = members.get(row.room_id)
         _merge_receipts(
             data, old, current, before, imported=previous.room_id in imported
@@ -424,7 +453,7 @@ async def merge_live_states(
                             ids = remaining[f"{prefix}_{kind}s"]
                             delivery[f"{kind}s"] = ids
                             delivery[f"{kind}_starts"] = _pending_progress(
-                                delivery, kind, ids
+                                delivery, kind, ids, keep_outcomes=True
                             )
                 else:
                     _clear_pending(old, prefix)
@@ -468,6 +497,48 @@ async def project_live_subscription(
     return True
 
 
+async def preserve_live_stops(
+    db: AsyncSession, row: LiveMonitorState, data: dict | None = None
+) -> None:
+    """Keep the veto beyond the polling row, without confirming a different body."""
+    retiring = data is None
+    saved = json.loads(row.pending_notifications or "{}")
+    if retiring:
+        data = saved
+    session = _session_id(row, data)
+    if not session:
+        return
+    entries = {}
+    now = utcnow()
+    before = {} if retiring or _session_id(row, saved) != session else saved
+    for direction, event_type in (
+        ("start", EVENT_TYPE_LIVE_START),
+        ("end", EVENT_TYPE_LIVE_END),
+    ):
+        key = _event_key(PLATFORM_BILIBILI, event_type, row.room_id, session)
+        record = f"{direction}_stopped"
+        old = before.get(record) or {}
+        stopped = dict(data.get(record) or {})
+        if retiring:
+            pending = data.get(f"pending_{direction}_delivery") or {}
+            if attempt := pending.get("in_flight"):
+                stopped.setdefault(attempt, TARGET_STATUS_UNCERTAIN)
+        for name, result in stopped.items():
+            if name not in old:
+                decision = (
+                    TARGET_STATUS_REJECTED
+                    if result == TARGET_STATUS_REJECTED
+                    else TARGET_STATUS_UNCERTAIN
+                )
+                entries[key, name, "", decision, None] = now
+        for kind in ("group", "user"):
+            field = f"{direction}_delivered_{kind}s"
+            for recipient in set(data.get(field) or ()) - set(before.get(field) or ()):
+                name = f"{kind}:{normalize_target_id(recipient)}"
+                entries[key, name, "", TARGET_STATUS_UNCERTAIN, None] = now
+    await _write_decisions(db, entries)
+
+
 async def route_live_item(db: AsyncSession, item: PushQueueItem) -> bool:
     """Project the detached execution copy only. All claims still use the original IDs."""
     try:
@@ -478,9 +549,40 @@ async def route_live_item(db: AsyncSession, item: PushQueueItem) -> bool:
         return False
     variants = live_room_variants(item.source_key)
     source = await _polling_source(db, variants)
-    if source is None:
-        return True
+    claimed = {
+        (target.target_type, target.target_id)
+        for target in item.targets
+        if target.status in SENDABLE_TARGET_STATUSES
+        and target.owner_batch_id is not None
+    }
+    conflicts, session = await _live_conflicts(db, item, claimed, variants, source)
+    if conflicts:
+        if conflicts == claimed:
+            return False
+        item.targets = [
+            target
+            for target in item.targets
+            if (target.target_type, target.target_id) not in conflicts
+        ]
+    item.source_key = source or item.source_key
+    item.event_id = session or item.event_id
+    return True
 
+
+async def live_target_conflicts(
+    db: AsyncSession, item: PushQueueItem, target: PushQueueTarget
+) -> bool:
+    # Use the stored owner here. The renderer sees the polling key, which
+    # might itself be the alias that supplied a late receipt.
+    claimed = {(target.target_type, target.target_id)}
+    conflicts, _ = await _live_conflicts(
+        db, item, claimed, live_room_variants(item.source_key), None
+    )
+    return bool(conflicts)
+
+
+async def _live_conflicts(db, item, claimed, variants, source):
+    session = None
     # 同场次的另一个来源已有同目标计划或回执时不能再次发送，也不能
     # 按退订处理。保留原行和计划，由管理员核实。
     event_ids = _event_ids(item.source_key, item.event_id)
@@ -495,12 +597,6 @@ async def route_live_item(db: AsyncSession, item: PushQueueItem) -> bool:
             PushQueueItem.event_id.in_(event_ids),
         )
     )
-    claimed = {
-        (target.target_type, target.target_id)
-        for target in item.targets
-        if target.status in SENDABLE_TARGET_STATUSES
-        and target.owner_batch_id is not None
-    }
     decisions, _ = await read_decisions(db, item)
     # 整条忽略阻止后来补入的目标；已独立入队的另一份快照只核对重叠收件人。
     conflicts = claimed.intersection(peers)
@@ -519,7 +615,25 @@ async def route_live_item(db: AsyncSession, item: PushQueueItem) -> bool:
         session_id = _session_id(row, data)
         if session_id in event_ids:
             if row.room_id == source:
-                item.event_id = session_id
+                session = session_id
+            # The legacy poller can resume its own pending body before or
+            # after the queue worker. Only one spelling may own this target.
+            if row.room_id != item.source_key:
+                for kind in ("group", "user"):
+                    conflicts.update(
+                        claimed.intersection(
+                            (kind, normalize_target_id(key))
+                            for key in _pending_ids(data, f"pending_{event}", kind)
+                        )
+                    )
+            pending = data.get(f"pending_{event}_delivery") or {}
+            in_flight = pending.get("in_flight")
+            stopped = data.get(f"{event}_stopped") or {}
+            conflicts.update(
+                (kind, key)
+                for kind, key in claimed
+                if f"{kind}:{key}" in stopped or f"{kind}:{key}" == in_flight
+            )
             for kind in ("group", "user"):
                 delivered = data.get(f"{event}_delivered_{kind}s") or []
                 conflicts.update(
@@ -527,16 +641,7 @@ async def route_live_item(db: AsyncSession, item: PushQueueItem) -> bool:
                         (kind, normalize_target_id(key)) for key in delivered
                     )
                 )
-    if conflicts:
-        if conflicts == claimed:
-            return False
-        item.targets = [
-            target
-            for target in item.targets
-            if (target.target_type, target.target_id) not in conflicts
-        ]
-    item.source_key = source
-    return True
+    return conflicts, session
 
 
 def _copy_row(row):

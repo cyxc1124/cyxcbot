@@ -1,5 +1,6 @@
 """X 推文消息发送模块。"""
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Union
@@ -10,6 +11,7 @@ from nonebot.log import logger
 from shared.adapter.bots import iter_onebot_bots, messaging_bots
 from shared.adapter.ids import is_numeric_qq_id
 from shared.adapter.outbound import (
+    DeliveryInterrupted,
     OneBotDeliveryUncertainError,
     RequireReceipt,
     convert_onebot_message,
@@ -26,10 +28,14 @@ from shared.notify.delivery import (
     TargetDelivery,
     empty_delivery_result,
 )
-from shared.notify.message_template import build_message_from_template
 from shared.notify.x_delivery import (
     CONFIRMED_TARGET,
+    REJECTED_TARGET,
+    UNKNOWN_TARGET,
+    layout_fingerprint,
+    render_tweet,
     reply_batches,
+    saved_plan,
 )
 from shared.notify.x_delivery import (
     plan_fingerprint as _plan_fingerprint,
@@ -45,6 +51,38 @@ from .delivery_retry import (
 SegmentPart = Union[MessageSegment, str]
 
 
+async def _resume_fingerprint(
+    batches: list[Message], at_all_enabled: bool, expected: str
+) -> str:
+    if saved_plan(expected).body:
+        return await asyncio.to_thread(
+            _plan_fingerprint, batches, at_all_enabled=at_all_enabled
+        )
+    return layout_fingerprint(batches, at_all_enabled=at_all_enabled)
+
+
+async def _save_interrupted(
+    exc: DeliveryInterrupted,
+    progress: DeliveryProgressCallback | None,
+    kind: str,
+    target: str,
+    sent: int,
+    total: int,
+) -> None:
+    if progress is None:
+        return
+    if exc.outcome == "sent" and is_numeric_qq_id(target):
+        # OneBot 每次提交一个批次。官方 QQ 的成功段已经由 on_part_sent 保存。
+        marker = CONFIRMED_TARGET if sent + 1 == total else sent + 1
+    elif exc.outcome == "uncertain":
+        marker = UNKNOWN_TARGET - sent
+    elif exc.outcome == "rejected":
+        marker = REJECTED_TARGET
+    else:
+        return
+    await progress(kind, target, marker)
+
+
 class XSender:
     """X 推文发送器；进度回调以 CONFIRMED_TARGET 标记整个目标已完成。"""
 
@@ -56,20 +94,7 @@ class XSender:
 
         媒体须已下载到本地（file_path）；远程 URL 交给 OneBot 直连常因无代理失败。
         """
-        text_variables = {
-            "name": tweet.name or tweet.username,
-            "username": tweet.username,
-            "time": tweet.format_time(),
-            "text": tweet.text or "",
-            "url": tweet.url,
-            "tweet_id": str(tweet.id),
-        }
-
-        return build_message_from_template(
-            self.templates.push,
-            text_variables,
-            {"media": lambda: _media_parts(tweet)},
-        )
+        return render_tweet(tweet, self.templates.push, lambda: _media_parts(tweet))
 
     def plan_fingerprint(
         self,
@@ -103,7 +128,7 @@ class XSender:
                 ]
             )
         expected_fp = (expected_fingerprint or "").strip()
-        plan_fp = _plan_fingerprint(batches, at_all_enabled=at_all_enabled)
+        plan_fp = await _resume_fingerprint(batches, at_all_enabled, expected_fp)
 
         starts = start_by_target or {}
         if not messaging_bots():
@@ -208,6 +233,11 @@ class XSender:
                     )
             logger.info("X 推文消息已发送到群组 {}", group_id)
             return TargetDelivery("group", group_id, True)
+        except DeliveryInterrupted as exc:
+            await _save_interrupted(
+                exc, on_progress, "group", group_id, sent, len(prepared)
+            )
+            raise
         except (
             LoggedQQApiError,
             QQDeliveryUncertainError,
@@ -247,7 +277,7 @@ class XSender:
                 ]
             )
         expected_fp = (expected_fingerprint or "").strip()
-        plan_fp = _plan_fingerprint(batches, at_all_enabled=at_all_enabled)
+        plan_fp = await _resume_fingerprint(batches, at_all_enabled, expected_fp)
 
         starts = start_by_target or {}
         if not messaging_bots():
@@ -337,6 +367,11 @@ class XSender:
                     )
             logger.info("X 推文消息已发送到好友 {}", user_id)
             return TargetDelivery("user", user_id, True)
+        except DeliveryInterrupted as exc:
+            await _save_interrupted(
+                exc, on_progress, "user", user_id, sent, len(batches)
+            )
+            raise
         except (
             LoggedQQApiError,
             QQDeliveryUncertainError,
@@ -401,6 +436,11 @@ class XSender:
                 )
             logger.info("X 推文消息已发送到官方会话 {}", target_id)
             return TargetDelivery(target_type, target_id, True)
+        except DeliveryInterrupted as exc:
+            await _save_interrupted(
+                exc, on_progress, target_type, target_id, sent, part_count
+            )
+            raise
         except (
             LoggedQQApiError,
             QQDeliveryUncertainError,

@@ -18,6 +18,7 @@ from shared.db.models import PushBatch
 from shared.notify.delivery import DeliveryCancelledError
 from shared.push import outbox
 from shared.push.live_sources import route_live_item
+from shared.push.permit import SubmissionPermit
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
 from shared.push.receipts import recorded_receipt
 from shared.push.settlement import record_stop, settle_batch, settle_execution
@@ -688,6 +689,7 @@ class _PartGuard:
         self.offset = self.next_part = target.part_progress
         self.total: int | None = None
         self.attempt_id: int | None = None
+        self.live_permit: SubmissionPermit | None = None
         self.rejection_reason: str | None = None
         self.completed = False
         self.rejected = False
@@ -778,7 +780,12 @@ class _PartGuard:
         return self()
 
     def ready_to_submit(self) -> bool:
-        return self.in_flight and self() and self.lease.remaining_wait() <= 0
+        return (
+            self.in_flight
+            and self()
+            and self.lease.remaining_wait() <= 0
+            and (self.live_permit is None or self.live_permit.valid(self.attempt_id))
+        )
 
     async def wait_before_part(self, delay: float = 0.0) -> bool:
         self.track_requests()
@@ -829,6 +836,22 @@ class _PartGuard:
             if self.attempt_id is None:
                 return False
             try:
+                if self.item.source_plugin == PLUGIN_LIVE_MONITOR:
+                    self.live_permit = SubmissionPermit(
+                        run.batch_id,
+                        self.item,
+                        self.target,
+                        self.attempt_id,
+                        watch_policy=False,
+                    )
+                    if self.live_permit.waiting:
+                        await self.release_network()
+                        await wait_with_abort(
+                            self.live_permit.begin, self.lease.abort_events
+                        )
+                        await self.not_sent()
+                        continue
+                    await self.live_permit.begin()
                 self.unsubscribed = not await run._subscribed(
                     self.handler, self.item, self.target
                 )

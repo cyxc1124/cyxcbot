@@ -19,7 +19,11 @@ from typing import Any, Optional
 from shared.adapter.ids import normalize_target_id, normalize_target_ids
 from shared.db.defaults import utcnow
 from shared.notify import x_delivery
-from shared.notify.delivery import pending_event_time, pending_observed_at
+from shared.notify.delivery import (
+    pending_event_time,
+    pending_observed_at,
+    pending_outcomes,
+)
 from shared.push.media import (
     EMPTY_MEDIA_NOTE,
     inspect_media_refs,
@@ -157,6 +161,36 @@ def build_request_from_legacy_pending_delivery(
                 channel=channel_for_target_id(uid_str),
                 status=TARGET_STATUS_SENT,
                 evidence_kind="whole",
+            )
+        )
+
+    # 名单只含剩余目标。已结算和因中断未能回写的尝试单独还原，不扩大可发范围。
+    for name, outcome in pending_outcomes(pending_data).items():
+        kind, _, raw = name.partition(":")
+        target = normalize_target_id(raw)
+        if kind not in ("group", "user") or not target or (kind, target) in seen:
+            continue
+        seen.add((kind, target))
+        channel = channel_for_target_id(target)
+        progress = (group_starts if kind == "group" else user_starts).get(target, 0)
+        sent = outcome == TARGET_STATUS_SENT
+        targets.append(
+            PlannedTarget(
+                target_type=kind,
+                target_id=target,
+                channel=channel,
+                status=outcome
+                if sent or outcome == TARGET_STATUS_REJECTED
+                else TARGET_STATUS_UNCERTAIN,
+                part_progress=progress,
+                total_parts=progress if sent and progress else None,
+                evidence_kind="whole" if sent and not progress else "cursor",
+                had_at_all_prefix=bool(
+                    kind == "group"
+                    and at_all
+                    and progress
+                    and channel == CHANNEL_OFFICIAL_QQ
+                ),
             )
         )
 
@@ -312,17 +346,19 @@ def build_request_from_legacy_live_entry(
 
 
 def legacy_x_layout_matches(item, target, prepared, *, at_all: bool) -> bool:
-    """A v2 digest covers batch kinds and the group reminder policy, not the wire cursor."""
-    if (
-        item.source_plugin != PLUGIN_X_MONITOR
-        or not target.part_progress
-        or target.target_type != "group"
-    ):
+    """Check the rendered body when available and project the v2 group reminder."""
+    if item.source_plugin != PLUGIN_X_MONITOR or not target.part_progress:
         return True
     payload = json.loads(item.payload_json or "{}")
     if "legacy_fingerprint" not in payload:
         return True
     old = str(payload["legacy_fingerprint"] or "").removeprefix(X_ROSTER_PREFIX).strip()
+    plan = x_delivery.saved_plan(old)
+    if old == target.plan_fingerprint and plan.body:
+        if plan.body != x_delivery.saved_plan(prepared.fingerprint).body:
+            return False
+    if target.target_type != "group":
+        return True
     if old != target.plan_fingerprint:
         # A later renderer already froze a new plan.
         return target.total_parts is not None
@@ -337,7 +373,7 @@ def legacy_x_layout_matches(item, target, prepared, *, at_all: bool) -> bool:
     if not isinstance(prepared.payload, Message):
         return False
     batches = x_delivery.reply_batches(prepared.payload)
-    if not batches or old != x_delivery.plan_fingerprint(
+    if not batches or plan.layout != x_delivery.layout_fingerprint(
         batches, at_all_enabled=item.at_all_configured
     ):
         return False
@@ -369,6 +405,59 @@ def legacy_x_layout_matches(item, target, prepared, *, at_all: bool) -> bool:
     return True
 
 
+def _x_snapshot_fingerprint(
+    username: str, tweet_id: str, snapshot: dict[str, Any], *, at_all: bool
+) -> str:
+    """Only an explicit template describes a new rendering. A preview alone does not."""
+    from pathlib import Path
+
+    from nonebot.adapters.onebot.v11.message import MessageSegment
+
+    from shared.push.media import resolve_media_path
+    from utils.x_api.models import TweetItem
+
+    template = snapshot["template"]
+    if not isinstance(template, str):
+        return ""
+    tweet = TweetItem(
+        id=tweet_id,
+        username=username,
+        text=str(snapshot.get("text") or ""),
+        name=str(snapshot.get("name") or ""),
+        created_at=str(snapshot.get("created_at") or ""),
+        url=str(snapshot.get("url") or ""),
+    )
+
+    def media():
+        for item in snapshot.get("media_items") or []:
+            if not isinstance(item, dict) or item.get("kind") not in ("image", "video"):
+                raise ValueError("无法还原推文媒体类型")
+            path = (
+                Path(item["file_path"])
+                if item.get("file_path")
+                else resolve_media_path(str(item.get("file") or ""))
+            )
+            if path is None or not path.is_absolute() or not path.is_file():
+                raise ValueError("无法还原推文媒体文件")
+            segment = (
+                MessageSegment.video
+                if item["kind"] == "video"
+                else MessageSegment.image
+            )
+            yield segment(path)
+
+    try:
+        message = x_delivery.render_tweet(tweet, template, media)
+        batches = x_delivery.reply_batches(message)
+        return (
+            x_delivery.plan_fingerprint(batches, at_all_enabled=at_all)
+            if batches
+            else ""
+        )
+    except OSError, TypeError, ValueError:
+        return ""
+
+
 def build_request_from_legacy_x_pending(
     username: str,
     *,
@@ -383,14 +472,38 @@ def build_request_from_legacy_x_pending(
     at_all_configured: bool = False,
     enqueue_reason: str = REASON_LEGACY_PENDING,
 ) -> PushEnqueueRequest:
-    """Build a PushEnqueueRequest from legacy XMonitorState pending columns."""
+    """Import XMonitorState. Supply template and local media for a fresh rendering.
+
+    Without a template, tweet_payload only enriches the original plan's metadata.
+    """
     clean_fp = (fingerprint or "").removeprefix(X_ROSTER_PREFIX).strip()
+    plan = x_delivery.saved_plan(clean_fp)
+    current_fp = clean_fp
+    body_matches = True
+    if tweet_payload and "template" in tweet_payload:
+        current_fp = _x_snapshot_fingerprint(
+            username, tweet_id, tweet_payload, at_all=at_all_configured
+        )
+        body_matches = bool(
+            plan.body and plan.body == x_delivery.saved_plan(current_fp).body
+        )
     targets: list[PlannedTarget] = []
 
     for kind, entries in (("group", group_entries), ("user", user_entries)):
         for target_id, offset in x_delivery.pending_offsets(entries).items():
             if offset == X_QUEUED_TARGET:
                 continue
+            if not body_matches and (offset > 0 or offset < X_UNKNOWN_TARGET):
+                offset = X_UNKNOWN_TARGET
+            if offset == X_CONFIRMED_TARGET and (
+                not body_matches
+                or (
+                    kind == "group"
+                    and plan.at_all is not None
+                    and plan.at_all != at_all_configured
+                )
+            ):
+                offset = X_COMPLETED_TARGET
             channel = channel_for_target_id(target_id)
             progress = max(0, offset)
             error = None
@@ -415,7 +528,7 @@ def build_request_from_legacy_x_pending(
                     last_error=error,
                     evidence_kind="whole" if offset == X_CONFIRMED_TARGET else "cursor",
                     part_progress=progress,
-                    plan_fingerprint=clean_fp,
+                    plan_fingerprint=current_fp,
                     had_at_all_prefix=bool(
                         kind == "group"
                         and at_all_configured
@@ -430,7 +543,7 @@ def build_request_from_legacy_x_pending(
         "tweet_id": str(tweet_id),
         "username": username,
         "legacy_fingerprint": fingerprint,
-        "plan_fingerprint": clean_fp,
+        "plan_fingerprint": current_fp,
     }
     summary = f"@{username} 的历史推文 #{tweet_id}（待恢复内容）"
     media_status = MEDIA_STATUS_NONE

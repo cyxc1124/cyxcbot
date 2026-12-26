@@ -7,7 +7,6 @@ from weakref import WeakSet
 
 from nonebot.log import logger
 
-from shared.adapter.qq_errors import is_terminal_qq_error_text
 from shared.notify.delivery import (
     DeliveryCapture,
     DeliveryResult,
@@ -28,14 +27,14 @@ def failed_target_ids(delivery: DeliveryResult) -> tuple[list[str], list[str]]:
         for target in delivery.targets
         if target.target_type == "group"
         and not target.success
-        and not is_terminal_qq_error_text(target.error)
+        and target.outcome is None
     ]
     users = [
         target.target_id
         for target in delivery.targets
         if target.target_type == "user"
         and not target.success
-        and not is_terminal_qq_error_text(target.error)
+        and target.outcome is None
     ]
     return groups, users
 
@@ -667,7 +666,10 @@ class LiveNotificationDelivery:
             setattr(state, f"pending_{status}_users", pending.users)
             await self._persist(room_id)
 
-        async def checkpoint(_kind: str, _target: str, _next_part: int) -> None:
+        async def persist() -> None:
+            pending = getattr(state, f"pending_{status}_delivery")
+            setattr(state, f"pending_{status}_groups", pending.groups)
+            setattr(state, f"pending_{status}_users", pending.users)
             await self._persist(room_id)
 
         delivery = await self._sender.send_notification(
@@ -682,7 +684,7 @@ class LiveNotificationDelivery:
             prefetched_images=prefetched_images,
             pending=saved,
             on_prepared=prepared,
-            on_part_sent=checkpoint,
+            persist=persist,
             is_target_active=is_target_active,
         )
         if delivery.all_succeeded:

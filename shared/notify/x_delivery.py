@@ -1,11 +1,20 @@
 """X 旧名单中的回执标记和 v2 分段计划，供发送和历史恢复共同使用。"""
 
-from hashlib import sha256
-from typing import List
+import json
+import re
+from base64 import urlsafe_b64encode
+from collections.abc import Callable, Iterable
+from hashlib import file_digest, sha256
+from pathlib import Path
+from typing import TYPE_CHECKING, List, NamedTuple
 
-from nonebot.adapters.onebot.v11.message import Message
+from nonebot.adapters.onebot.v11.message import Message, MessageSegment
 
 from shared.adapter.ids import normalize_target_id
+from shared.notify.message_template import build_message_from_template
+
+if TYPE_CHECKING:
+    from utils.x_api.models import TweetItem
 
 # -1 只说明老版本停止重试。-2 已由旧交接流程占用。
 COMPLETED_TARGET = -1
@@ -15,6 +24,26 @@ REJECTED_TARGET = -4
 UNKNOWN_TARGET = -5
 ROSTER_PREFIX = "roster:"
 MAX_MEDIA_PER_MESSAGE = 10
+
+
+def render_tweet(
+    tweet: TweetItem,
+    template: str,
+    media: Callable[[], Iterable[MessageSegment | str]],
+) -> Message:
+    """发送与带模板的历史导入使用同一套占位符及分段规则。"""
+    return build_message_from_template(
+        template,
+        {
+            "name": tweet.name or tweet.username,
+            "username": tweet.username,
+            "time": tweet.format_time(),
+            "text": tweet.text or "",
+            "url": tweet.url,
+            "tweet_id": str(tweet.id),
+        },
+        {"media": media},
+    )
 
 
 def pending_offsets(entries: list[tuple[str, int]]) -> dict[str, int]:
@@ -42,9 +71,69 @@ def batch_plan_fingerprint(batch_kinds: list[str], *, at_all: bool = False) -> s
     return "|".join(parts)
 
 
-def plan_fingerprint(batches: List[Message], *, at_all_enabled: bool) -> str:
+def layout_fingerprint(batches: List[Message], *, at_all_enabled: bool) -> str:
     legacy = batch_plan_fingerprint([_batch_kind_key(batch) for batch in batches])
     return "v2:" + sha256(f"{at_all_enabled}:{legacy}".encode()).hexdigest()
+
+
+class SavedPlan(NamedTuple):
+    layout: str
+    at_all: bool | None
+    body: str
+
+
+def saved_plan(fingerprint: str) -> SavedPlan:
+    match = re.fullmatch(r"(v2:[0-9a-f]{64}):([01]):([a-zA-Z0-9_-]{43}=)", fingerprint)
+    if not match:
+        return SavedPlan(fingerprint, None, "")
+    layout, prefix, body = match.groups()
+    return SavedPlan(layout, prefix == "1", body)
+
+
+def retry_offsets(
+    entries: list[tuple[str, int]],
+    previous: SavedPlan,
+    current: SavedPlan,
+    *,
+    group: bool,
+) -> dict[str, int]:
+    """先按目标核对旧证据，再把名单写到新指纹下。群提醒不影响私聊。"""
+    offsets = pending_offsets(entries)
+    if previous == current or (
+        not group and current.body and previous.body == current.body
+    ):
+        return offsets
+    for name, value in offsets.items():
+        if value == CONFIRMED_TARGET:
+            offsets[name] = COMPLETED_TARGET
+        elif value < UNKNOWN_TARGET:
+            offsets[name] = UNKNOWN_TARGET
+        elif value > 0:
+            offsets[name] = 0
+    return offsets
+
+
+def plan_fingerprint(batches: List[Message], *, at_all_enabled: bool) -> str:
+    """保留 v2 布局，追加群提醒开关与不含提醒的正文摘要，合计小于 128 字符。"""
+    layout = layout_fingerprint(batches, at_all_enabled=at_all_enabled)
+    parts = []
+    for batch in batches:
+        segments = []
+        for segment in batch:
+            data = segment.data
+            file = data.get("file")
+            if segment.type in ("image", "video") and str(file).startswith("file:"):
+                # X 重试下载使用随机文件名。同一文件名也可能已换成另一份内容。
+                with Path.from_uri(str(file)).open("rb") as source:
+                    digest = file_digest(source, "sha256").hexdigest()
+                data = {**data, "file": {"sha256": digest}}
+            segments.append((segment.type, data))
+        parts.append(segments)
+    encoded = json.dumps(
+        parts, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    body = urlsafe_b64encode(sha256(encoded.encode()).digest()).decode()
+    return f"{layout}:{int(at_all_enabled)}:{body}"
 
 
 def _chunk_media(media: Message, *, size: int = MAX_MEDIA_PER_MESSAGE) -> list[Message]:

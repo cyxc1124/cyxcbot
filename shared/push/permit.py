@@ -17,6 +17,9 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from shared.adapter.ids import live_room_number
+from shared.push.types import PLUGIN_LIVE_MONITOR
+
 type _Scope = tuple[object, ...]
 _PENDING = "push.pending_invalidations"
 _RETIRED = "push.retired_reservations"
@@ -58,6 +61,17 @@ def _release(session: Session, transaction) -> None:
             gate.open.set()
 
 
+def live_recipient(
+    room: str, event_type: str, event_id: str, member: str
+) -> tuple[str, str, str, str]:
+    """Aliases share stop evidence, never the subscription identity itself."""
+    number = live_room_number(room)
+    prefix, sep, suffix = event_id.partition(":")
+    if number and sep and live_room_number(prefix) == number:
+        event_id = f"{number}:{suffix}"
+    return number or room, event_type, event_id, member
+
+
 def invalidate(
     db: AsyncSession,
     *,
@@ -66,6 +80,8 @@ def invalidate(
     target_pk: int | None = None,
     membership: tuple[str, str, str] | None = None,
     source: tuple[str, str] | None = None,
+    live_room: str | None = None,
+    live_member: tuple[str, str, str, str] | None = None,
     policy: bool = False,
 ) -> None:
     """Close just the affected scopes before issuing revocation SQL."""
@@ -81,6 +97,11 @@ def invalidate(
         ("target", target_pk),
         ("membership", membership),
         ("source", source),
+        (
+            "live_room",
+            (live_room_number(live_room) or live_room) if live_room else None,
+        ),
+        ("live_member", live_member),
         ("policy", True if policy else None),
     ):
         if value is None:
@@ -169,6 +190,11 @@ class SubmissionPermit:
             ("target", target.id),
             ("batch", batch_id),
         ]
+        if item.source_plugin == PLUGIN_LIVE_MONITOR:
+            recipient = live_recipient(
+                item.source_key, item.event_type, item.event_id, member[-1]
+            )
+            scopes.extend((("live_room", recipient[0]), ("live_member", recipient)))
         if watch_policy:
             scopes.append(("policy", True))
         self._gates = tuple(_fence(scope) for scope in scopes)

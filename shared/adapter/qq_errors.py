@@ -188,6 +188,8 @@ def is_qq_send_rejection(exc: BaseException) -> bool:
 
 def is_terminal_qq_error_text(error: str | None) -> bool:
     """判断当前通知是否应终止重试，不按日志级别推断。"""
+    if error == QQDeliveryUncertainError.message:
+        return True
     try:
         code = int((error or "").split(maxsplit=1)[0])
     except ValueError, IndexError:

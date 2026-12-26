@@ -55,6 +55,7 @@ from shared.push.live_sources import (
     is_live_dedupe_key,
     live_receipts,
     live_room_variants,
+    live_target_conflicts,
     project_live_subscription,
     removable_live_items,
 )
@@ -786,12 +787,14 @@ class PushQueueStore:
                 return None
             target = match[0]
             db.expunge(target)
-            if (
-                attempt_id is None
-                and match[2] == PLUGIN_LIVE_MONITOR
-                and not await project_live_subscription(db, match[3], target)
-            ):
-                return None
+            if match[2] == PLUGIN_LIVE_MONITOR:
+                item = await db.get(PushQueueItem, item_id)
+                if item is None or await live_target_conflicts(db, item, target):
+                    return None
+                if attempt_id is None and not await project_live_subscription(
+                    db, match[3], target
+                ):
+                    return None
             return target
 
     async def plan_epochs(self, batch_id: int) -> dict[int, int]:
