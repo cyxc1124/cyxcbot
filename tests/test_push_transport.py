@@ -1,10 +1,11 @@
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from push_collection import stage_collected
 from test_push_dispatcher import (
     CHANNEL_OFFICIAL_QQ,
-    REASON_OFFLINE_BACKLOG,
     PlannedTarget,
     PushEnqueueRequest,
     ReleaseValidationResult,
@@ -22,6 +23,25 @@ from shared.push import PreparedPushMessage
 dispatcher_env = _fixture
 
 
+@pytest.mark.parametrize("scope", ["group", "user"])
+@pytest.mark.parametrize(
+    "address,channel", [("010001", "official_qq"), ("OPENID_B", "onebot")]
+)
+async def test_conflicting_channel_never_reaches_transport(scope, address, channel):
+    with pytest.raises(ValueError, match="通道"):
+        PlannedTarget(scope, address, channel=channel)
+
+    # Existing persisted rows must also agree with the actual wire destination.
+    guard = SimpleNamespace(
+        target=SimpleNamespace(
+            target_type=scope, target_id=address.lstrip("0"), channel=channel
+        )
+    )
+    send = outbound.send_group if scope == "group" else outbound.send_user
+    with pytest.raises(DeliveryCancelledError, match="通道"):
+        await send(address, Message("test"), can_send=guard)
+
+
 def req(**kw):
     return PushEnqueueRequest(
         platform="bilibili",
@@ -29,7 +49,8 @@ def req(**kw):
         event_type="dynamic",
         source_key="100",
         event_id="400",
-        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        event_time=datetime.now(timezone.utc),
+        enqueue_reason="",
         targets=[PlannedTarget("group", "OPENID_B", **kw)],
     )
 
@@ -58,8 +79,8 @@ async def _dispatch_text(env, scope, address, *, automatic=False):
         request.enqueue_reason = ""
         request.event_time = channels.get_state(CHANNEL_OFFICIAL_QQ).recovered_at
         async with dispatcher.session() as session, session.begin():
-            event = await dispatcher.stage_event(
-                request, session=session, auto_targets={(scope, address)}
+            event = await stage_collected(
+                dispatcher, request, session=session, auto_targets={(scope, address)}
             )
         await clock.drive_until(dispatcher.start_auto(event))
     else:
@@ -113,12 +134,21 @@ async def test_onebot_requires_message_id(
     "status, body, expected",
     [
         (200, {"id": "sent"}, "sent"),
+        (200, {"id": "sent", "timestamp": ""}, "uncertain"),
+        (200, {"id": "sent", "timestamp": "0"}, "sent"),
         (200, {}, "uncertain"),
         (200, {"id": " "}, "uncertain"),
         (200, {"code": 40034101}, "uncertain"),
         (200, {"code": 40054010, "id": "conflicting"}, "uncertain"),
         (202, {"code": 40054010}, "uncertain"),
+        (400, {"code": 40054010, "id": "conflicting"}, "uncertain"),
+        (401, {"id": "conflicting"}, "uncertain"),
+        (403, {"id": "conflicting"}, "uncertain"),
+        (404, {"id": "conflicting"}, "uncertain"),
+        (405, {"id": "conflicting"}, "uncertain"),
+        (429, {"id": "conflicting"}, "uncertain"),
         (400, {"code": 40054010}, "sent"),
+        (400, {"code": 40054010, "id": " "}, "sent"),
         (403, {"code": 40034101}, "sent"),
         (502, {"code": 502}, "uncertain"),
         (503, {"code": 40054010}, "uncertain"),
@@ -133,7 +163,7 @@ async def test_qq_message_receipt(
     from nonebot.drivers import Response
     from yarl import URL
 
-    calls = []
+    calls, authorizations = [], []
 
     class Transport:
         _call_api = Adapter._call_api
@@ -146,6 +176,7 @@ async def test_qq_message_receipt(
 
         async def request(self, request):
             if request.url.path == "/ready":
+                authorizations.append(self)
                 return Response(200, content=b'{"access_token":"","expires_in":3600}')
             assert request.url.path.endswith("/messages")
             calls.append((self, request.json["content"]))
@@ -154,7 +185,7 @@ async def test_qq_message_receipt(
             return Response(status, content=json.dumps(body).encode())
 
     # 自动调度不能重试单一账号，人工放行不能切换到另一个账号继续尝试。
-    automatic = status == 502
+    automatic = status in {429, 502}
     bots = [
         Bot(Transport(), str(i), SimpleNamespace(id=str(i), secret=""))
         for i in range(1 if automatic else 2)
@@ -164,17 +195,18 @@ async def test_qq_message_receipt(
     target = await _dispatch_text(
         dispatcher_env, scope, "OPENID_B", automatic=automatic
     )
-    if status == 400:
+    if status == 400 and expected == "sent":
         assert calls == [
             (bots[0].adapter, "hello https://example.invalid/"),
             (bots[0].adapter, "hello"),
         ]
-    elif status == 403:
+    elif status == 403 and expected == "sent":
         assert calls == [
             (bot.adapter, "hello https://example.invalid/") for bot in bots
         ]
     else:
         assert len(calls) == 1
+        assert authorizations == [bots[0].adapter]
     assert target.status == expected
     assert target.part_progress == int(expected == "sent")
 

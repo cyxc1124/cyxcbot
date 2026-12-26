@@ -4,7 +4,7 @@ import asyncio
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import event, update
 from test_push_dispatcher import TargetSendResult, _FakeHandler
 from test_push_dispatcher import dispatcher_env as _fixture
 from test_push_shutdown import _stage
@@ -37,7 +37,7 @@ async def test_claim_expires_after_final_read_before_transport(
         return result
 
     async def send(*args, can_send, on_part_sent, **kwargs):
-        if await can_send.before_part():
+        if await can_send.before_part() and can_send.take_permit():
             packets.append(1)
             await on_part_sent(1)
         return TargetSendResult(bool(packets), actually_attempted=bool(packets))
@@ -84,25 +84,48 @@ async def test_failed_recovery_does_not_block_subsequent_pages(
     assert await store.count_pending() == 3
 
 
-async def test_abort_retains_lease_for_outstanding_receipt(dispatcher_env, monkeypatch):
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_stop_retains_lease_for_outstanding_receipt(
+    dispatcher_env, monkeypatch, disconnect
+):
     store, d, *_ = dispatcher_env
-    renewed = asyncio.Event()
+    renewed = asyncio.Queue()
     submitted = asyncio.Event()
     actual = outbox.renew
+    now = utcnow()
+    monkeypatch.setattr(outbox, "utcnow", lambda: now)
     monkeypatch.setattr(outbox, "LEASE", timedelta(seconds=1.5))
 
     async def renew(db, claim):
+        nonlocal now
+        active = d._active_batches[claim.batch_id]
+        stopped = (
+            active.channel_abort_events["onebot"].is_set()
+            if disconnect
+            else active.abort_event.is_set()
+        )
+        # Exercise two real renewals across the original lease without making
+        # their validity depend on whether the host schedules a tick in 1.5 s.
+        if stopped:
+            now += timedelta(milliseconds=800)
         updated = await actual(db, claim)
-        if updated and d._active_batches[claim.batch_id].abort_event.is_set():
-            renewed.set()
+        if updated and stopped:
+            event.listen(
+                db.sync_session,
+                "after_commit",
+                lambda _: renewed.put_nowait(updated.expires_at),
+                once=True,
+            )
         return updated
 
     async def send(*args, can_send, on_part_sent, **kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
+        original = now + outbox.LEASE
         submitted.set()
-        await asyncio.wait_for(renewed.wait(), 3)
-        renewed.clear()
-        await asyncio.wait_for(renewed.wait(), 3)
+        first = await asyncio.wait_for(renewed.get(), 3)
+        second = await asyncio.wait_for(renewed.get(), 3)
+        assert original < now < first < second
         await on_part_sent(1)
         return TargetSendResult(True, part_progress=1)
 
@@ -113,7 +136,16 @@ async def test_abort_retains_lease_for_outstanding_receipt(dispatcher_env, monke
     plan = await _stage(d)
     task = d.start_auto(plan)
     await asyncio.wait_for(submitted.wait(), 3)
-    batch = await d.abort_batch(plan.batch_id)
-    await task
+    if disconnect:
+        await d.channel_service.record_channel_disconnected(
+            "onebot", still_connected=False
+        )
+        await d.channel_service.record_channel_connected("onebot")
+        await task
+        batch = await d.get_batch(plan.batch_id)
+    else:
+        batch = await d.abort_batch(plan.batch_id)
+        await task
     assert batch.status == "completed"
+    assert batch.abort_requested is not disconnect
     assert (await store.get_item(plan.item_id)).targets[0].status == "sent"

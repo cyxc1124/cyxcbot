@@ -129,13 +129,22 @@ async def test_reserve_media_only_after_upload(
             == {
                 "sent": "sent",
                 "fallback": "sent",
-                "missing_ref": "failed",
-                "upload_timeout": "failed",
+                "missing_ref": "pending",
+                "upload_timeout": "pending",
                 "post_timeout": "uncertain",
                 "missing_id": "uncertain",
             }[outcome]
         )
         assert target.part_progress == int(outcome in ("sent", "fallback"))
+        if outcome in ("missing_ref", "upload_timeout"):
+            audit = (await dispatcher.list_records(queue_item_id=queued.item_id))[0][0][
+                0
+            ]
+            assert audit.target_failed == 0 and target.in_flight_part is None
+            assert (
+                dispatcher_env[2].last_sent_at(CHANNEL_OFFICIAL_QQ, scope, "OPENID_B")
+                is None
+            )
 
 
 async def test_multipart_upload_preserves_sequence_on_resume(monkeypatch):

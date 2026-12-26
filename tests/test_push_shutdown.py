@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from push_collection import stage_collected
 from sqlalchemy import event as sql_event
 from sqlalchemy.orm import Session
 from test_push_dispatcher import (
@@ -23,7 +24,8 @@ dispatcher_env = _fixture
 
 async def _stage(dispatcher, event_id="500", group="10001"):
     async with dispatcher.session() as db, db.begin():
-        return await dispatcher.stage_event(
+        return await stage_collected(
+            dispatcher,
             _part_request(event_id, group),
             session=db,
             auto_targets={("group", group)},
@@ -43,11 +45,12 @@ async def test_shutdown_stops_sends_even_while_manual_claim_holds_lock(
 
     async def send(*args, can_send, on_part_sent, **kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         sent.append(1)
         submitted.set()
         await receipt.wait()
         await on_part_sent(1)
-        if await can_send.before_part():
+        if await can_send.before_part() and can_send.take_permit():
             sent.append(2)
         return TargetSendResult(False, part_progress=1, total_parts=2)
 
@@ -99,8 +102,8 @@ async def test_shutdown_settles_unstarted_auto_plan(dispatcher_env, mode):
     handler = _FakeHandler(active_groups={"100": {"10001"}})
     d.register_handler("dynamic_monitor", handler)
     async with d.session() as db, db.begin():
-        event = await d.stage_event(
-            _part_request("504"), session=db, auto_targets={("group", "10001")}
+        event = await stage_collected(
+            d, _part_request("504"), session=db, auto_targets={("group", "10001")}
         )
         if mode != "committed":
             await d.shutdown()
@@ -147,6 +150,7 @@ async def test_auto_claim_survives_replay_and_failed_audit(dispatcher_env, monke
 
     async def unknown(*args, can_send, **kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         calls.append(1)
         return TargetSendResult(False, error="unknown")
 
@@ -180,6 +184,7 @@ async def test_orphan_reuses_partial_audit_before_counting(
     async def send(item, prepared, target, *, can_send, on_part_sent, **kwargs):
         if target.target_id == "10001":
             assert await can_send.before_part()
+            assert can_send.take_permit()
             await on_part_sent(1)
             delivered.set()
             return TargetSendResult(True, part_progress=1)
@@ -243,6 +248,7 @@ async def test_waiter_cannot_discard_in_flight_receipt(dispatcher_env, mode):
 
     async def send(*args, can_send, on_part_sent, **kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         submitted.set()
         await receipt.wait()
         await on_part_sent(1)
@@ -303,8 +309,8 @@ async def test_late_commits_ignore_rollback_and_isolate_cleanup_errors(
     async with d.session() as db:
 
         async def stage(key):
-            return await d.stage_event(
-                _part_request(key), session=db, auto_targets={("group", "10001")}
+            return await stage_collected(
+                d, _part_request(key), session=db, auto_targets={("group", "10001")}
             )
 
         rolled_back = await stage("700")
@@ -359,6 +365,38 @@ async def test_repeated_cancel_cannot_interrupt_manual_handoff(
     await d.wait_for_batch(replay.batch_id)
     assert (await d.get_batch(replay.batch_id)).status == "completed"
     assert len(handler.sent_log) == 1
+
+
+async def test_late_manual_commit_after_shutdown_scan_returns_to_pending(
+    dispatcher_env, monkeypatch
+):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    store, d, *_ = dispatcher_env
+    handler = _FakeHandler(active_groups={"100": {"10001"}})
+    d.register_handler("dynamic_monitor", handler)
+    iid = (await store.enqueue(_part_request("705"))).item_id
+    saving, resume = asyncio.Event(), asyncio.Event()
+    commit = AsyncSession.commit
+
+    async def pause_before_commit(db):
+        saving.set()
+        await resume.wait()
+        await commit(db)
+
+    monkeypatch.setattr(AsyncSession, "commit", pause_before_commit)
+    pending = asyncio.create_task(d.release_items([iid], command_id="late"))
+    try:
+        await asyncio.wait_for(saving.wait(), 2)
+        await asyncio.wait_for(d.shutdown(timeout=0.1), 2)
+        assert not pending.done() and not await d.list_batches()
+    finally:
+        resume.set()
+        result = await pending
+    assert result.accepted_ids == [iid]
+    assert not handler.sent_log and not d._active_batches
+    assert (await d.get_batch(result.batch_id)).status == "aborted"
+    assert (await store.get_item(iid)).status == "pending"
 
 
 async def test_abort_unstarted_manual_batch_without_local_worker(dispatcher_env):

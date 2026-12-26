@@ -1,0 +1,214 @@
+"""Serialize approval and policy changes on the persisted push settings version."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Mapping
+
+from sqlalchemy import and_, bindparam, case, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from shared.db.defaults import utcnow
+from shared.db.models import (
+    PushBatch,
+    PushPlanTarget,
+    PushQueueItem,
+    PushQueueTarget,
+    SystemSetting,
+)
+from shared.db.models import (
+    PushDispatchJob as Job,
+)
+from shared.db.setting_lock import lock_setting
+from shared.push.after_commit import on_commit
+from shared.push.outbox import CLAIMED, READY
+from shared.push.settings import (
+    DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED,
+    DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+    MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+    MAX_PUSH_TARGET_INTERVAL_SECONDS,
+    MIN_PUSH_TARGET_INTERVAL_SECONDS,
+    online_deadline,
+)
+from shared.push.types import (
+    EVENT_TYPE_DYNAMIC,
+    EVENT_TYPE_VIDEO,
+    PLATFORM_BILIBILI,
+    TRIGGER_MODE_AUTO,
+    ensure_utc,
+)
+
+VERSION_KEY = "__push_policy_version__"
+TIMEOUT_KEY = "dynamic_online_push_timeout_minutes"
+FIELDS = ("push_target_interval_seconds", "push_auto_rate_limit_enabled", TIMEOUT_KEY)
+
+
+@dataclass(frozen=True)
+class Policy:
+    version: int
+    push_target_interval_seconds: int
+    push_auto_rate_limit_enabled: bool
+    dynamic_online_push_timeout_minutes: int
+
+    def values(self) -> dict[str, int | bool]:
+        return {key: getattr(self, key) for key in FIELDS}
+
+    def release_interval(self, effective: Mapping[str, int | bool]) -> int:
+        # A failed reload must not silently accelerate an administrator's batch.
+        return max(
+            self.push_target_interval_seconds,
+            int(effective["push_target_interval_seconds"]),
+        )
+
+    @property
+    def auto_interval(self) -> int:
+        return (
+            self.push_target_interval_seconds
+            if self.push_auto_rate_limit_enabled
+            else 0
+        )
+
+    def automatic_rate(
+        self,
+        active_interval: int,
+        *,
+        interval: int,
+        enabled: bool | None,
+    ) -> tuple[int, bool]:
+        """Later reloads must not weaken the limit approved for this batch."""
+        limit = max(self.auto_interval, active_interval)
+        if enabled or (enabled is None and self.push_auto_rate_limit_enabled):
+            limit = max(limit, interval)
+        return limit or interval, bool(limit)
+
+
+def stricter_timeout(current: int, proposed: int) -> int:
+    """A zero timeout has no upper bound."""
+    return min(current, proposed) if current and proposed else current or proposed
+
+
+def parse_policy(raw: Mapping[str, str]) -> Policy:
+    """Use the same legacy defaults and bounds for approval and hot reload."""
+
+    def number(key, default, minimum, maximum):
+        try:
+            value = int(raw.get(key, default))
+        except ValueError:
+            value = default
+        return max(minimum, min(maximum, value))
+
+    enabled = raw.get(
+        "push_auto_rate_limit_enabled", str(DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED)
+    )
+    return Policy(
+        int(raw.get(VERSION_KEY, 0)),
+        number(
+            "push_target_interval_seconds",
+            DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+            MIN_PUSH_TARGET_INTERVAL_SECONDS,
+            MAX_PUSH_TARGET_INTERVAL_SECONDS,
+        ),
+        enabled.lower() in ("1", "true", "yes", "on"),
+        number(
+            TIMEOUT_KEY,
+            DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+            0,
+            MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
+        ),
+    )
+
+
+async def read_policy(session: AsyncSession, *, lock: bool = False) -> Policy:
+    """When locking, hold through the caller's approval or settings commit."""
+    query = select(SystemSetting.key, SystemSetting.value).where(
+        SystemSetting.key.in_((*FIELDS, VERSION_KEY))
+    )
+    if lock:
+        await lock_setting(session, VERSION_KEY, "0")
+        query = query.with_for_update()
+    return parse_policy(dict((await session.execute(query)).all()))
+
+
+async def apply_policy_update(
+    session: AsyncSession, values: dict[str, str], current: Policy
+) -> Policy:
+    """Prepare one version under the same lock as automatic and manual approval."""
+    from shared.push.permit import invalidate
+
+    invalidate(session, policy=True)
+    previous = {key: str(value) for key, value in current.values().items()}
+    saved = parse_policy({**previous, **values, VERSION_KEY: str(current.version + 1)})
+    minutes = saved.dynamic_online_push_timeout_minutes
+    old_minutes = current.dynamic_online_push_timeout_minutes
+    if minutes and (not old_minutes or minutes < old_minutes):
+        await _tighten_jobs(session, minutes)
+    return saved
+
+
+async def _tighten_jobs(session: AsyncSession, minutes: int) -> None:
+    from shared.push.dispatcher import get_push_dispatcher
+
+    # Each automatic batch approves one event. Use its immutable plan, not the
+    # mutable current_batch_id, and fetch only one target even for large groups.
+    first_target = (
+        select(func.min(PushPlanTarget.target_pk))
+        .where(PushPlanTarget.batch_id == Job.batch_id)
+        .correlate(Job)
+        .scalar_subquery()
+    )
+    rows = await session.execute(
+        select(
+            Job.batch_id,
+            Job.auto_deadline_at,
+            PushQueueItem.platform,
+            PushQueueItem.event_type,
+            PushQueueItem.event_time,
+            PushQueueItem.event_time_reliable,
+        )
+        .select_from(Job)
+        .join(PushBatch, PushBatch.id == Job.batch_id)
+        .join(PushQueueTarget, PushQueueTarget.id == first_target)
+        .join(PushQueueItem, PushQueueItem.id == PushQueueTarget.item_id)
+        .where(
+            Job.phase.in_((READY, CLAIMED)),
+            PushBatch.trigger_mode == TRIGGER_MODE_AUTO,
+            PushQueueItem.platform == PLATFORM_BILIBILI,
+            PushQueueItem.event_type.in_((EVENT_TYPE_DYNAMIC, EVENT_TYPE_VIDEO)),
+        )
+        .order_by(Job.batch_id)
+    )
+    deadlines: dict[int, datetime] = {}
+    for row in rows:
+        try:
+            deadline = online_deadline(row, minutes)
+        except ValueError, OverflowError:
+            deadline = utcnow()
+        previous = ensure_utc(row.auto_deadline_at)
+        if previous is None or deadline < previous:
+            deadlines[row.batch_id] = deadline
+    if not deadlines:
+        return
+
+    # A claim can race the read above. Only shorten handoff, never a worker's
+    # receipt lease. A relaxation never modifies the stored deadline.
+    cutoff = bindparam("cutoff", type_=Job.auto_deadline_at.type)
+    await session.execute(
+        update(Job.__table__)
+        .where(
+            Job.batch_id == bindparam("bid"),
+            or_(Job.phase == READY, Job.phase == CLAIMED),
+            or_(Job.auto_deadline_at.is_(None), Job.auto_deadline_at > cutoff),
+        )
+        .values(
+            auto_deadline_at=cutoff,
+            expires_at=case(
+                (and_(Job.phase == READY, Job.expires_at > cutoff), cutoff),
+                else_=Job.expires_at,
+            ),
+        ),
+        [{"bid": bid, "cutoff": value} for bid, value in deadlines.items()],
+    )
+
+    on_commit(session, lambda: get_push_dispatcher().tighten_deadlines(deadlines))

@@ -106,14 +106,8 @@ from shared.db.models import (
     XTimelineCapture,
 )
 from shared.logging.levels import default_log_levels, normalize_log_level
-from shared.push.settings import (
-    DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
-    DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED,
-    DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
-    MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
-    MAX_PUSH_TARGET_INTERVAL_SECONDS,
-    MIN_PUSH_TARGET_INTERVAL_SECONDS,
-)
+from shared.push import policy
+from shared.push.after_commit import on_commit
 from shared.security.crypto import decrypt_value, encrypt_value
 
 ReloadCallback = Callable[[AppConfigSnapshot], Awaitable[None]]
@@ -180,15 +174,6 @@ SETTING_KEYS = {
     "official_qq_app_secret_encrypted": ("", str),
     "official_qq_is_sandbox": ("false", bool),
     "official_qq_use_websocket": ("false", bool),
-    "push_target_interval_seconds": (str(DEFAULT_PUSH_TARGET_INTERVAL_SECONDS), int),
-    "push_auto_rate_limit_enabled": (
-        str(DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED).lower(),
-        bool,
-    ),
-    "dynamic_online_push_timeout_minutes": (
-        str(DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES),
-        int,
-    ),
 }
 
 for key, default in MESSAGE_TEMPLATE_KEYS.items():
@@ -206,6 +191,13 @@ class ConfigService:
 
     def __init__(self) -> None:
         self._snapshot = AppConfigSnapshot()
+        self._push_loaded: policy.Policy | None = None
+        self._push_applied: policy.Policy | None = None
+        self._push_write_version = 0
+        self.push_active_timeout = 0
+        self.push_auto_interval = 0
+        self.pending_release_interval = 0
+        self.push_policy_changed = asyncio.Event()
         self._reload_callbacks: List[ReloadCallback] = []
         self._reload_lock = asyncio.Lock()
         self._reload_task: asyncio.Task[AppConfigSnapshot] | None = None
@@ -263,7 +255,13 @@ class ConfigService:
         self._check_open()
         async with get_session() as session:
             async with session.begin():
-                settings = await self._load_settings(session)
+                settings, push = await self._load_settings(session)
+                self.observe_push_policy(push)
+                if push.version != (self.push_effective_version or 0):
+                    # Recover any missed deadline notifications before relaxing limits.
+                    from shared.push.dispatcher import get_push_dispatcher
+
+                    await get_push_dispatcher().restore_deadlines(session)
                 (
                     dynamic_mapping,
                     dynamic_user_mapping,
@@ -516,18 +514,7 @@ class ConfigService:
             official_qq_app_secret_set=bool(official_qq_secret_encrypted),
             official_qq_is_sandbox=settings.get("official_qq_is_sandbox", False),
             official_qq_use_websocket=settings.get("official_qq_use_websocket", False),
-            push_target_interval_seconds=settings.get(
-                "push_target_interval_seconds",
-                DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
-            ),
-            push_auto_rate_limit_enabled=settings.get(
-                "push_auto_rate_limit_enabled",
-                DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED,
-            ),
-            dynamic_online_push_timeout_minutes=settings.get(
-                "dynamic_online_push_timeout_minutes",
-                DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
-            ),
+            **push.values(),
         )
         bilibili_account_pool.configure(bilibili_accounts)
         apply_nonebot_superusers(self._snapshot.nonebot_superusers)
@@ -540,7 +527,56 @@ class ConfigService:
             len(live_mapping),
             len(x_mapping),
         )
+        self._push_loaded = push
+        if asyncio.current_task() is not self._reload_task:
+            self._apply_push_policy(push)
         return self._snapshot
+
+    @property
+    def push_effective_version(self) -> int | None:
+        return self._push_applied.version if self._push_applied else None
+
+    @property
+    def push_effective(self) -> dict[str, int | bool]:
+        return (self._push_applied or policy.parse_policy({})).values()
+
+    @property
+    def push_observed_version(self) -> int:
+        """All restrictions through this committed version are enforced locally."""
+        return self._push_write_version
+
+    @property
+    def push_policy_pending(self) -> bool:
+        return self._push_write_version > (self.push_effective_version or 0)
+
+    def _wake_policy_waiters(self) -> None:
+        previous = self.push_policy_changed
+        self.push_policy_changed = asyncio.Event()
+        previous.set()
+
+    def observe_push_policy(self, saved: policy.Policy) -> None:
+        """Apply restrictions immediately, including writes with a lost commit reply."""
+        if saved.version <= self._push_write_version:
+            return
+        self._push_write_version = saved.version
+        self.pending_release_interval = max(
+            self.pending_release_interval, saved.push_target_interval_seconds
+        )
+        self.push_auto_interval = max(self.push_auto_interval, saved.auto_interval)
+        self.push_active_timeout = policy.stricter_timeout(
+            self.push_active_timeout, saved.dynamic_online_push_timeout_minutes
+        )
+        self._wake_policy_waiters()
+
+    def _apply_push_policy(self, loaded: policy.Policy) -> None:
+        # A newer write can commit while a callback still holds an older snapshot.
+        if loaded.version != self._push_write_version or loaded == self._push_applied:
+            return
+        self._push_applied = loaded
+        self.push_active_timeout = loaded.dynamic_online_push_timeout_minutes
+        self.push_auto_interval = loaded.auto_interval
+        self.pending_release_interval = 0
+        self._wake_policy_waiters()
 
     async def reload(self) -> AppConfigSnapshot:
         """Reload config and notify registered monitors (single-flight)."""
@@ -564,6 +600,8 @@ class ConfigService:
     async def _do_reload(self) -> AppConfigSnapshot:
         logger.info("正在从数据库热重载配置…")
         snapshot = await self.load()
+        loaded = self._push_loaded
+        succeeded = True
         for callback in list(self._reload_callbacks):
             # A callback may handle cancellation internally. Never invoke the
             # remainder of the captured callback list after shutdown.
@@ -574,9 +612,13 @@ class ConfigService:
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise
+                succeeded = False
                 logger.warning("配置热重载回调已取消")
             except Exception:
+                succeeded = False
                 logger.opt(exception=True).error("配置热重载回调执行失败")
+        if succeeded and not self._reload_closed and loaded is not None:
+            self._apply_push_policy(loaded)
         logger.info("配置热重载完成")
         return snapshot
 
@@ -587,8 +629,16 @@ class ConfigService:
                 return row.value if row else None
 
     async def set_settings(self, values: dict[str, str]) -> None:
+        if policy.VERSION_KEY in values:
+            raise ValueError("推送设置版本由系统维护")
         async with get_session() as session:
             async with session.begin():
+                if values.keys() & policy.FIELDS:
+                    current = await policy.read_policy(session, lock=True)
+                    self.observe_push_policy(current)
+                    saved = await policy.apply_policy_update(session, values, current)
+                    values = {**values, policy.VERSION_KEY: str(saved.version)}
+                    on_commit(session, lambda: self.observe_push_policy(saved))
                 for key, value in values.items():
                     row = await session.get(SystemSetting, key)
                     if row:
@@ -703,7 +753,7 @@ class ConfigService:
                 raise ValueError("所选代理不存在，请刷新页面后重新选择")
             await self.set_settings(values)
 
-    async def _load_settings(self, session) -> dict:
+    async def _load_settings(self, session) -> tuple[dict, policy.Policy]:
         result: dict = {}
         rows = (await session.scalars(select(SystemSetting))).all()
         raw = {row.key: row.value for row in rows}
@@ -717,15 +767,6 @@ class ConfigService:
                     parsed = int(default)
                 if "retention" in key:
                     result[key] = max(0, min(3650, parsed))
-                elif key == "push_target_interval_seconds":
-                    result[key] = max(
-                        MIN_PUSH_TARGET_INTERVAL_SECONDS,
-                        min(MAX_PUSH_TARGET_INTERVAL_SECONDS, parsed),
-                    )
-                elif key == "dynamic_online_push_timeout_minutes":
-                    result[key] = max(
-                        0, min(MAX_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES, parsed)
-                    )
                 elif key.startswith("dynamic") or key.startswith("x_"):
                     result[key] = max(10, min(3600, parsed))
                 elif key == "group_special_title_daily_limit":
@@ -771,7 +812,7 @@ class ConfigService:
             else:
                 result[key] = value
 
-        return result
+        return result, policy.parse_policy(raw)
 
     async def _prune_dynamic_monitor_states(
         self, session, active_uids: set[str]

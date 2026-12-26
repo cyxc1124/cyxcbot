@@ -3,40 +3,66 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+import json
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Optional
 from uuid import uuid4
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy import event, func, or_, select, update
+from sqlalchemy import and_, case, event, exists, func, or_, select, tuple_, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import with_expression
 from sqlalchemy.util import await_only
 
 from shared.db.defaults import utcnow
 from shared.db.models import (
     PushBatch,
+    PushDecision,
     PushDeliveryRecord,
     PushDispatchJob,
     PushQueueItem,
+    PushQueueTarget,
 )
 from shared.push.channel_state import (
     ChannelAvailabilityService,
     get_channel_availability_service,
 )
-from shared.push.queue_store import PushQueueStore, get_push_queue_store
+from shared.push.decisions import DYNAMIC_SCOPE, _event_key, _sources
+from shared.push.ingestion import same_event
+from shared.push.permit import invalidate
+from shared.push.queue_store import (
+    PushQueueStore,
+    get_push_queue_store,
+    select_counted_page,
+)
 from shared.push.rate_limiter import (
+    DispatchAbortedError,
     TargetRateLimiter,
     get_target_rate_limiter,
+    wait_with_abort,
 )
+from shared.push.roster import legacy_request
 from shared.push.settings import (
     DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+    is_dynamic_post,
+    online_deadline,
     validate_push_target_interval,
 )
 from shared.push.settlement import record_stop
 from shared.push.types import (
+    ACTION_EXPIRE,
+    ACTION_IGNORE,
     BATCH_STATUS_RUNNING,
+    EVENT_TYPE_PINNED,
     KNOWN_CHANNELS,
+    QUEUE_STATUS_IGNORED,
+    QUEUE_STATUS_PENDING,
+    REASON_OFFLINE_BACKLOG,
+    REASON_ONLINE_TIMEOUT,
+    SENDABLE_TARGET_STATUSES,
     TRIGGER_MODE_AUTO,
     TRIGGER_MODE_MANUAL,
     PushEnqueueRequest,
@@ -44,17 +70,117 @@ from shared.push.types import (
 )
 
 from . import approvals, outbox
+from .after_commit import on_commit
 from .approvals import ReleaseBatchResult as ReleaseBatchResult
 from .approvals import StagedEvent as StagedEvent
+from .collection import CollectionContext, original_targets
 from .contracts import PreparedPushMessage as PreparedPushMessage
 from .contracts import PushPluginHandler as PushPluginHandler
 from .contracts import ReleaseValidationResult as ReleaseValidationResult
 from .contracts import TargetSendResult as TargetSendResult
 from .contracts import resolve_effective_start as resolve_effective_start
-from .execution import BatchExecution
+from .execution import BatchExecution, check_deadline
+from .subscriptions import capture_subscriptions
 from .tasks import finish_handoff
 
 _STAGED_AUTO = "push.staged_auto"
+
+
+@dataclass(frozen=True, eq=False)
+class _HandlerRegistration:
+    """Unregistering invalidates pending checks even if the same plugin returns."""
+
+    handler: PushPluginHandler
+
+
+async def _item_records(session: AsyncSession, item_id: int, event_id: str | None):
+    record = PushDeliveryRecord
+    linked = record.queue_item_id == item_id
+    if not event_id:
+        return linked
+    item = await session.get(PushQueueItem, item_id)
+    if (
+        item is None
+        or item.event_type == EVENT_TYPE_PINNED
+        or item.event_id != event_id.strip()
+    ):
+        return linked
+
+    # After cleanup a sibling no longer appears in the queue and its linked
+    # records have a NULL foreign key. Its recipient decisions survive.
+    sibling = (
+        exists()
+        .where(same_event(PushQueueItem, item), PushQueueItem.id != item_id)
+        .correlate(None)
+    )
+    # Live aliases can share both a recipient and a truncated summary, but
+    # their subscription identities belong to different source keys.
+    event_identity = (item.platform, item.event_type, item.source_key, item.event_id)
+    target = PushQueueTarget
+    own_targets = select(
+        target.target_type + ":" + target.target_id, target.subscription_id
+    ).where(target.item_id == item_id)
+    own_recipient = tuple_(PushDecision.target_key, PushDecision.subscription_id).in_(
+        own_targets
+    )
+    own_ignore = and_(
+        PushDecision.target_key == "*",
+        PushDecision.decision == QUEUE_STATUS_IGNORED,
+        item.status == QUEUE_STATUS_IGNORED,
+    )
+    # The full capture roster is eligibility evidence, not a sibling's receipt.
+    foreign_decision = exists().where(
+        PushDecision.decision != DYNAMIC_SCOPE,
+        PushDecision.event_key.in_(_sources(*event_identity)),
+        or_(
+            PushDecision.event_key != _event_key(*event_identity),
+            ~or_(own_recipient, own_ignore),
+        ),
+    )
+    # Legacy rows have no snapshot key. Require all evidence they carry to
+    # agree, before pagination, so a conflicting record cannot crowd out a
+    # valid one. Decode the text column consistently on SQLite and PostgreSQL.
+    candidates = await session.execute(
+        select(record.id, record.targets_json, record.target_total).where(
+            record.queue_item_id.is_(None),
+            same_event(record, item),
+            record.batch_id.is_(None),
+            record.action.not_in((ACTION_IGNORE, ACTION_EXPIRE)),
+            or_(record.summary == "", record.summary == item.summary),
+            ~sibling,
+            ~foreign_decision,
+        )
+    )
+    rows = candidates.all()
+    if not rows:
+        return linked
+    recipients = set(
+        await session.execute(
+            select(target.channel, target.target_type, target.target_id).where(
+                target.item_id == item_id
+            )
+        )
+    )
+    matches = [
+        key for key, raw, count in rows if _matching_targets(raw, count, recipients)
+    ]
+    return or_(linked, record.id.in_(matches))
+
+
+def _matching_targets(raw, count, recipients):
+    try:
+        targets = json.loads(raw)
+    except TypeError, ValueError, RecursionError:
+        return False
+    if not isinstance(targets, list) or len(targets) != count:
+        return False
+    for target in targets:
+        if not isinstance(target, dict):
+            return False
+        key = tuple(target.get(k) for k in ("channel", "target_type", "target_id"))
+        if not all(isinstance(k, str) for k in key) or key not in recipients:
+            return False
+    return True
 
 
 @dataclass
@@ -66,6 +192,23 @@ class _ActiveBatchState:
     claim: outbox.Claim | None = None
     automatic: bool = False
     auto_rate_limit_enabled: bool = False
+    auto_deadline_at: datetime | None = None
+    deadline_reached: asyncio.Event = field(default_factory=asyncio.Event)
+    initialized: bool = False
+    initial_channels: set[str] = field(default_factory=set)
+    channels_lost: bool = False
+
+    def check_initial_channels(self) -> None:
+        # Once pipelines start, each owns its channel wait and any outstanding receipt.
+        if (
+            not self.initialized
+            and self.initial_channels
+            and all(
+                self.channel_abort_events[ch].is_set() for ch in self.initial_channels
+            )
+        ):
+            self.channels_lost = True
+            self.abort_event.set()
 
 
 class PushDispatcher:
@@ -81,19 +224,38 @@ class PushDispatcher:
         self._store = store
         self._rate_limiter = rate_limiter
         self._channel_service = channel_service
-        self._handlers: dict[str, PushPluginHandler] = {}
+        self._handlers: dict[str, _HandlerRegistration] = {}
         self._active_batches: dict[int, _ActiveBatchState] = {}
         self._run_id = uuid4().hex
         self._sweeper: asyncio.Task | None = None
-        self._validation_slots = asyncio.Semaphore(16)
+        self._deadlines: dict[
+            int, tuple[datetime, asyncio.TimerHandle, str | None]
+        ] = {}
+        self._reapers: set[asyncio.Task] = set()
+        self._validation_slots = {
+            ch: asyncio.Semaphore(16) for ch in (*KNOWN_CHANNELS, None)
+        }
+        # A second check after a delayed grant owns a transport slot.
+        self._final_checks = {ch: asyncio.Semaphore(2) for ch in KNOWN_CHANNELS}
         self._preparation_slots = asyncio.Semaphore(16)
+        # No single class of renders (including dual-channel messages) may
+        # consume the entire shared preparation budget.
+        self._channel_preparation = {
+            ch: asyncio.Semaphore(15) for ch in (*KNOWN_CHANNELS, None)
+        }
         self._check_waiters: dict[asyncio.Task, int] = {}
+        self._check_started: dict[asyncio.Task, float] = {}
 
         self._closing = False
-        self._lock = asyncio.Lock()
-        self._checks: dict[tuple[int, int, int], asyncio.Task] = {}
+        self._approval_lock = asyncio.Lock()
+        self._checks: dict[tuple[int, int, int, str | None], asyncio.Task] = {}
+        # Leave room for a healthy peer even when a channel stops replying.
+        self._channel_network = {ch: asyncio.Semaphore(15) for ch in KNOWN_CHANNELS}
         self._network = asyncio.Semaphore(16)
+        self._network_turn = asyncio.Lock()
+        self._validated_turn = asyncio.Lock()
         self._uploads = asyncio.Semaphore(16)
+        self._role_queries = asyncio.Semaphore(16)
 
     @staticmethod
     def session():
@@ -112,13 +274,15 @@ class PushDispatcher:
         return self._channel_service or get_channel_availability_service()
 
     def register_handler(self, source_plugin: str, handler: PushPluginHandler) -> None:
-        self._handlers[source_plugin] = handler
+        if self.get_handler(source_plugin) is not handler:
+            self._handlers[source_plugin] = _HandlerRegistration(handler)
 
     def unregister_handler(self, source_plugin: str) -> None:
         self._handlers.pop(source_plugin, None)
 
     def get_handler(self, source_plugin: str) -> Optional[PushPluginHandler]:
-        return self._handlers.get(source_plugin)
+        registration = self._handlers.get(source_plugin)
+        return registration.handler if registration else None
 
     async def on_channel_disconnected(self, channel: str) -> None:
         """Stop waiting/sending on *channel* immediately for all active batches."""
@@ -126,6 +290,7 @@ class PushDispatcher:
             ev = active.channel_abort_events.get(channel)
             if ev is not None:
                 ev.set()
+                active.check_initial_channels()
 
     def _resolve_interval(self, interval_seconds: Optional[int]) -> int:
         if interval_seconds is not None:
@@ -145,6 +310,22 @@ class PushDispatcher:
             if state.available
         }
 
+    async def begin_collection(
+        self, source_plugin: str, source_key: str, groups, users
+    ) -> CollectionContext:
+        """Capture once, before the first source await, never at page completion."""
+        started = utcnow()
+        epochs = tuple(self._epochs().items())
+        scope = await capture_subscriptions(source_plugin, source_key, groups, users)
+        return CollectionContext(
+            self._run_id,
+            source_plugin,
+            source_key,
+            started,
+            epochs,
+            tuple(scope.items()),
+        )
+
     def start(self) -> None:
         """Only started by the ready hook, after old plans have been recovered."""
         if not self._closing and (not self._sweeper or self._sweeper.done()):
@@ -158,6 +339,92 @@ class PushDispatcher:
                 logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
             await asyncio.sleep(3)
 
+    async def restore_deadlines(self, session: AsyncSession) -> None:
+        """Republish committed cutoffs even if the original commit reply was lost."""
+        job = PushDispatchJob
+        rows = await session.execute(
+            select(job.batch_id, job.auto_deadline_at).where(
+                job.run_id == self._run_id,
+                job.phase.in_((outbox.READY, outbox.CLAIMED)),
+                job.auto_deadline_at.is_not(None),
+            )
+        )
+        self.tighten_deadlines({batch_id: deadline for batch_id, deadline in rows})
+
+    def _cancel_deadline(self, bid):
+        timer = self._deadlines.pop(bid, None)
+        if timer:
+            timer[1].cancel()
+
+    def tighten_deadlines(
+        self, deadlines: dict[int, datetime], *, ticket: str | None = None
+    ) -> None:
+        """Publish committed limits before another submission can run."""
+        if self._closing:
+            return
+        for bid, deadline in deadlines.items():
+            deadline = ensure_utc(deadline)
+            if deadline is None:
+                continue
+            active = self._active_batches.get(bid)
+            if active is not None:
+                if active.auto_deadline_at is not None:
+                    deadline = min(deadline, active.auto_deadline_at)
+                active.auto_deadline_at = deadline
+                check_deadline(active)
+            current = self._deadlines.get(bid)
+            if current and current[0] <= deadline and ticket in (None, current[2]):
+                continue
+            owner = ticket or (current[2] if current else None)
+            self._cancel_deadline(bid)
+            timer = asyncio.get_running_loop().call_later(
+                max(0, (deadline - utcnow()).total_seconds()),
+                self._deadline_due,
+                bid,
+                owner,
+            )
+            self._deadlines[bid] = deadline, timer, owner
+
+    def _deadline_due(self, bid, ticket=None):
+        current = self._deadlines.get(bid)
+        if current is None or current[2] != ticket:
+            return
+        deadline, _, _ = self._deadlines.pop(bid)
+        if deadline > utcnow():
+            # Event-loop timers are monotonic. Check wall time again on wake.
+            self.tighten_deadlines({bid: deadline}, ticket=ticket)
+            return
+        active = self._active_batches.get(bid)
+        if active is not None:
+            check_deadline(active)
+            if active.claim and active.deadline_reached.is_set():
+                # The owner cancels its initial reads or drains any real receipts.
+                # A second recovery transaction would race that settlement.
+                return
+        task = asyncio.create_task(self._recover_due(bid), name=f"push-timeout-{bid}")
+        self._reapers.add(task)
+        task.add_done_callback(self._reapers.discard)
+
+    async def _recover_due(self, bid, *, shutdown=False):
+        try:
+            # Recovery revokes the old worker, which can cancel its own last
+            # read. Finish the local settlement transaction before propagating it.
+            await finish_handoff(
+                self._finalize_orphaned_aborted_batch(bid, staged_only=shutdown)
+            )
+        except Exception:
+            logger.opt(exception=True).warning(
+                "回收推送批次 {} 失败，保留待后续恢复", bid
+            )
+
+    def awaiting_predecessor(self, now: datetime):
+        """Read-only SQL predicate for the current run's ordered handoffs."""
+        return (
+            outbox.predecessor_query(PushBatch.id, now, run_id=self._run_id)
+            .correlate(PushBatch)
+            .exists()
+        )
+
     async def reconcile(self, *, shutdown=False) -> None:
         # A missed handoff is not permission to send history. A ready job
         # whose ticket was never presented is returned to manual review.
@@ -165,6 +432,8 @@ class PushDispatcher:
         # water mark so new work cannot keep a shutdown scan open indefinitely.
         after = 0
         async with self.session() as db:
+            if not shutdown:
+                await self.restore_deadlines(db)
             last = await db.scalar(select(func.max(PushDispatchJob.batch_id))) or 0
         while after < last:
             async with self.session() as db:
@@ -176,14 +445,7 @@ class PushDispatcher:
             for bid in due:
                 if bid > last:
                     return
-                try:
-                    await self._finalize_orphaned_aborted_batch(
-                        bid, staged_only=shutdown
-                    )
-                except Exception:
-                    logger.opt(exception=True).warning(
-                        "回收推送批次 {} 失败，保留待后续恢复", bid
-                    )
+                await self._recover_due(bid, shutdown=shutdown)
             after = due[-1]
 
     async def _finalize_orphaned_aborted_batch(
@@ -202,8 +464,13 @@ class PushDispatcher:
                 if active is not None:
                     active.abort_event.set()
                 await self.store.recover_interrupted_items(
-                    session=db, batch_id=batch_id, claim_token=claim.token
+                    session=db,
+                    batch_id=batch_id,
+                    claim_token=claim.token,
+                    channels_lost=active is not None and active.channels_lost,
                 )
+        if claim is not None:
+            self._cancel_deadline(batch_id)
 
     async def stage_event(
         self,
@@ -212,29 +479,111 @@ class PushDispatcher:
         session,
         auto_targets,
         interval_seconds=None,
-        auto_rate_limit_enabled=False,
+        auto_rate_limit_enabled: bool | None = None,
         reopen_terminal=False,
         epochs=None,
+        collection: CollectionContext | None = None,
     ) -> StagedEvent:
+        from shared.config.service import get_config_service
+        from shared.push.policy import read_policy, stricter_timeout
+
+        # The policy lock can outlive a connection. Never promote a candidate
+        # onto a replacement connection, even if the event clock is ahead.
+        admission = {}
+        if collection is not None:
+            request = collection.bind(request)
+            if collection.run_id == self._run_id:
+                admission = dict(collection.epochs)
+        if epochs is not None:
+            admission = {
+                ch: epoch for ch, epoch in admission.items() if epochs.get(ch) == epoch
+            }
+        # Previously queued work never receives a new online approval.
+        auto_targets = (
+            set() if legacy_request(request) else original_targets(auto_targets)
+        )
+        snapshot = await read_policy(session, lock=bool(auto_targets))
+        config = get_config_service()
+        config.observe_push_policy(snapshot)
+        interval_seconds, auto_rate_limit_enabled = snapshot.automatic_rate(
+            config.push_auto_interval,
+            interval=self._resolve_interval(
+                snapshot.push_target_interval_seconds
+                if interval_seconds is None
+                else interval_seconds
+            ),
+            enabled=auto_rate_limit_enabled,
+        )
+
+        # Source eligibility is an upper bound. A reconnect after polling or a
+        # late render must never promote historical posts to automatic delivery.
+        deadline = None
+        if auto_targets:
+            approved = set()
+            reason = request.enqueue_reason
+            for target in request.targets:
+                key = (target.target_type, target.target_id)
+                if key not in auto_targets:
+                    continue
+                channel = target.resolved_channel()
+                decision = self.channel_service.decide_for_channel(
+                    channel,
+                    request.event_time,
+                    event_time_reliable=request.event_time_reliable,
+                )
+                if (
+                    decision.action == "auto"
+                    and admission.get(channel)
+                    == self.channel_service.get_state(channel).epoch
+                ):
+                    approved.add(key)
+                elif not reason:
+                    reason = decision.reason or REASON_OFFLINE_BACKLOG
+            if approved and is_dynamic_post(request):
+                # Committed limits apply immediately. A relaxation also requires
+                # a successful reload, even if a callback failed after load().
+                minutes = stricter_timeout(
+                    config.push_active_timeout,
+                    snapshot.dynamic_online_push_timeout_minutes,
+                )
+                deadline = online_deadline(request, minutes)
+            if deadline is not None and utcnow() >= deadline:
+                approved.clear()
+                reason = reason or REASON_ONLINE_TIMEOUT
+            auto_targets = approved
+            if reason != request.enqueue_reason:
+                request = replace(request, enqueue_reason=reason)
         staged = await approvals.stage_event(
             self.store,
             request,
             session=session,
             run_id=self._run_id,
             auto_targets=auto_targets,
-            interval_seconds=self._resolve_interval(interval_seconds),
+            interval_seconds=interval_seconds,
             auto_rate_limit_enabled=auto_rate_limit_enabled,
+            auto_deadline_at=deadline,
             reopen_terminal=reopen_terminal,
-            epochs=self._epochs() if epochs is None else epochs,
+            epochs=admission,
             closing=lambda: self._closing,
         )
         if staged.ticket:
             db = session.sync_session
             if not event.contains(db, "after_transaction_end", self._cursor_ended):
                 event.listen(db, "after_transaction_end", self._cursor_ended)
-            db.info.setdefault(_STAGED_AUTO, []).append(
-                (self, staged.ticket, staged.batch_id, asyncio.current_task())
-            )
+            caller = asyncio.current_task()
+
+            def publish():
+                staged.committed.set()
+                if self._closing or caller.cancelling():
+                    db.info.setdefault(_STAGED_AUTO, []).append(
+                        (self, staged.batch_id, staged.ticket)
+                    )
+                elif deadline is not None:
+                    self.tighten_deadlines(
+                        {staged.batch_id: deadline}, ticket=staged.ticket
+                    )
+
+            on_commit(session, publish)
         return staged
 
     @staticmethod
@@ -242,12 +591,7 @@ class PushDispatcher:
         if transaction.parent is not None:
             return
         # Fast path only. A killed caller is also covered by the persisted deadline.
-        waiting = db.info.pop(_STAGED_AUTO, ())
-        late = [
-            (d, bid, ticket)
-            for d, ticket, bid, caller in waiting
-            if d._closing or caller.cancelling()
-        ]
+        late = db.info.pop(_STAGED_AUTO, ())
         if late:
             await_only(finish_handoff(PushDispatcher._return_unstarted(late)))
 
@@ -273,7 +617,13 @@ class PushDispatcher:
                 logger.opt(exception=True).warning("批次 {} 等待执行权巡检", bid)
 
     def start_auto(self, event: StagedEvent) -> asyncio.Task | None:
-        if event.batch_id is None:
+        timer = self._deadlines.get(event.batch_id)
+        if (
+            event.batch_id is None
+            or not event.ticket
+            or not event.committed.is_set()
+            or (timer and timer[2] not in (None, event.ticket))
+        ):
             return None
         return self._launch(event.batch_id, event.ticket, automatic=True)
 
@@ -289,6 +639,7 @@ class PushDispatcher:
         expected_interval_seconds=None,
         command_id=None,
         allow_uncertain=False,
+        require_handler: bool = False,
     ) -> ReleaseBatchResult:
         if not item_ids or (self._closing and not command_id):
             return approvals.closed_result(
@@ -298,7 +649,7 @@ class PushDispatcher:
             )
 
         async def approve():
-            async with self._lock:
+            async with self._approval_lock:
                 result = await approvals.approve_release(
                     self.store,
                     self.session,
@@ -312,11 +663,22 @@ class PushDispatcher:
                     expected_interval_seconds=expected_interval_seconds,
                     command_id=command_id,
                     allow_uncertain=allow_uncertain,
+                    handler_available=(
+                        lambda plugin: self.get_handler(plugin) is not None
+                    )
+                    if require_handler
+                    else None,
                     epochs=self._epochs(),
                     closing=lambda: self._closing,
                 )
                 if result.ticket:
-                    self._launch(result.batch_id, result.ticket, automatic=False)
+                    if self._closing:
+                        # A COMMIT reply can arrive after the shutdown scan.
+                        await self._return_unstarted(
+                            [(self, result.batch_id, result.ticket)]
+                        )
+                    else:
+                        self._launch(result.batch_id, result.ticket, automatic=False)
                 return replace(result, ticket=None)
 
         result = await finish_handoff(approve())
@@ -349,13 +711,51 @@ class PushDispatcher:
         if not ticket or self._closing or active.abort_event.is_set():
             return None
         bid = active.batch_id
-        async with self.session() as db, db.begin():
+        async with self.session() as db, self.store.worker_transaction(db):
             claim = await outbox.take_job(
                 db, bid, self._run_id, self._run_id, ticket=ticket
             )
             if not claim:
+                if active.automatic and await db.scalar(
+                    select(PushDispatchJob.batch_id).where(
+                        PushDispatchJob.batch_id == bid,
+                        PushDispatchJob.phase == outbox.READY,
+                        PushDispatchJob.run_id == self._run_id,
+                        PushDispatchJob.claim_token == ticket,
+                        PushDispatchJob.auto_deadline_at <= outbox.utcnow(),
+                    )
+                ):
+                    active.deadline_reached.set()
                 return None
             active.claim = claim
+        # Do not hold the writer lock while reading the immutable plan.
+        if claim.auto_deadline_at is not None:
+            self.tighten_deadlines({bid: claim.auto_deadline_at}, ticket=ticket)
+
+        async def read():
+            # Arm cancellation before fetching items. Include disconnects during
+            # approval or claim, even if the same channel is already online again.
+            async with self.session() as db:
+                channels = (
+                    await db.execute(outbox.plan_channels(bid).distinct())
+                ).all()
+            for channel, epoch in channels:
+                active.initial_channels.add(channel)
+                state = self.channel_service.get_state(channel)
+                if not state.available or state.epoch != epoch:
+                    active.channel_abort_events[channel].set()
+            active.check_initial_channels()
+            if active.abort_event.is_set():
+                raise DispatchAbortedError("批次或通道已中止")
+            return await self._read_plan(active)
+
+        return await wait_with_abort(
+            read, (active.abort_event, active.deadline_reached)
+        )
+
+    async def _read_plan(self, active):
+        bid = active.batch_id
+        async with self.session() as db:
             job = await db.get(PushDispatchJob, bid)
             batch = await db.get(PushBatch, bid)
             ids = await outbox.plan_items(db, bid)
@@ -363,13 +763,17 @@ class PushDispatcher:
                 raise RuntimeError("投递计划成员不完整")
             active.automatic = batch.trigger_mode == TRIGGER_MODE_AUTO
             active.auto_rate_limit_enabled = job.auto_rate_limit_enabled
+            if job.auto_deadline_at is not None:
+                self.tighten_deadlines({bid: job.auto_deadline_at})
             return ids, batch.created_by, batch.at_all, batch.interval_seconds
 
     async def _heartbeat(self, active):
         while True:
             await asyncio.sleep(outbox.LEASE.total_seconds() / 3)
+            if active.channels_lost:
+                return
             try:
-                async with self.session() as db, db.begin():
+                async with self.session() as db, self.store.worker_transaction(db):
                     live = await outbox.renew(db, active.claim)
                     abort = await db.scalar(
                         select(PushBatch.abort_requested).where(
@@ -378,6 +782,8 @@ class PushDispatcher:
                     )
                 if live:
                     active.claim = live
+                    if live.auto_deadline_at is not None:
+                        self.tighten_deadlines({active.batch_id: live.auto_deadline_at})
                     if abort:
                         # Stop new submissions while retaining ownership of actual
                         # requests until their receipt or shutdown timeout.
@@ -401,7 +807,6 @@ class PushDispatcher:
 
     async def _run_batch(self, active, ticket):
         heartbeat = None
-        execution = None
         complete = False
         try:
             params = await finish_handoff(self._claim_plan(active, ticket))
@@ -410,6 +815,8 @@ class PushDispatcher:
                     await self._finalize_orphaned_aborted_batch(
                         active.batch_id, staged_only=True
                     )
+                elif active.deadline_reached.is_set():
+                    await self._recover_due(active.batch_id)
                 return
             if self._closing:
                 active.abort_event.set()
@@ -420,54 +827,90 @@ class PushDispatcher:
                 execution = BatchExecution(self, active, *params)
                 await execution.run()
                 complete = not execution.deferred
+        except DispatchAbortedError:
+            # Initialization was read-only. Recover the entire persisted plan
+            # without repeating the blocked read or auditing a partial target list.
+            pass
         except Exception:
             logger.opt(exception=True).error("推送批次 {} 等待恢复", active.batch_id)
         finally:
-            self._active_batches.pop(active.batch_id, None)
+            if active.claim:
+                self._cancel_deadline(active.batch_id)
             if heartbeat:
                 heartbeat.cancel()
-            if not complete and active.claim:
-                await finish_handoff(self._release(active, recover=execution is None))
-            if heartbeat:
-                await asyncio.gather(heartbeat, return_exceptions=True)
+            try:
+                if not complete and active.claim:
+                    await finish_handoff(
+                        self._release(active, recover=not active.initialized)
+                    )
+            finally:
+                self._active_batches.pop(active.batch_id, None)
+                if heartbeat:
+                    await asyncio.gather(heartbeat, return_exceptions=True)
 
-    async def abort_batch(self, batch_id: int, *, actor="admin") -> Optional[PushBatch]:
+    async def abort_batch(
+        self, batch_id: int, *, actor="admin", wait_for_completion: bool = True
+    ) -> Optional[PushBatch]:
+        """Stop submission durably. Only local callers normally wait for receipts."""
         local = self._active_batches.get(batch_id)
-        if local is not None and local.claim is None:
+        if wait_for_completion and local is not None and local.claim is None:
             local.abort_event.set()
 
         async def request():
-            async with self._lock:
-                async with self.session() as db, db.begin():
-                    changed = await db.execute(
-                        update(PushBatch)
-                        .where(
+            # Stop this batch before waiting for any SQL lock. A late approval
+            # handoff must still pass take_job's durable abort check.
+            async with self.session() as db, db.begin():
+                invalidate(db, batch_id=batch_id)
+                # Take locks in claim order. An unclaimed job can be swept
+                # immediately. Never shorten the lease of a live receipt owner.
+                await db.execute(
+                    update(PushDispatchJob)
+                    .where(
+                        PushDispatchJob.batch_id == batch_id,
+                        PushDispatchJob.phase == outbox.READY,
+                        exists().where(
                             PushBatch.id == batch_id,
                             PushBatch.status == BATCH_STATUS_RUNNING,
-                        )
-                        .values(
-                            abort_requested=True,
-                            error=f"已由 {actor or 'admin'} 中止",
-                            updated_at=utcnow(),
-                        )
+                            PushBatch.abort_requested.is_(False),
+                        ),
                     )
-                    if not changed.rowcount:
-                        return False
+                    .values(expires_at=utcnow())
+                )
+                changed = await db.execute(
+                    update(PushBatch)
+                    .where(
+                        PushBatch.id == batch_id,
+                        PushBatch.status == BATCH_STATUS_RUNNING,
+                        PushBatch.abort_requested.is_(False),
+                    )
+                    .values(
+                        abort_requested=True,
+                        error=f"{actor or 'admin'} 已请求中止",
+                        updated_at=utcnow(),
+                    )
+                )
+                # Repeated requests still drain the same outstanding receipts.
+                if not changed.rowcount and not await db.scalar(
+                    select(PushBatch.abort_requested).where(
+                        PushBatch.id == batch_id,
+                        PushBatch.status == BATCH_STATUS_RUNNING,
+                    )
+                ):
+                    return False
+                await record_stop(db, batch_id, "aborted")
+                if await db.get(PushDispatchJob, batch_id) is None:
+                    # Legacy empty plans have no worker or receipts to drain.
+                    await db.execute(
+                        update(PushBatch)
+                        .where(PushBatch.id == batch_id, PushBatch.total_items == 0)
+                        .values(status="aborted", finished_at=utcnow())
+                    )
+            active = self._active_batches.get(batch_id)
+            if active:
+                active.abort_event.set()
+            return True
 
-                    await record_stop(db, batch_id, "aborted")
-                    if await db.get(PushDispatchJob, batch_id) is None:
-                        # Legacy empty plans have no worker or receipts to drain.
-                        await db.execute(
-                            update(PushBatch)
-                            .where(PushBatch.id == batch_id, PushBatch.total_items == 0)
-                            .values(status="aborted", finished_at=utcnow())
-                        )
-                active = self._active_batches.get(batch_id)
-                if active:
-                    active.abort_event.set()
-                return True
-
-        if await finish_handoff(request()):
+        if await finish_handoff(request()) and wait_for_completion:
             await self.wait_for_batch(batch_id)
             await self._finalize_orphaned_aborted_batch(
                 batch_id, staged_only=True, local_only=False
@@ -479,20 +922,39 @@ class PushDispatcher:
         if active and active.task:
             await asyncio.shield(asyncio.gather(active.task, return_exceptions=True))
 
-    async def shutdown(self, *, timeout: float = 5.0) -> None:
+    def stop_delivery(self) -> None:
+        """Synchronously retire this runtime. Only a fresh runtime may resume."""
         self._closing = True
+        for entry in self._active_batches.values():
+            entry.abort_event.set()
+        for bid in list(self._deadlines):
+            self._cancel_deadline(bid)
+
+    async def shutdown(self, *, timeout: float = 5.0) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, timeout)
+        self.stop_delivery()
+        if self._reapers:
+            await asyncio.gather(*self._reapers, return_exceptions=True)
         if self._sweeper:
             self._sweeper.cancel()
             await asyncio.gather(self._sweeper, return_exceptions=True)
-        for entry in self._active_batches.values():
-            entry.abort_event.set()
-        async with self._lock:
-            tasks = [a.task for a in self._active_batches.values() if a.task]
+        # A slow approval and outstanding protocol receipts share one deadline.
+        # Only time out the lock waiter, never cancel an ambiguous COMMIT.
+        try:
+            async with asyncio.timeout_at(deadline), self._approval_lock:
+                pass
+        except TimeoutError:
+            pass
+        tasks = [a.task for a in self._active_batches.values() if a.task]
         if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=max(0.1, timeout))
+            _, pending = await asyncio.wait(
+                tasks, timeout=max(0, deadline - loop.time())
+            )
             for task in pending:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+                if not task.cancelling():
+                    task.cancel()
+            await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
         checks = list(self._checks.values())
         for task in checks:
             task.cancel()
@@ -543,6 +1005,7 @@ class PushDispatcher:
         end_time: Optional[datetime] = None,
         page: int = 1,
         page_size: int = 20,
+        session: AsyncSession | None = None,
     ) -> tuple[list[tuple[PushDeliveryRecord, Optional[str]]], int]:
         """Return paginated PushDeliveryRecord rows paired with current queue_item status."""
         conditions = []
@@ -556,55 +1019,77 @@ class PushDispatcher:
             conditions.append(PushDeliveryRecord.event_type.in_(event_types))
         if source_key:
             conditions.append(PushDeliveryRecord.source_key == source_key.strip())
-        if queue_item_id is not None and event_id:
-            conditions.append(
-                or_(
-                    PushDeliveryRecord.queue_item_id == queue_item_id,
-                    PushDeliveryRecord.event_id == event_id.strip(),
-                )
-            )
-        elif queue_item_id is not None:
-            conditions.append(PushDeliveryRecord.queue_item_id == queue_item_id)
-        elif event_id:
+        if queue_item_id is None and event_id:
             conditions.append(PushDeliveryRecord.event_id == event_id.strip())
         if search:
-            pattern = f"%{search.strip()}%"
+            keyword = search.strip()
             conditions.append(
-                PushDeliveryRecord.source_name.ilike(pattern)
-                | PushDeliveryRecord.source_key.ilike(pattern)
-                | PushDeliveryRecord.summary.ilike(pattern)
+                or_(
+                    PushDeliveryRecord.source_name.icontains(keyword, autoescape=True),
+                    PushDeliveryRecord.source_key.icontains(keyword, autoescape=True),
+                    PushDeliveryRecord.summary.icontains(keyword, autoescape=True),
+                )
             )
         if start_time is not None:
             conditions.append(PushDeliveryRecord.created_at >= ensure_utc(start_time))
         if end_time is not None:
             conditions.append(PushDeliveryRecord.created_at <= ensure_utc(end_time))
 
-        async with get_session() as session:
-            count_stmt = select(func.count()).select_from(PushDeliveryRecord)
-            if conditions:
-                count_stmt = count_stmt.where(*conditions)
-            total = int((await session.scalar(count_stmt)) or 0)
-
+        async with get_session() if session is None else nullcontext(session) as db:
+            if queue_item_id is not None:
+                conditions.append(await _item_records(db, queue_item_id, event_id))
+            order = (PushDeliveryRecord.created_at.desc(), PushDeliveryRecord.id.desc())
             stmt = (
-                select(PushDeliveryRecord, PushQueueItem.status)
+                select_counted_page(
+                    PushDeliveryRecord, conditions, order, page, page_size
+                )
+                .add_columns(PushQueueItem.status)
                 .outerjoin(
                     PushQueueItem,
                     PushDeliveryRecord.queue_item_id == PushQueueItem.id,
                 )
-                .order_by(
-                    PushDeliveryRecord.created_at.desc(),
-                    PushDeliveryRecord.id.desc(),
-                )
-                .offset((max(1, page) - 1) * page_size)
-                .limit(page_size)
             )
-            if conditions:
-                stmt = stmt.where(*conditions)
-            rows = list((await session.execute(stmt)).all())
+            online = [
+                key
+                for key, state in self.channel_service.snapshot_all().items()
+                if state.available
+            ]
+            target = PushQueueTarget
+            available = exists().where(
+                target.item_id == PushQueueItem.id,
+                target.channel.in_(online),
+                target.status.in_(SENDABLE_TARGET_STATUSES),
+                target.owner_batch_id.is_(None),
+                target.in_flight_part.is_(None),
+            )
+            stmt = stmt.options(
+                with_expression(
+                    PushDeliveryRecord.queue_item_version, PushQueueItem.version
+                ),
+                with_expression(PushDeliveryRecord.has_available_target, available),
+            )
+            if queue_item_id is None:
+                # Detail already has the snapshot. For a history page, capture
+                # pending content in this same read, then check files off-loop.
+                stmt = stmt.options(
+                    with_expression(
+                        PushDeliveryRecord.pending_payload,
+                        case(
+                            (
+                                PushQueueItem.status == QUEUE_STATUS_PENDING,
+                                PushQueueItem.payload_json,
+                            )
+                        ),
+                    )
+                )
+            rows = (await db.execute(stmt)).all()
+            total = rows[0].total
             result: list[tuple[PushDeliveryRecord, Optional[str]]] = []
-            for rec, item_status in rows:
-                session.expunge(rec)
-                result.append((rec, item_status))
+            for rec, _, item_status in rows:
+                if rec is not None:
+                    if session is None:
+                        db.expunge(rec)
+                    result.append((rec, item_status))
             return result, total
 
 

@@ -724,9 +724,16 @@ class PushQueueStore:
         """Read current ownership and progress without holding a transaction during send."""
         # A cancelled SQLite cursor can retain a read lock and block the
         # disconnect that cancelled it. Drain this local lookup before exit.
-        return await finish_handoff(
-            self._read_claimed_target(item_id, batch_id, target_id, attempt_id)
-        )
+        for delay in (0.05, 0.15, None):
+            try:
+                return await finish_handoff(
+                    self._read_claimed_target(item_id, batch_id, target_id, attempt_id)
+                )
+            except Exception as exc:
+                # Each read closes its own session. Never retry a handoff.
+                if delay is None or not sqlite_contention(exc):
+                    raise
+                await asyncio.sleep(delay)
 
     async def _read_claimed_target(
         self, item_id: int, batch_id: int, target_id: int, attempt_id: int | None
@@ -829,6 +836,7 @@ class PushQueueStore:
         attempt_id: int | None = None,
         receipt: str | None = None,
         part_key: str | None = None,
+        rejection_reason: str | None = None,
     ) -> None:
         """Persist a transport result or a missing-media cursor step."""
         async with self._writer(session) as db:
@@ -840,6 +848,7 @@ class PushQueueStore:
                 batch_id=batch_id,
                 attempt_id=attempt_id,
                 receipt=receipt,
+                rejection_reason=rejection_reason,
                 part_key=part_key,
                 part_progress=part_progress,
                 total_parts=total_parts,

@@ -4,23 +4,35 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import re
 import time
-from asyncio import timeout
+from asyncio import TaskGroup, timeout
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 import httpx
+from nonebot.adapters import Bot as BaseBot
+from nonebot.adapters.onebot.store import ResultStore
+from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter
+from nonebot.adapters.onebot.v11 import Bot as OneBot
 from nonebot.adapters.onebot.v11.exception import ActionFailed as OneBotActionFailed
+from nonebot.adapters.onebot.v11.exception import (
+    ApiNotAvailable as OneBotApiNotAvailable,
+)
 from nonebot.adapters.onebot.v11.message import Message
 from nonebot.adapters.qq import Bot as QQBot
+from nonebot.adapters.qq.exception import ActionFailed as QQActionFailed
 from nonebot.adapters.qq.exception import NetworkError as QQNetworkError
 from nonebot.adapters.qq.exception import UnauthorizedException
-from nonebot.drivers import Request, Response
+from nonebot.drivers import HTTPClientMixin, Request, Response
+from nonebot.exception import MockApiException
 from nonebot.log import logger
 
 from shared.adapter.bots import (
@@ -28,7 +40,7 @@ from shared.adapter.bots import (
     iter_official_bots,
     iter_onebot_bots,
 )
-from shared.adapter.ids import is_numeric_qq_id
+from shared.adapter.ids import is_numeric_qq_id, normalize_target_id
 from shared.adapter.inbound import (
     event_msg_id,
     group_id_of,
@@ -36,7 +48,9 @@ from shared.adapter.inbound import (
     user_id_of,
 )
 from shared.adapter.qq_errors import (
+    has_qq_message_id,
     is_qq_send_rejection,
+    is_qq_throttled,
     note_qq_api_error,
     qq_api_code,
 )
@@ -46,6 +60,10 @@ from shared.notify.pending_media import MISSING_PENDING_MEDIA
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _OFFICIAL_MIN_INTERVAL = 3.0
+_CALLED_HOOK_TIMEOUT = 1.0
+_ROLE_QUERY_TIMEOUT = 3.0
+_PUSH_REQUEST_TIMEOUT = 15.0
+_PUSH_UPLOAD_TIMEOUT = 60.0
 _OFFICIAL_STARTED_AT = time.monotonic()
 OFFICIAL_REPLY_LIMIT = 5
 OFFICIAL_C2C_REPLY_LIMIT = 4
@@ -87,15 +105,6 @@ def _official_lock(target_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _official_locks[target_id] = lock
     return lock
-
-
-def _is_url_forbidden(exc: BaseException) -> bool:
-    text = str(exc)
-    return "40054010" in text or "不允许发送URL" in text
-
-
-def _is_rate_limited(exc: BaseException) -> bool:
-    return "40034100" in str(exc)
 
 
 def strip_urls(text: str) -> str:
@@ -205,16 +214,355 @@ async def _before_part(can_send: Callable[[], bool] | None) -> None:
         raise DeliveryCancelledError("推送目标已取消")
 
 
+class _PushHooks:
+    """一次托管投递的钩子。由 SDK 执行前置钩子，回执处理完才通知后置钩子。"""
+
+    def __init__(self, bot: Any, guard: Any) -> None:
+        self.bot = bot
+        self.guard = guard
+        self.pending: list[Callable[[], Awaitable[None]]] = []
+
+    async def _calling(self, hook, _, api, data):
+        call = partial(hook, self.bot, api, data)
+        wait = getattr(self.guard, "wait_for_calling_hook", None)
+        await (wait(call) if wait else call())
+
+    def _record(self, hooks, exc, api, data, result):
+        # 外层还会用原异常判定限流及是否允许切换账号。
+        if exc is not None:
+            try:
+                exc = deepcopy(exc)
+            except Exception:
+                exc = RuntimeError(str(exc))
+        self.pending.extend(
+            partial(hook, self.bot, exc, api, data, result) for hook in hooks
+        )
+
+    async def invoke(self, post, api: str, params: dict[str, Any]) -> Any:
+        called = False
+        hook_data = params
+
+        async def submit(_, api, **data):
+            nonlocal called, hook_data
+            called = True
+            hook_data = data
+            # 前置钩子可调整正文，但不能更换接收人、分片地址或让上传直接发消息。
+            missing = object()
+            for key in (
+                "group_id",
+                "user_id",
+                "group_openid",
+                "openid",
+                "presigned_url",
+                "srv_send_msg",
+            ):
+                before, after = params.get(key, missing), data.get(key, missing)
+                if type(before) is not type(after) or before != after:
+                    raise DeliveryCancelledError("调用钩子更改了推送目标或上传参数")
+            return await post(api, **data)
+
+        # 在 SDK 返回结果与回执交接之间保持同步路径，避免停机取消钩子任务。
+        called_hooks = tuple(self.bot._called_api_hook)
+        calling = {partial(self._calling, h) for h in self.bot._calling_api_hook}
+        if isinstance(self.bot, OneBot):
+            if calling or self.bot._called_api_hook:
+                # Message 段可能与同一快照的其他接收人共用。
+                params["message"] = deepcopy(params["message"])
+            if calling:
+                await self.guard.release_network()
+        view = SimpleNamespace(
+            adapter=SimpleNamespace(_call_api=submit),
+            _calling_api_hook=calling,
+            _called_api_hook=set(),
+        )
+        try:
+            result = await BaseBot.call_api(view, api, **params)
+        except Exception as exc:
+            if called_hooks:
+                self._record(called_hooks, exc, api, hook_data, None)
+            raise
+        if called_hooks:
+            self._record(called_hooks, None, api, hook_data, result)
+        if not called:
+            raise DeliveryCancelledError("调用钩子阻止了消息提交")
+        return result
+
+    async def notify(self) -> None:
+        if not self.pending:
+            return
+        pending, self.pending = self.pending, []
+        await self.guard.release_network()
+
+        async def run():
+            async with TaskGroup() as group:
+                for hook in pending:
+                    group.create_task(hook())
+
+        try:
+            async with timeout(_CALLED_HOOK_TIMEOUT):
+                await self.guard.wait_for_calling_hook(run)
+        except* MockApiException:
+            pass
+        except* TimeoutError:
+            logger.warning("推送后置钩子超时，已停止等待")
+        except* Exception:
+            logger.opt(exception=True).warning("推送后置钩子运行失败")
+
+
+def _onebot_explicit_rejection(result: dict) -> bool:
+    data = result.get("data")
+    code = result.get("retcode")
+    return (
+        result.get("status") == "failed"
+        and type(code) is int
+        and code not in (0, 1)
+        and (not isinstance(data, dict) or data.get("message_id") is None)
+    )
+
+
+def _validate_onebot_envelope(result: Any) -> None:
+    # The SDK strips the envelope. Check it before an async or contradictory
+    # response can look like a successful message number in the returned data.
+    if isinstance(result, dict) and (
+        _onebot_explicit_rejection(result)
+        or (result.get("status") == "ok" and result.get("retcode", 0) in (0, "0"))
+    ):
+        return
+    raise RuntimeError("OneBot 回执状态无法确认，送达待核实")
+
+
+class _OneBotHttpReceipt(HTTPClientMixin):
+    def __init__(self, driver: HTTPClientMixin, take: Callable[[], None]):
+        self.driver = driver
+        self.take = take
+
+    @property
+    def type(self):
+        return self.driver.type
+
+    def get_session(self, *args, **kwargs):
+        return self.driver.get_session(*args, **kwargs)
+
+    def stream_request(self, *args, **kwargs):
+        return self.driver.stream_request(*args, **kwargs)
+
+    async def request(self, setup: Request) -> Response:
+        # WS 断开且未配置 API 根地址时，SDK 会拼出相对路径 None/<api>。
+        if setup.url.scheme not in {"http", "https"} or not setup.url.host:
+            raise OneBotApiNotAvailable
+        self.take()
+        response = await self.driver.request(setup)
+        if 200 <= response.status_code < 300 and response.content:
+            _validate_onebot_envelope(json.loads(response.content))
+        return response
+
+
+class _OneBotEcho:
+    """SDK fetch 退出前仍能查到已取消或已完成的等待对象，忽略迟到或重复的回显。"""
+
+    def __init__(self, future: asyncio.Future) -> None:
+        self._future = future
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._future, name)
+
+    def set_result(self, result: dict[str, Any]) -> None:
+        if not self._future.done():
+            self._future.set_result(result)
+
+
+class _OneBotPostAdapter:
+    """单次推送使用的 SDK 视图。调用钩子和其他消息仍使用在线 Bot。"""
+
+    def __init__(self, bot: OneBot, guard: Any) -> None:
+        self.bot = bot
+        self.guard = guard
+        self.submitted = False
+        self.self_id = bot.self_id
+        self.adapter = bot.adapter
+        self.native = (
+            getattr(self.adapter._call_api, "__func__", None) is OneBotAdapter._call_api
+        )
+        self.socket = (
+            self.adapter.connections.get(self.self_id) if self.native else None
+        )
+        self.driver = getattr(self.adapter, "driver", None)
+
+    def _check_connection(self) -> None:
+        if (
+            self.bot.self_id != self.self_id
+            or self.bot.adapter is not self.adapter
+            or self.adapter.connections.get(self.self_id) is not self.socket
+            or getattr(self.socket, "closed", False)
+            or (self.socket is None and self.adapter.driver is not self.driver)
+            or not any(bot is self.bot for bot in iter_onebot_bots())
+        ):
+            raise OneBotApiNotAvailable
+
+    def _take(self) -> None:
+        if self.native:
+            self._check_connection()
+        if not self.guard.take_permit():
+            raise DeliveryCancelledError("发送许可已失效")
+        self.submitted = True
+
+    async def get_group_member_info(self, **params):
+        # 角色查询也经过 SDK 前后置钩子，传给钩子的仍是在线 Bot。
+        async def invoke(hook, _, *args):
+            return await hook(self.bot, *args)
+
+        async def query(_, api, **data):
+            if any(data.get(key) != params[key] for key in ("group_id", "user_id")):
+                raise DeliveryCancelledError("调用钩子更改了群角色查询目标")
+            if self.socket is not None:
+                return await self._websocket(api, data, self._check_connection)
+            return await self._http(api, data, self._check_connection)
+
+        view = SimpleNamespace(
+            adapter=SimpleNamespace(_call_api=query),
+            _calling_api_hook={partial(invoke, h) for h in self.bot._calling_api_hook},
+            _called_api_hook={partial(invoke, h) for h in self.bot._called_api_hook},
+        )
+        return await BaseBot.call_api(view, "get_group_member_info", **params)
+
+    async def _websocket(self, api, data, handoff: Callable[[], None]):
+        adapter = self.adapter
+        store = adapter._result_store
+        waiter = reply = None
+        seq = store.get_seq()
+
+        def received() -> bool:
+            # 正文回执一旦到达就要结算。角色查询仍可取消，不能吞掉超时或停发。
+            return (
+                api != "get_group_member_info"
+                and reply is not None
+                and reply.done()
+                and not reply.cancelled()
+                and reply.exception() is None
+            )
+
+        async def send(frame):
+            nonlocal waiter, reply
+            if isinstance(store, ResultStore):
+                # SDK 在 fetch 入口登记 echo。发送前保留该 Future，避免同轮取消
+                # 或超时清理掉已收到的回执，此时 fetch 任务可能尚未恢复。
+                waiter = asyncio.create_task(
+                    store.fetch(seq, data.get("_timeout", adapter.config.api_timeout)),
+                    eager_start=True,
+                )
+                futures = getattr(store, "_futures", {})
+                reply = futures.get(seq, waiter)
+                if seq in futures:
+                    # 只替换本次 echo 的交付入口，登记、超时与移除仍由 SDK fetch 负责。
+                    futures[seq] = _OneBotEcho(reply)
+            handoff()
+            try:
+                await self.socket.send(frame)
+            except Exception, asyncio.CancelledError:
+                if not received():
+                    raise
+
+        async def fetch(number, wait):
+            if waiter is None:
+                result = await store.fetch(number, wait)
+            else:
+                try:
+                    result = await asyncio.shield(waiter)
+                except asyncio.CancelledError, TimeoutError:
+                    if not received():
+                        raise
+                    result = reply.result()
+            _validate_onebot_envelope(result)
+            return result
+
+        view = SimpleNamespace(
+            connections={self.self_id: SimpleNamespace(send=send)},
+            config=adapter.config,
+            _result_store=SimpleNamespace(get_seq=lambda: seq, fetch=fetch),
+        )
+        try:
+            return await OneBotAdapter._call_api(view, self.bot, api, **data)
+        finally:
+            if waiter is not None:
+                if not waiter.done():
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
+                elif not waiter.cancelled():
+                    waiter.exception()
+
+    async def _http(self, api, data, handoff):
+        if not isinstance(self.driver, HTTPClientMixin):
+            raise OneBotApiNotAvailable
+        view = SimpleNamespace(
+            connections={},
+            config=self.adapter.config,
+            onebot_config=self.adapter.onebot_config,
+            driver=_OneBotHttpReceipt(self.driver, handoff),
+        )
+        return await OneBotAdapter._call_api(view, self.bot, api, **data)
+
+    async def post(self, api, **data):
+        try:
+            await _before_part(self.guard)
+            adapter = self.adapter
+            if not self.native:
+                self._take()
+                async with timeout(_PUSH_REQUEST_TIMEOUT):
+                    return await adapter._call_api(self.bot, api, **data)
+            if self.socket is not None:
+                async with timeout(_PUSH_REQUEST_TIMEOUT):
+                    return await self._websocket(api, data, self._take)
+            async with timeout(_PUSH_REQUEST_TIMEOUT):
+                return await self._http(api, data, self._take)
+        finally:
+            if not self.submitted and self.guard.in_flight:
+                await self.guard.not_sent()
+
+
 async def _send_onebot_part(
     can_send: Callable[[], bool] | None,
-    send: Callable[..., Awaitable[Any]],
+    bot: Any,
+    api: str,
+    hooks: _PushHooks,
+    *,
+    at_all_fallback: str | None = None,
     **params: Any,
 ) -> None:
-    await _before_part(can_send)
+    send = getattr(bot, api)
+    take = getattr(can_send, "take_permit", None)
     try:
-        receipt = await send(**params)
+        sender = None
+        if (
+            take is not None
+            and isinstance(bot, OneBot)
+            and isinstance(send, partial)
+            and getattr(send.func, "__func__", None) is OneBot.call_api
+            and send.args == (api,)
+        ):
+            if not can_send():
+                raise DeliveryCancelledError("推送目标已取消")
+            sender = _OneBotPostAdapter(bot, can_send)
+        if at_all_fallback is not None:
+            prefix = await _onebot_prefix(
+                sender if sender is not None and sender.native else bot,
+                str(params["group_id"]),
+                at_all_fallback,
+                can_send,
+            )
+            params["message"] = prefix + params["message"]
+        if sender is not None:
+            receipt = await hooks.invoke(sender.post, api, params)
+        else:
+            await _before_part(can_send)
+            if take is not None and not take():
+                await can_send.not_sent()
+                raise DeliveryCancelledError("发送许可已失效")
+            async with timeout(_PUSH_REQUEST_TIMEOUT if take is not None else None):
+                receipt = await send(**params)
     except OneBotActionFailed as exc:
-        if getattr(can_send, "in_flight", False) and exc.info.get("status") == "failed":
+        if getattr(can_send, "in_flight", False) and _onebot_explicit_rejection(
+            exc.info
+        ):
             await can_send.not_sent(attempted=True)
         raise
     if not getattr(can_send, "in_flight", False):
@@ -233,17 +581,53 @@ async def _send_onebot_part(
     raise RuntimeError("OneBot 未返回有效消息号，送达待核实")
 
 
+class _QQReceiptConflict(RuntimeError):
+    """错误与消息号并存，换号重发可能重复。"""
+
+
 def _check_qq_receipt(receipt: Any) -> None:
-    if isinstance(receipt, dict):
-        mid, code = receipt.get("id"), receipt.get("code")
-    else:
-        mid, code = getattr(receipt, "id", None), getattr(receipt, "code", None)
-    if not isinstance(mid, str) or not mid.strip() or code not in (None, 0, "0"):
+    code = (
+        receipt.get("code")
+        if isinstance(receipt, dict)
+        else getattr(receipt, "code", None)
+    )
+    if not has_qq_message_id(receipt):
         raise RuntimeError("官方 QQ 未返回有效消息回执，送达待核实")
+    if code not in (None, 0, "0"):
+        raise _QQReceiptConflict("官方 QQ 错误响应同时带有消息 ID，送达待核实")
+    if isinstance(receipt, dict):
+        timestamp = receipt.get("timestamp")
+        if isinstance(timestamp, str) and not timestamp.strip():
+            raise RuntimeError("官方 QQ 回执时间无效，送达待核实")
 
 
 class _ExpiredUploadError(RuntimeError):
     """上传引用在实际提交前已到期，尚未向 QQ 发送消息。"""
+
+
+class _OfficialPush(_PushHooks):
+    """选定的官方账号和连接，跨分段、上传和 SDK 重鉴权保持不变。"""
+
+    def __init__(self, bot: Any, guard: Any) -> None:
+        super().__init__(bot, guard)
+        self.account = getattr(bot, "self_id", None)
+        self.adapter = getattr(bot, "adapter", None)
+        self.app_id = getattr(getattr(bot, "bot_info", None), "id", None)
+        self.session = getattr(bot, "_session_id", None)
+
+    def connected(self, request: Request | None) -> bool:
+        if self.account is None and self.adapter is None:
+            # 兼容没有 SDK 账号和连接的自定义发送函数。
+            return True
+        if request is not None and request.headers.get("X-Union-Appid") != self.app_id:
+            return False
+        return (
+            getattr(self.bot, "self_id", None) == self.account
+            and getattr(self.bot, "adapter", None) is self.adapter
+            and getattr(getattr(self.bot, "bot_info", None), "id", None) == self.app_id
+            and getattr(self.bot, "_session_id", None) == self.session
+            and any(bot is self.bot for bot in iter_official_bots())
+        )
 
 
 async def _wait_official_interval(target: str, wait: Callable) -> float | None:
@@ -262,6 +646,8 @@ async def _official_request(
     expires_at: float | None,
     *,
     group: bool,
+    selection: _OfficialPush | None,
+    request: Request | None = None,
 ):
     """只在实际提交一段推送时与被动回复串行。"""
     wait = getattr(can_send, "wait_before_part", None)
@@ -283,28 +669,36 @@ async def _official_request(
 
         # 远程复核、订阅查询和在途登记都不能阻塞被动回复。
         await _before_part(can_send)
+        submitted = False
         try:
-            # 复核期间可能有命令抢先回复。只接受无需等待的锁。
-            async with timeout(0):
-                await lock.acquire()
-        except TimeoutError:
-            await can_send.not_sent()
-            continue
-        try:
-            if (
-                _official_last_sent.get(target) == last
-                and can_send.ready_to_submit()
-                and (expires_at is None or can_send.monotonic() < expires_at)
-            ):
-                try:
-                    yield
-                finally:
-                    _official_last_sent[target] = time.monotonic()
+            try:
+                # 复核期间可能有命令抢先回复。只接受无需等待的锁。
+                async with timeout(0):
+                    await lock.acquire()
+            except TimeoutError:
+                continue
+            try:
+                if selection is None or not selection.connected(request):
+                    raise DeliveryCancelledError("选定的官方机器人已离线或更换连接")
+                take = (
+                    getattr(can_send, "take_permit", None) or can_send.ready_to_submit
+                )
+                if (
+                    _official_last_sent.get(target) != last
+                    or (expires_at is not None and can_send.monotonic() >= expires_at)
+                    or not take()
+                ):
+                    continue
+                submitted = True
+                _official_last_sent[target] = time.monotonic()
+                yield
                 return
+            finally:
+                lock.release()
         finally:
-            lock.release()
-        # 未提交的预留要在锁外撤回，再按最新间隔和有效期重新判断。
-        await can_send.not_sent()
+            # 未提交的预留要在锁外撤回，再按最新间隔和有效期重新判断。
+            if not submitted:
+                await can_send.not_sent()
 
 
 class _QQPostAdapter:
@@ -325,12 +719,37 @@ class _QQPostAdapter:
             # SDK 分片上传会自行并发及重鉴权，断线后不能继续提交新分片。
             if self._can_send is not None and not self._can_send():
                 raise DeliveryCancelledError("推送目标已取消")
-            return await self._adapter.request(request)
+            async with timeout(
+                _PUSH_UPLOAD_TIMEOUT if self._can_send is not None else None
+            ):
+                return await self._adapter.request(request)
         if self._slot is None:
             raise DeliveryCancelledError("上传阶段不能提交消息")
+        target = getattr(self._can_send, "target", None)
+        if target is not None:
+            scope = "groups" if target.target_type == "group" else "users"
+            expected = self._adapter.get_api_base().joinpath(
+                "v2", scope, target.target_id, "messages"
+            )
+            if request.url != expected:
+                raise DeliveryCancelledError("官方 QQ 最终请求与推送目标不符")
         # SDK 可以在首次发送前等待就绪，也可能在明确拒绝后自行再次提交。
-        async with self._slot():
-            response = await self._adapter.request(request)
+        async with self._slot(request=request):
+            # Limit only the actual POST, never the queue, rate or permit waits.
+            managed = self._can_send is not None
+            if managed:
+                request.timeout = _PUSH_REQUEST_TIMEOUT
+            async with timeout(_PUSH_REQUEST_TIMEOUT if managed else None):
+                response = await self._adapter.request(request)
+        # SDK 遇 401 会主动重发，遇 404/405 会丢弃响应体。先保留矛盾回执和频控证据。
+        if response.status_code in {201, 202} or not 200 <= response.status_code < 300:
+            failure = QQActionFailed(response)
+            if has_qq_message_id(failure.body):
+                raise _QQReceiptConflict("官方 QQ 错误响应同时带有消息 ID，送达待核实")
+            if (
+                response.status_code in {404, 405} and qq_api_code(failure) is not None
+            ) or (response.status_code == 401 and is_qq_throttled(failure)):
+                raise failure
         if response.status_code == 401:
             not_sent = getattr(self._can_send, "not_sent", None)
             if not_sent is not None:
@@ -352,9 +771,14 @@ class _QQPostBot(QQBot):
     """SDK 的调用视图，只给本次发送使用独立的传输代理，其余状态沿用原实例。"""
 
     def __init__(
-        self, bot: QQBot, can_send: Callable[[], bool] | None, slot: Callable | None
+        self,
+        bot: QQBot,
+        can_send: Callable[[], bool] | None,
+        slot: Callable | None,
+        hooks: _PushHooks | None,
     ) -> None:
         object.__setattr__(self, "_bot", bot)
+        object.__setattr__(self, "_hooks", hooks)
         object.__setattr__(self, "adapter", _QQPostAdapter(bot.adapter, can_send, slot))
 
     def __getattr__(self, name: str) -> Any:
@@ -363,6 +787,13 @@ class _QQPostBot(QQBot):
     def __setattr__(self, name: str, value: Any) -> None:
         setattr(self._bot, name, value)
 
+    async def call_api(self, api: str, **data: Any) -> Any:
+        if self._hooks is None:
+            return await super().call_api(api, **data)
+        return await self._hooks.invoke(
+            partial(self.adapter._call_api, self), api, data
+        )
+
     async def _request(self, request: Request) -> Any:
         try:
             result = await super()._request(request)
@@ -370,12 +801,17 @@ class _QQPostBot(QQBot):
             # SDK 会把传输层抛出的取消也包装成网络错误。
             if isinstance(
                 exc.__cause__,
-                (DeliveryCancelledError, _ExpiredUploadError, UnauthorizedException),
+                (
+                    DeliveryCancelledError,
+                    _ExpiredUploadError,
+                    QQActionFailed,
+                    _QQReceiptConflict,
+                ),
             ):
                 raise exc.__cause__ from None
             raise
         # SDK 的返回模型会丢弃 code，先核对原始消息响应。
-        if getattr(self.adapter._can_send, "in_flight", False):
+        if request.method == "POST" and request.url.path.endswith("/messages"):
             _check_qq_receipt(result)
         return result
 
@@ -389,6 +825,7 @@ async def _send_official_push_media(
     user_id: str | None,
     msg_seq: int,
     can_send: Callable[[], bool],
+    hooks: _OfficialPush | None,
 ) -> Any:
     from nonebot.adapters.qq import Message
     from nonebot.adapters.qq.models import Media
@@ -415,7 +852,7 @@ async def _send_official_push_media(
             method = "post_group_" if group_id else "post_c2c_"
             method += "upload" if "file_name" in params else "files"
             uploader = (
-                _QQPostBot(bot, can_send, None)
+                _QQPostBot(bot, can_send, None, hooks)
                 if getattr(type(bot), method) is getattr(QQBot, method)
                 else bot
             )
@@ -431,7 +868,7 @@ async def _send_official_push_media(
         media = Media(file_info=uploaded.file_info)
         try:
             async with _official_post_bot(
-                bot, group_id, user_id, can_send, expires_at=expires_at
+                bot, group_id, user_id, can_send, hooks, expires_at=expires_at
             ) as sender:
                 post = (
                     sender.post_group_messages if group_id else sender.post_c2c_messages
@@ -449,6 +886,7 @@ async def _official_post_bot(
     group_id: str | None,
     user_id: str | None,
     can_send: Callable[[], bool] | None,
+    hooks: _OfficialPush | None,
     *,
     expires_at: float | None = None,
 ):
@@ -460,6 +898,7 @@ async def _official_post_bot(
         can_send,
         expires_at,
         group=bool(group_id),
+        selection=hooks,
     )
     # SDK 的 API 描述符会继续走 adapter.request，自定义直接提交则在此核验。
     if is_official_qq_bot(bot):
@@ -471,9 +910,9 @@ async def _official_post_bot(
         if isinstance(api, API) and (can_send is not None or native):
             if can_send is not None and not can_send():
                 raise DeliveryCancelledError("推送目标已取消")
-            yield _QQPostBot(bot, can_send, slot)
+            yield _QQPostBot(bot, can_send, slot, hooks)
             return
-    async with slot():
+    async with slot(), timeout(_PUSH_REQUEST_TIMEOUT if can_send is not None else None):
         yield bot
 
 
@@ -487,6 +926,7 @@ async def _send_official_once(
     value: Any,
     msg_seq: int,
     can_send: Callable[[], bool] | None = None,
+    hooks: _OfficialPush | None = None,
 ) -> Any:
     from nonebot.adapters.qq import Message
 
@@ -504,10 +944,11 @@ async def _send_official_once(
             user_id=user_id,
             msg_seq=msg_seq,
             can_send=can_send,
+            hooks=hooks,
         )
     segment = await _to_official_segment(kind, value)
     payload = Message(segment)
-    async with _official_post_bot(bot, group_id, user_id, can_send) as sender:
+    async with _official_post_bot(bot, group_id, user_id, can_send, hooks) as sender:
         if event is not None:
             # 由 QQ 适配器递增 _reply_seq，重鉴权的第二次 POST 仍受同一时钟保护。
             return await sender.send(event, payload)
@@ -592,6 +1033,7 @@ async def _send_official_parts(
     if not 0 <= start <= len(parts):
         raise ValueError("官方消息续传下标超出分段范围")
     managed = hasattr(can_send, "wait_before_part")
+    hooks = _OfficialPush(bot, can_send) if managed else None
     async with (
         nullcontext() if managed else _official_lock(_official_session(target, group))
     ):
@@ -623,6 +1065,7 @@ async def _send_official_parts(
                         value=send_value,
                         msg_seq=index + 1,
                         can_send=can_send,
+                        hooks=hooks,
                     )
                     if getattr(can_send, "in_flight", False):
                         _check_qq_receipt(receipt)
@@ -630,23 +1073,33 @@ async def _send_official_parts(
                         _remember_official_reply(
                             event, remaining, sequence, accepted=True
                         )
-                    break
                 except Exception as exc:
-                    if hasattr(can_send, "not_sent"):
-                        if not is_qq_send_rejection(exc):
-                            raise
-                        if can_send.in_flight:
+                    status = getattr(exc, "status_code", None)
+                    code = qq_api_code(exc)
+                    if is_qq_send_rejection(exc):
+                        if getattr(can_send, "in_flight", False):
+                            remember = getattr(can_send, "remember_rejection", None)
+                            if remember is not None and (code is not None or status):
+                                remember(
+                                    f"官方 QQ 拒绝发送（{code if code is not None else status}）"
+                                )
                             await can_send.not_sent(attempted=True)
-                        # 授权失败和限频以 HTTP 状态为准，响应体不能触发去链接重试。
-                        if getattr(exc, "status_code", None) in {401, 429}:
+                        if status == 401 or (managed and status == 429):
                             raise
-                        # URL、追踪 ID 等文本可能恰好包含错误码。
-                        code = qq_api_code(exc)
-                        forbidden = code == 40054010
-                        throttled = code == 40034100
+                        throttled = is_qq_throttled(exc)
+                        forbidden = not throttled and code == 40054010
+                    elif (
+                        not managed
+                        and status is None
+                        and code is None
+                        and not has_qq_message_id(exc)
+                        and not has_qq_message_id(getattr(exc, "body", None))
+                    ):
+                        # 兼容只给出错误码的旧调用，不能按 URL 或追踪号中的数字重试。
+                        forbidden = str(exc).strip() in {"40054010", "不允许发送URL"}
+                        throttled = str(exc).strip() == "40034100"
                     else:
-                        forbidden = _is_url_forbidden(exc)
-                        throttled = _is_rate_limited(exc)
+                        raise
                     if limited and (forbidden or throttled):
                         _remember_official_reply(
                             event, remaining, sequence, accepted=False
@@ -670,8 +1123,13 @@ async def _send_official_parts(
                     if noted is not None:
                         raise noted from None
                     raise
-            if on_part_sent is not None:
-                await on_part_sent(index + 1)
+                else:
+                    if on_part_sent is not None:
+                        await on_part_sent(index + 1)
+                    break
+                finally:
+                    if hooks is not None:
+                        await hooks.notify()
 
 
 async def _send_official_to_target(
@@ -702,6 +1160,9 @@ async def _send_official_to_target(
     last_exc: Exception | None = None
     for bot in bots:
         account = getattr(bot, "self_id", None)
+        limited = getattr(can_send, "throttled_account", None)
+        if limited is not None and (not limited or account != limited):
+            continue
         if account and account in getattr(can_send, "denied_accounts", ()):
             continue
         try:
@@ -715,23 +1176,52 @@ async def _send_official_to_target(
                 can_send=can_send,
             )
             return
-        except DeliveryCancelledError:
+        except DeliveryCancelledError, _QQReceiptConflict:
             raise
         except Exception as exc:
             if checkpoint_failed or getattr(can_send, "in_flight", False):
                 raise
             status = getattr(exc, "status_code", None)
+            if is_qq_throttled(exc):
+                if hasattr(can_send, "bind_throttled_account"):
+                    can_send.bind_throttled_account(account)
+                raise
             if status == 401 and account and hasattr(can_send, "denied_accounts"):
                 # SDK 重鉴权仍失败时，外层自动重试只能用其他账号。
                 can_send.denied_accounts.add(account)
-            if hasattr(can_send, "can_retry") and (
-                not can_send.can_retry()
-                or status == 429
-                or qq_api_code(exc) == 40034100
-            ):
+            if hasattr(can_send, "can_retry") and not can_send.can_retry():
                 raise
             last_exc = exc
     raise last_exc or RuntimeError("本段消息没有可用的已授权官方机器人")
+
+
+async def _onebot_prefix(
+    bot: OneBot, gid: str, fallback: str, can_send: Callable[[], bool] | None
+) -> Message:
+    resolve = partial(resolve_at_all_prefix, bot, gid, fallback=fallback)
+    wait = getattr(can_send, "wait_for_role", None)
+    if wait is None:
+        return await resolve(enabled=True)
+    try:
+        # 排队和 SDK 前后置钩子共用查询时限。权限未知时只加文字提醒。
+        async with timeout(_ROLE_QUERY_TIMEOUT):
+            return await wait(partial(resolve, enabled=True))
+    except TimeoutError:
+        return await resolve(enabled=False)
+
+
+def _check_push_route(can_send: Any, scope: str, address: str) -> None:
+    target = getattr(can_send, "target", None)
+    if target is None:
+        return
+    from shared.push.types import channel_for_target_id
+
+    if (
+        target.target_type != scope
+        or target.target_id != normalize_target_id(address)
+        or target.channel != channel_for_target_id(address)
+    ):
+        raise DeliveryCancelledError("推送接收人或通道与批准目标不符")
 
 
 async def send_group(
@@ -749,6 +1239,7 @@ async def send_group(
     gid = str(group_id).strip()
     if not gid:
         raise RuntimeError("群 ID 为空")
+    _check_push_route(can_send, "group", gid)
     if is_numeric_qq_id(gid):
         message = Message(
             segment for segment in message if segment.type != MISSING_PENDING_MEDIA
@@ -764,18 +1255,16 @@ async def send_group(
             raise RuntimeError("没有可用的机器人实例")
         last_exc: Exception | None = None
         for bot in bots:
+            hooks = _PushHooks(bot, can_send)
             try:
-                payload = message
-                if at_all:
-                    prefix = await resolve_at_all_prefix(
-                        bot,
-                        gid,
-                        enabled=True,
-                        fallback=at_all_fallback,
-                    )
-                    payload = prefix + message
                 await _send_onebot_part(
-                    can_send, bot.send_group_msg, group_id=int(gid), message=payload
+                    can_send,
+                    bot,
+                    "send_group_msg",
+                    hooks,
+                    group_id=int(gid),
+                    message=message,
+                    at_all_fallback=at_all_fallback if at_all else None,
                 )
             except DeliveryCancelledError:
                 raise
@@ -784,9 +1273,12 @@ async def send_group(
                     raise
                 last_exc = exc
                 continue
-            if on_part_sent is not None:
-                await on_part_sent(1)
-            return
+            else:
+                if on_part_sent is not None:
+                    await on_part_sent(1)
+                return
+            finally:
+                await hooks.notify()
         raise last_exc or RuntimeError("发送群消息失败")
 
     parts = convert_onebot_message(message)
@@ -816,6 +1308,7 @@ async def send_user(
     uid = str(user_id).strip()
     if not uid:
         raise RuntimeError("用户 ID 为空")
+    _check_push_route(can_send, "user", uid)
     if is_numeric_qq_id(uid):
         message = Message(
             segment for segment in message if segment.type != MISSING_PENDING_MEDIA
@@ -831,9 +1324,15 @@ async def send_user(
             raise RuntimeError("没有可用的机器人实例")
         last_exc: Exception | None = None
         for bot in bots:
+            hooks = _PushHooks(bot, can_send)
             try:
                 await _send_onebot_part(
-                    can_send, bot.send_private_msg, user_id=int(uid), message=message
+                    can_send,
+                    bot,
+                    "send_private_msg",
+                    hooks,
+                    user_id=int(uid),
+                    message=message,
                 )
             except DeliveryCancelledError:
                 raise
@@ -842,9 +1341,12 @@ async def send_user(
                     raise
                 last_exc = exc
                 continue
-            if on_part_sent is not None:
-                await on_part_sent(1)
-            return
+            else:
+                if on_part_sent is not None:
+                    await on_part_sent(1)
+                return
+            finally:
+                await hooks.notify()
         raise last_exc or RuntimeError("发送私聊失败")
 
     parts = convert_onebot_message(message)

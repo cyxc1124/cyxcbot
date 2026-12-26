@@ -120,15 +120,30 @@ class LoggedQQApiError(Exception):
 
 def qq_api_code(exc: BaseException) -> int | None:
     code = getattr(exc, "code", None)
-    if isinstance(code, int):
+    if code is None and isinstance(body := getattr(exc, "body", None), dict):
+        code = body.get("code")
+    if type(code) is int:
         return code
-    if isinstance(code, str) and code.isdigit():
+    if isinstance(code, str) and code.isdecimal():
         return int(code)
     return None
 
 
+def is_qq_throttled(exc: BaseException) -> bool:
+    return getattr(exc, "status_code", None) == 429 or qq_api_code(exc) == 40034100
+
+
+def has_qq_message_id(receipt: object) -> bool:
+    mid = (
+        receipt.get("id") if isinstance(receipt, dict) else getattr(receipt, "id", None)
+    )
+    return isinstance(mid, str) and bool(mid.strip())
+
+
 def is_qq_send_rejection(exc: BaseException) -> bool:
     """仅明确拒绝消息的回执允许解除在途登记。网关错误即使带业务码也待核实。"""
+    if has_qq_message_id(getattr(exc, "body", None)) or has_qq_message_id(exc):
+        return False
     if isinstance(exc, ApiNotAvailable):
         # SDK 会把 404 和 405 转成不带 HTTP 状态的异常。
         return True

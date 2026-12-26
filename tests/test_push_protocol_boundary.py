@@ -10,6 +10,7 @@ import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from nonebot.adapters.qq import Adapter, Bot
 from nonebot.drivers import Response
+from push_collection import stage_collected
 from test_push_dispatcher import (
     CHANNEL_OFFICIAL_QQ,
     PlannedTarget,
@@ -192,7 +193,15 @@ async def test_upload_expires_during_final_check(
     target = (await store.get_item(queued.item_id)).targets[0]
     assert len(uploads) == 2 and target.in_flight_part is None
     assert posts == ([] if always_expired else ["ref2"])
-    assert target.status == ("failed" if always_expired else "sent")
+    assert target.status == ("pending" if always_expired else "sent")
+    if always_expired:
+        # An expired upload is not a submitted message.
+        audit = (await dispatcher.list_records(queue_item_id=queued.item_id))[0][0][0]
+        assert audit.target_failed == 0 and target.part_progress == 0
+        assert (
+            dispatcher_env[2].last_sent_at(CHANNEL_OFFICIAL_QQ, "group", _TARGET)
+            is None
+        )
 
 
 @pytest.mark.parametrize("stop", ["abort", "disconnect"])
@@ -299,7 +308,8 @@ async def test_late_manual_interval_does_not_hold_lock(dispatcher_env, monkeypat
     manual.event_id = "501"
     queued = await store.enqueue(manual)
     async with dispatcher.session() as db, db.begin():
-        auto = await dispatcher.stage_event(
+        auto = await stage_collected(
+            dispatcher,
             req(),
             session=db,
             auto_targets={("group", _TARGET)},
@@ -429,8 +439,11 @@ async def test_auto_retry_budget_across_bot_and_protocol(
     _connect(dispatcher_env, monkeypatch, respond, Message(text), accounts=3)
     select_bots = Mock(wraps=outbound.iter_official_bots)
     monkeypatch.setattr(outbound, "iter_official_bots", select_bots)
+    dispatch = Mock(wraps=outbound._send_official_to_target)
+    monkeypatch.setattr(outbound, "_send_official_to_target", dispatch)
     async with dispatcher.session() as db, db.begin():
-        event = await dispatcher.stage_event(
+        event = await stage_collected(
+            dispatcher,
             req(),
             session=db,
             auto_targets={("group", _TARGET)},
@@ -443,9 +456,75 @@ async def test_auto_retry_budget_across_bot_and_protocol(
         expected.append((130, text))
     assert posts == expected
     # 去链接或换账号发生在单次调用内；频控必须回到执行器再调度。
-    assert select_bots.call_count == (1 if first in {40054010, 40034101} else 2)
+    assert dispatch.call_count == (1 if first in {40054010, 40034101} else 2)
+    # 每次交接均重新核对原账号在线状态。
+    assert select_bots.call_count == dispatch.call_count + len(posts)
     target = (await store.get_item(event.item_id)).targets[0]
     assert target.status == "failed" and not target.part_progress
+
+
+@pytest.mark.parametrize("code", [429, 40034100])
+@pytest.mark.parametrize(
+    "change", ["reorder", "offline", "late_offline", "first_setup_failed"]
+)
+async def test_throttling_binds_retry_to_original_account(
+    dispatcher_env, monkeypatch, code, change
+):
+    store, dispatcher, _, _, clock = dispatcher_env
+    _connect(dispatcher_env, monkeypatch, None, Message("text"), accounts=2)
+    bots = outbound.iter_official_bots()
+    posts = []
+    active = list(bots)
+    monkeypatch.setattr(outbound, "iter_official_bots", lambda: list(active))
+
+    for bot in bots:
+
+        async def respond(request, account=bot.self_id):
+            if request.url.path == "/ready":
+                if change == "first_setup_failed" and not posts and account == "0":
+                    raise TimeoutError
+                return Response(200, content=b'{"access_token":"","expires_in":3600}')
+            posts.append((account, clock.now))
+            if len(posts) == 1:
+                return Response(
+                    429 if code == 429 else 400,
+                    content=json.dumps({"code": code}).encode(),
+                )
+            return Response(200, content=b'{"id":"confirmed"}')
+
+        bot.adapter.request = respond
+
+    async def drop_before_post(sender, api, data):
+        if change == "late_offline" and posts:
+            active.clear()
+            active.append(bots[1])
+
+    monkeypatch.setattr(bots[0], "_calling_api_hook", {drop_before_post})
+    async with dispatcher.session() as db, db.begin():
+        queued = await stage_collected(
+            dispatcher,
+            req(),
+            session=db,
+            auto_targets={("group", _TARGET)},
+            interval_seconds=15,
+            auto_rate_limit_enabled=True,
+        )
+    task = dispatcher.start_auto(queued)
+    await clock.wait_for_sleepers()
+    if change == "offline":
+        active.remove(bots[0])
+    elif change == "reorder":
+        active.reverse()
+    await clock.drive_until(task)
+    item = await store.get_item(queued.item_id)
+    if change in {"offline", "late_offline"}:
+        assert posts == [("0", 100)]
+        assert item.status == "pending"
+        assert item.targets[0].in_flight_part is None
+    else:
+        original = "1" if change == "first_setup_failed" else "0"
+        assert posts == [(original, 100), (original, 115)]
+        assert item.targets[0].status == "sent"
 
 
 @pytest.mark.parametrize("automatic", [False, True])
@@ -472,7 +551,8 @@ async def test_repeated_401_shares_one_refresh_across_bots(
         bot.adapter.request = Mock(wraps=bot.adapter.request)
     if automatic:
         async with dispatcher.session() as db, db.begin():
-            queued = await dispatcher.stage_event(
+            queued = await stage_collected(
+                dispatcher,
                 req(),
                 session=db,
                 auto_targets={("group", _TARGET)},
@@ -548,8 +628,8 @@ async def test_rate_limit_stops_without_account_fallback(
     )
     if automatic:
         async with dispatcher.session() as db, db.begin():
-            queued = await dispatcher.stage_event(
-                req(), session=db, auto_targets={("group", _TARGET)}
+            queued = await stage_collected(
+                dispatcher, req(), session=db, auto_targets={("group", _TARGET)}
             )
         dispatcher.start_auto(queued)
         await clock.wait_for_sleepers()
@@ -704,3 +784,50 @@ async def test_native_reply_reauth_posts_share_protocol_clock(
     await clock.drive_until(outbound.send_event_text(bot, event, "reply"))
     assert posts == [(100, 1), (103, 1)]
     assert event._reply_seq == 1
+
+
+@pytest.mark.parametrize("scope", ["group", "user"])
+@pytest.mark.parametrize(
+    "status,code,includes_id",
+    [
+        (400, 40054010, True),
+        (429, 40034100, True),
+        (401, 40054010, True),
+        (503, 40054010, True),
+        (503, 40054010, False),
+        (200, 40054010, True),
+        (400, 40054010, False),
+        (429, 40034100, False),
+    ],
+)
+async def test_passive_retry_requires_unambiguous_rejection(
+    dispatcher_env, monkeypatch, scope, status, code, includes_id
+):
+    from nonebot.adapters.qq.exception import QQAdapterException
+    from test_official_qq_adapter import _official_event
+
+    *_, clock = dispatcher_env
+    posts = []
+
+    def respond(request):
+        posts.append((clock.now, request.json["msg_seq"]))
+        if len(posts) == 1:
+            body = {"code": code}
+            if includes_id:
+                body["id"] = "conflicting"
+            return Response(status, content=json.dumps(body).encode())
+        return Response(200, content=b'{"id":"accepted"}')
+
+    stub, _ = _connect(dispatcher_env, monkeypatch, respond, Message("text"))
+    bot = Bot(stub.adapter, "test", SimpleNamespace(id="test", secret=""))
+    event = _official_event(scope)
+    left = outbound.official_reply_remaining(event)
+    reply = outbound.send_event_text(bot, event, "caption https://example.invalid/")
+    if not includes_id and status in (400, 429):
+        await clock.drive_until(reply)
+        assert posts == [(100, 1), (103, 2)]
+    else:
+        with pytest.raises((QQAdapterException, RuntimeError)):
+            await clock.drive_until(reply)
+        assert posts == [(100, 1)]
+    assert outbound.official_reply_remaining(event) == left - 1

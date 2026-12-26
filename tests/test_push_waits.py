@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from push_collection import stage_collected
 from test_push_dispatcher import (
     CHANNEL_OFFICIAL_QQ,
     CHANNEL_ONEBOT,
@@ -128,7 +129,7 @@ async def test_receipt_backoff_releases_network_before_next_part(
 
     async def send(*args, can_send, on_part_sent, **kwargs):
         for part in (1, 2):
-            if await can_send.before_part():
+            if await can_send.before_part() and can_send.take_permit():
                 posts.append((part, network.locked()))
                 await on_part_sent(part)
         return TargetSendResult(True, part_progress=2)
@@ -141,8 +142,11 @@ async def test_receipt_backoff_releases_network_before_next_part(
         ),
     )
     async with dispatcher.session() as db, db.begin():
-        event = await dispatcher.stage_event(
-            _part_request("453"), session=db, auto_targets={("group", "10001")}
+        event = await stage_collected(
+            dispatcher,
+            _part_request("453"),
+            session=db,
+            auto_targets={("group", "10001")},
         )
     await clock.drive_until(dispatcher.start_auto(event))
     assert posts == [(1, True), (2, True)]
@@ -403,3 +407,122 @@ async def test_disconnect_joins_preparation_write_before_audit(
     assert committed and not handler.sent_log
     assert (await dispatcher.get_batch(batch.batch_id)).aborted_items == 1
     assert (await store.get_item(item_id)).targets[0].owner_batch_id is None
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "slot",
+        "validate1",
+        "validate2",
+        "targets2",
+        "targets3",
+        "targets4",
+        "reenter",
+        "expire_write",
+        "unsubscribe_write",
+    ],
+)
+async def test_old_registration_cannot_expire_or_unsubscribe(
+    dispatcher_env, stage, monkeypatch
+):
+    store, dispatcher, limiter, _, clock = dispatcher_env
+    plugin = "dynamic_monitor"
+    active = {"100": {"10001"}}
+    replacement = _FakeHandler(active_groups=active)
+
+    class Retired(_FakeHandler):
+        checks = reads = 0
+
+        def replace(self):
+            dispatcher.unregister_handler(plugin)
+            dispatcher.register_handler(
+                plugin, self if stage == "reenter" else replacement
+            )
+
+        async def validate_before_release(self, item):
+            self.checks += 1
+            if stage == "expire_write":
+                return ReleaseValidationResult("expired", "old registration")
+            if stage == f"validate{self.checks}" or (
+                stage == "reenter" and self.checks == 2
+            ):
+                self.replace()
+                return ReleaseValidationResult("expired", "old registration")
+            return ReleaseValidationResult("valid")
+
+        async def get_active_targets(self, source_key):
+            self.reads += 1
+            if stage == "unsubscribe_write":
+                return set(), set()
+            if stage == f"targets{self.reads}":
+                self.replace()
+                return set(), set()
+            return await super().get_active_targets(source_key)
+
+    old = Retired(active_groups=active)
+    dispatcher.register_handler(plugin, old)
+    if stage.endswith("_write"):
+        method = "expire_item" if stage == "expire_write" else "mark_target_outcome"
+        write = getattr(store, method)
+
+        async def change_before_commit(*args, **kwargs):
+            result = await write(*args, **kwargs)
+            if dispatcher.get_handler(plugin) is old:
+                old.replace()
+            return result
+
+        monkeypatch.setattr(store, method, change_before_commit)
+    item_id = (await store.enqueue(_part_request("481"))).item_id
+    async with limiter.acquire_slot(
+        CHANNEL_ONEBOT, "group", "10001", mode="manual"
+    ) as slot:
+        batch = await dispatcher.release_items([item_id])
+        if stage == "slot":
+            async with asyncio.timeout(5):
+                while not slot.state.waiters:
+                    await asyncio.sleep(0.001)
+            old.replace()
+            old.active_groups = {}
+    await dispatcher.wait_for_batch(batch.batch_id)
+    item = await store.get_item(item_id)
+    (target,) = item.targets
+    assert item.status == "pending" and "处理器" in item.status_reason
+    assert target.status == "failed" and target.in_flight_part is None
+    assert not old.sent_log and not replacement.sent_log
+    if stage == "slot":
+        assert old.checks == old.reads == 1
+    retry = await clock.drive_until(
+        dispatcher.release_items([item_id], wait_for_completion=True)
+    )
+    assert retry.batch_status == "completed"
+    assert len(dispatcher.get_handler(plugin).sent_log) == 1
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_handler_retired_after_submission_keeps_receipt(
+    dispatcher_env, confirmed
+):
+    store, dispatcher, _, _, _ = dispatcher_env
+    active = {"100": {"10001"}}
+    replacement = _FakeHandler(active_groups=active)
+
+    async def submit(*args, can_send, on_part_sent, **kwargs):
+        assert await can_send.before_part()
+        assert can_send.take_permit()
+        dispatcher.register_handler("dynamic_monitor", replacement)
+        if confirmed:
+            await on_part_sent(1)
+        return TargetSendResult(success=confirmed)
+
+    old = _FakeHandler(active_groups=active, on_send=submit)
+    dispatcher.register_handler("dynamic_monitor", old)
+    item_id = (await store.enqueue(_part_request("482"))).item_id
+    await dispatcher.release_items([item_id], wait_for_completion=True)
+    item = await store.get_item(item_id)
+    (target,) = item.targets
+    assert item.status == ("completed" if confirmed else "pending")
+    assert target.status == ("sent" if confirmed else "uncertain")
+    assert target.part_progress == int(confirmed)
+    assert target.in_flight_part is None and not replacement.sent_log
+    assert not (await dispatcher.release_items([item_id])).accepted_ids

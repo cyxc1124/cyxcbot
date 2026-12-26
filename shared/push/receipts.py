@@ -277,6 +277,7 @@ async def checkpoint(
     had_at_all_prefix: bool | None,
     keep_in_flight: bool,
     body_acknowledged: bool,
+    rejection_reason: str | None = None,
 ) -> None:
     token = active_claim(batch_id) if batch_id is not None else None
     strict = attempt_id is not None or receipt is not None or token is not None
@@ -327,9 +328,18 @@ async def checkpoint(
             # unknown or imported success keeps its independent queue status.
             if not keep_in_flight:
                 t.in_flight_part = None
+            if rejection_reason:
+                await db.execute(
+                    update(PushPlanTarget)
+                    .where(
+                        PushPlanTarget.batch_id == batch_id,
+                        PushPlanTarget.target_pk == t.id,
+                    )
+                    .values(failure_reason=rejection_reason)
+                )
             if t.status in SENDABLE_TARGET_STATUSES and not was_unknown:
                 t.status = TARGET_STATUS_FAILED
-                t.last_error = "平台已拒绝本次发送"
+                t.last_error = rejection_reason or "平台已拒绝本次发送"
             return
         t.in_flight_part = part_progress - 1 if keep_in_flight else None
         if receipt != "confirmed":
