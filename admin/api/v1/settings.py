@@ -149,6 +149,11 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
         body,
         admin.username if body.command_id else "",
         other_settings=updates,
+        command_expected=body.command_expected.model_dump(
+            exclude_unset=True, exclude_none=True
+        )
+        if body.command_expected is not None
+        else None,
         include_commands=True,
     )
     return SettingsResponse(**push)

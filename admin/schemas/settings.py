@@ -156,7 +156,14 @@ class CookieTestResultResponse(BaseModel):
     uid: Optional[str] = None
 
 
+class CommandExpectations(BaseModel):
+    model_config = {"extra": "forbid"}
+    command_aliases: dict[str, CommandAliasEntryModel] | None = None
+    command_extra_prefixes: list[str] | None = None
+
+
 class SettingsUpdateRequest(PushSettingsUpdateRequest):
+    command_expected: CommandExpectations | None = None
     log_level: Optional[LogLevel] = None
     log_file_level: Optional[LogLevel] = None
     dynamic_monitor_interval: Optional[int] = Field(default=None, ge=10, le=3600)

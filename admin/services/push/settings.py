@@ -23,12 +23,12 @@ async def get_push_settings(
         general["command_saved"] = commands
     else:
         saved = await service.read_push_policy()
-        # A reload may finish while SELECT is returning a previous version.
-        # Use the earlier process snapshot if the new one postdates that read.
-        latest = service.push_effective_version
-        if latest is not None and latest <= saved.version:
-            version, effective = latest, service.push_effective
-            interval_floor = service.pending_release_interval
+    # Both APIs must include restrictions committed during the SELECT.
+    # An effective version later than the DB snapshot belongs to another read.
+    latest = service.push_effective_version
+    if latest is None or latest <= saved.version:
+        version, effective = latest, service.push_effective
+        interval_floor = service.pending_release_interval
     return {
         **general,
         **saved.values(),
@@ -91,6 +91,7 @@ async def update_push_settings(
     actor: str,
     *,
     other_settings: dict[str, str] | None = None,
+    command_expected: dict | None = None,
     include_commands: bool = False,
 ) -> dict:
     changes = body.model_dump(include=set(FIELDS), exclude_none=True)
@@ -107,12 +108,17 @@ async def update_push_settings(
         or body.command_id
     ):
         raise HTTPException(status_code=400, detail="请提供要保存的推送设置")
+    if command_expected is not None and not updates.keys() & {
+        "command_aliases",
+        "command_extra_prefixes",
+    }:
+        raise HTTPException(status_code=400, detail="请同时提供要修改的命令字段")
     if not updates:
         return await get_push_settings(service, include_commands=include_commands)
 
     try:
         receipt = await service.set_settings_with_proxy_check(
-            updates, push_command=command
+            updates, push_command=command, command_expected=command_expected
         )
     except (PolicyConflict, CommandConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None

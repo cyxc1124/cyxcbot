@@ -1,6 +1,8 @@
 """A retry owns a new plan, while the target keeps its last delivery status."""
 
+import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select, update
@@ -15,6 +17,8 @@ from shared.db.models import (
     PushPlanTarget,
 )
 from shared.push import PushQueueStore
+from shared.push.dispatcher import _ActiveBatchState
+from shared.push.execution import BatchExecution
 from shared.push.outbox import executing, retire_claim, stage_job, take_for_recovery
 
 
@@ -195,8 +199,10 @@ async def test_retry_evidence_before_item_audit(
         assert record.target_failed == 0
 
 
+@pytest.mark.parametrize("recover", [False, True])
 async def test_current_failure_and_untouched_retry_in_one_partial_audit(
     isolated_push_db,
+    recover,
 ):
     session, _ = isolated_push_db
     store = PushQueueStore()
@@ -224,7 +230,22 @@ async def test_current_failure_and_untouched_retry_in_one_partial_audit(
             batch_id=bid,
             status="failed",
         )
+        if not recover:
+            active = _ActiveBatchState(bid, asyncio.Event(), {}, claim=worker)
+            active.abort_event.set()
+            execution = BatchExecution(
+                SimpleNamespace(session=session, store=store),
+                active,
+                [item],
+                "admin",
+                False,
+                15,
+            )
+            execution.epochs = await store.plan_epochs(bid)
+            await execution.finish()
+            assert execution.finished == {item: "aborted"}
     await store.recover_interrupted_items()
+    assert await store.recover_interrupted_items() == (0, 0)
     async with session() as db:
         batch = await db.get(PushBatch, bid)
         assert (batch.status, batch.aborted_items, batch.failed_items) == (

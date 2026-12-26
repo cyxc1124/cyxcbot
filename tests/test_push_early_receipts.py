@@ -320,3 +320,94 @@ async def test_onebot_no_route_does_not_consume_permit(
         assert len(permits) == len(clocks) == 1
         assert attempts == [("body:0", "not_sent"), ("body:0", "confirmed")]
         assert (target.status, target.part_progress) == ("sent", 1)
+
+
+@pytest.mark.parametrize("phase", ["send", "fetch", "duplicate"])
+async def test_late_echo_does_not_disconnect_sdk_listener(
+    dispatcher_env, monkeypatch, phase
+):
+    store = ResultStore()
+    monkeypatch.setattr(Adapter, "_result_store", store)
+    monkeypatch.setattr(outbound, "_PUSH_REQUEST_TIMEOUT", 0.05)
+    received = asyncio.Queue()
+    received.put_nowait({"type": "websocket.connect"})
+    observed = []
+
+    class Transport:
+        _call_api = Adapter._call_api
+        _handle_ws = Adapter._handle_ws
+        _check_access_token = Adapter._check_access_token
+        json_to_event = Adapter.json_to_event
+        _result_store = store
+        config = SimpleNamespace(api_timeout=3)
+        onebot_config = Config()
+        connections = {}
+        bots = {}
+
+        def bot_connect(self, bot):
+            self.bots[bot.self_id] = bot
+
+        def bot_disconnect(self, bot):
+            self.bots.pop(bot.self_id)
+
+        def get_name(self):
+            return "OneBot V11"
+
+    async def receive():
+        frame = await received.get()
+        if frame["type"] == "websocket.receive":
+            seq = int(json.loads(frame["text"])["echo"])
+            observed.append(store._futures[seq].done())
+        return frame
+
+    async def send(frame):
+        if frame["type"] != "websocket.send":
+            return
+        echo = json.loads(frame["text"])["echo"]
+        reply = {
+            "type": "websocket.receive",
+            "text": json.dumps(
+                dict(echo=echo, status="ok", retcode=0, data={"message_id": 753})
+            ),
+        }
+        if phase == "duplicate":
+            received.put_nowait(reply)
+            received.put_nowait(reply)
+        elif phase == "send":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                received.put_nowait(reply)
+        else:
+            task = asyncio.current_task()
+
+            # 与超时相同的顺序。在 SDK fetch 收到取消、尚未移除等待对象时交付回显。
+            def cancel_then_echo():
+                task.cancel()
+                received.put_nowait(reply)
+
+            asyncio.get_running_loop().call_soon(cancel_then_echo)
+
+    ws = FastAPIWebSocket(
+        request=Request("GET", "ws://onebot.invalid/", headers={"x-self-id": "1"}),
+        websocket=WebSocket({"type": "websocket"}, receive, send),
+    )
+    transport = Transport()
+    listener = asyncio.create_task(transport._handle_ws(ws))
+    monkeypatch.setattr(
+        outbound, "iter_onebot_bots", lambda: list(transport.bots.values())
+    )
+    await asyncio.sleep(0)
+    try:
+        target = await _dispatch_text(dispatcher_env, "user", "10001")
+        assert "1" in transport.bots and not ws.closed and not store._futures
+        assert observed == ([False, True] if phase == "duplicate" else [True])
+        assert target.status == ("sent" if phase == "duplicate" else "uncertain")
+        attempts, clocks, _ = await facts(dispatcher_env[1])
+        assert attempts == [
+            ("body:0", "confirmed" if phase == "duplicate" else "unknown")
+        ]
+        assert len(clocks) == 1
+    finally:
+        received.put_nowait({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(listener, 2)

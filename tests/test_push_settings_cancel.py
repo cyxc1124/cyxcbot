@@ -28,11 +28,11 @@ async def test_cancel_before_delayed_write_survives_lost_response(
     entered, resume = asyncio.Event(), asyncio.Event()
     save = cfg.set_settings_with_proxy_check
 
-    async def pause(values, *, push_command):
+    async def pause(values, *, push_command, **kwargs):
         if push_command.command_id == ORIGINAL["command_id"]:
             entered.set()
             await resume.wait()
-        return await save(values, push_command=push_command)
+        return await save(values, push_command=push_command, **kwargs)
 
     async def lose_response():
         raise RuntimeError("lost response after cancellation committed")

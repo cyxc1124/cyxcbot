@@ -30,6 +30,7 @@ from shared.push.recovery import _audit_result, _expired_receipts
 from shared.push.settings import is_dynamic_post
 from shared.push.settlement import (
     counted_outcome,
+    finalize_item,
     interrupt_target,
     restore_interrupted_clocks,
     settle_batch,
@@ -41,7 +42,6 @@ from shared.push.types import (
     CHANNEL_ONEBOT,
     OUTCOME_ABORTED,
     OUTCOME_EXPIRED,
-    OUTCOME_PARTIAL,
     OUTCOME_SUCCESS,
     PLUGIN_LIVE_MONITOR,
     QUEUE_STATUS_EXPIRED,
@@ -110,6 +110,7 @@ class _PartBudget:
     reauthenticated: bool = False
     uploads: int = 0
     denied_accounts: set[str] = field(default_factory=set)
+    throttled_account: str | None = None
 
 
 def check_deadline(active: _ActiveBatchState) -> None:
@@ -176,6 +177,9 @@ class BatchExecution:
         self.budgets: dict[int, _PartBudget] = defaultdict(_PartBudget)
         self.finish_lock = asyncio.Lock()
         self._channel_turn = defaultdict(asyncio.Lock)
+        self._channel_checks = defaultdict(lambda: asyncio.Semaphore(2))
+        self._lease_count: dict[int, int] = defaultdict(int)
+        self._lease_group: dict[int, asyncio.Event] = defaultdict(asyncio.Event)
         self._batch_turn = asyncio.Lock()
         self._batch_validated_turn = asyncio.Lock()
         self.completed_count = self.failed_count = self.aborted_count = 0
@@ -312,7 +316,6 @@ class BatchExecution:
                 batch,
                 self.finished.values(),
                 utcnow(),
-                interrupted=self.active.abort_event.is_set(),
                 reason="批次已中止，未完成的有效消息等待人工决定",
             )
             await outbox.close_jobs(db, [self.batch_id])
@@ -360,14 +363,16 @@ class BatchExecution:
             if batch is None or batch.status != BATCH_STATUS_RUNNING:
                 return None
             aborted = aborted or batch.abort_requested
-            res = await self.store.finalize_item_after_attempt(
+            res = await finalize_item(
+                db,
                 item_id,
+                utcnow(),
+                claim_token=None,
                 batch_id=self.batch_id,
                 aborted=aborted,
                 reason=reason,
-                session=db,
             )
-            item = await self.store.get_item(item_id, session=db)
+            item = res.item if res else await self.store.get_item(item_id, session=db)
             # Expiration releases non-flight recipients, including those
             # whose responses were already persisted before invalidation.
             members = [t for t in item.targets if t.id in self.epochs] if item else []
@@ -396,10 +401,7 @@ class BatchExecution:
                     return counted_outcome(OUTCOME_EXPIRED, batch.abort_requested)
                 outcome, counted, reason = result
             else:
-                _, outcome = res
-                counted = outcome == OUTCOME_ABORTED or (
-                    aborted and outcome == OUTCOME_PARTIAL
-                )
+                outcome, counted = res.outcome, res.counted_as_aborted
                 # can_submit can reject an expired DB plan before an in-memory
                 # deadline notification. Record the actual reason under the job lock.
                 if (
@@ -429,7 +431,7 @@ class BatchExecution:
                     reason = item.status_reason = (
                         f"{TIMEOUT_REASON}；{reason}" if reason else TIMEOUT_REASON
                     )
-                if aborted and not reason and outcome != OUTCOME_SUCCESS:
+                if counted and not reason and outcome != OUTCOME_SUCCESS:
                     reason = item.status_reason = (
                         "管理员请求中止，未继续发送"
                         if batch.abort_requested
@@ -445,6 +447,7 @@ class BatchExecution:
                     action=action,
                     outcome=outcome,
                     counted_as_aborted=counted,
+                    unfinished=res.unfinished if res else frozenset(),
                     actor=self.actor,
                     batch_id=self.batch_id,
                     reason=reason,
@@ -645,44 +648,43 @@ class BatchExecution:
         events = self._stop_events(target)
         channel = self.dispatcher._channel_network[target.channel]
         channel_turn = self._channel_turn[target.channel]
-        # Never queue for one protocol while holding the shared FIFO. At
-        # most one recipient per batch waits in the channel's semaphore.
-        if channel.locked() or channel_turn.locked():
-
-            async def wait_for_channel():
-                async with channel_turn:
-                    await stack.enter_async_context(channel)
-                return await revalidate(fresh=True)
-
-            if not await wait_with_abort(wait_for_channel, events):
-                return False
-        else:
-            await stack.enter_async_context(channel)
         network = self.dispatcher._network
         turn = self.dispatcher._validated_turn
         if (
-            not self.dispatcher._network_turn.locked()
+            not channel.locked()
+            and not channel_turn.locked()
+            and not self.dispatcher._network_turn.locked()
             and not turn.locked()
             and not network.locked()
             and not any(ev.is_set() for ev in events)
         ):
+            await stack.enter_async_context(channel)
             await stack.enter_async_context(network)
             return True
 
         async def wait_for_turn():
-            # Start the remote check when capacity has moved. A slow check
-            # relinquishes its turn, even while peers in the same batch wait.
-            async with self._submission_turn():
-                if not await revalidate():
-                    return False
-                if not turn.locked() and not network.locked():
-                    await stack.enter_async_context(network)
-                    return True
+            # Preview both grants without spending either during source I/O.
+            # A single batch may not fill all validation slots with slow checks.
+            async with self._channel_checks[target.channel]:
+                async with channel_turn, channel:
+                    pass
+                async with self._submission_turn():
+                    if not await revalidate():
+                        return False
+                    if (
+                        not channel.locked()
+                        and not turn.locked()
+                        and not network.locked()
+                    ):
+                        await stack.enter_async_context(channel)
+                        await stack.enter_async_context(network)
+                        return True
 
-            # Keep the queue position if a faster batch took the last slot.
-            # Check the source again after the grant, without holding either
-            # FIFO turn during remote I/O or exhausting transport capacity.
+            # After losing either slot, join the validated queue once. At most
+            # two post-grant checks per protocol may hold transport capacity.
             async with self.dispatcher._final_checks[target.channel]:
+                async with channel_turn:
+                    await stack.enter_async_context(channel)
                 async with self._batch_validated_turn, turn:
                     await stack.enter_async_context(network)
                 return await revalidate(fresh=True)
@@ -721,7 +723,10 @@ class BatchExecution:
             return None
         if not await self._valid(item, registration):
             return None
-        async with self.dispatcher._preparation_slots:
+        async with (
+            self.dispatcher._channel_preparation[self.validation_channels[item.id]],
+            self.dispatcher._preparation_slots,
+        ):
             handler = self._require_handler(item, registration)
             groups, users = await self._active_targets(item, registration)
             eligible = [
@@ -818,12 +823,29 @@ class BatchExecution:
                 error=str(exc),
             )
 
+    async def _lease_ready(self, item_id):
+        # A clock read itself can span a cooldown. Never reuse a query that
+        # started before this lease. Group the first wave of concurrently
+        # granted leases so they can still share one remote status request.
+        since = monotonic()
+        count = min(self.remaining[item_id], _PIPELINES_PER_CHANNEL)
+        if count > 1:
+            ready = self._lease_group[item_id]
+            self._lease_count[item_id] += 1
+            if self._lease_count[item_id] < count and not ready.is_set():
+                try:
+                    async with asyncio.timeout(0.05):
+                        await ready.wait()
+                except TimeoutError:
+                    pass
+            ready.set()
+        return since
+
     async def _deliver_prepared(self, item, target, registration, prepared):
         if prepared is None:
             if not await self._subscribed(registration, item, target):
                 await self._unsubscribe(item, target, registration)
             return
-        eligible = monotonic()
         async with self.dispatcher.rate_limiter.acquire_slot(
             target.channel,
             target.target_type,
@@ -832,14 +854,10 @@ class BatchExecution:
             abort_events=self._stop_events(target),
             session=self.dispatcher.session,
         ) as lease:
+            eligible = await self._lease_ready(item.id)
             if not self._online(target):
                 raise DispatchAbortedError("通道已变化")
-            if not await self._valid(
-                item,
-                registration,
-                target,
-                since=monotonic() if lease.delayed else eligible,
-            ):
+            if not await self._valid(item, registration, target, since=eligible):
                 return
             current = await wait_with_abort(
                 lambda: self.store.get_claimed_target(
@@ -1053,7 +1071,11 @@ class BatchExecution:
             result = TargetSendResult(success=False, error=str(exc))
         except asyncio.CancelledError:
             if guard.in_flight and not guard.write_failed:
-                await outcome(TARGET_STATUS_UNCERTAIN, "送达待核实，重发可能重复")
+                # Let settlement close the interrupted reservation atomically
+                # with its audit. A completed timeout is a different outcome.
+                guard.reservation.forget()
+                lease.mark_sent()
+                self.reasons[item.id].append("送达待核实，重发可能重复")
             raise
         if guard.write_failed or not self._sendable(target):
             # Some plugin handlers convert a callback error into a failed send.
@@ -1061,6 +1083,14 @@ class BatchExecution:
             return False
         if not self._online(target):
             self.aborted.add(item.id)
+            if (
+                not guard.in_flight
+                and not guard.rejected
+                and not result.terminal_rejected
+            ):
+                # A handler can report cancellation as a generic failure even
+                # when it never submitted a part. Preserve the prior result.
+                return False
         # The final body checkpoint owns completion. An aggregate success or a
         # missing-media cursor cannot turn an unconfirmed request into a receipt.
         if guard.completed or (guard.source_blocked and not guard.in_flight):
@@ -1114,6 +1144,7 @@ class _PartGuard:
         self.permit: SubmissionPermit | None = None
         self.reservation: LocalReservation | None = None
         self.completed = False
+        self.rejected = False
         self.blocked = False
         self.source_blocked = False
         self.unsubscribed = False
@@ -1158,6 +1189,14 @@ class _PartGuard:
     @property
     def denied_accounts(self) -> set[str]:
         return self.execution.budgets[self.target.id].denied_accounts
+
+    @property
+    def throttled_account(self) -> str | None:
+        return self.execution.budgets[self.target.id].throttled_account
+
+    def bind_throttled_account(self, account: str | None) -> None:
+        # Unidentified accounts cannot safely resume a throttled segment.
+        self.execution.budgets[self.target.id].throttled_account = account or ""
 
     def claim_upload(self) -> bool:
         budget = self.execution.budgets[self.target.id]
@@ -1473,6 +1512,8 @@ class _PartGuard:
         if receipt == "not_sent":
             self.reservation.forget()
         self.attempt_id = None
+        if receipt in ("confirmed", "rejected"):
+            self.rejected = receipt == "rejected"
         if receipt in ("rejected", "not_sent"):
             return
         if receipt == "missing" and (

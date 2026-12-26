@@ -84,6 +84,7 @@ from shared.push.types import (
     BATCH_STATUS_RUNNING,
     EVENT_TYPE_PINNED,
     OUTCOME_EXPIRED,
+    OUTCOME_FAILED,
     OUTCOME_IGNORED,
     OUTCOME_PARTIAL,
     PLUGIN_DYNAMIC_MONITOR,
@@ -952,7 +953,7 @@ class PushQueueStore:
         from shared.push.settlement import finalize_item
 
         async with self._writer(session) as db:
-            return await finalize_item(
+            result = await finalize_item(
                 db,
                 item_id,
                 utcnow(),
@@ -961,6 +962,13 @@ class PushQueueStore:
                 batch_id=batch_id,
                 claim_token=claim_token,
             )
+            if result is None:
+                return (
+                    None
+                    if batch_id is not None
+                    else (QUEUE_STATUS_COMPLETED, OUTCOME_FAILED)
+                )
+            return result.item.status, result.outcome
 
     async def ignore_items(
         self,
@@ -1503,6 +1511,7 @@ class PushQueueStore:
         actor: str = "system",
         batch_id: int | None = None,
         counted_as_aborted: bool | None = None,
+        unfinished: set[int] | frozenset[int] = frozenset(),
     ) -> DeliveryRecordInput:
         return DeliveryRecordInput(
             trigger_mode=trigger_mode,
@@ -1526,10 +1535,11 @@ class PushQueueStore:
                     channel=t.channel,
                     target_type=t.target_type,
                     target_id=t.target_id,
-                    status=t.status,
+                    # Keep prior failures on the queue, not in a new plan's audit.
+                    status=TARGET_STATUS_PENDING if t.id in unfinished else t.status,
                     part_progress=t.part_progress,
                     total_parts=t.total_parts,
-                    error=t.last_error,
+                    error=None if t.id in unfinished else t.last_error,
                 )
                 for t in targets
             ),
@@ -1648,40 +1658,47 @@ class PushQueueStore:
                     PushQueueTarget.owner_batch_id.is_not(None),
                 )
             )
+            eligible = (
+                PushQueueItem.status.in_(TERMINAL_QUEUE_STATUSES),
+                PushQueueItem.resolved_at < cutoff,
+                ~outstanding,
+            )
+            candidates = select(PushQueueItem.id, PushQueueItem.version).where(
+                *eligible
+            )
             while True:
-                chunk = list(
-                    await db.scalars(
-                        select(PushQueueItem.id)
-                        .where(
-                            PushQueueItem.id > last_id,
-                            PushQueueItem.status.in_(TERMINAL_QUEUE_STATUSES),
-                            PushQueueItem.resolved_at < cutoff,
-                            ~outstanding,
-                        )
-                        .order_by(PushQueueItem.id)
-                        .limit(_MAINTENANCE_PAGE)
-                        .with_for_update()
-                    )
+                page = await db.execute(
+                    candidates.where(PushQueueItem.id > last_id)
+                    .order_by(PushQueueItem.id)
+                    .limit(_MAINTENANCE_PAGE)
+                    .with_for_update()
                 )
-                if not chunk:
+                versions = dict(page.all())
+                if not versions:
                     break
-                last_id = chunk[-1]
-                chunk = await removable_live_items(db, chunk)
+                last_id = max(versions)
+                chunk = await removable_live_items(db, list(versions))
                 if not chunk:
                     continue
                 await preserve_decisions(db, chunk)
+                if db.get_bind().dialect.name == "sqlite":
+                    # The guarded INSERT now holds the writer lock. Re-read
+                    # changed receipts even if resolved_at stayed constant,
+                    # and never detach a pin cursor from a reopened snapshot.
+                    fresh = await db.execute(
+                        candidates.where(PushQueueItem.id.in_(chunk))
+                    )
+                    locked = dict(fresh.all())
+                    chunk = await removable_live_items(db, list(locked))
+                    if not chunk:
+                        continue
+                    changed = [pk for pk in chunk if locked[pk] != versions[pk]]
+                    if changed:
+                        await preserve_decisions(db, changed)
                 await preserve_pin_origins(db, chunk)
-                # Re-verify terminal status & cutoff at delete time so a concurrently
-                # reopened item is never deleted along with its newly added targets.
                 del_res = await db.execute(
                     delete(PushQueueItem)
-                    .where(
-                        PushQueueItem.id.in_(chunk),
-                        PushQueueItem.status.in_(list(TERMINAL_QUEUE_STATUSES)),
-                        ~outstanding,
-                        PushQueueItem.resolved_at.is_not(None),
-                        PushQueueItem.resolved_at < cutoff,
-                    )
+                    .where(PushQueueItem.id.in_(chunk), *eligible)
                     .execution_options(synchronize_session=False)
                 )
                 deleted += int(del_res.rowcount or 0)

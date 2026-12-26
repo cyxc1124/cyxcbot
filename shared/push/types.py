@@ -198,9 +198,11 @@ class PlannedTarget:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "target_id", normalize_target_id(self.target_id))
+        if self.channel and self.channel != channel_for_target_id(self.target_id):
+            raise ValueError("推送通道与接收人 ID 不符")
 
     def resolved_channel(self) -> str:
-        return self.channel or channel_for_target_id(self.target_id)
+        return channel_for_target_id(self.target_id)
 
 
 @dataclass

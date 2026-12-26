@@ -386,3 +386,51 @@ async def test_reload_saved_command_settings_without_patching(commands, monkeypa
     result = reloaded.json()
     assert result["command_aliases"] == saved["command_saved"]["command_aliases"]
     assert result["push_version"] == saved["push_version"]
+
+
+async def test_command_expected_fields_and_retry(api_env):
+    env = api_env
+    old = (await _read(env, GENERAL))["command_saved"]
+
+    def triggers(value):
+        return {"command_aliases": {"status": {"triggers": value}}}
+
+    original = triggers(old["command_aliases"]["status"]["triggers"])
+    first = {**triggers(["first-status"]), "command_expected": original}
+    second = {**triggers(["second-status"]), "command_expected": original}
+    await _patch(env, first, GENERAL)
+    await _patch(env, first, GENERAL)
+    await _patch(env, second, GENERAL, status=409)
+    disabled = {"command_aliases": {"status": {"enabled": False}}}
+    await _patch(
+        env,
+        {
+            **disabled,
+            "command_expected": {"command_aliases": {"status": {"enabled": True}}},
+        },
+        GENERAL,
+    )
+    await _patch(env, {**first, "command_expected": disabled}, GENERAL, status=400)
+    await _patch(env, {"command_expected": original}, GENERAL, status=400)
+    row = (await _read(env, GENERAL))["command_saved"]["command_aliases"]["status"]
+    assert row == {"triggers": ["first-status"], "enabled": False}
+
+
+async def test_prefix_conflict_does_not_commit_combined_patch_or_replay(api_env):
+    env = api_env
+    saved = (await _read(env, GENERAL))["command_saved"]
+    original = {"command_extra_prefixes": saved["command_extra_prefixes"]}
+    change = {
+        "command_extra_prefixes": ["!"],
+        "command_expected": original,
+        TIMEOUT: 99,
+        "command_id": "prefix-conflict",
+    }
+    await _patch(env, {"command_extra_prefixes": ["Go"]}, GENERAL)
+    await _patch(env, change, GENERAL, status=409)
+    await _patch(env, original, GENERAL)
+    await _patch(env, change, GENERAL, status=409)
+    row = await _read(env, GENERAL)
+    assert (
+        row[TIMEOUT] == 0 and row["push_version"] == 0 and row["command_saved"] == saved
+    )

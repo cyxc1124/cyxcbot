@@ -1111,7 +1111,8 @@ async def test_automatic_expiration_filter(api_env):
         event_type=EVENT_TYPE_PINNED,
         source_key="900",
         event_id="203",
-        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        event_time=datetime.now(timezone.utc),
+        enqueue_reason="",
         targets=[PlannedTarget("group", "10001")],
     )
     async with d.session() as db, db.begin():

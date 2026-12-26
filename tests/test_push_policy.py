@@ -522,3 +522,34 @@ async def test_unrelated_reload_failure_keeps_applied_policy_synced(api_env):
         assert changed["release_interval_seconds"] == 3
     finally:
         remove()
+
+
+@pytest.mark.parametrize("path", [PUSH, GENERAL])
+async def test_preview_observes_tightening_during_read(api_env, monkeypatch, path):
+    env = api_env
+    cfg = env["cfg"]
+    await _patch(env, {INTERVAL: 1})
+    method = "read_push_policy" if path == PUSH else "read_saved_admin_settings"
+    read = getattr(cfg, method)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed():
+        entered.set()
+        await release.wait()
+        return await read()
+
+    async def fail():
+        raise RuntimeError("simulated reload failure")
+
+    monkeypatch.setattr(cfg, method, delayed)
+    monkeypatch.setattr(cfg, "load", fail)
+    task = asyncio.create_task(_read(env, path))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        await _patch(env, {INTERVAL: 12}, status=503)
+        await _patch(env, {INTERVAL: 2}, status=503)
+    finally:
+        release.set()
+        result = await task
+    assert result[INTERVAL] == 2 and result["push_effective"][INTERVAL] == 1
+    assert result["release_interval_seconds"] == 12

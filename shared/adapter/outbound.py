@@ -40,7 +40,7 @@ from shared.adapter.bots import (
     iter_official_bots,
     iter_onebot_bots,
 )
-from shared.adapter.ids import is_numeric_qq_id
+from shared.adapter.ids import is_numeric_qq_id, normalize_target_id
 from shared.adapter.inbound import (
     event_msg_id,
     group_id_of,
@@ -104,15 +104,6 @@ def _official_lock(target_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _official_locks[target_id] = lock
     return lock
-
-
-def _is_url_forbidden(exc: BaseException) -> bool:
-    text = str(exc)
-    return "40054010" in text or "不允许发送URL" in text
-
-
-def _is_rate_limited(exc: BaseException) -> bool:
-    return "40034100" in str(exc)
 
 
 def strip_urls(text: str) -> str:
@@ -364,6 +355,20 @@ class _OneBotHttpReceipt(HTTPClientMixin):
         return response
 
 
+class _OneBotEcho:
+    """SDK fetch 退出前仍能查到已取消或已完成的等待对象，忽略迟到或重复的回显。"""
+
+    def __init__(self, future: asyncio.Future) -> None:
+        self._future = future
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._future, name)
+
+    def set_result(self, result: dict[str, Any]) -> None:
+        if not self._future.done():
+            self._future.set_result(result)
+
+
 class _OneBotPostAdapter:
     """单次推送使用的 SDK 视图。调用钩子和其他消息仍使用在线 Bot。"""
 
@@ -400,7 +405,11 @@ class _OneBotPostAdapter:
                     store.fetch(seq, data.get("_timeout", adapter.config.api_timeout)),
                     eager_start=True,
                 )
-                reply = getattr(store, "_futures", {}).get(seq, waiter)
+                futures = getattr(store, "_futures", {})
+                reply = futures.get(seq, waiter)
+                if seq in futures:
+                    # 只替换本次 echo 的交付入口，登记、超时与移除仍由 SDK fetch 负责。
+                    futures[seq] = _OneBotEcho(reply)
             try:
                 await socket.send(frame)
             except Exception, asyncio.CancelledError:
@@ -526,6 +535,10 @@ def _check_qq_receipt(receipt: Any) -> None:
     )
     if not has_qq_message_id(receipt) or code not in (None, 0, "0"):
         raise RuntimeError("官方 QQ 未返回有效消息回执，送达待核实")
+    if isinstance(receipt, dict):
+        timestamp = receipt.get("timestamp")
+        if isinstance(timestamp, str) and not timestamp.strip():
+            raise RuntimeError("官方 QQ 回执时间无效，送达待核实")
 
 
 class _ExpiredUploadError(RuntimeError):
@@ -548,6 +561,7 @@ async def _official_request(
     expires_at: float | None,
     *,
     group: bool,
+    bot: Any,
 ):
     """只在实际提交一段推送时与被动回复串行。"""
     wait = getattr(can_send, "wait_before_part", None)
@@ -569,6 +583,11 @@ async def _official_request(
 
         # 远程复核、订阅查询和在途登记都不能阻塞被动回复。
         await _before_part(can_send)
+        if getattr(can_send, "throttled_account", None) is not None and not any(
+            b is bot for b in iter_official_bots()
+        ):
+            await can_send.not_sent()
+            raise DeliveryCancelledError("原频控账号已离线，等待重新放行")
         try:
             # 复核期间可能有命令抢先回复。只接受无需等待的锁。
             async with timeout(0):
@@ -628,10 +647,10 @@ class _QQPostAdapter:
         # SDK 可以在首次发送前等待就绪，也可能在明确拒绝后自行再次提交。
         async with self._slot():
             # Limit only the actual POST, never the queue, rate or permit waits.
-            if self._can_send is None:
-                return await self._adapter.request(request)
-            request.timeout = _PUSH_REQUEST_TIMEOUT
-            async with timeout(_PUSH_REQUEST_TIMEOUT):
+            managed = self._can_send is not None
+            if managed:
+                request.timeout = _PUSH_REQUEST_TIMEOUT
+            async with timeout(_PUSH_REQUEST_TIMEOUT if managed else None):
                 response = await self._adapter.request(request)
         # SDK 遇 401 会主动重发，遇 404/405 会丢弃响应体，必须先检查矛盾回执。
         if response.status_code in {401, 404, 405} and has_qq_message_id(
@@ -694,7 +713,7 @@ class _QQPostBot(QQBot):
                 raise exc.__cause__ from None
             raise
         # SDK 的返回模型会丢弃 code，先核对原始消息响应。
-        if getattr(self.adapter._can_send, "in_flight", False):
+        if request.method == "POST" and request.url.path.endswith("/messages"):
             _check_qq_receipt(result)
         return result
 
@@ -781,6 +800,7 @@ async def _official_post_bot(
         can_send,
         expires_at,
         group=bool(group_id),
+        bot=bot,
     )
     # SDK 的 API 描述符会继续走 adapter.request，自定义直接提交则在此核验。
     if is_official_qq_bot(bot):
@@ -956,21 +976,27 @@ async def _send_official_parts(
                             event, remaining, sequence, accepted=True
                         )
                 except Exception as exc:
-                    if hasattr(can_send, "not_sent"):
-                        if not is_qq_send_rejection(exc):
-                            raise
-                        if can_send.in_flight:
+                    status = getattr(exc, "status_code", None)
+                    code = qq_api_code(exc)
+                    if is_qq_send_rejection(exc):
+                        if getattr(can_send, "in_flight", False):
                             await can_send.not_sent(attempted=True)
-                        # 授权失败和限频以 HTTP 状态为准，响应体不能触发去链接重试。
-                        if getattr(exc, "status_code", None) in {401, 429}:
+                        if status == 401 or (managed and status == 429):
                             raise
-                        # URL、追踪 ID 等文本可能恰好包含错误码。
-                        code = qq_api_code(exc)
-                        forbidden = code == 40054010
-                        throttled = code == 40034100
+                        throttled = status == 429 or code == 40034100
+                        forbidden = not throttled and code == 40054010
+                    elif (
+                        not managed
+                        and status is None
+                        and code is None
+                        and not has_qq_message_id(exc)
+                        and not has_qq_message_id(getattr(exc, "body", None))
+                    ):
+                        # 兼容只给出错误码的旧调用，不能按 URL 或追踪号中的数字重试。
+                        forbidden = str(exc).strip() in {"40054010", "不允许发送URL"}
+                        throttled = str(exc).strip() == "40034100"
                     else:
-                        forbidden = _is_url_forbidden(exc)
-                        throttled = _is_rate_limited(exc)
+                        raise
                     if limited and (forbidden or throttled):
                         _remember_official_reply(
                             event, remaining, sequence, accepted=False
@@ -1031,6 +1057,9 @@ async def _send_official_to_target(
     last_exc: Exception | None = None
     for bot in bots:
         account = getattr(bot, "self_id", None)
+        limited = getattr(can_send, "throttled_account", None)
+        if limited is not None and (not limited or account != limited):
+            continue
         if account and account in getattr(can_send, "denied_accounts", ()):
             continue
         try:
@@ -1053,11 +1082,11 @@ async def _send_official_to_target(
             if status == 401 and account and hasattr(can_send, "denied_accounts"):
                 # SDK 重鉴权仍失败时，外层自动重试只能用其他账号。
                 can_send.denied_accounts.add(account)
-            if hasattr(can_send, "can_retry") and (
-                not can_send.can_retry()
-                or status == 429
-                or qq_api_code(exc) == 40034100
-            ):
+            if status == 429 or qq_api_code(exc) == 40034100:
+                if hasattr(can_send, "bind_throttled_account"):
+                    can_send.bind_throttled_account(account)
+                raise
+            if hasattr(can_send, "can_retry") and not can_send.can_retry():
                 raise
             last_exc = exc
     raise last_exc or RuntimeError("本段消息没有可用的已授权官方机器人")
@@ -1078,6 +1107,20 @@ async def _onebot_prefix(
         return await resolve(enabled=False)
 
 
+def _check_push_route(can_send: Any, scope: str, address: str) -> None:
+    target = getattr(can_send, "target", None)
+    if target is None:
+        return
+    from shared.push.types import channel_for_target_id
+
+    if (
+        target.target_type != scope
+        or target.target_id != normalize_target_id(address)
+        or target.channel != channel_for_target_id(address)
+    ):
+        raise DeliveryCancelledError("推送接收人或通道与批准目标不符")
+
+
 async def send_group(
     group_id: str,
     message: Message,
@@ -1093,6 +1136,7 @@ async def send_group(
     gid = str(group_id).strip()
     if not gid:
         raise RuntimeError("群 ID 为空")
+    _check_push_route(can_send, "group", gid)
     if is_numeric_qq_id(gid):
         message = Message(
             segment for segment in message if segment.type != MISSING_PENDING_MEDIA
@@ -1164,6 +1208,7 @@ async def send_user(
     uid = str(user_id).strip()
     if not uid:
         raise RuntimeError("用户 ID 为空")
+    _check_push_route(can_send, "user", uid)
     if is_numeric_qq_id(uid):
         message = Message(
             segment for segment in message if segment.type != MISSING_PENDING_MEDIA

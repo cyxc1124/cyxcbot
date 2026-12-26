@@ -10,12 +10,13 @@ from test_push_maintenance import claim, request
 from test_push_queue import isolated_push_db as _isolated_push_db
 
 from shared.db.defaults import utcnow
-from shared.db.models import PushQueueItem
+from shared.db.models import DynamicMonitorState, PushQueueItem
 from shared.push import (
     PlannedTarget,
     PushQueueStore,
     build_request_from_legacy_live_entry,
     build_request_from_legacy_x_pending,
+    decisions,
 )
 from shared.push.subscriptions import update_subscriptions
 
@@ -312,3 +313,75 @@ async def test_legacy_x_aliases_keep_receipt_and_highest_compatible_offset(
         (t.target_type, t.target_id, t.status, t.part_progress) for t in row.targets
     ] == [("group", "1001", "sent", 0), ("user", "1001", "pending", 3)]
     assert not (await store.enqueue(plan)).added_targets
+
+
+@pytest.mark.parametrize("kind", ["dynamic", "pinned", "video"])
+async def test_receipt_after_retirement_is_not_replayed(isolated_push_db, kind):
+    factory, _ = isolated_push_db
+    store = PushQueueStore()
+    original = replace(
+        request("202", "1001", event_type=kind),
+        subscription_scope={"group:1001": "", "group:1002": ""},
+    )
+    first = await store.enqueue(original)
+    async with factory() as db, db.begin():
+        await store.revoke_removed(db, "dynamic_monitor", "100", {("group", "1002")})
+    assert (await store.get_item(first.item_id)).recipients_retired
+    receipt = replace(original, targets=[PlannedTarget("group", "1002", status="sent")])
+    assert (await store.enqueue(receipt)).added_targets == 1
+    retry = replace(receipt, targets=[PlannedTarget("group", "1002")])
+    assert (await store.enqueue(retry)).action == "already_completed"
+    assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
+        0
+    ] == 1
+    assert (await store.enqueue(retry)).action == "already_completed"
+    assert not await store.count_pending()
+
+
+@pytest.mark.parametrize("status", ["pending", "sent"])
+async def test_sqlite_cleanup_rechecks_receipts_before_detaching_pin(
+    isolated_push_db, monkeypatch, status
+):
+    factory, _ = isolated_push_db
+    store = PushQueueStore()
+    plan = replace(
+        request("202", "1001", event_type="pinned"),
+        subscription_scope={"group:1001": "", "group:1002": ""},
+    )
+    first = await store.enqueue(plan)
+    async with factory() as db, db.begin():
+        if db.get_bind().dialect.name != "sqlite":
+            pytest.skip("PostgreSQL locks the snapshot before cleanup reads targets")
+        db.add(
+            DynamicMonitorState(
+                uid="100",
+                pinned_dynamic_id=202,
+                pinned_queue_item_id=first.item_id,
+                pin_origins={"group:1001": ["", 101], "group:1002": ["", 101]},
+            )
+        )
+    await store.mark_target_outcome(first.item_id, "group", "1001", status="sent")
+    await store.finalize_item_after_attempt(first.item_id)
+    late = replace(plan, targets=[PlannedTarget("group", "1002", status=status)])
+    write = decisions._write_decisions
+    merged = False
+
+    async def interleave(db, entries):
+        nonlocal merged
+        if not merged:
+            merged = True
+            assert (await PushQueueStore().enqueue(late)).added_targets == 1
+        await write(db, entries)
+
+    monkeypatch.setattr(decisions, "_write_decisions", interleave)
+    deleted, _ = await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31))
+    assert merged and deleted == int(status == "sent")
+    async with factory() as db:
+        state = await db.get(DynamicMonitorState, "100")
+        if status == "pending":
+            assert state.pinned_queue_item_id == first.item_id
+            assert (await store.get_item(first.item_id, session=db)).status == "pending"
+        else:
+            assert state.pinned_queue_item_id is None
+            assert state.pin_origins["group:1002"] == ["", 202]
+            assert (await decisions.read_decisions(db, plan))[0]["group:1002"] == "sent"

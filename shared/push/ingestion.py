@@ -17,10 +17,10 @@ from shared.db.models import PushAttempt, PushPlanTarget, PushQueueItem, PushQue
 from shared.push.decisions import (
     pin_transition,
     preserve_observation,
-    preserve_original_scope,
+    preserve_retired_receipts,
     read_decisions,
-    read_original_scope,
     remember_pin_round,
+    resolve_original_scope,
 )
 from shared.push.live_sources import _event_ids, live_room_variants
 from shared.push.plan_store import active_status, can_submit
@@ -29,7 +29,9 @@ from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
     EVENT_TYPE_DYNAMIC,
     EVENT_TYPE_LIVE_END,
+    EVENT_TYPE_LIVE_START,
     EVENT_TYPE_PINNED,
+    EVENT_TYPE_TWEET,
     EVENT_TYPE_VIDEO,
     PLUGIN_LIVE_MONITOR,
     QUEUE_STATUS_COMPLETED,
@@ -204,7 +206,6 @@ async def _merge(
     plans: dict[str, PlannedTarget],
     scope: dict[str, str],
     now: datetime,
-    allow_reopen_expired: bool,
 ) -> EnqueueOutcome:
     existing = {_name(t): t for t in item.targets}
     additions = [plan for name, plan in plans.items() if name not in existing]
@@ -212,10 +213,16 @@ async def _merge(
     previous = item.status
     if previous == QUEUE_STATUS_COMPLETED and not additions:
         return EnqueueOutcome("already_completed", item.id, item.dedupe_key)
-    if previous == QUEUE_STATUS_EXPIRED and not (
-        new_pending and (allow_reopen_expired or _allows_late_recipients(item))
-    ):
-        return EnqueueOutcome("already_expired", item.id, item.dedupe_key)
+    if previous == QUEUE_STATUS_EXPIRED:
+        # The last original recipient may have left before another channel
+        # supplied a confirmed receipt. Keep that fact without requiring a retry.
+        receipts_only = (
+            item.recipients_retired
+            and bool(additions)
+            and all(t.status == TARGET_STATUS_SENT for t in additions)
+        )
+        if not (new_pending or receipts_only):
+            return EnqueueOutcome("already_expired", item.id, item.dedupe_key)
 
     if previous in ACTIVE_QUEUE_STATUSES and plans.keys() & existing.keys():
         # Even if the owner has since been cleared, collection cannot amend
@@ -259,6 +266,10 @@ async def _merge(
         for t in item.targets
     ):
         item.status = QUEUE_STATUS_COMPLETED
+        if previous == QUEUE_STATUS_EXPIRED:
+            item.recipients_retired = False
+            item.status_reason = None
+            item.last_outcome = None
         item.resolved_at = now
     item.version += 1
     item.updated_at = now
@@ -312,9 +323,13 @@ async def ingest(
     captured = request.subscription_scope
     original_scope = None
     pinned = request.event_type == EVENT_TYPE_PINNED
-    freeze_scope = pinned or request.event_type in (
+    # Live ends are built incrementally from confirmed start receipts.
+    freeze_scope = request.event_type in (
+        EVENT_TYPE_PINNED,
         EVENT_TYPE_DYNAMIC,
         EVENT_TYPE_VIDEO,
+        EVENT_TYPE_TWEET,
+        EVENT_TYPE_LIVE_START,
     )
 
     async def subscriptions(at: datetime, *, lock: bool) -> dict[str, str]:
@@ -377,14 +392,16 @@ async def ingest(
                     "already_expired", event_rows[0].id if event_rows else 0, key
                 )
 
-        # The first capture can span several channels and outlive every snapshot.
-        # Never infer an old event's roster from a later poll or the current mapping.
+        # Only the observation boundary is shared across live aliases.
+        rows = [row for row in event_rows if row.source_key == str(request.source_key)]
         if freeze_scope:
-            if original_cutoff is not None:
-                original_scope = await read_original_scope(db, request)
-            elif not event_rows and captured is not None:
-                original_scope = captured
-                await preserve_original_scope(db, request, cutoff, captured)
+            original_scope = await resolve_original_scope(
+                db,
+                request,
+                cutoff,
+                has_snapshot=bool(rows),
+                has_decisions=original_cutoff is not None,
+            )
             if original_scope is not None:
                 plans = {
                     name: plan
@@ -400,9 +417,6 @@ async def ingest(
     if not plans:
         return EnqueueOutcome("skipped", 0, key)
 
-    # Live aliases share the observation boundary, never the original subscription
-    # or its snapshot. Keep each row attached to its own subscription owner.
-    rows = [row for row in event_rows if row.source_key == str(request.source_key)]
     signature = _signature(json.loads(payload_json))
     match = next((row for row in rows if _matches(row, request, signature)), None)
     original = match or (rows[0] if rows else None)
@@ -441,14 +455,20 @@ async def ingest(
     # with different contents; never graft them onto another recipient's body.
     occupied = {_name(t) for row in rows if row is not match for t in row.targets}
     plans = {k: v for k, v in plans.items() if k not in occupied and k not in decisions}
-    if match:
-        return await _merge(db, match, request, plans, scope, now, allow_reopen_expired)
     if (
         original
         and original.status == QUEUE_STATUS_EXPIRED
         and not (allow_reopen_expired or _allows_late_recipients(original))
     ):
+        if original.recipients_retired:
+            receipts = {
+                k: scope[k] for k, v in plans.items() if v.status == TARGET_STATUS_SENT
+            }
+            if receipts:
+                await preserve_retired_receipts(db, request, first, receipts)
         return EnqueueOutcome("already_expired", original_id, key)
+    if match:
+        return await _merge(db, match, request, plans, scope, now)
     if not plans:
         action = (
             "already_completed"

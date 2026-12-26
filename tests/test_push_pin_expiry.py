@@ -198,3 +198,37 @@ async def test_pin_closure_serializes_with_a_late_snapshot(isolated_push_db):
     assert (
         await store.enqueue(pin(number=2), reopen_terminal=True)
     ).action == "created"
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+async def test_partial_ignore_and_retirement_do_not_expire_sibling(
+    isolated_push_db, cleanup
+):
+    factory, _ = isolated_push_db
+    store = PushQueueStore()
+    plan = pin()
+    plan.targets.append(PlannedTarget("group", "1002"))
+    first = await store.enqueue(plan, reopen_terminal=True)
+    other = await store.enqueue(pin("1003"))
+    batch, _ = await claim(
+        factory, store, [first.item_id], recipients={("group", "1001")}
+    )
+    assert (await store.ignore_items([first.item_id]))[0] == [first.item_id]
+    async with factory() as db, db.begin():
+        await store.revoke_removed(
+            db, "dynamic_monitor", "100", {("group", "1002"), ("group", "1003")}
+        )
+    await store.finalize_item_after_attempt(first.item_id, batch_id=batch)
+    retired = await store.get_item(first.item_id)
+    assert retired.recipients_retired
+    assert [t.status for t in retired.targets] == ["unsubscribed", "skipped"]
+    if cleanup:
+        assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
+            0
+        ] == 1
+    await store.recover_interrupted_items()
+    assert (await store.get_item(other.item_id)).status == "pending"
+    assert await store.count_pending() == 1
+    assert (await store.enqueue(pin("1002"))).action == "ignored"
+    assert await store.expire_item(other.item_id, reason="取消置顶")
+    assert (await store.enqueue(pin("1003"))).action == "already_expired"

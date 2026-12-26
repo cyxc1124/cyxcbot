@@ -150,8 +150,9 @@ async def test_initial_disconnect_uses_approved_channels_only(
     assert handler.sent == ([("201", "OPENID_B")] if mixed else [])
 
 
+@pytest.mark.parametrize("phase", ["initialize", "prepare"])
 async def test_disconnect_before_retry_preserves_previous_attempts(
-    api_env, monkeypatch
+    api_env, monkeypatch, phase
 ):
     d = api_env["dispatcher"]
     calls = []
@@ -168,14 +169,16 @@ async def test_disconnect_before_retry_preserves_previous_attempts(
     first = await _api(api_env, f"queue/{iid}")
     assert {t["status"] for t in first["targets"]} == {"uncertain", "failed"}
     entered, resume = asyncio.Event(), asyncio.Event()
-    read = d.store.plan_epochs
 
-    async def pause(bid):
+    async def pause(*args, **kwargs):
         entered.set()
         await resume.wait()
-        return await read(bid)
+        pytest.fail("an interrupted approval must stop waiting")
 
-    monkeypatch.setattr(d.store, "plan_epochs", pause)
+    if phase == "initialize":
+        monkeypatch.setattr(d.store, "plan_epochs", pause)
+    else:
+        monkeypatch.setattr(d.get_handler("dynamic_monitor"), "prepare_message", pause)
     retry = await d.release_items([iid], allow_uncertain=True)
     try:
         async with asyncio.timeout(4):
@@ -192,8 +195,89 @@ async def test_disconnect_before_retry_preserves_previous_attempts(
     row = await _api(api_env, f"queue/{iid}")
     assert sorted(calls) == [10001, 10002]
     assert row["delivery_attempts"] == first["delivery_attempts"]
-    assert row["records"][0]["outcome"] == "aborted"
+    record = row["records"][0]
+    assert record["outcome"] == "aborted" and record["target_failed"] == 0
+    assert [(t["status"], t["error"]) for t in record["targets"]] == [
+        ("pending", None),
+        ("pending", None),
+    ]
     assert {t["status"] for t in row["targets"]} == {"uncertain", "failed"}
+
+
+@pytest.mark.parametrize("recover", [False, True])
+@pytest.mark.parametrize(
+    "stop,receipt",
+    [
+        ("shutdown", "rejected"),
+        ("disconnect", "rejected"),
+        ("abort", "rejected"),
+        ("shutdown", "timeout"),
+        ("shutdown", "interrupted"),
+    ],
+)
+async def test_receipt_during_stop_agrees_with_recovery(
+    api_env, monkeypatch, stop, receipt, recover
+):
+    dispatcher = api_env["dispatcher"]
+    entered, reply = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def send(*, group_id, message):
+        calls.append(group_id)
+        entered.set()
+        if receipt == "interrupted":
+            await asyncio.Future()
+        await reply.wait()
+        if receipt == "timeout":
+            raise TimeoutError
+        raise ActionFailed(status="failed", retcode=100, message="暂时拒绝")
+
+    async def defer(*args):
+        return None
+
+    if recover:
+        monkeypatch.setattr(execution.BatchExecution, "_settle_item", defer)
+    _onebot(api_env, monkeypatch, send)
+    iid = (await dispatcher.store.enqueue(_claim_request("10001"))).item_id
+    bid = (await dispatcher.release_items([iid])).batch_id
+    stopping = None
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            if stop == "shutdown":
+                timeout = 0.1 if receipt == "interrupted" else 5
+                stopping = asyncio.create_task(dispatcher.shutdown(timeout=timeout))
+                await dispatcher._active_batches[bid].abort_event.wait()
+            elif stop == "disconnect":
+                await dispatcher.channel_service.record_channel_disconnected(
+                    "onebot", still_connected=False
+                )
+            else:
+                await _api(api_env, f"batches/{bid}/abort", {}, status=202)
+    finally:
+        reply.set()
+        if stopping:
+            await stopping
+        await dispatcher.wait_for_batch(bid)
+    assert calls == [10001]
+    await dispatcher.reconcile()
+    assert await dispatcher.store.recover_interrupted_items() == (0, 0)
+    batch = await _api(api_env, f"batches/{bid}")
+    assert batch["abort_requested"] == (stop == "abort")
+    aborted = stop == "abort" or receipt == "interrupted"
+    assert (batch["status"], batch["aborted_items"], batch["failed_items"]) == (
+        ("aborted", 1, 0) if aborted else ("failed", 0, 1)
+    )
+    row = await _api(api_env, f"queue/{iid}")
+    rejected = receipt == "rejected"
+    assert [a["status"] for a in row["delivery_attempts"]] == [
+        "rejected" if rejected else "unknown"
+    ]
+    (record,) = row["records"]
+    assert record["outcome"] == batch["status"] and record["target_failed"] == int(
+        rejected
+    )
+    assert row["targets"][0]["status"] == ("failed" if rejected else "uncertain")
 
 
 @pytest.mark.parametrize("in_flight", [False, True])

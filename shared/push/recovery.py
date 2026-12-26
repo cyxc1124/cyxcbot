@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -26,17 +25,19 @@ from shared.push.receipts import interrupt_attempts
 from shared.push.settlement import (
     attempt_outcome,
     counted_outcome,
+    current_failures,
     interrupt_target,
+    plan_outcome,
     project_status,
     restore_interrupted_clocks,
     settle_batch,
+    unfinished_targets,
 )
 from shared.push.types import (
     ACTION_EXPIRE,
     ACTION_PUSH,
     ACTION_RELEASE,
     BATCH_STATUS_RUNNING,
-    OUTCOME_ABORTED,
     OUTCOME_EXPIRED,
     OUTCOME_PARTIAL,
     QUEUE_STATUS_EXPIRED,
@@ -45,9 +46,6 @@ from shared.push.types import (
     QUEUE_STATUS_SENDING,
     REASON_CHANNEL_OFFLINE,
     REASON_ONLINE_TIMEOUT,
-    SENDABLE_TARGET_STATUSES,
-    TARGET_STATUS_FAILED,
-    TARGET_STATUS_PENDING,
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
     TERMINAL_QUEUE_STATUSES,
@@ -141,43 +139,6 @@ async def _expired_receipts(
     return facts
 
 
-async def _current_failures(
-    db: AsyncSession, item_ids: list[int], batch_id: int | None
-) -> set[int]:
-    """A handler result or the last submitted part can prove a failure before audit."""
-    t, plan, attempt = PushQueueTarget, PushPlanTarget, PushAttempt
-    last_receipt = (
-        select(attempt.status)
-        .where(
-            attempt.target_pk == t.id,
-            attempt.batch_id == t.owner_batch_id,
-            attempt.status.in_(("confirmed", "rejected", "unknown")),
-        )
-        .order_by(attempt.id.desc())
-        .limit(1)
-        .correlate(t)
-        .scalar_subquery()
-    )
-    failures = (
-        select(t.id)
-        .outerjoin(
-            plan, and_(plan.target_pk == t.id, plan.batch_id == t.owner_batch_id)
-        )
-        .where(
-            t.item_id.in_(item_ids),
-            t.owner_batch_id.is_not(None),
-            t.status.in_(SENDABLE_TARGET_STATUSES),
-            or_(
-                plan.failure_recorded.is_(True),
-                last_receipt.in_(("rejected", "unknown")),
-            ),
-        )
-    )
-    if batch_id is not None:
-        failures = failures.where(t.owner_batch_id == batch_id)
-    return set(await db.scalars(failures))
-
-
 async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
     # Expiration can release non-flight members before their batch is audited.
     plans = (
@@ -234,7 +195,7 @@ async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
             ):
                 membership[target_pk].add(bid)
         active = [r.id for r in items if r.status not in TERMINAL_QUEUE_STATUSES]
-        failures = await _current_failures(db, active, batch_id) if active else set()
+        failures = await current_failures(db, active, batch_id) if active else set()
         pending = defaultdict(list)
         for row in items:
             for target in row.targets:
@@ -260,49 +221,41 @@ def _audit_result(
     *,
     unfinished: bool = False,
     timed_out: bool = False,
-    channels_lost: bool = False,
 ) -> tuple[str, bool, str | None] | None:
     """Return the delivery facts and the durable classification for batch counters."""
     if prior is not None:
         return None
-    late = False
-    reason = None
-    if terminal:
-        facts = set()
-        for target in members:
-            facts.update(receipts.get((batch.id, target.id), ()))
-            if (
-                target.owner_batch_id == batch.id
-                and target.status == TARGET_STATUS_SENT
-            ):
-                facts.add("confirmed_body")
-        if not in_flight and not facts:
-            # Expiration already has its own record. Releasing an unsubmitted
-            # reservation affects batch counters only.
-            return None
-        late = "confirmed_body" in facts
-        reason = (
-            "事件失效前已发出的请求送达情况待核实，不能重发"
-            if in_flight or "unknown" in facts
-            else "事件失效前已发出的请求收到回执"
+    if not terminal:
+        outcome, counted = plan_outcome(
+            members,
+            requested=batch.abort_requested,
+            interrupted=in_flight or (unfinished and not timed_out),
         )
-    unfinished = in_flight or (unfinished and not timed_out)
-    # Initial channel loss interrupts the current approval. A failed or
-    # uncertain target can still carry the result of an earlier approval.
-    outcome = attempt_outcome(
-        members, aborted=unfinished or batch.abort_requested or channels_lost
+        return outcome, counted, None
+    facts = set()
+    for target in members:
+        facts.update(receipts.get((batch.id, target.id), ()))
+        if target.owner_batch_id == batch.id and target.status == TARGET_STATUS_SENT:
+            facts.add("confirmed_body")
+    if not in_flight and not facts:
+        # Expiration already has its own record. Releasing an unsubmitted
+        # reservation affects batch counters only.
+        return None
+    late = "confirmed_body" in facts
+    reason = (
+        "事件失效前已发出的请求送达情况待核实，不能重发"
+        if in_flight or "unknown" in facts
+        else "事件失效前已发出的请求收到回执"
     )
     if late:
         outcome = OUTCOME_PARTIAL
-    elif terminal and not in_flight:
+    elif not in_flight:
         outcome = OUTCOME_EXPIRED
+    else:
+        outcome = attempt_outcome(members, aborted=True)
     # Expiration keeps its own audit. A requested abort still classifies
     # the late receipt for the batch, including on recovery after this commit.
-    counted = (
-        unfinished
-        or outcome == OUTCOME_ABORTED
-        or (batch.abort_requested and (terminal or outcome == OUTCOME_PARTIAL))
-    )
+    counted = in_flight or batch.abort_requested
     return outcome, counted, reason
 
 
@@ -386,19 +339,11 @@ async def recover_interrupted(
             timed_out = False
             for bid, members in by_batch.items():
                 batch = batches[bid]
-                unfinished = set()
-                if not terminal:
-                    for t in members:
-                        if t.id in failures:
-                            if t.status == TARGET_STATUS_PENDING:
-                                # Rejection committed before the handler's aggregate result.
-                                t.status = TARGET_STATUS_FAILED
-                                t.last_error = "平台已拒绝本次发送"
-                        elif (
-                            t.status in SENDABLE_TARGET_STATUSES
-                            and t.id not in ambiguous
-                        ):
-                            unfinished.add(t.id)
+                unfinished = (
+                    set()
+                    if terminal
+                    else unfinished_targets(members, failures, ambiguous)
+                )
                 timed_out = bool(
                     deadline_reached
                     and not terminal
@@ -415,7 +360,6 @@ async def recover_interrupted(
                     receipts,
                     unfinished=bool(unfinished),
                     timed_out=timed_out,
-                    channels_lost=channels_lost and not timed_out,
                 )
                 if result is None:
                     if terminal and outcomes[bid].get(row.id) is None:
@@ -434,6 +378,7 @@ async def recover_interrupted(
                     else ACTION_RELEASE,
                     outcome=outcome,
                     counted_as_aborted=counted,
+                    unfinished=unfinished,
                     actor=batch.created_by or "system",
                     batch_id=bid,
                     reason=reason
@@ -443,18 +388,6 @@ async def recover_interrupted(
                         else f"{cause}，按已确认的投递进度结算"
                     ),
                 )
-                if unfinished:
-                    # Keep the old error and verification requirement on the queue,
-                    # but do not charge a previous attempt to this approval's audit.
-                    entry = replace(
-                        entry,
-                        targets=tuple(
-                            replace(snapshot, status=TARGET_STATUS_PENDING, error=None)
-                            if t.id in unfinished
-                            else snapshot
-                            for t, snapshot in zip(members, entry.targets, strict=True)
-                        ),
-                    )
                 history.append(store._record_values(entry, now))
                 outcomes[bid][row.id] = counted_outcome(outcome, counted)
 
@@ -496,7 +429,6 @@ async def recover_interrupted(
             batch,
             [outcome or OUTCOME_EXPIRED for outcome in outcomes[bid].values()],
             now,
-            interrupted=False,
             reason=f"{cause}，未完成且仍有效的项目已回到待发送队列",
         ):
             aborted += 1

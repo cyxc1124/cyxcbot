@@ -132,6 +132,7 @@ async def preserve_pin_origins(db: AsyncSession, item_ids: list[int]) -> None:
             select(DynamicMonitorState)
             .where(DynamicMonitorState.pinned_queue_item_id.in_(item_ids))
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     }
     # The payload can include large inline media. Keep only a small page alive.
@@ -142,6 +143,7 @@ async def preserve_pin_origins(db: AsyncSession, item_ids: list[int]) -> None:
                 select(PushQueueItem)
                 .where(PushQueueItem.id.in_(ids[start : start + 16]))
                 .options(selectinload(PushQueueItem.targets))
+                .execution_options(populate_existing=True)
             )
         ).all()
         await load_pin_facts(db, items)

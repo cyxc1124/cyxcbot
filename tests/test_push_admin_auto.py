@@ -308,3 +308,48 @@ async def test_auto_connection_change_sets_hold_reason(api_env):
     await d.start_auto(staged)
     row = await _api(api_env, f"queue/{staged.item_id}")
     assert not handler.sent and row["enqueue_reason"] == "channel_offline"
+
+
+@pytest.mark.parametrize("channel", [CHANNEL_ONEBOT, CHANNEL_OFFICIAL_QQ])
+@pytest.mark.parametrize("kind", ["dynamic", "video", "pinned", "tweet", "live_start"])
+async def test_reconnect_during_policy_read_does_not_change_auto_channel(
+    api_env, monkeypatch, kind, channel
+):
+    env = api_env
+    d, channels = env["dispatcher"], env["ch_svc"]
+    targets = {CHANNEL_ONEBOT: "10001", CHANNEL_OFFICIAL_QQ: "OPENID_B"}
+    source, platform = {
+        "tweet": ("x_monitor", "x"),
+        "live_start": ("live_monitor", "bilibili"),
+    }.get(kind, ("dynamic_monitor", "bilibili"))
+    handler = _SimpleHandler({"100": set(targets.values())})
+    d.register_handler(source, handler)
+    request = replace(
+        _claim_request(*targets.values()),
+        platform=platform,
+        source_plugin=source,
+        event_type=kind,
+        event_id="100:201" if kind == "live_start" else "201",
+    )
+    # Even a coarse event timestamp on the new side of the recovery boundary
+    # cannot make the new connection eligible for this old poll.
+    request.event_time += timedelta(seconds=1)
+    read = policy.read_policy
+
+    async def reconnect(session, *, lock=False):
+        monkeypatch.setattr(policy, "read_policy", read)
+        await channels.record_channel_disconnected(channel, still_connected=False)
+        await channels.record_channel_connected(channel)
+        return await read(session, lock=lock)
+
+    monkeypatch.setattr(policy, "read_policy", reconnect)
+    staged = await _stage(env, request)
+    assert staged.batch_id
+    await d.start_auto(staged)
+    assert handler.sent == [
+        (request.event_id, next(t for ch, t in targets.items() if ch != channel))
+    ]
+    item = await d.store.get_item(staged.item_id)
+    assert {t.channel: t.status for t in item.targets} == {
+        ch: "pending" if ch == channel else "sent" for ch in targets
+    }

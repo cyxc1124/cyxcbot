@@ -196,47 +196,68 @@ async def remember_pin_round(
     await db.flush()
 
 
-def _scope_marker(request: PushEnqueueRequest) -> str:
-    return _PIN_SCOPE if request.event_type == EVENT_TYPE_PINNED else DYNAMIC_SCOPE
-
-
-async def read_original_scope(
-    db: AsyncSession, request: PushEnqueueRequest
-) -> dict[str, str] | None:
-    key = _event_key(
-        request.platform, request.event_type, request.source_key, request.event_id
-    )
-    scope = dict(
-        (
-            await db.execute(
-                select(PushDecision.target_key, PushDecision.subscription_id).where(
-                    PushDecision.event_key == key,
-                    PushDecision.decision == _scope_marker(request),
-                )
-            )
-        ).all()
-    )
-    if scope.pop("*", None) is None:
-        return None
-    return scope
-
-
-async def preserve_original_scope(
+async def resolve_original_scope(
     db: AsyncSession,
     request: PushEnqueueRequest,
     cutoff: datetime,
-    captured: dict[str, str],
-) -> None:
+    *,
+    has_snapshot: bool,
+    has_decisions: bool,
+) -> dict[str, str] | None:
+    """Capture once per subscription source, including each alias of a live room."""
     key = _event_key(
         request.platform, request.event_type, request.source_key, request.event_id
     )
-    marker = _scope_marker(request)
+    marker = _PIN_SCOPE if request.event_type == EVENT_TYPE_PINNED else DYNAMIC_SCOPE
+    if has_decisions:
+        # An alias can supply the event's first cutoff but cannot supply this
+        # source's roster. Legacy decisions without a marker stay time-bound.
+        rows = (
+            await db.execute(
+                select(
+                    PushDecision.target_key,
+                    PushDecision.subscription_id,
+                    PushDecision.decision,
+                ).where(PushDecision.event_key == key)
+            )
+        ).all()
+        if rows:
+            scope = {
+                target: identity
+                for target, identity, decision in rows
+                if decision == marker
+            }
+            return scope if scope.pop("*", None) is not None else None
+
+    captured = request.subscription_scope
+    if has_snapshot or captured is None:
+        return None
     entries = {
         (key, name, identity, marker, None): cutoff
         for name, identity in captured.items()
     }
     entries[key, "*", "", marker, None] = cutoff
     await _write_decisions(db, entries)
+    return captured
+
+
+async def preserve_retired_receipts(
+    db: AsyncSession,
+    request: PushEnqueueRequest,
+    cutoff: datetime,
+    receipts: dict[str, str],
+) -> None:
+    """Remember positive evidence even when a legacy roster cannot authorize a retry."""
+    key = _event_key(
+        request.platform, request.event_type, request.source_key, request.event_id
+    )
+    await _write_decisions(
+        db,
+        {
+            (key, name, identity, TARGET_STATUS_SENT, None): cutoff
+            for name, identity in receipts.items()
+        },
+    )
 
 
 async def close_pin_rounds(
@@ -342,6 +363,7 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
     rows = await db.execute(
         select(
             item.id,
+            item.version,
             item.platform,
             item.event_type,
             item.source_key,
@@ -386,7 +408,7 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
     entries = {}
     for row in rows:
         key = _event_key(row.platform, row.event_type, row.source_key, row.event_id)
-        pin_id = row.id if row.event_type == EVENT_TYPE_PINNED else None
+        snapshot = (row.id, row.version)
         # The original subscription cutoff must not advance to the cleanup date.
         at = ensure_utc(row.observed_at)
         if (
@@ -396,19 +418,19 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
         ):
             at = min(at, ensure_utc(row.event_time))
         if row.item_status == QUEUE_STATUS_IGNORED:
-            marker = (key, "*", "", QUEUE_STATUS_IGNORED, pin_id)
+            marker = (key, "*", "", QUEUE_STATUS_IGNORED, snapshot)
             entries[marker] = min(at, entries.get(marker, at))
         elif (
             row.event_type == EVENT_TYPE_PINNED
             and row.item_status == QUEUE_STATUS_EXPIRED
             and not row.recipients_retired
         ):
-            marker = (key, "*", "", QUEUE_STATUS_EXPIRED, pin_id)
+            marker = (key, "*", "", QUEUE_STATUS_EXPIRED, snapshot)
             entries[marker] = min(at, entries.get(marker, at))
         elif row.target_status is None:
             # All recipients may have been retired. Keep their original cutoff
             # without inventing a receipt or ignoring future eligible recipients.
-            marker = (key, "*", "", _OBSERVED, pin_id)
+            marker = (key, "*", "", _OBSERVED, snapshot)
             entries[marker] = min(at, entries.get(marker, at))
         if row.target_status:
             name = f"{row.target_type}:{normalize_target_id(row.target_id)}"
@@ -423,34 +445,37 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
                 # Expiring a snapshot need not change individual pending offsets.
                 # Once the attempts are gone, never rebuild that plan from zero.
                 decision = QUEUE_STATUS_EXPIRED
-            marker = (key, name, row.subscription_id, decision, pin_id)
+            marker = (key, name, row.subscription_id, decision, snapshot)
             entries[marker] = min(at, entries.get(marker, at))
     await _write_decisions(db, entries)
 
 
 async def _write_decisions(
-    db: AsyncSession, entries: dict[tuple[str, str, str, str, int | None], datetime]
+    db: AsyncSession,
+    entries: dict[tuple[str, str, str, str, tuple[int, int] | None], datetime],
 ) -> None:
     if not entries:
         return
     insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
     table = PushDecision.__table__
     stmt = insert(table)
-    # SQLite ignores FOR UPDATE. The old pin can be archived between the
-    # maintenance read and this write, so recheck its ID in the INSERT itself.
-    guarded = any(pin_id is not None for *_, pin_id in entries)
+    # SQLite ignores FOR UPDATE. A merge or pin rotation can supersede
+    # this snapshot before the first INSERT obtains the writer lock.
+    guarded = any(snapshot is not None for *_, snapshot in entries)
     if guarded:
         names = ["event_key", "target_key", "subscription_id", "decision", "created_at"]
-        pin = bindparam("pin_id", type_=PushQueueItem.id.type)
+        item = bindparam("item_id", type_=PushQueueItem.id.type)
+        version = bindparam("item_version", type_=PushQueueItem.version.type)
         stmt = stmt.from_select(
             names,
             select(
                 *(bindparam(name, type_=table.c[name].type) for name in names)
             ).where(
                 or_(
-                    pin.is_(None),
+                    item.is_(None),
                     exists().where(
-                        PushQueueItem.id == pin,
+                        PushQueueItem.id == item,
+                        PushQueueItem.version == version,
                         ~PushQueueItem.dedupe_key.startswith("archived:"),
                     ),
                 )
@@ -471,8 +496,15 @@ async def _write_decisions(
                     subscription_id=subscription,
                     decision=decision,
                     created_at=at,
-                    **({"pin_id": pin_id} if guarded else {}),
+                    **(
+                        {
+                            "item_id": snapshot[0] if snapshot else None,
+                            "item_version": snapshot[1] if snapshot else None,
+                        }
+                        if guarded
+                        else {}
+                    ),
                 )
-                for (key, name, subscription, decision, pin_id), at in page
+                for (key, name, subscription, decision, snapshot), at in page
             ],
         )
