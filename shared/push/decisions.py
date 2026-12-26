@@ -261,21 +261,27 @@ async def resolve_original_scope(
     return captured
 
 
-async def preserve_retired_receipts(
+async def preserve_imported_decisions(
     db: AsyncSession,
     request: PushEnqueueRequest,
     cutoff: datetime,
-    receipts: dict[str, str],
+    decisions: dict[str, tuple[str, str]],
 ) -> None:
-    """Remember positive evidence even when a legacy roster cannot authorize a retry."""
+    """Retain a historical decision even without a local delivery attempt."""
     key = _event_key(
         request.platform, request.event_type, request.source_key, request.event_id
     )
     await _write_decisions(
         db,
         {
-            (key, name, identity, TARGET_STATUS_SENT, None): cutoff
-            for name, identity in receipts.items()
+            (
+                key,
+                name,
+                identity,
+                QUEUE_STATUS_IGNORED if status == TARGET_STATUS_SKIPPED else status,
+                None,
+            ): cutoff
+            for name, (identity, status) in decisions.items()
         },
     )
 

@@ -14,7 +14,6 @@ import aiohttp
 from nonebot.adapters.onebot.v11.message import Message
 from nonebot.log import logger
 
-from shared.adapter.qq_errors import is_terminal_qq_error_text
 from shared.config.service import get_config_service
 from shared.monitor.background_task import spawn_background_task
 from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
@@ -23,6 +22,7 @@ from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
 from shared.notify.delivery import (
     DeliveryCapture,
+    DeliveryJournal,
     PendingDelivery,
     retain_recipients,
     valid_snapshot_time,
@@ -779,11 +779,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         if not pending.groups and not pending.users:
             return True
 
-        async def checkpoint(target_type: str, target_id: str, next_part: int) -> None:
-            starts = (
-                pending.group_starts if target_type == "group" else pending.user_starts
-            )
-            starts[target_id] = next_part
+        async def persist() -> None:
             await self._persist_state(uid, check_generation=check_generation)
 
         def is_target_active(target_type: str, target_id: str) -> bool:
@@ -808,7 +804,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             at_all_enabled=pending.at_all,
             group_starts=pending.group_starts,
             user_starts=pending.user_starts,
-            on_part_sent=checkpoint,
+            journal=DeliveryJournal(pending, persist),
             is_target_active=is_target_active,
         )
         if check_generation is not None and not self._check_still_valid(
@@ -816,7 +812,10 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         ):
             return False
         if delivery.all_succeeded:
-            group_count, user_count = len(pending.groups), len(pending.users)
+            group_count = sum(
+                target.target_type == "group" for target in delivery.targets
+            )
+            user_count = len(delivery.targets) - group_count
             # 先留下完成标记，调用方推进游标时再原子清理。
             pending.groups, pending.users = [], []
             await self._persist_state(uid, check_generation=check_generation)
@@ -839,7 +838,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             ):
                 continue
             label = f"{target.target_type}:{target.target_id}"
-            if is_terminal_qq_error_text(target.error):
+            if target.outcome is not None:
                 rejected.append(label)
                 continue
             if target.target_type == "group":
@@ -848,7 +847,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 failed_users.append(target.target_id)
         if rejected:
             logger.info(
-                "动态通知不再重试被平台拒绝的目标: uid={} dynamic_id={} targets={}",
+                "动态通知不再自动重试被拒绝或待核实的目标: uid={} dynamic_id={} targets={}",
                 uid,
                 dynamic.id,
                 rejected,

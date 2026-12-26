@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import uuid
@@ -1010,9 +1011,11 @@ async def test_official_live_retry_restores_snapshot_targets_and_parts(
     onebot.send_group_msg.assert_awaited_once()
     restarted._sender._generate_card_if_needed.assert_not_awaited()
     async with factory() as session:
-        assert (
-            await session.get(LiveMonitorState, "111")
-        ).pending_notifications == "{}"
+        row = await session.get(LiveMonitorState, "111")
+        ledger = json.loads(row.pending_notifications)
+        assert not any(key.startswith("pending_") for key in ledger)
+        assert set(ledger[f"{status}_delivered_groups"]) == {"1001", "group-openid"}
+        assert ledger[f"{status}_delivered_users"] == ["user-openid"]
 
 
 @pytest.mark.asyncio

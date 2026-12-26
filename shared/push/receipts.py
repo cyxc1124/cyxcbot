@@ -27,6 +27,7 @@ from shared.push.types import (
     TARGET_STATUS_PENDING,
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
+    TARGET_STATUS_SKIPPED,
     TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
     ensure_utc,
@@ -170,7 +171,8 @@ async def _lock_target(
         and target.status not in SENDABLE_TARGET_STATUSES
         and not (allow_unsubscribed and target.status == TARGET_STATUS_UNSUBSCRIBED)
         and not (
-            target.status in (TARGET_STATUS_UNSUBSCRIBED, TARGET_STATUS_SENT)
+            target.status
+            in (TARGET_STATUS_UNSUBSCRIBED, TARGET_STATUS_SKIPPED, TARGET_STATUS_SENT)
             and target.in_flight_part is not None
         )
     ):
@@ -546,10 +548,11 @@ async def outcome(
             raise StaleReceiptError("找不到对应的在途请求")
         await _finish_attempt(db, t, batch_id, attempt_id, "unknown")
         t.in_flight_part = None
-        if t.status != TARGET_STATUS_SENT:
+        if t.status in (TARGET_STATUS_UNSUBSCRIBED, TARGET_STATUS_SKIPPED):
+            t.last_error = "在途请求送达情况未知，不能重发"
+        elif t.status != TARGET_STATUS_SENT:
             t.last_error = "送达待核实，重发可能重复"
-            if t.status != TARGET_STATUS_UNSUBSCRIBED:
-                t.status = TARGET_STATUS_UNCERTAIN
+            t.status = TARGET_STATUS_UNCERTAIN
         return
     if part_progress is not None and t.part_progress > part_progress:
         return

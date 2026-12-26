@@ -16,6 +16,7 @@ from shared.push.types import (
     TARGET_STATUS_PENDING,
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
+    TARGET_STATUS_SKIPPED,
     TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
     TargetRecordSnapshot,
@@ -30,6 +31,7 @@ STOP_REASONS = {
     "unverifiable": "当前状态无法核实",
     "not_sent": "本次未提交",
     "unsubscribed": "目标已取消订阅或停用",
+    "legacy_skipped": "历史投递已跳过该接收人",
     "legacy_rejected": "历史投递已被明确拒绝",
     "legacy_confirmed": "已补录同一正文的送达记录",
     "legacy_progress": "已补录同一正文的分段进度",
@@ -88,7 +90,8 @@ def classify_member(
         status = TARGET_STATUS_UNCERTAIN
         error = (
             "提醒已失效，在途请求送达情况待核实，不能重发"
-            if expired or target.status == TARGET_STATUS_UNSUBSCRIBED
+            if expired
+            or target.status in (TARGET_STATUS_UNSUBSCRIBED, TARGET_STATUS_SKIPPED)
             else "送达待核实，重发可能重复"
         )
     elif terminal_rejected and (

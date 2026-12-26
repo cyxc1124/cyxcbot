@@ -17,8 +17,8 @@ from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushPlanTarget, PushQueueItem, PushQueueTarget
 from shared.push.decisions import (
     pin_transition,
+    preserve_imported_decisions,
     preserve_observation,
-    preserve_retired_receipts,
     read_decisions,
     remember_pin_round,
     resolve_original_scope,
@@ -26,9 +26,10 @@ from shared.push.decisions import (
 from shared.push.legacy_compat import X_ROSTER_PREFIX
 from shared.push.live_sources import _event_ids, live_room_variants
 from shared.push.media import retain_snapshot_media
-from shared.push.permit import invalidate
+from shared.push.permit import invalidate, live_recipient
 from shared.push.plan_store import active_status, can_submit
 from shared.push.roster import (
+    STOP_STATUSES,
     Roster,
     evidence_for,
     index_targets,
@@ -55,7 +56,9 @@ from shared.push.types import (
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
+    TARGET_STATUS_UNSUBSCRIBED,
     TERMINAL_QUEUE_STATUSES,
+    TERMINAL_TARGET_STATUSES,
     EnqueueOutcome,
     PlannedTarget,
     PushEnqueueRequest,
@@ -82,9 +85,25 @@ def _payload(raw: str) -> dict[str, Any] | None:
 
 
 def _signature(payload: dict[str, Any]) -> str:
-    # Legacy PendingDelivery timestamps describe capture, not message contents.
-    if payload.get("snapshot_kind") == "pending_delivery" and payload.get("segments"):
-        payload = {k: v for k, v in payload.items() if k != "snapshot_created_at"}
+    # The event and subscription are checked separately. With frozen segments,
+    # a later poll may refresh room, author or capture metadata without changing
+    # the delivery. Never transfer evidence to a different body or reminder.
+    if (
+        payload.get("snapshot_kind") == "pending_delivery"
+        and payload.get("segments")
+        and not payload.get("missing_legacy_body")
+    ):
+        payload = {
+            key: payload[key]
+            for key in (
+                "snapshot_kind",
+                "segments",
+                "at_all",
+                "media_refs",
+                "media_items",
+            )
+            if key in payload
+        }
     raw_fp = payload.get("legacy_fingerprint")
     if payload.get("snapshot_kind") in ("x_legacy_pending", "x_tweet") and isinstance(
         raw_fp, str
@@ -216,6 +235,9 @@ async def _merge_evidence(
                     {
                         "confirm": "legacy_confirmed",
                         "reject": "legacy_rejected",
+                        "retire": "unsubscribed"
+                        if plan.status == TARGET_STATUS_UNSUBSCRIBED
+                        else "legacy_skipped",
                         "advance": "legacy_progress",
                         "partial_unknown": "legacy_conflict",
                         "metadata": "legacy_progress",
@@ -239,6 +261,9 @@ async def _merge_evidence(
         elif action == "partial_unknown":
             current.status = TARGET_STATUS_UNCERTAIN
             current.last_error = plan.last_error or "后续分段送达待核实"
+        elif action == "retire":
+            current.status = plan.status
+            current.last_error = plan.last_error
         elif action == "reject":
             current.status = TARGET_STATUS_REJECTED
             current.last_error = plan.last_error or "历史投递已被明确拒绝"
@@ -285,14 +310,14 @@ async def _merge(
     if previous == QUEUE_STATUS_COMPLETED and not additions:
         return EnqueueOutcome("already_completed", item.id, item.dedupe_key)
     if previous == QUEUE_STATUS_EXPIRED:
-        # The last original recipient may have left before another channel
-        # supplied a confirmed receipt. Keep that fact without requiring a retry.
-        receipts_only = (
+        # A different channel can supply a terminal decision even if the
+        # last active member of the first channel has left.
+        terminal_only = (
             item.recipients_retired
             and bool(additions)
-            and all(t.status == TARGET_STATUS_SENT for t in additions)
+            and all(t.status in TERMINAL_TARGET_STATUSES for t in additions)
         )
-        if not (new_pending or receipts_only):
+        if not (new_pending or terminal_only):
             return EnqueueOutcome("already_expired", item.id, item.dedupe_key)
 
     await _merge_evidence(db, item, request, roster.observations, now)
@@ -342,9 +367,7 @@ async def _hold_legacy_x_replays(db, request, plans, scope, rows, match, now):
     stops = {
         name: replace(plan, status=TARGET_STATUS_UNCERTAIN, evidence_kind="conflict")
         for name, plan in plans.items()
-        if plan.status
-        in (TARGET_STATUS_SENT, TARGET_STATUS_REJECTED, TARGET_STATUS_UNCERTAIN)
-        or plan.part_progress
+        if plan.status in STOP_STATUSES or plan.part_progress
     }
     if not stops:
         return
@@ -393,11 +416,25 @@ async def ingest(
             request,
             subscription_scope=canonical_scope(request.subscription_scope.items()),
         )
-    plans = index_targets(request)
-    for name, plan in plans.items():
-        if (
-            plan.status
-            in (TARGET_STATUS_SENT, TARGET_STATUS_UNCERTAIN, TARGET_STATUS_REJECTED)
+    names = set()
+    for plan in request.targets:
+        name = member_name(plan)
+        names.add(name)
+        if request.source_plugin == PLUGIN_LIVE_MONITOR:
+            # A plain pending alias also competes, but only for this session.
+            if not db.in_transaction():
+                await db.begin()
+            invalidate(
+                db,
+                live_member=live_recipient(
+                    str(request.source_key),
+                    request.event_type,
+                    str(request.event_id),
+                    name,
+                ),
+            )
+        elif (
+            plan.status in STOP_STATUSES
             or plan.part_progress
             or plan.total_parts is not None
             or plan.plan_fingerprint
@@ -423,7 +460,6 @@ async def ingest(
     )
 
     async def subscriptions(at: datetime, *, lock: bool) -> dict[str, str]:
-        names = plans.keys()
         return await capture_subscriptions(
             request.source_plugin,
             str(request.source_key),
@@ -453,6 +489,7 @@ async def ingest(
         for name, identity in (captured or {}).items()
         if name in scope and scope[name] != identity
     }
+    plans = index_targets(request, scope)
     plans = {
         k: v
         for k, v in plans.items()
@@ -521,6 +558,8 @@ async def ingest(
                     name: plan
                     for name, plan in plans.items()
                     if original_scope.get(name) == scope[name]
+                    # An anonymous receipt cannot override an explicit capture.
+                    and not (captured is None and scope[name])
                 }
                 if not plans:
                     return EnqueueOutcome("skipped", 0, key)
@@ -565,6 +604,25 @@ async def ingest(
         match,
         missing_roster=freeze_scope and captured is not None and original_scope is None,
     )
+    if request.source_plugin == PLUGIN_LIVE_MONITOR:
+        # A modern capture cannot create a second owner. Its late receipt
+        # must still veto a competing approval, without proving that body's success.
+        held = {
+            member_name(t)
+            for row in event_rows
+            if row is not match
+            for t in row.targets
+            if t.status in SENDABLE_TARGET_STATUSES
+        }
+        holds = {
+            name: (scope[name], TARGET_STATUS_UNCERTAIN)
+            for name in held & plans.keys()
+            if name not in roster.additions
+            and name not in roster.observations
+            and plans[name].status in STOP_STATUSES
+        }
+        if holds:
+            await preserve_imported_decisions(db, request, first, holds)
     if roster.blocked:
         if roster.blocked == "ignored":
             original_id = next(
@@ -579,12 +637,31 @@ async def ingest(
         and not (allow_reopen_expired or _allows_late_recipients(original))
     ):
         if original.recipients_retired:
-            receipts = {
-                k: scope[k] for k, v in plans.items() if v.status == TARGET_STATUS_SENT
+            # No snapshot can be reopened here. Remember the stop independently
+            # so cleanup cannot turn a later zero cursor into an ordinary retry.
+            stops = {
+                name: (
+                    scope[name],
+                    plan.status
+                    if plan.status in STOP_STATUSES
+                    else TARGET_STATUS_UNCERTAIN,
+                )
+                for name, plan in plans.items()
+                if plan.status in STOP_STATUSES or plan.part_progress
             }
-            if receipts:
-                await preserve_retired_receipts(db, request, first, receipts)
+            if stops:
+                await preserve_imported_decisions(db, request, first, stops)
         return EnqueueOutcome("already_expired", original_id, key)
+    # Unlike a local removal, an imported unsubscribe need not have changed
+    # the live subscription. Keep it when cleanup drops zero-attempt targets.
+    unsubscribed = {
+        name: (scope[name], plan.status)
+        for targets in (roster.observations, roster.additions)
+        for name, plan in targets.items()
+        if plan.status == TARGET_STATUS_UNSUBSCRIBED
+    }
+    if unsubscribed:
+        await preserve_imported_decisions(db, request, first, unsubscribed)
     if match:
         return await _merge(db, match, request, roster, scope, now)
     if not plans:

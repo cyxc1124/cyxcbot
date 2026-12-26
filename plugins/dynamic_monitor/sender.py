@@ -11,14 +11,14 @@ from nonebot.adapters.onebot.v11.message import Message, MessageSegment
 from nonebot.log import logger
 
 from shared.adapter.outbound import send_group, send_user
-from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.message_templates import DynamicMessageTemplates
 from shared.notify.delivery import (
-    DeliveryCancelledError,
+    DeliveryJournal,
     DeliveryProgressCallback,
     DeliveryResult,
     TargetDelivery,
     empty_delivery_result,
+    send_pending_target,
 )
 from shared.notify.message_template import build_message_from_template
 from utils.bilibili_api import DynamicItem
@@ -102,6 +102,7 @@ class DynamicSender:
         at_all_enabled: bool = False,
         starts: dict[str, int] | None = None,
         on_part_sent: DeliveryProgressCallback | None = None,
+        journal: DeliveryJournal | None = None,
         is_target_active: Callable[[str, str], bool] | None = None,
     ) -> DeliveryResult:
         """发送消息到多个群组，返回结构化投递结果。"""
@@ -112,28 +113,24 @@ class DynamicSender:
         for group_id in group_ids:
             if is_target_active is not None and not is_target_active("group", group_id):
                 continue
-            try:
-                await send_group(
+            result = await send_pending_target(
+                "group",
+                group_id,
+                partial(
+                    send_group,
                     group_id,
                     message,
                     at_all=at_all_enabled,
                     start=(starts or {}).get(group_id, 0),
-                    on_part_sent=partial(on_part_sent, "group", group_id)
-                    if on_part_sent
-                    else None,
                     can_send=(lambda target=group_id: is_target_active("group", target))
                     if is_target_active is not None
                     else None,
-                )
-                logger.info("动态消息已发送到群组 {}", group_id)
-                targets.append(TargetDelivery("group", group_id, True))
-            except DeliveryCancelledError:
-                continue
-            except LoggedQQApiError as exc:
-                targets.append(TargetDelivery("group", group_id, False, str(exc)))
-            except Exception as exc:
-                logger.opt(exception=True).error("发送消息到群组 {} 失败", group_id)
-                targets.append(TargetDelivery("group", group_id, False, str(exc)))
+                ),
+                journal=journal,
+                on_part_sent=on_part_sent,
+            )
+            if result is not None:
+                targets.append(result)
         return DeliveryResult(targets=targets)
 
     async def send_to_users(
@@ -143,6 +140,7 @@ class DynamicSender:
         *,
         starts: dict[str, int] | None = None,
         on_part_sent: DeliveryProgressCallback | None = None,
+        journal: DeliveryJournal | None = None,
         is_target_active: Callable[[str, str], bool] | None = None,
     ) -> DeliveryResult:
         """发送消息到多个好友，返回结构化投递结果。"""
@@ -153,27 +151,23 @@ class DynamicSender:
         for user_id in user_ids:
             if is_target_active is not None and not is_target_active("user", user_id):
                 continue
-            try:
-                await send_user(
+            result = await send_pending_target(
+                "user",
+                user_id,
+                partial(
+                    send_user,
                     user_id,
                     message,
                     start=(starts or {}).get(user_id, 0),
-                    on_part_sent=partial(on_part_sent, "user", user_id)
-                    if on_part_sent
-                    else None,
                     can_send=(lambda target=user_id: is_target_active("user", target))
                     if is_target_active is not None
                     else None,
-                )
-                logger.info("动态消息已发送到好友 {}", user_id)
-                targets.append(TargetDelivery("user", user_id, True))
-            except DeliveryCancelledError:
-                continue
-            except LoggedQQApiError as exc:
-                targets.append(TargetDelivery("user", user_id, False, str(exc)))
-            except Exception as exc:
-                logger.opt(exception=True).error("发送消息到好友 {} 失败", user_id)
-                targets.append(TargetDelivery("user", user_id, False, str(exc)))
+                ),
+                journal=journal,
+                on_part_sent=on_part_sent,
+            )
+            if result is not None:
+                targets.append(result)
         return DeliveryResult(targets=targets)
 
     async def send_message(
@@ -186,6 +180,7 @@ class DynamicSender:
         group_starts: dict[str, int] | None = None,
         user_starts: dict[str, int] | None = None,
         on_part_sent: DeliveryProgressCallback | None = None,
+        journal: DeliveryJournal | None = None,
         is_target_active: Callable[[str, str], bool] | None = None,
     ) -> DeliveryResult:
         """向群组与好友发送同一条消息，并合并投递结果。"""
@@ -195,6 +190,7 @@ class DynamicSender:
             at_all_enabled=at_all_enabled,
             starts=group_starts,
             on_part_sent=on_part_sent,
+            journal=journal,
             is_target_active=is_target_active,
         )
         user_result = await self.send_to_users(
@@ -202,6 +198,7 @@ class DynamicSender:
             user_ids,
             starts=user_starts,
             on_part_sent=on_part_sent,
+            journal=journal,
             is_target_active=is_target_active,
         )
         return group_result.merge(user_result)

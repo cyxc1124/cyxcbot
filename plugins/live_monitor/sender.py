@@ -14,16 +14,16 @@ from nonebot.log import logger
 
 from shared.adapter.bots import messaging_bots
 from shared.adapter.outbound import send_group, send_user
-from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.message_templates import LiveMessageTemplates
 from shared.notify.at_all import LIVE_AT_ALL_FALLBACK
 from shared.notify.delivery import (
-    DeliveryCancelledError,
+    DeliveryJournal,
     DeliveryProgressCallback,
     DeliveryResult,
     PendingDelivery,
     TargetDelivery,
     empty_delivery_result,
+    send_pending_target,
 )
 from shared.notify.message_template import build_message_from_template, safe_text
 from utils.bilibili_api import RoomInfo, UserInfo
@@ -231,29 +231,24 @@ class LiveNotificationSender:
         *,
         pending: PendingDelivery,
         on_part_sent: DeliveryProgressCallback,
+        journal: DeliveryJournal | None,
         can_send: Callable[[], bool] | None = None,
     ) -> TargetDelivery | None:
-        try:
-            await send_group(
+        return await send_pending_target(
+            "group",
+            group_id,
+            partial(
+                send_group,
                 group_id,
                 message,
                 at_all=pending.at_all,
                 at_all_fallback=LIVE_AT_ALL_FALLBACK,
                 start=pending.group_starts.get(group_id, 0),
-                on_part_sent=partial(on_part_sent, "group", group_id),
                 can_send=can_send,
-            )
-            logger.success("直播{}通知已发送到群组 {}", status, group_id)
-            return TargetDelivery("group", group_id, True)
-        except DeliveryCancelledError:
-            return None
-        except LoggedQQApiError as exc:
-            return TargetDelivery("group", group_id, False, str(exc))
-        except Exception as exc:
-            logger.opt(exception=True).error(
-                "发送通知到群组 {} 失败: {}", group_id, exc
-            )
-            return TargetDelivery("group", group_id, False, str(exc))
+            ),
+            journal=journal,
+            on_part_sent=on_part_sent,
+        )
 
     async def _send_private_message(
         self,
@@ -263,25 +258,22 @@ class LiveNotificationSender:
         *,
         pending: PendingDelivery,
         on_part_sent: DeliveryProgressCallback,
+        journal: DeliveryJournal | None,
         can_send: Callable[[], bool] | None = None,
     ) -> TargetDelivery | None:
-        try:
-            await send_user(
+        return await send_pending_target(
+            "user",
+            user_id,
+            partial(
+                send_user,
                 user_id,
                 message,
                 start=pending.user_starts.get(user_id, 0),
-                on_part_sent=partial(on_part_sent, "user", user_id),
                 can_send=can_send,
-            )
-            logger.success("直播{}通知已发送到好友 {}", status, user_id)
-            return TargetDelivery("user", user_id, True)
-        except DeliveryCancelledError:
-            return None
-        except LoggedQQApiError as exc:
-            return TargetDelivery("user", user_id, False, str(exc))
-        except Exception as exc:
-            logger.opt(exception=True).error("发送通知到好友 {} 失败: {}", user_id, exc)
-            return TargetDelivery("user", user_id, False, str(exc))
+            ),
+            journal=journal,
+            on_part_sent=on_part_sent,
+        )
 
     async def send_notification(
         self,
@@ -297,6 +289,7 @@ class LiveNotificationSender:
         pending: PendingDelivery | None = None,
         on_prepared: Callable[[PendingDelivery], Awaitable[None]] | None = None,
         on_part_sent: DeliveryProgressCallback | None = None,
+        persist: Callable[[], Awaitable[None]] | None = None,
         is_target_active: Callable[[str, str], bool] | None = None,
     ) -> DeliveryResult:
         """沿目标协议发送开播/下播通知，续传复用已准备的消息。"""
@@ -352,6 +345,7 @@ class LiveNotificationSender:
             if on_part_sent is not None:
                 await on_part_sent(kind, target, next_part)
 
+        journal = DeliveryJournal(pending, persist) if persist else None
         targets = []
         for group in pending.groups:
             if is_target_active is not None and not is_target_active("group", group):
@@ -362,6 +356,7 @@ class LiveNotificationSender:
                 status,
                 pending=pending,
                 on_part_sent=checkpoint,
+                journal=journal,
                 can_send=(lambda target=group: is_target_active("group", target))
                 if is_target_active is not None
                 else None,
@@ -377,6 +372,7 @@ class LiveNotificationSender:
                 status,
                 pending=pending,
                 on_part_sent=checkpoint,
+                journal=journal,
                 can_send=(lambda target=user: is_target_active("user", target))
                 if is_target_active is not None
                 else None,

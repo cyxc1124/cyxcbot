@@ -17,7 +17,12 @@ from shared.notify.delivery import (
     retain_recipients,
     valid_snapshot_time,
 )
-from shared.push.live_sources import live_state_scope, merge_live_states
+from shared.push.live_sources import (
+    live_state_scope,
+    merge_live_states,
+    preserve_live_stops,
+)
+from shared.push.permit import invalidate
 from shared.push.subscriptions import canonical_scope, pending_members
 from shared.push.types import PLUGIN_LIVE_MONITOR
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo
@@ -40,17 +45,37 @@ async def _locked_live_state(
     return await session.get(LiveMonitorState, room_id, with_for_update=True)
 
 
-def _session_ledger(row: LiveMonitorState, start_time: int) -> dict:
-    if (row.start_time or 0) != start_time:
+def _session_ledger(row: LiveMonitorState, state: LiveRoomState) -> dict:
+    if (row.start_time or 0) != state.start_time:
         return {}
     data = json.loads(row.pending_notifications or "{}")
     # 同场次由队列和插件共用这一列，插件只负责替换待重试部分。
     for status in ("start", "end"):
+        previous = data.get(f"pending_{status}_delivery") or {}
+        if not getattr(state, f"pending_{status}_delivery") and previous.get(
+            "in_flight"
+        ):
+            # 最后一个收件人的结果未能保存，恢复时即使待发名单已空也要保留止发依据。
+            data.setdefault(f"{status}_stopped", {})[previous["in_flight"]] = (
+                "uncertain"
+            )
         for suffix in ("", "_groups", "_users", "_delivery"):
             data.pop(f"pending_{status}{suffix}", None)
     if data.keys() <= {"last_live_room_info", "last_live_user_info"}:
         return {}
     return data
+
+
+def _record_outcomes(data: dict, status: str, delivery: PendingDelivery) -> None:
+    # 台账用于同场止发。旧直发不能用当前订阅 ID 补造开播时的下播接收资格。
+    for name, outcome in delivery.outcomes.items():
+        if outcome == "sent":
+            kind, _, target = name.partition(":")
+            delivered = data.setdefault(f"{status}_delivered_{kind}s", [])
+            if target not in delivered:
+                delivered.append(target)
+        else:
+            data.setdefault(f"{status}_stopped", {})[name] = outcome
 
 
 def _restore_pending(
@@ -95,11 +120,18 @@ def _restore_pending(
         normalize_target_ids(data.get(f"{status}_delivered_groups") or [])
     )
     sent_users = set(normalize_target_ids(data.get(f"{status}_delivered_users") or []))
+    stopped = data.get(f"{status}_stopped") or {}
     groups = [
-        target for target in groups if normalize_target_id(target) not in sent_groups
+        target
+        for target in groups
+        if normalize_target_id(target) not in sent_groups
+        and f"group:{normalize_target_id(target)}" not in stopped
     ]
     users = [
-        target for target in users if normalize_target_id(target) not in sent_users
+        target
+        for target in users
+        if normalize_target_id(target) not in sent_users
+        and f"user:{normalize_target_id(target)}" not in stopped
     ]
     if delivery is not None:
         delivery.groups, delivery.users = groups, users
@@ -180,6 +212,7 @@ class LiveMonitorStateStore:
         async with self._persist_locks[room_id]:
             async with get_session() as session:
                 async with session.begin():
+                    invalidate(session, live_room=room_id)
                     row = await _locked_live_state(session, room_id)
                     if check_still_valid is not None and not check_still_valid():
                         return
@@ -188,7 +221,10 @@ class LiveMonitorStateStore:
                     if not row:
                         row = LiveMonitorState(room_id=room_id)
                         session.add(row)
-                    data = _session_ledger(row, state.start_time)
+                    elif (row.start_time or 0) != state.start_time:
+                        await preserve_live_stops(session, row)
+                        row.pending_notifications = "{}"
+                    data = _session_ledger(row, state)
                     row.previous_status = (
                         state.previous_status.name if state.previous_status else None
                     )
@@ -201,6 +237,8 @@ class LiveMonitorStateStore:
                                 name = f"pending_{status}{suffix}"
                                 data[name] = getattr(state, name)
                             delivery = getattr(state, f"pending_{status}_delivery")
+                            if delivery:
+                                _record_outcomes(data, status, delivery)
                             data[f"pending_{status}_delivery"] = (
                                 delivery.to_data() if delivery else None
                             )
@@ -212,11 +250,14 @@ class LiveMonitorStateStore:
                             data["last_live_user_info"] = (
                                 state.last_live_user_info.to_dict()
                             )
+                    await preserve_live_stops(session, row, data)
                     row.pending_notifications = json.dumps(data, ensure_ascii=False)
 
     async def delete(self, room_id: str) -> None:
         async with get_session() as session:
             async with session.begin():
-                row = await session.get(LiveMonitorState, room_id)
+                invalidate(session, live_room=room_id)
+                row = await _locked_live_state(session, room_id)
                 if row:
+                    await preserve_live_stops(session, row)
                     await session.delete(row)

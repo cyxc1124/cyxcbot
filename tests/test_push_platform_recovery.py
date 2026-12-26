@@ -371,9 +371,16 @@ async def test_readiness_includes_real_settings_and_runtime_after_write_lock(
         await svc.record_process_shutdown()
 
 
-@pytest.mark.parametrize("status", ["sent", "pending"])
+@pytest.mark.parametrize(
+    "status,identified,expected",
+    [
+        ("sent", True, "sent"),
+        ("sent", False, "uncertain"),
+        ("pending", False, "pending"),
+    ],
+)
 async def test_first_observation_caps_members_when_time_is_unknown(
-    isolated_push_db, monkeypatch, status
+    isolated_push_db, monkeypatch, status, identified, expected
 ):
     from shared.push import PlannedTarget, ensure_utc, subscriptions
 
@@ -395,6 +402,12 @@ async def test_first_observation_caps_members_when_time_is_unknown(
     await update("1001")
     clock.advance(minutes=1)
     first = request("obs", "1001")
+    if identified:
+        async with factory() as db:
+            first.subscription_scope = await subscriptions.capture_subscriptions(
+                "dynamic_monitor", "100", ["1001"], [], session=db
+            )
+        assert first.subscription_scope["group:1001"]
     first.targets = [PlannedTarget("group", "1001", status=status)]
     first.observed_at = clock()
     first.event_time_reliable = False
@@ -408,4 +421,4 @@ async def test_first_observation_caps_members_when_time_is_unknown(
     await store.enqueue(retry)
     item = await store.get_item(item_id)
     assert ensure_utc(item.observed_at) == first.observed_at
-    assert [(t.target_id, t.status) for t in item.targets] == [("1001", status)]
+    assert [(t.target_id, t.status) for t in item.targets] == [("1001", expected)]

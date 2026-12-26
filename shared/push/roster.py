@@ -21,10 +21,13 @@ from shared.push.types import (
     TARGET_STATUS_SKIPPED,
     TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
+    TERMINAL_TARGET_STATUSES,
     PlannedTarget,
     PushEnqueueRequest,
     ensure_utc,
 )
+
+STOP_STATUSES = TERMINAL_TARGET_STATUSES | {TARGET_STATUS_UNCERTAIN}
 
 
 def member_name(target: PlannedTarget | PushQueueTarget) -> str:
@@ -38,6 +41,26 @@ def legacy_request(request: PushEnqueueRequest) -> bool:
         or request.enqueue_reason == REASON_LEGACY_PENDING
         or "legacy_fingerprint" in payload
         or payload.get("snapshot_kind") in ("pending_delivery", "x_legacy_pending")
+    )
+
+
+def _time_bound_plan(plan: PlannedTarget) -> PlannedTarget:
+    """Time proves eligibility, not the subscription that received an old body."""
+    if plan.status != TARGET_STATUS_SENT and not plan.part_progress:
+        return plan
+    if plan.status in TERMINAL_TARGET_STATUSES and plan.status != TARGET_STATUS_SENT:
+        return PlannedTarget(
+            plan.target_type,
+            plan.target_id,
+            status=plan.status,
+            last_error=plan.last_error,
+        )
+    return PlannedTarget(
+        plan.target_type,
+        plan.target_id,
+        status=TARGET_STATUS_UNCERTAIN,
+        evidence_kind="conflict",
+        last_error="缺少历史投递的原订阅身份，送达待核实",
     )
 
 
@@ -168,10 +191,17 @@ def _merge_aliases(rows: list[PlannedTarget]) -> PlannedTarget:
     )
 
 
-def index_targets(request: PushEnqueueRequest) -> dict[str, PlannedTarget]:
+def index_targets(
+    request: PushEnqueueRequest, scope: dict[str, str] | None = None
+) -> dict[str, PlannedTarget]:
     grouped = defaultdict(list)
     for target in request.targets:
-        grouped[member_name(target)].append(target)
+        name = member_name(target)
+        # Resolve trust before comparing aliases. An unproven confirmation
+        # cannot overrule a separate decision to skip this recipient.
+        if request.subscription_scope is None and scope and scope.get(name):
+            target = _time_bound_plan(target)
+        grouped[name].append(target)
     return {name: _merge_aliases(rows) for name, rows in grouped.items()}
 
 
@@ -229,7 +259,14 @@ def resolve_roster(
     if roster.additions or roster.observations:
         roster.blocked = None
     elif plans.keys() <= decisions.keys():
-        statuses = {decisions[name] for name in plans}
+        # A room-level hold blocks other bodies. A later verified receipt
+        # for this exact body still determines the idempotent response.
+        statuses = {
+            TARGET_STATUS_SENT
+            if name in existing and existing[name].status == TARGET_STATUS_SENT
+            else decisions[name]
+            for name in plans
+        }
         if statuses == {TARGET_STATUS_UNSUBSCRIBED}:
             roster.blocked = "skipped"
         elif QUEUE_STATUS_IGNORED in statuses:
@@ -248,28 +285,44 @@ def evidence_for(
     *,
     sealed: bool,
 ) -> Literal[
-    "skip", "confirm", "reject", "advance", "partial_unknown", "conflict", "metadata"
+    "skip",
+    "confirm",
+    "reject",
+    "retire",
+    "advance",
+    "partial_unknown",
+    "conflict",
+    "metadata",
 ]:
     """A full receipt proves the body independently of a later renderer's cursor."""
     if member.status not in SENDABLE_TARGET_STATUSES:
         return "skip"
-    confirmed = plan.status == TARGET_STATUS_SENT
-    advances = plan.part_progress > member.part_progress
-    # Ordinary collection cannot rewrite a fixed plan. An imported receipt
-    # needs both its original subscription and independently identifiable content.
-    if request.subscription_scope is None and member.subscription_id:
-        return "skip"
-    payload = request.payload or {}
-    kind = payload.get("snapshot_kind")
-    # A matching legacy stop can withdraw a retry even without a usable body.
+    # An explicit stop can withdraw a retry even without a usable body.
     # It never establishes a successful delivery or a new offset.
-    if legacy_request(request) and plan.status == TARGET_STATUS_REJECTED:
+    if plan.status in (TARGET_STATUS_SKIPPED, TARGET_STATUS_UNSUBSCRIBED):
+        return "retire"
+    if plan.status == TARGET_STATUS_REJECTED:
         if (
             member.in_flight_part is not None
             or member.status == TARGET_STATUS_UNCERTAIN
         ):
             return "conflict"
         return "reject"
+    confirmed = plan.status == TARGET_STATUS_SENT
+    advances = plan.part_progress > member.part_progress
+    # With time alone ingestion has already reduced receipts to stops.
+    # Ordinary observations cannot overwrite an identified subscription.
+    if request.subscription_scope is None and member.subscription_id:
+        if plan.evidence_kind == "conflict" or confirmed:
+            return "conflict"
+        if (
+            plan.status == TARGET_STATUS_UNCERTAIN
+            and member.status != TARGET_STATUS_UNCERTAIN
+        ):
+            return "conflict"
+        return "skip"
+    payload = request.payload or {}
+    kind = payload.get("snapshot_kind")
     uncertain = plan.status == TARGET_STATUS_UNCERTAIN
     if plan.evidence_kind == "conflict":
         return "conflict"

@@ -26,7 +26,7 @@
 ## 功能
 
 - **B 站动态与直播推送**：新动态、置顶变化、新投稿和开播 / 下播通知，可推送到群聊或私聊；支持多账号扫码登录，查询请求轮换使用。轮询会翻页补齐自上次游标以来的动态。动态网页截图出现明显的重复平铺时，机器人会自动重截一次，仍异常则改发文案和可用原图。直播弹幕连接自动补齐缺失的 buvid3，兼容扫码登录 Cookie 并保留账号身份。见 [动态监控](docs/docs/plugins/dynamic-monitor.md)、[直播监控](docs/docs/plugins/live-monitor.md)、[账号配置](docs/docs/configuration/web-admin-setup.md#4-配置-b-站账号)。
-- **X 推文监控**：订阅博主，推送正文和媒体；需要 X API Bearer Token，可选用「系统 → 网络代理」中的代理。见 [X 推文监控](docs/docs/plugins/x-monitor.md)。
+- **X 推文监控**：订阅博主，推送正文和媒体。重试时按目标核对正文和群提醒，旧回执不会算作新内容已送达。需要 X API Bearer Token，可选用「系统 → 网络代理」中的代理。见 [X 推文监控](docs/docs/plugins/x-monitor.md)。
 - **链接解析**：[B 站](docs/docs/plugins/link-parser.md)（支持 QQ 小程序、`b23.tv` / `bili2233.cn` 短链，视频可直接发送，多 P 视频回复数字选择分 P）、[抖音](docs/docs/plugins/douyin-link-parser.md)（视频、图集，每部作品最多回传 3 段 Live 图）、[X](docs/docs/plugins/x-link-parser.md) 推文，按会话设置策略。
 - **AI 图片检测**：引用一张图片发送触发词（默认 `ai吗？`，可自定义），本地校验 C2PA 凭证、按开关检查 OpenAI 支持的 C2PA 与 SynthID 信号，还可接入多个 OpenAI / Anthropic 兼容视觉模型共同判断；同一图片再次询问时复用保存的结果，可在 Web Admin 查看、修改或删除。见 [AI 图片检测](docs/docs/plugins/ai-image-detector.md)。
 - **命令与会话管理**：最新动态与[最新视频](docs/docs/plugins/video-monitor.md)查询、动态图片提取、[状态查询](docs/docs/plugins/status-check.md)、[群聊](docs/docs/plugins/group-guard.md) / [私聊](docs/docs/plugins/private-guard.md)白名单，以及自定义触发词和消息模板。
@@ -43,7 +43,7 @@
 
 统一推送平台在协议交接前重查来源、原接收资格和连接，按目标共享自动与人工发送间隔。动态、直播和 X 仍沿用旧监控路径。官方 QQ 已提交但送达不明时，旧路径停止自动重发，需人工核对。统一平台单独记录待核实状态。管理页面和来源切换尚未接入。详见[推送恢复规则](shared/push/ARCHITECTURE.md)。
 
-启动时如果数据库暂时被占用，推送保持离线并自动重试。配置、通道状态和旧批次全部恢复后才会开放投递。恢复期间发现的积压依旧由管理员决定是否放行。旧 X 的停止重试标记本身不能证明送达。若正文送达情况不明，即使群提醒前缀已发送，仍须先核实正文是否收到。
+启动时如果数据库暂时被占用，推送保持离线并自动重试。配置、通道状态和旧批次全部恢复后才会开放投递。恢复期间发现的积压依旧由管理员决定是否放行。动态和直播逐个保存目标结果。重启时，未能确定投递结果的目标需先核实，其他目标仍可继续处理。房间号前导零不同的同一场直播也会复核重复投递。旧 X 的停止重试标记本身不能证明送达。若正文送达情况不明，即使群提醒前缀已发送，仍须先核实正文是否收到。
 
 升级后请刷新订阅管理页。使用管理 API 的客户端编辑、删除订阅或刷新 X 用户资料时，须将读取到的 `created_at` 和 `updated_at` 原样作为查询参数传回。版本缺失或过期时会收到 HTTP 409，请重新读取并核对目标。
 
