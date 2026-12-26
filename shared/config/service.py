@@ -197,6 +197,38 @@ for key, default in MESSAGE_TEMPLATE_KEYS.items():
 COMMAND_KEYS = {"command_aliases", "command_extra_prefixes"}
 
 
+def _check_command_expectations(
+    current: AppConfigSnapshot, values: dict[str, str], expected: dict
+) -> None:
+    """Compare only edited fields under the same lock used to persist them."""
+    mismatch = "请仅提供本次修改的全部命令字段的原值"
+    if expected.keys() != (values.keys() & COMMAND_KEYS):
+        raise ValueError(mismatch)
+
+    def check(saved, original, desired):
+        # A lost response can leave the requested value already committed.
+        if saved != original and saved != desired:
+            raise policy.PolicyConflict("所修改的命令设置已变化，请重新读取后确认")
+
+    if "command_extra_prefixes" in expected:
+        check(
+            current.command_extra_prefixes,
+            expected["command_extra_prefixes"],
+            json.loads(values["command_extra_prefixes"]),
+        )
+    if "command_aliases" in expected:
+        changes = json.loads(values["command_aliases"])
+        before = expected["command_aliases"]
+        if before.keys() != changes.keys():
+            raise ValueError(mismatch)
+        stored = serialize_command_aliases(current.command_aliases)
+        for key, fields in changes.items():
+            if key not in stored or not fields or fields.keys() != before[key].keys():
+                raise ValueError(mismatch)
+            for field, value in fields.items():
+                check(stored[key][field], before[key][field], value)
+
+
 async def lock_command_settings(session) -> None:
     """Lock before reading aliases, prefixes or RCON rows until the edit commits."""
     await lock_setting(session, "command_aliases", SETTING_KEYS["command_aliases"][0])
@@ -676,6 +708,7 @@ class ConfigService:
         *,
         push_command: policy.PolicyUpdate | None = None,
         patch: bool = False,
+        command_expected: dict | None = None,
     ) -> policy.PolicyReceipt | None:
         if policy.VERSION_KEY in values:
             raise ValueError("推送设置版本由系统维护")
@@ -704,15 +737,18 @@ class ConfigService:
                         return entry
                 if patch:
                     try:
-                        values = await self._resolve_settings_patch(session, values)
+                        values = await self._resolve_settings_patch(
+                            session, values, command_expected
+                        )
                     except ValueError as exc:
                         if entry is None:
                             raise
                         # A validated command ID owns this decision even if a
                         # future configuration would make the same patch valid.
-                        entry.result = {"rejected": str(exc), "status": 400}
+                        status = 409 if isinstance(exc, policy.PolicyConflict) else 400
+                        entry.result = {"rejected": str(exc), "status": status}
                         return policy.PolicyReceipt(
-                            current.version, rejection=str(exc), rejection_status=400
+                            current.version, rejection=str(exc), rejection_status=status
                         )
                 if current is not None:
                     receipt = await policy.apply_policy_update(
@@ -854,16 +890,23 @@ class ConfigService:
         await self.reload()
 
     async def set_settings_with_proxy_check(
-        self, values: dict[str, str], *, push_command: policy.PolicyUpdate | None = None
+        self,
+        values: dict[str, str],
+        *,
+        push_command: policy.PolicyUpdate | None = None,
+        command_expected: dict | None = None,
     ) -> policy.PolicyReceipt | None:
         """Serialize partial settings updates with other edits and proxy deletion."""
         async with self._proxy_lock:
             return await self.set_settings(
-                values, push_command=push_command, patch=True
+                values,
+                push_command=push_command,
+                patch=True,
+                command_expected=command_expected,
             )
 
     async def _resolve_settings_patch(
-        self, session, values: dict[str, str]
+        self, session, values: dict[str, str], command_expected: dict | None = None
     ) -> dict[str, str]:
         selected = {values[key] for key in FEATURE_PROXY_KEYS if values.get(key)}
         commands = values.keys() & COMMAND_KEYS
@@ -878,6 +921,8 @@ class ConfigService:
             return values
 
         current = await self.read_command_settings(session, settings)
+        if command_expected is not None:
+            _check_command_expectations(current, values, command_expected)
         aliases = current.command_aliases
         prefixes = current.command_extra_prefixes
         resolved = values.copy()

@@ -345,7 +345,7 @@ async def _scope_command_aliases(
             cid
             for cid, entry in scoped.items()
             if entry.enabled
-            and text in entry.triggers
+            and _exact_trigger(text, cid, entry)
             and cid not in _PREFIX_REQUIRED_COMMANDS
             and (cid not in _ARGUMENT_COMMAND_IDS or cid in matched_ids)
         ),
@@ -502,6 +502,7 @@ def find_trigger_conflicts(
             seen.setdefault(trigger, []).append(command_id)
     prefixes = command_prefixes(extra_prefixes)
     conflicts: Dict[str, List[str]] = {}
+    ai = config.get("ai_image_detect")
     for trigger, ids in seen.items():
         stripped = _strip_command_prefix(trigger, prefixes)
         matched_ids = list(ids)
@@ -511,6 +512,21 @@ def find_trigger_conflicts(
                 for cid in seen.get(stripped.strip(), [])
                 if cid not in _PREFIX_REQUIRED_COMMANDS
             )
+        # AI triggers alone ignore case. Prefixes still use their exact spelling.
+        if ai and ai.enabled:
+            for candidate in (trigger, stripped.strip() if stripped else ""):
+                if candidate and _exact_trigger(candidate, "ai_image_detect", ai):
+                    matched_ids.append("ai_image_detect")
+            if "ai_image_detect" in ids:
+                matched_ids.extend(
+                    cid
+                    for word, other_ids in seen.items()
+                    if any(
+                        trigger.casefold() == (p + word).casefold() for p in prefixes
+                    )
+                    for cid in other_ids
+                    if cid not in _PREFIX_REQUIRED_COMMANDS
+                )
         matched_ids = list(dict.fromkeys(matched_ids))
         if len(matched_ids) > 1:
             conflicts[trigger] = matched_ids
@@ -539,7 +555,13 @@ def find_trigger_conflicts(
                         other_trigger = other_trigger.casefold()
                     for cid in ids:
                         if cid in fuzzy_commands:
-                            shared_input = match_head.startswith(other_trigger)
+                            shared_input = (
+                                match_head.casefold().startswith(
+                                    other_trigger.casefold()
+                                )
+                                if cid == "ai_image_detect"
+                                else match_head.startswith(other_trigger)
+                            )
                         elif cid in argument_commands:
                             shared_input = any(
                                 candidate == other_trigger
@@ -663,11 +685,24 @@ def _strip_command_prefix(
     return None
 
 
-def _best_own_match_length(text: str, entry: CommandAliasEntry) -> int | None:
+def _exact_trigger(text: str, command_id: str, entry: CommandAliasEntry) -> bool:
+    if command_id == "ai_image_detect":
+        folded = text.casefold()
+        return any(folded == trigger.casefold() for trigger in entry.triggers)
+    return text in entry.triggers
+
+
+def _best_own_match_length(
+    text: str, command_id: str, entry: CommandAliasEntry
+) -> int | None:
     """Length of the longest trigger in *entry* that matches *text* as a
     prefix/suffix, or ``None`` if none match. An exact match is always the
     longest possible match (its length equals ``len(text)``)."""
-    lengths = [len(t) for t in entry.triggers if text.startswith(t) or text.endswith(t)]
+    triggers = entry.triggers
+    if command_id == "ai_image_detect":
+        text = text.casefold()
+        triggers = [t.casefold() for t in triggers]
+    lengths = [len(t) for t in triggers if text.startswith(t) or text.endswith(t)]
     return max(lengths) if lengths else None
 
 
@@ -699,7 +734,8 @@ def _more_specific_match_elsewhere(
         other_id != command_id
         and other_id not in _PREFIX_REQUIRED_COMMANDS
         and other_entry.enabled
-        and (other_best := _best_own_match_length(text, other_entry)) is not None
+        and (other_best := _best_own_match_length(text, other_id, other_entry))
+        is not None
         and (
             other_best > own_best or (other_best == own_best and other_id < command_id)
         )
@@ -731,17 +767,17 @@ def match_plain(
         return False
     text = text.strip()
     if is_tome:
-        own_best = _best_own_match_length(text, entry)
+        own_best = _best_own_match_length(text, command_id, entry)
         if own_best is None:
             return False
         return not _more_specific_match_elsewhere(text, command_id, own_best, config)
-    if text in entry.triggers:
+    if _exact_trigger(text, command_id, entry):
         return True
     # 存量带前缀触发词优先于剥离前缀后的触发词，避免旧配置重复响应。
     if _shadowed_by_exact_trigger_elsewhere(text, command_id, config):
         return False
     stripped = _strip_command_prefix(text, event_prefixes(config, prefixes))
-    return stripped is not None and stripped.strip() in entry.triggers
+    return stripped is not None and _exact_trigger(stripped.strip(), command_id, entry)
 
 
 def _shadowed_by_exact_trigger_elsewhere(
@@ -763,7 +799,7 @@ def _shadowed_by_exact_trigger_elsewhere(
         other_id != command_id
         and other_id not in _PREFIX_REQUIRED_COMMANDS
         and other_entry.enabled
-        and candidate in other_entry.triggers
+        and _exact_trigger(candidate, other_id, other_entry)
         for other_id, other_entry in config.items()
     )
 

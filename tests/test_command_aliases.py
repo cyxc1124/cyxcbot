@@ -600,3 +600,25 @@ async def test_command_aliases_for_event_computed_once_per_event(monkeypatch):
     await command_aliases_module.command_aliases_for_event(snap, object(), event)
     await command_aliases_module.command_aliases_for_event(snap, bot, SimpleNamespace())
     assert calls == 4
+
+
+def test_ai_casefold_applies_only_to_trigger_after_prefix():
+    config = default_config()
+    prefixes = frozenset({"Go"})
+    assert match_plain("GoAI吗", "ai_image_detect", config, prefixes=prefixes)
+    assert not match_plain("goAI吗", "ai_image_detect", config, prefixes=prefixes)
+    assert not match_plain("GoStatus", "status", config, prefixes=prefixes)
+    config["status"].triggers = ["Status", "STATUS"]
+    assert not validation_error(config, ["Go"])
+
+
+@pytest.mark.parametrize(
+    "status,ai", [("AI吗", "ai吗"), ("GoAi吗", "ai吗"), ("status", "goSTATUS")]
+)
+def test_ai_casefold_conflict_includes_prefixed_spellings(status, ai):
+    config = default_config()
+    config["status"].triggers = [status]
+    config["ai_image_detect"].triggers = [ai]
+    assert validation_error(config, ["Go"])
+    config["ai_image_detect"].enabled = False
+    assert not validation_error(config, ["Go"])
