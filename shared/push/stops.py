@@ -19,6 +19,7 @@ from shared.push.channel_state import (
     ChannelAvailabilityService,
     get_channel_availability_service,
 )
+from shared.push.policy import effective_deadline
 from shared.push.types import BATCH_STATUS_RUNNING, ensure_utc
 
 
@@ -31,6 +32,10 @@ def remember_stop(
     lost_at: datetime | None,
 ) -> None:
     """Compare event times under the plan lock, including a still-committing disconnect."""
+    if deadline is not None:
+        deadline = effective_deadline(plan.batch_id, deadline)
+        if reason == "deadline":
+            at = deadline
     if lost_at is not None and (reason is None or lost_at <= at):
         reason, at = "channel_lost", lost_at
     if deadline is not None and deadline <= at:

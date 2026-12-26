@@ -33,6 +33,7 @@ from shared.push.channel_state import (
 from shared.push.decisions import DYNAMIC_SCOPE, _event_key, _sources
 from shared.push.ingestion import same_event
 from shared.push.permit import invalidate
+from shared.push.policy import effective_deadline
 from shared.push.queue_store import (
     PushQueueStore,
     get_push_queue_store,
@@ -367,6 +368,7 @@ class PushDispatcher:
             deadline = ensure_utc(deadline)
             if deadline is None:
                 continue
+            deadline = effective_deadline(bid, deadline)
             active = self._active_batches.get(bid)
             if active is not None:
                 if active.auto_deadline_at is not None:

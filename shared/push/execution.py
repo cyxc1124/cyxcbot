@@ -99,7 +99,7 @@ class _PartBudget:
     reauthenticated: bool = False
     uploads: int = 0
     denied_accounts: set[str] = field(default_factory=set)
-    throttled_account: str | None = None
+    retry_account: str | None = None
 
 
 def check_deadline(active: _ActiveBatchState) -> None:
@@ -110,6 +110,8 @@ def check_deadline(active: _ActiveBatchState) -> None:
 
 _PIPELINES_PER_CHANNEL = 32
 _SOURCE_CHECK_TIMEOUT = 10
+_RECEIPT_WRITE_TIMEOUT = 12
+_RECEIPT_REPAIR_TIMEOUT = 4
 
 
 def _live_auto_interval() -> float:
@@ -427,7 +429,7 @@ class BatchExecution:
         return registration.handler
 
     @asynccontextmanager
-    async def _decision(self, item, registration, target):
+    async def _decision(self, item, registration, target, *, require_online=True):
         # A write can wait on the database after plugin validation returned.
         # Roll back obsolete decisions without ever discarding transport receipts.
         async with self.dispatcher.session() as db, db.begin():
@@ -435,8 +437,9 @@ class BatchExecution:
             yield db
             await db.flush()
             self._require_handler(item, registration)
-            if self.active.abort_event.is_set() or (
-                target is not None and not self._online(target)
+            if require_online and (
+                self.active.abort_event.is_set()
+                or (target is not None and not self._online(target))
             ):
                 raise DispatchAbortedError("批次或通道已中止")
 
@@ -828,17 +831,30 @@ class BatchExecution:
         )
         return target.target_id in (groups if target.target_type == "group" else users)
 
-    async def _unsubscribe(self, item, target, registration):
-        async with self._decision(item, registration, target) as db:
-            await self.store.mark_target_outcome(
-                item.id,
-                target.target_type,
-                target.target_id,
-                batch_id=self.batch_id,
-                status=TARGET_STATUS_UNSUBSCRIBED,
-                error="目标已取消订阅或停用",
-                session=db,
-            )
+    async def _unsubscribe(self, item, target, registration, *, guard=None):
+        observed_at = utcnow()
+        with self.store.pending_unsubscription(self.batch_id, target.id):
+            if guard is not None:
+                guard.blocked = guard.source_blocked = True
+                await guard.release_network()
+                if guard.in_flight:
+                    await guard.not_sent()
+            # A later abort or disconnect stops submission, but cannot undo an
+            # earlier source decision. Still fence the claim and registration.
+            async with self._decision(
+                item, registration, target, require_online=False
+            ) as db:
+                await self.store.mark_target_outcome(
+                    item.id,
+                    target.target_type,
+                    target.target_id,
+                    batch_id=self.batch_id,
+                    status=TARGET_STATUS_UNSUBSCRIBED,
+                    error="目标已取消订阅或停用",
+                    observed_at=observed_at,
+                    channel_service=self.dispatcher.channel_service,
+                    session=db,
+                )
 
     async def _send(self, item, target, registration, prepared, guard, lease):
         from shared.push.legacy_compat import legacy_x_layout_matches
@@ -1046,18 +1062,13 @@ class BatchExecution:
             status = TARGET_STATUS_UNCERTAIN
             error = "送达待核实，重发可能重复"
         elif (
-            (not result.actually_attempted or (guard.tracking and not guard.handed_off))
-            and not guard.unsubscribed
-            and not guard.rejected
-        ):
+            not result.actually_attempted or (guard.tracking and not guard.handed_off)
+        ) and not guard.rejected:
             if not self.deadline_reached.is_set() and self._online(target):
                 await self._stop(item.id, "not_sent", target.id)
             return False
         elif guard.terminal_rejected or result.terminal_rejected:
             status = TARGET_STATUS_REJECTED
-        elif guard.unsubscribed:
-            await self._unsubscribe(item, target, registration)
-            return False
         else:
             if not guard.rejected:
                 self._require_handler(item, registration)
@@ -1104,7 +1115,6 @@ class _PartGuard:
         self.terminal_rejected = False
         self.blocked = False
         self.source_blocked = False
-        self.unsubscribed = False
         self.write_failed = False
 
     def __call__(self):
@@ -1152,12 +1162,12 @@ class _PartGuard:
         return self.execution.budgets[self.target.id].denied_accounts
 
     @property
-    def throttled_account(self) -> str | None:
-        return self.execution.budgets[self.target.id].throttled_account
+    def retry_account(self) -> str | None:
+        return self.execution.budgets[self.target.id].retry_account
 
-    def bind_throttled_account(self, account: str | None) -> None:
-        # Unidentified accounts cannot safely resume a throttled segment.
-        self.execution.budgets[self.target.id].throttled_account = account or ""
+    def bind_retry_account(self, account: str | None) -> None:
+        # Unidentified accounts cannot safely resume a bound segment.
+        self.execution.budgets[self.target.id].retry_account = account or ""
 
     def claim_upload(self) -> bool:
         budget = self.execution.budgets[self.target.id]
@@ -1336,6 +1346,14 @@ class _PartGuard:
         except DispatchAbortedError:
             return False
 
+    async def _subscribed(self):
+        if await self.execution._subscribed(self.registration, self.item, self.target):
+            return True
+        await self.execution._unsubscribe(
+            self.item, self.target, self.registration, guard=self
+        )
+        return False
+
     async def _before_part(self):
         run = self.execution
         retries = iter((0.05, 0.15))
@@ -1351,8 +1369,7 @@ class _PartGuard:
                 return False
             if self.lease.remaining_wait() > 0:
                 continue
-            if not await run._subscribed(self.registration, self.item, self.target):
-                self.unsubscribed = True
+            if not await self._subscribed():
                 return False
             self.reservation = None
             self.submission_clock = None
@@ -1408,12 +1425,10 @@ class _PartGuard:
                         run.dispatcher.tighten_deadlines(
                             {run.batch_id: current.submission_deadline}
                         )
-                    self.unsubscribed = not await run._subscribed(
-                        self.registration, self.item, self.target
-                    )
+                    if not await self._subscribed():
+                        return False
                 ready = (
                     current is not None
-                    and not self.unsubscribed
                     and self.ready_to_submit()
                     and await self._final_submission()
                     and self.ready_to_submit()
@@ -1424,12 +1439,7 @@ class _PartGuard:
                 raise
             if ready:
                 return True
-            if (
-                self.source_blocked
-                or self.unsubscribed
-                or current is None
-                or not self()
-            ):
+            if self.source_blocked or current is None or not self():
                 await self.not_sent()
                 return False
             # Revalidate after any further wait, without leaving a false in-flight request.
@@ -1472,16 +1482,11 @@ class _PartGuard:
                 raise
 
     async def finish_part(self, next_part, *, receipt, **details):
-        async def record_known_receipt():
-            # The send deadline cancels requests that still lack a response.
-            # Give an already known receipt a separate, finite write window.
-            async with asyncio.timeout(12):
-                await self._finish_part(next_part, receipt=receipt, **details)
-
+        work = self._finish_part(next_part, receipt=receipt, **details)
         if receipt in ("confirmed", "rejected"):
-            await finish_handoff(record_known_receipt())
+            await finish_handoff(work)
         else:
-            await self._finish_part(next_part, receipt=receipt, **details)
+            await work
 
     async def _finish_part(self, next_part, *, receipt, **details):
         run = self.execution
@@ -1511,18 +1516,36 @@ class _PartGuard:
                 **details,
             )
 
+        deadline = (
+            asyncio.get_running_loop().time() + _RECEIPT_WRITE_TIMEOUT
+            if delivered
+            else None
+        )
         try:
-            await self._write_receipt(receipt, clock, checkpoint)
-        except (Exception, asyncio.CancelledError) as exc:
+            async with asyncio.timeout_at(deadline):
+                await self._write_receipt(receipt, clock, checkpoint)
+        except Exception, asyncio.CancelledError:
             self.write_failed = True
             run.deferred.add(self.item.id)
-            if not isinstance(exc, asyncio.CancelledError) and receipt in (
-                "confirmed",
-                "rejected",
-            ):
-                # The clock table alone may be blocked. A retained reservation
-                # lets recovery rebuild the deadline without replaying the part.
-                await checkpoint(keep_in_flight=True)
+            if delivered:
+                # Even a late failure gets an independent reconciliation window.
+                # COMMIT may already have succeeded. Only the original attempt
+                # may keep its reservation for a later clock repair.
+                async with asyncio.timeout(_RECEIPT_REPAIR_TIMEOUT):
+                    await self.release_network()
+                    async with (
+                        run.dispatcher.session() as db,
+                        run.store.worker_transaction(db),
+                    ):
+                        if not await recorded_receipt(
+                            db,
+                            run.batch_id,
+                            self.target.id,
+                            self.attempt_id,
+                            key,
+                            receipt,
+                        ):
+                            await checkpoint(db, keep_in_flight=True)
             raise
         if receipt == "not_sent":
             self.reservation.forget()
@@ -1544,9 +1567,10 @@ class _PartGuard:
         self.completed = self.blocked and receipt == "confirmed" and key != "prefix"
         if not self.blocked and self.target.status == TARGET_STATUS_UNCERTAIN:
             # Only the store knows which prior ambiguous attempt this resolved.
-            current = await run.store.get_claimed_target(
-                self.item.id, run.batch_id, self.target.id
-            )
+            async with asyncio.timeout_at(deadline):
+                current = await run.store.get_claimed_target(
+                    self.item.id, run.batch_id, self.target.id
+                )
             if current is None:
                 self.blocked = True
             else:

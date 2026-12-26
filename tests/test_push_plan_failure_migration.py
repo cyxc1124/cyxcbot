@@ -11,9 +11,14 @@ from test_alembic_upgrade import upgraded_dispatch_db as upgraded_dispatch_db
 
 from shared.db.alembic_repair import repair_alembic_version_if_needed
 
-_PREVIOUS = "7a941ec40f63"
-_REVISION = "3e7d01b5ac92"
 _TABLE = "shared_db_pushplantarget"
+pytestmark = pytest.mark.parametrize(
+    "previous,revision,column",
+    [
+        ("7a941ec40f63", "3e7d01b5ac92", "failure_recorded"),
+        ("4bcf829e01d7", "16211a17a54e", "terminal_rejected"),
+    ],
+)
 
 
 def _version(db):
@@ -22,9 +27,11 @@ def _version(db):
     ).scalar_one_or_none()
 
 
-def test_plan_failure_migration_resumes_and_repairs(upgraded_dispatch_db):
+def test_plan_failure_migration_resumes_and_repairs(
+    upgraded_dispatch_db, previous, revision, column
+):
     cfg, engine = upgraded_dispatch_db
-    command.upgrade(cfg, _PREVIOUS)
+    command.upgrade(cfg, previous)
     with engine.begin() as db:
         db.exec_driver_sql(
             f"INSERT INTO {_TABLE} (batch_id,target_pk,epoch,start_part,approved_version,plan_fingerprint) "
@@ -36,8 +43,8 @@ def test_plan_failure_migration_resumes_and_repairs(upgraded_dispatch_db):
             raise RuntimeError("before stamp")
 
     for migrate, before, after in (
-        (command.upgrade, _PREVIOUS, _REVISION),
-        (command.downgrade, _REVISION, _PREVIOUS),
+        (command.upgrade, previous, revision),
+        (command.downgrade, revision, previous),
     ):
         event.listen(Engine, "before_cursor_execute", interrupt)
         try:
@@ -49,26 +56,22 @@ def test_plan_failure_migration_resumes_and_repairs(upgraded_dispatch_db):
         with engine.begin() as db:
             assert _version(db) == before
             columns = {c["name"] for c in inspect(db).get_columns(_TABLE)}
-            assert ("failure_recorded" in columns) == (after == _REVISION)
-            if after == _REVISION:
+            assert (column in columns) == (after == revision)
+            if after == revision:
                 assert (
-                    db.exec_driver_sql(
-                        f"SELECT failure_recorded FROM {_TABLE}"
-                    ).scalar_one()
+                    db.exec_driver_sql(f"SELECT {column} FROM {_TABLE}").scalar_one()
                     is None
                 )
-                db.exec_driver_sql(f"UPDATE {_TABLE} SET failure_recorded=1")
+                db.exec_driver_sql(f"UPDATE {_TABLE} SET {column}=1")
         migrate(cfg, after)
         with engine.begin() as db:
             assert _version(db) == after
             assert db.exec_driver_sql(
                 f"SELECT batch_id,target_pk,start_part FROM {_TABLE}"
             ).one() == (5, 7, 2)
-            if after == _REVISION:
+            if after == revision:
                 assert (
-                    db.exec_driver_sql(
-                        f"SELECT failure_recorded FROM {_TABLE}"
-                    ).scalar_one()
+                    db.exec_driver_sql(f"SELECT {column} FROM {_TABLE}").scalar_one()
                     == 1
                 )
             db.exec_driver_sql("DELETE FROM alembic_version")
@@ -82,20 +85,18 @@ def test_plan_failure_migration_resumes_and_repairs(upgraded_dispatch_db):
     ["TEXT", "BOOLEAN NOT NULL", "BOOLEAN DEFAULT 0", "BOOLEAN AS (epoch > 0)"],
 )
 def test_plan_failure_migration_rejects_incompatible_column(
-    upgraded_dispatch_db, definition
+    upgraded_dispatch_db, definition, previous, revision, column
 ):
     cfg, engine = upgraded_dispatch_db
-    command.upgrade(cfg, _PREVIOUS)
+    command.upgrade(cfg, previous)
     with engine.begin() as db:
-        db.exec_driver_sql(
-            f"ALTER TABLE {_TABLE} ADD COLUMN failure_recorded {definition}"
-        )
-    with pytest.raises(RuntimeError, match="failure_recorded"):
-        command.upgrade(cfg, _REVISION)
+        db.exec_driver_sql(f"ALTER TABLE {_TABLE} ADD COLUMN {column} {definition}")
+    with pytest.raises(RuntimeError, match=column):
+        command.upgrade(cfg, revision)
     with engine.begin() as db:
-        assert _version(db) == _PREVIOUS
+        assert _version(db) == previous
         db.exec_driver_sql("DELETE FROM alembic_version")
-    with pytest.raises(RuntimeError, match="failure_recorded"):
+    with pytest.raises(RuntimeError, match=column):
         repair_alembic_version_if_needed(str(engine.url))
     with engine.connect() as db:
         assert _version(db) is None
@@ -103,7 +104,9 @@ def test_plan_failure_migration_rejects_incompatible_column(
 
 @pytest.mark.parametrize("url", ["sqlite://", "postgresql://"])
 @pytest.mark.parametrize("name", ["", "secondary"])
-def test_plan_failure_offline_ddl_on_primary_only(tmp_path, url, name):
+def test_plan_failure_offline_ddl_on_primary_only(
+    tmp_path, url, name, previous, revision, column
+):
     cfg, _ = _config(tmp_path)
     cfg.set_main_option("sqlalchemy.url", url)
     (tmp_path / "alembic/env.py").write_text(
@@ -118,10 +121,10 @@ with context.begin_transaction():
     for migrate, versions, ddl in (
         (
             command.upgrade,
-            f"{_PREVIOUS}:{_REVISION}",
-            "ADD COLUMN failure_recorded BOOLEAN",
+            f"{previous}:{revision}",
+            f"ADD COLUMN {column} BOOLEAN",
         ),
-        (command.downgrade, f"{_REVISION}:{_PREVIOUS}", "DROP COLUMN failure_recorded"),
+        (command.downgrade, f"{revision}:{previous}", f"DROP COLUMN {column}"),
     ):
         cfg.output_buffer = StringIO()
         migrate(cfg, versions, sql=True)

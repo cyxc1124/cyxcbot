@@ -33,7 +33,7 @@ class Guard:
         self.in_flight = False
         self.handoffs = 0
         self.rollbacks = []
-        self.throttled_account = None
+        self.retry_account = None
         self.denied_accounts = set()
         self.check = None
 
@@ -73,8 +73,8 @@ class Guard:
     def claim_reauth(self):
         return True
 
-    def bind_throttled_account(self, account):
-        self.throttled_account = account
+    def bind_retry_account(self, account):
+        self.retry_account = account
 
     def can_retry(self):
         return True
@@ -355,11 +355,11 @@ async def test_qq_frequency_limit_precedes_http_fallback(qq, status, contradicto
     assert not guard.denied_accounts
     if contradictory or status == 503:
         assert guard.in_flight and not guard.rollbacks
-        assert guard.throttled_account is None
+        assert guard.retry_account is None
     else:
         assert qq_api_code(error.value) == 40034100
         assert not guard.in_flight and guard.rollbacks == [(True, False)]
-        assert guard.throttled_account == "1"
+        assert guard.retry_account == "1"
 
 
 @pytest.mark.parametrize(
@@ -429,4 +429,4 @@ async def test_custom_qq_body_only_throttle_and_ambiguous_error(qq, code):
         await outbound.send_group("OPENID_A", Message("hello"), can_send=guard)
     assert posts == ["first"]
     assert guard.in_flight == (code is None)
-    assert guard.throttled_account == ("1" if code else None)
+    assert guard.retry_account == ("1" if code else None)

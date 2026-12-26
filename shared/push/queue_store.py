@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections import defaultdict
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
 from itertools import batched
 from typing import Any, AsyncIterator, Optional
@@ -43,6 +43,7 @@ from shared.db.models import (
     PushQueueTarget,
     PushSubscriptionState,
 )
+from shared.push.channel_state import ChannelAvailabilityService
 from shared.push.decisions import (
     _event_key,
     close_events,
@@ -206,6 +207,17 @@ class PushQueueStore:
 
     def __init__(self):
         self._sqlite_writer = asyncio.Lock()
+        self._pending_unsubscriptions: set[tuple[int, int]] = set()
+
+    @contextmanager
+    def pending_unsubscription(self, batch_id: int, target_pk: int):
+        """Keep the original owner while its source decision waits for a writer."""
+        key = batch_id, target_pk
+        self._pending_unsubscriptions.add(key)
+        try:
+            yield
+        finally:
+            self._pending_unsubscriptions.discard(key)
 
     @asynccontextmanager
     async def write_turn(self, db: AsyncSession):
@@ -895,6 +907,8 @@ class PushQueueStore:
         session: Optional[AsyncSession] = None,
         attempt_id: int | None = None,
         standalone: bool = False,
+        observed_at: datetime | None = None,
+        channel_service: ChannelAvailabilityService | None = None,
     ) -> None:
         """Settle an unknown post or project the handler result without rewriting receipts."""
         async with self._writer(session) as db:
@@ -907,6 +921,8 @@ class PushQueueStore:
                 batch_id=batch_id,
                 attempt_id=attempt_id,
                 standalone=standalone,
+                observed_at=observed_at,
+                channel_service=channel_service,
                 part_progress=part_progress,
                 total_parts=total_parts,
                 plan_fingerprint=plan_fingerprint,
@@ -1406,14 +1422,20 @@ class PushQueueStore:
                 batch_id=batch_id,
                 reason=reason,
             )
-            await db.execute(
-                update(PushQueueTarget)
-                .where(
-                    PushQueueTarget.item_id == item_id,
-                    PushQueueTarget.in_flight_part.is_(None),
-                )
-                .values(owner_batch_id=None)
+            release = update(PushQueueTarget).where(
+                PushQueueTarget.item_id == item_id,
+                PushQueueTarget.in_flight_part.is_(None),
             )
+            # Expiry already prevents submission. Let a still-owned earlier
+            # unsubscribe compete by event time, subject to its normal claim check.
+            pending = [
+                t.id
+                for t in row.targets
+                if (t.owner_batch_id, t.id) in self._pending_unsubscriptions
+            ]
+            if pending:
+                release = release.where(PushQueueTarget.id.not_in(pending))
+            await db.execute(release.values(owner_batch_id=None))
             db.expire(row)
 
             await self.record_delivery(entry, session=db)

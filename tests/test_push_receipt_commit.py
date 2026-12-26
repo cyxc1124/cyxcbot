@@ -273,3 +273,124 @@ async def test_shutdown_after_terminal_qq_commit(
         assert len(posts) == 1
     finally:
         await restarted.shutdown()
+
+
+@pytest.mark.parametrize("after_commit", [False, True], ids=["rollback", "lost_ack"])
+@pytest.mark.parametrize("rejected", [False, True], ids=["confirmed", "rejected"])
+@pytest.mark.parametrize("shutdown", [False, True], ids=["running", "shutdown"])
+async def test_known_receipt_local_timeout(
+    platform_env, monkeypatch, after_commit, rejected, shutdown
+):
+    """A slow clock or lost commit acknowledgement cannot erase the SDK response."""
+    dispatcher, handler, _ = await _online(platform_env)
+    store = dispatcher.store
+    transaction = store.worker_transaction
+    reached = asyncio.Event()
+    writes, posts = [], []
+    original = store.update_target_progress
+
+    async def record(*args, **kwargs):
+        writes.append((kwargs["attempt_id"], kwargs["keep_in_flight"]))
+        return await original(*args, **kwargs)
+
+    async def pause():
+        reached.set()
+        await asyncio.Event().wait()
+
+    @asynccontextmanager
+    async def delayed(db):
+        async with transaction(db):
+            yield
+            if not after_commit and not reached.is_set():
+                await pause()
+        if after_commit and not reached.is_set():
+            await pause()
+
+    async def send(item, prepared, target, *, on_part_sent, can_send, **kwargs):
+        assert await can_send.before_part() and can_send.take_permit()
+        posts.append(item.id)
+        monkeypatch.setattr(store, "worker_transaction", delayed)
+        if rejected:
+            can_send.remember_terminal_rejection("终止拒收")
+            await can_send.not_sent(attempted=True)
+        else:
+            await on_part_sent(1)
+        pytest.fail("an expired local write must stop this handler")
+
+    monkeypatch.setattr(execution, "_RECEIPT_WRITE_TIMEOUT", 0.5)
+    monkeypatch.setattr(store, "update_target_progress", record)
+    handler.on_send = send
+    item = (await store.enqueue(claim_request("10001"))).item_id
+    batch = await dispatcher.release_items([item], interval_seconds=1)
+    await asyncio.wait_for(reached.wait(), 5)
+    if shutdown:
+        await dispatcher.shutdown(timeout=0.1)
+    else:
+        await dispatcher.wait_for_batch(batch.batch_id)
+    await dispatcher.reconcile()
+    await store.recover_interrupted_items()
+    assert await store.recover_interrupted_items() == (0, 0)
+    async with dispatcher.session() as db:
+        [attempt] = list(await db.scalars(select(PushAttempt)))
+        [audit] = list(await db.scalars(select(PushDeliveryRecord)))
+        [clock] = list(await db.scalars(select(PushTargetClock)))
+    expected = [(attempt.id, False)]
+    if not after_commit:
+        expected.append((attempt.id, True))
+    assert writes == expected
+    assert posts == [item] and clock.last_sent_at
+    assert attempt.status == ("rejected" if rejected else "confirmed")
+    assert audit.target_rejected == int(rejected)
+    assert audit.target_succeeded == int(not rejected)
+    assert audit.target_failed == 0
+    target = (await store.get_item(item)).targets[0]
+    assert target.status == ("rejected" if rejected else "sent")
+    assert target.owner_batch_id is target.in_flight_part is None
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_clock_fallback_has_its_own_finite_window(
+    platform_env, monkeypatch, blocked
+):
+    d, handler, _ = await _online(platform_env)
+    store = d.store
+    progress = store.update_target_progress
+    item = (await store.enqueue(claim_request("10001"))).item_id
+    writes, posts = [], []
+
+    async def save(*args, **kwargs):
+        writes.append(kwargs["attempt_id"])
+        if not kwargs["keep_in_flight"]:
+            raise ConnectionError("clock transaction failed")
+        if blocked:
+            await asyncio.Event().wait()
+        # The primary write has already spent 200 ms backing off. This save
+        # would overrun that deadline but fits in the separate repair window.
+        await asyncio.sleep(0.6)
+        return await progress(*args, **kwargs)
+
+    async def send(item, prepared, target, *, on_part_sent, can_send, **kwargs):
+        assert await can_send.before_part() and can_send.take_permit()
+        posts.append(item.id)
+        await on_part_sent(1)
+        pytest.fail("fallback must defer settlement")
+
+    monkeypatch.setattr(execution, "_RECEIPT_WRITE_TIMEOUT", 0.6)
+    monkeypatch.setattr(execution, "_RECEIPT_REPAIR_TIMEOUT", 0.2 if blocked else 1.5)
+    monkeypatch.setattr(store, "update_target_progress", save)
+    handler.on_send = send
+    async with asyncio.timeout(6):
+        await d.release_items([item], interval_seconds=1, wait_for_completion=True)
+    await d.reconcile()
+    await store.recover_interrupted_items()
+    assert await store.recover_interrupted_items() == (0, 0)
+    async with d.session() as db:
+        [attempt] = list(await db.scalars(select(PushAttempt)))
+        [audit] = list(await db.scalars(select(PushDeliveryRecord)))
+        [clock] = list(await db.scalars(select(PushTargetClock)))
+    assert writes == [attempt.id] * 4
+    assert clock.last_sent_at
+    assert attempt.status == ("unknown" if blocked else "confirmed")
+    assert audit.target_succeeded == int(not blocked)
+    assert not (await d.release_items([item], wait_for_completion=True)).accepted_ids
+    assert posts == [item]

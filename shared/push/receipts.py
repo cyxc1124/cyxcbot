@@ -16,8 +16,10 @@ from shared.db.models import (
     PushPlanTarget,
     PushQueueTarget,
 )
+from shared.push.channel_state import ChannelAvailabilityService
 from shared.push.outbox import active_claim, claim_is_current, lock_claim
 from shared.push.permit import LocalReservation
+from shared.push.stops import record_stop
 from shared.push.tasks import finish_handoff
 from shared.push.types import (
     SENDABLE_TARGET_STATUSES,
@@ -116,7 +118,9 @@ async def recorded_receipt(
     )
 
 
-async def _lock_target(db, item_id, target_type, target_id, batch_id, *, strict):
+async def _lock_target(
+    db, item_id, target_type, target_id, batch_id, *, strict, allow_unsubscribed=False
+):
     """Serialize with settlement even on SQLite, where SELECT FOR UPDATE is ignored."""
     t = PushQueueTarget
     filters = [
@@ -164,6 +168,7 @@ async def _lock_target(db, item_id, target_type, target_id, batch_id, *, strict)
     if (
         target is not None
         and target.status not in SENDABLE_TARGET_STATUSES
+        and not (allow_unsubscribed and target.status == TARGET_STATUS_UNSUBSCRIBED)
         and not (
             target.status in (TARGET_STATUS_UNSUBSCRIBED, TARGET_STATUS_SENT)
             and target.in_flight_part is not None
@@ -370,15 +375,17 @@ async def checkpoint(
             # unknown or imported success keeps its independent queue status.
             if not keep_in_flight:
                 t.in_flight_part = None
-            if rejection_reason:
-                await db.execute(
-                    update(PushPlanTarget)
-                    .where(
-                        PushPlanTarget.batch_id == batch_id,
-                        PushPlanTarget.target_pk == t.id,
-                    )
-                    .values(failure_reason=rejection_reason)
+            await db.execute(
+                update(PushPlanTarget)
+                .where(
+                    PushPlanTarget.batch_id == batch_id,
+                    PushPlanTarget.target_pk == t.id,
                 )
+                .values(
+                    failure_reason=rejection_reason,
+                    terminal_rejected=terminal_rejected,
+                )
+            )
             if t.status in SENDABLE_TARGET_STATUSES and not was_unknown:
                 # The source coroutine may be cancelled during COMMIT. Persist
                 # the protocol's final decision with the attempt and clock.
@@ -482,7 +489,7 @@ async def checkpoint(
                 PushPlanTarget.target_pk == t.id,
                 PushPlanTarget.failure_recorded.is_(True),
             )
-            .values(failure_recorded=False, failure_reason=None)
+            .values(failure_recorded=False, failure_reason=None, terminal_rejected=None)
         )
     if (
         receipt == "confirmed"
@@ -513,10 +520,23 @@ async def outcome(
     error: str | None,
     sent_at: datetime | None,
     standalone: bool,
+    observed_at: datetime | None = None,
+    channel_service: ChannelAvailabilityService | None = None,
 ) -> None:
+    if status == TARGET_STATUS_UNSUBSCRIBED and observed_at is None:
+        observed_at = utcnow()
     token = active_claim(batch_id) if batch_id is not None else None
     strict = attempt_id is not None or token is not None
-    t = await _lock_target(db, item_id, target_type, target_id, batch_id, strict=strict)
+    t = await _lock_target(
+        db,
+        item_id,
+        target_type,
+        target_id,
+        batch_id,
+        strict=strict,
+        allow_unsubscribed=token is not None
+        and status in (TARGET_STATUS_REJECTED, TARGET_STATUS_UNSUBSCRIBED),
+    )
     if t is None:
         if attempt_id is not None:
             raise StaleReceiptError("目标已结算")
@@ -537,6 +557,17 @@ async def outcome(
         # Managed completion is written only by the last confirmed body checkpoint.
         # A handler's aggregate success cannot overrule a missing or rejected part.
         status, error = TARGET_STATUS_FAILED, "缺少完整的正文送达回执"
+    if batch_id is not None and status == TARGET_STATUS_UNSUBSCRIBED:
+        await record_stop(
+            db,
+            batch_id,
+            "unsubscribed",
+            target_pk=t.id,
+            now=observed_at,
+            channel_service=channel_service,
+        )
+        if t.status == TARGET_STATUS_UNSUBSCRIBED:
+            return
     if batch_id is not None and status in (
         TARGET_STATUS_FAILED,
         TARGET_STATUS_REJECTED,
@@ -544,14 +575,20 @@ async def outcome(
     ):
         # A local failure may leave the target identical to the previous approval,
         # including an unresolved unknown. It need not have a transport attempt.
-        await db.execute(
-            update(PushPlanTarget)
-            .where(
-                PushPlanTarget.batch_id == batch_id,
-                PushPlanTarget.target_pk == t.id,
-            )
-            .values(failure_recorded=True, failure_reason=error)
+        plan = update(PushPlanTarget).where(
+            PushPlanTarget.batch_id == batch_id,
+            PushPlanTarget.target_pk == t.id,
         )
+        if status == TARGET_STATUS_REJECTED:
+            plan = plan.values(terminal_rejected=True)
+            if t.status == TARGET_STATUS_UNSUBSCRIBED:
+                # A handler can finalize a refusal after the protocol callback.
+                # Only refine an existing refusal, never reinstate the target.
+                await db.execute(
+                    plan.where(PushPlanTarget.terminal_rejected.is_(False))
+                )
+                return
+        await db.execute(plan.values(failure_recorded=True, failure_reason=error))
     if t.status == TARGET_STATUS_UNCERTAIN and status != TARGET_STATUS_UNSUBSCRIBED:
         return
     if not strict:

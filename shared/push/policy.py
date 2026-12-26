@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Mapping
 
-from sqlalchemy import and_, bindparam, case, func, or_, select, update
+from sqlalchemy import and_, bindparam, case, event, func, inspect, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.db.defaults import utcnow
@@ -143,11 +143,46 @@ async def apply_policy_update(
     minutes = saved.dynamic_online_push_timeout_minutes
     old_minutes = current.dynamic_online_push_timeout_minutes
     if minutes and (not old_minutes or minutes < old_minutes):
-        await _tighten_jobs(session, minutes)
+        await _tighten_jobs(session, minutes, saved.version)
     return saved
 
 
-async def _tighten_jobs(session: AsyncSession, minutes: int) -> None:
+@dataclass(slots=True)
+class PolicyActivation:
+    """All jobs shortened by the same commit share one observation time."""
+
+    version: int
+    at: datetime | None = None
+
+    def observe(self) -> datetime:
+        if self.at is None:
+            self.at = utcnow()
+        return self.at
+
+
+@dataclass(slots=True)
+class DeadlineChange:
+    cutoff: datetime
+    previous: datetime | None
+    activation: PolicyActivation
+
+    def effective(self) -> datetime:
+        # The original window can itself expire while COMMIT is blocked.
+        deadline = max(self.cutoff, self.activation.observe())
+        return min(self.previous, deadline) if self.previous else deadline
+
+
+def effective_deadline(batch_id: int, cutoff: datetime) -> datetime:
+    from shared.config.service import get_config_service
+
+    change = get_config_service().push_deadline_changes.get(batch_id)
+    if change is None or change.cutoff != cutoff:
+        return cutoff
+    return change.effective()
+
+
+async def _tighten_jobs(session: AsyncSession, minutes: int, version: int) -> None:
+    from shared.config.service import get_config_service
     from shared.push.dispatcher import get_push_dispatcher
 
     # Each automatic batch approves one event. Use its immutable plan, not the
@@ -179,19 +214,29 @@ async def _tighten_jobs(session: AsyncSession, minutes: int) -> None:
         )
         .order_by(Job.batch_id)
     )
-    # A newly effective limit cannot have stopped a job before that policy
-    # was applied. Never extend an earlier, already approved deadline.
-    effective_at = utcnow()
-    deadlines: dict[int, datetime] = {}
+    # The stored cutoff fences submissions atomically with the policy version.
+    # A stop is observable only once that transaction has actually committed.
+    activation = PolicyActivation(version)
+    prepared_at = utcnow()
+    changes: dict[int, DeadlineChange] = {}
+    active = set()
     for row in rows:
+        active.add(row.batch_id)
         try:
-            deadline = max(effective_at, online_deadline(row, minutes))
+            deadline = max(prepared_at, online_deadline(row, minutes))
         except ValueError, OverflowError:
-            deadline = effective_at
+            deadline = prepared_at
         previous = ensure_utc(row.auto_deadline_at)
         if previous is None or deadline < previous:
-            deadlines[row.batch_id] = deadline
-    if not deadlines:
+            changes[row.batch_id] = DeadlineChange(deadline, previous, activation)
+
+    # Single live dispatcher. Retain evidence only for the outstanding jobs
+    # seen at the latest tightening. Startup never infers an old deadline.
+    service = get_config_service()
+    observed = service.push_deadline_changes
+    for bid in observed.keys() - active:
+        del observed[bid]
+    if not changes:
         return
 
     # A claim can race the read above. Only shorten handoff, never a worker's
@@ -211,7 +256,49 @@ async def _tighten_jobs(session: AsyncSession, minutes: int) -> None:
                 else_=Job.expires_at,
             ),
         ),
-        [{"bid": bid, "cutoff": value} for bid, value in deadlines.items()],
+        [{"bid": bid, "cutoff": change.cutoff} for bid, change in changes.items()],
     )
+    observed.update(changes)
+    service.pending_push_activation = activation
 
-    on_commit(session, lambda: get_push_dispatcher().tighten_deadlines(deadlines))
+    def publish():
+        activation.observe()
+        get_push_dispatcher().tighten_deadlines(
+            {bid: change.effective() for bid, change in changes.items()}
+        )
+
+    on_commit(session, publish)
+
+    # A separate reader can see the committed job while the driver still
+    # awaits an ACK. Never assign a later read to an earlier stop timestamp.
+    writer = session.sync_session
+    outer = writer.get_transaction()
+    bind = writer.get_bind(mapper=Job)
+
+    @event.listens_for(Job, "load")
+    @event.listens_for(Job, "refresh")
+    def observe_job(job, context, attrs=None):
+        if (
+            activation.at is not None
+            or context.session is writer
+            or context.session.get_bind(mapper=Job) is not bind
+        ):
+            return
+        # A partial refresh must not trigger lazy SQL or count stale fields.
+        if attrs is None or "auto_deadline_at" in attrs:
+            values = inspect(job).dict
+            change = changes.get(values.get("batch_id"))
+            if change and ensure_utc(values.get("auto_deadline_at")) == change.cutoff:
+                activation.observe()
+
+    @event.listens_for(writer, "after_transaction_end")
+    def end_write(_, transaction):
+        if transaction is not outer:
+            return
+        event.remove(Job, "load", observe_job)
+        event.remove(Job, "refresh", observe_job)
+        # A driver can raise after a successful COMMIT. Retain the time, but
+        # never publish on error. A rollback cannot match the stored cutoff.
+        activation.observe()
+        if service.pending_push_activation is activation:
+            service.pending_push_activation = None

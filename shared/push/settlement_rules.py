@@ -77,6 +77,10 @@ def classify_member(
     completed = target.status == TARGET_STATUS_SENT and (
         final_key in body or (legacy_result and not submitted)
     )
+    # Earlier approvals have no independent refusal classification.
+    terminal_rejected = plan.terminal_rejected
+    if terminal_rejected is None:
+        terminal_rejected = target.status == TARGET_STATUS_REJECTED
     status, error = TARGET_STATUS_PENDING, None
     if completed:
         status = TARGET_STATUS_SENT
@@ -87,7 +91,7 @@ def classify_member(
             if expired or target.status == TARGET_STATUS_UNSUBSCRIBED
             else "送达待核实，重发可能重复"
         )
-    elif target.status == TARGET_STATUS_REJECTED and (
+    elif terminal_rejected and (
         last == "rejected" or plan.failure_recorded or legacy_result
     ):
         status = TARGET_STATUS_REJECTED

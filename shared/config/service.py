@@ -198,6 +198,8 @@ class ConfigService:
         self.push_auto_interval = 0
         self.pending_release_interval = 0
         self.push_policy_changed = asyncio.Event()
+        self.push_deadline_changes: dict[int, policy.DeadlineChange] = {}
+        self.pending_push_activation: policy.PolicyActivation | None = None
         self._reload_callbacks: List[ReloadCallback] = []
         self._reload_lock = asyncio.Lock()
         self._reload_task: asyncio.Task[AppConfigSnapshot] | None = None
@@ -556,6 +558,9 @@ class ConfigService:
 
     def observe_push_policy(self, saved: policy.Policy) -> None:
         """Apply restrictions immediately, including writes with a lost commit reply."""
+        pending = self.pending_push_activation
+        if pending and saved.version >= pending.version:
+            pending.observe()
         if saved.version <= self._push_write_version:
             return
         self._push_write_version = saved.version
