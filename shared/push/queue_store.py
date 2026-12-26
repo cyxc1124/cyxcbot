@@ -1735,7 +1735,21 @@ class PushQueueStore:
                 )
                 .correlate(PushQueueItem)
             )
+            # Source expiry can detach an owner before its execution audit.
+            # The fixed plan remains the authoritative link to the open batch.
+            unfinished = exists(
+                select(1)
+                .select_from(PushQueueTarget)
+                .join(PushPlanTarget, PushPlanTarget.target_pk == PushQueueTarget.id)
+                .join(PushBatch, PushBatch.id == PushPlanTarget.batch_id)
+                .where(
+                    PushQueueTarget.item_id == PushQueueItem.id,
+                    PushBatch.status == BATCH_STATUS_RUNNING,
+                )
+                .correlate(PushQueueItem)
+            )
             eligible = (
+                ~unfinished,
                 ~uncounted,
                 PushQueueItem.status.in_(TERMINAL_QUEUE_STATUSES),
                 PushQueueItem.resolved_at < cutoff,

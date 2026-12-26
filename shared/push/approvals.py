@@ -19,6 +19,7 @@ from shared.db.models import PushBatch, PushDispatchJob
 from shared.push import outbox
 from shared.push.policy import read_policy
 from shared.push.queue_store import PushQueueStore
+from shared.push.roster import legacy_request
 from shared.push.types import (
     BATCH_STATUS_COMPLETED,
     BATCH_STATUS_RUNNING,
@@ -72,7 +73,7 @@ async def stage_event(
     closing: Callable[[], bool],
 ) -> StagedEvent:
     """Join the cursor transaction. Re-ingestion never grants automatic approval."""
-    recipients = auto_targets.copy()
+    recipients = set() if legacy_request(request) else auto_targets.copy()
     epochs = epochs.copy()
     out = await store.enqueue(request, session=session, reopen_terminal=reopen_terminal)
     event = StagedEvent(

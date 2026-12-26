@@ -1168,7 +1168,7 @@ async def test_batch_ownership_guards_expire_cas_and_merge_invariants(
         )
     )
     # plan_fingerprint backfill with part_progress=0 must NOT clobber had_at_all_prefix=True,
-    # and duplicate new targets must keep the first entry cleanly.
+    # and an explicit receipt wins over a duplicate pending entry in either order.
     await store.enqueue(
         PushEnqueueRequest(
             platform="bilibili",
@@ -1204,7 +1204,7 @@ async def test_batch_ownership_guards_expire_cas_and_merge_invariants(
     by_tid = {tg.target_id: tg for tg in merged.targets}
     assert by_tid["10001"].had_at_all_prefix is True
     assert by_tid["10001"].plan_fingerprint == "a|t|i"
-    assert by_tid["10002"].status == TARGET_STATUS_PENDING
+    assert by_tid["10002"].status == TARGET_STATUS_SENT
 
     async with get_session_fn() as db:
         async with db.begin():

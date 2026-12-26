@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -13,12 +14,16 @@ from shared.push.types import (
     QUEUE_STATUS_IGNORED,
     REASON_LEGACY_PENDING,
     SENDABLE_TARGET_STATUSES,
+    TARGET_STATUS_FAILED,
     TARGET_STATUS_PENDING,
+    TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
+    TARGET_STATUS_SKIPPED,
     TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
     PlannedTarget,
     PushEnqueueRequest,
+    ensure_utc,
 )
 
 
@@ -27,8 +32,22 @@ def member_name(target: PlannedTarget | PushQueueTarget) -> str:
 
 
 def legacy_request(request: PushEnqueueRequest) -> bool:
-    return request.enqueue_reason == REASON_LEGACY_PENDING or "legacy_fingerprint" in (
-        request.payload or {}
+    payload = request.payload or {}
+    return (
+        request.imported_pending
+        or request.enqueue_reason == REASON_LEGACY_PENDING
+        or "legacy_fingerprint" in payload
+        or payload.get("snapshot_kind") in ("pending_delivery", "x_legacy_pending")
+    )
+
+
+def _whole_receipt(plan: PlannedTarget) -> bool:
+    return (
+        plan.status == TARGET_STATUS_SENT
+        and plan.evidence_kind == "whole"
+        and not plan.part_progress
+        and plan.total_parts is None
+        and not plan.had_at_all_prefix
     )
 
 
@@ -54,41 +73,96 @@ def _admit(plan: PlannedTarget) -> PlannedTarget:
     return plan
 
 
-def index_targets(request: PushEnqueueRequest) -> dict[str, PlannedTarget]:
-    plans: dict[str, PlannedTarget] = {}
-    legacy = legacy_request(request)
-    for target in request.targets:
-        name = member_name(target)
-        current = plans.get(name)
-        # A proven body receipt wins over an alias with the same pending body.
-        # Bare duplicate rows from old callers have no such evidence.
-        if (
-            current is not None
-            and current.status == TARGET_STATUS_PENDING
-            and target.status == TARGET_STATUS_SENT
-            and target.sent_at is not None
-            and target.total_parts
-            and not _invalid_completion(target)
-            and target.plan_fingerprint
-            and target.plan_fingerprint == current.plan_fingerprint
-        ):
-            plans[name] = target
-            continue
-        # Legacy pending lists may include multiple spellings of the same ID.
-        if current is None or (
-            legacy
-            and current.status == TARGET_STATUS_PENDING
-            and (
-                target.status == TARGET_STATUS_SENT
-                or (
-                    target.status == TARGET_STATUS_PENDING
-                    and current.plan_fingerprint == target.plan_fingerprint
-                    and current.part_progress < target.part_progress
+def _merge_aliases(rows: list[PlannedTarget]) -> PlannedTarget:
+    """Resolve one original recipient from the entire set, independent of order."""
+    if len(rows) == 1:
+        return rows[0]
+    fingerprints = {r.plan_fingerprint for r in rows if r.plan_fingerprint}
+    totals = {r.total_parts for r in rows if r.total_parts is not None}
+    layouts = {r.had_at_all_prefix for r in rows if r.part_progress}
+    total = next(iter(totals)) if len(totals) == 1 else None
+    fingerprint = next(iter(fingerprints)) if len(fingerprints) == 1 else ""
+    # An offset cannot cross a body/layout change. A terminal subscription
+    # decision never grants an ordinary retry, even with duplicate entries.
+    statuses = {r.status for r in rows}
+    priority = (
+        TARGET_STATUS_SENT,
+        TARGET_STATUS_UNSUBSCRIBED,
+        TARGET_STATUS_REJECTED,
+        TARGET_STATUS_SKIPPED,
+        TARGET_STATUS_UNCERTAIN,
+        TARGET_STATUS_FAILED,
+        TARGET_STATUS_PENDING,
+    )
+    status = next((kind for kind in priority if kind in statuses), None)
+    if status is None:
+        raise ValueError("无效的推送目标状态")
+    winner = max(
+        (r for r in rows if r.status == status),
+        key=lambda r: (
+            r.part_progress,
+            ensure_utc(r.sent_at).isoformat() if r.sent_at else "",
+            r.plan_fingerprint,
+            r.had_at_all_prefix,
+            r.last_error or "",
+        ),
+    )
+    if status in (
+        TARGET_STATUS_REJECTED,
+        TARGET_STATUS_SKIPPED,
+        TARGET_STATUS_UNSUBSCRIBED,
+    ):
+        return winner
+    if (
+        len(fingerprints) > 1
+        or len(totals) > 1
+        or len(layouts) > 1
+        or any(
+            _invalid_completion(r)
+            or r.part_progress < 0
+            or (
+                total is not None
+                and (
+                    r.part_progress > total
+                    or (r.status != TARGET_STATUS_SENT and r.part_progress >= total)
                 )
             )
-        ):
-            plans[name] = target
-    return plans
+            for r in rows
+        )
+        or any(
+            _invalid_completion(replace(r, total_parts=total))
+            for r in rows
+            if not _whole_receipt(r)
+        )
+    ):
+        return PlannedTarget(
+            winner.target_type,
+            winner.target_id,
+            status=TARGET_STATUS_UNCERTAIN,
+            evidence_kind="conflict",
+            last_error="同一接收人的正文或分段证据冲突，等待核实",
+        )
+    if status == TARGET_STATUS_SENT:
+        return replace(
+            winner,
+            total_parts=None if _whole_receipt(winner) else total,
+            plan_fingerprint=fingerprint,
+        )
+    progress = max(row.part_progress for row in rows)
+    return replace(
+        winner,
+        total_parts=total,
+        plan_fingerprint=fingerprint,
+        part_progress=progress,
+        had_at_all_prefix=next(iter(layouts), False),
+    )
+
+
+def index_targets(request: PushEnqueueRequest) -> dict[str, PlannedTarget]:
+    grouped = defaultdict(list)
+    for target in request.targets:
+        grouped[member_name(target)].append(target)
+    return {name: _merge_aliases(rows) for name, rows in grouped.items()}
 
 
 @dataclass
@@ -184,6 +258,28 @@ def evidence_for(
     trusted = bool(payload) and (
         request.subscription_scope is not None or legacy_request(request)
     )
+    uncertain = plan.status == TARGET_STATUS_UNCERTAIN
+    if plan.evidence_kind == "conflict" or (
+        uncertain and (member.status != TARGET_STATUS_UNCERTAIN or advances)
+    ):
+        return "conflict"
+    # Approval freezes the send cursor, not the admission of contradictory
+    # evidence. Compare even equal or lower offsets before the sealed gate.
+    if trusted or uncertain:
+        prior = PlannedTarget(
+            member.target_type,
+            member.target_id,
+            part_progress=member.part_progress,
+            total_parts=member.total_parts,
+            plan_fingerprint=member.plan_fingerprint,
+            had_at_all_prefix=member.had_at_all_prefix,
+        )
+        if _merge_aliases([prior, plan]).evidence_kind == "conflict":
+            return "conflict"
+    if uncertain:
+        # Reobserving the same unknown is not new evidence against an
+        # explicit retry. Incompatible layouts were fenced above.
+        return "skip"
     if sealed and (not trusted or not (confirmed or advances)):
         return "skip"
     if not (confirmed or advances) and member.status != TARGET_STATUS_PENDING:

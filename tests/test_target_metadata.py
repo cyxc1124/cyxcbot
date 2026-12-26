@@ -338,7 +338,12 @@ async def test_create_dynamic_target_strips_uid_and_recipients(monkeypatch):
     monkeypatch.setattr(targets_api, "_sync_users_dynamic", capture_users)
     monkeypatch.setattr(targets_api, "get_config_service", lambda: cfg)
 
+    update_members = AsyncMock()
+    monkeypatch.setattr(targets_api, "update_subscriptions", update_members)
     result = await targets_api.create_dynamic_target(body, MagicMock())
+    update_members.assert_awaited_once_with(
+        mock_session, "dynamic_monitor", "123", {("group", "1")}, fresh=True
+    )
 
     assert added[0].uid == "123"
     assert synced["groups"] == ["1"]
@@ -408,7 +413,12 @@ async def test_create_live_target_strips_room_id_and_recipients(monkeypatch):
     monkeypatch.setattr(targets_api, "_sync_users_live", capture_users)
     monkeypatch.setattr(targets_api, "get_config_service", lambda: cfg)
 
+    update_members = AsyncMock()
+    monkeypatch.setattr(targets_api, "update_subscriptions", update_members)
     result = await targets_api.create_live_target(body, MagicMock())
+    update_members.assert_awaited_once_with(
+        mock_session, "live_monitor", "888", {("group", "1")}, fresh=True
+    )
 
     assert added[0].room_id == "888"
     assert synced["groups"] == ["1"]

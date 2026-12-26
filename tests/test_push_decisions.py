@@ -93,6 +93,12 @@ async def test_partial_ignore_and_receipt_keep_original_members(isolated_push_db
         assert (await read_decisions(db, first))[0] == {"group:1002": "ignored"}
     await store.mark_target_outcome(item, "group", "1001", status="sent", batch_id=bid)
     await store.finalize_item_after_attempt(item, batch_id=bid)
+    # The target was released, but the batch still needs the item to settle.
+    assert await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)) == (
+        0,
+        0,
+    )
+    await store.recover_interrupted_items()
     alias = plan(
         "live_start",
         source="777",
