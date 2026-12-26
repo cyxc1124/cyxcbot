@@ -78,6 +78,8 @@ class _TargetClockState:
     manual_deadline: Optional[float] = None
     busy: bool = False
     manual_intervals: list[float] = field(default_factory=list)
+    # Only the current owner can be sleeping on a queued manual interval.
+    interval_removed: asyncio.Event | None = None
     # Min-heap of (priority, seq, ready_event) where auto=0, manual=1.
     waiters: list[tuple[int, int, asyncio.Event]] = field(default_factory=list)
 
@@ -97,7 +99,6 @@ class SlotLease:
     # Only active automatic sends consult the live floor. A relaxation can
     # never reduce the immutable interval already approved for this lease.
     live_interval: Callable[[], float] | None = None
-    delayed: bool = False
     _sent: bool = False
     _waited_until: float = float("-inf")
 
@@ -192,15 +193,33 @@ class SlotLease:
         return remaining
 
     async def wait(self, delay: float = 0.0) -> None:
-        # A newly queued manual batch can extend an automatic send's deadline.
-        while (remaining := max(delay, self.remaining_wait())) > 0:
-            deadline = max(self._waited_until, self.limiter._clock()) + remaining
-            self.delayed = True
-            await self.limiter._sleep_with_abort(remaining, self.abort_events)
-            # A completed sleep satisfies this deadline even when the injected
-            # clock has not advanced. Only a longer interval needs another wait.
-            self._waited_until = deadline
-            delay = 0.0
+        # A cancelled queued manual send can shorten the business interval,
+        # but never the transport backoff or a completed send's deadline.
+        not_before = max(self._waited_until, self.limiter._clock()) + delay
+        while True:
+            now = max(self._waited_until, self.limiter._clock())
+            remaining = max(not_before - now, self.remaining_wait())
+            if remaining <= 0:
+                break
+            events = self.abort_events
+            removed = None
+            if len(self.state.manual_intervals) > int(self.mode == "manual"):
+                removed = self.state.interval_removed = asyncio.Event()
+                events = (*events, removed)
+            try:
+                await self.limiter._sleep_with_abort(remaining, events)
+            except DispatchAbortedError:
+                if (
+                    removed is None
+                    or not removed.is_set()
+                    or any(ev.is_set() for ev in self.abort_events)
+                ):
+                    raise
+                continue
+            finally:
+                self.state.interval_removed = None
+            # Injected clocks need not advance when a sleep completes.
+            self._waited_until = now + remaining
         if any(ev.is_set() for ev in self.abort_events):
             raise DispatchAbortedError("发送已中止")
 
@@ -469,7 +488,6 @@ class TargetRateLimiter:
             abort_events,
             session,
             live_interval=live_interval,
-            delayed=state.busy,
         )
         try:
             await self._wait_for_turn(
@@ -483,6 +501,8 @@ class TargetRateLimiter:
         finally:
             if mode == "manual":
                 state.manual_intervals.remove(interval_seconds)
+                if state.interval_removed is not None:
+                    state.interval_removed.set()
             if acquired:
                 self._release_turn(state)
 

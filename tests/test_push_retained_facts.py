@@ -20,18 +20,29 @@ from shared.push.subscriptions import capture_subscriptions, update_subscription
 isolated_push_db = _isolated_push_db
 
 
-@pytest.mark.parametrize("kind", ["dynamic", "tweet", "live_end", "pinned"])
+def event_request(kind, event_id):
+    plan = request(event_id, "1001", event_type=kind)
+    if kind == "tweet":
+        plan.platform, plan.source_plugin = "x", "x_monitor"
+    elif kind == "live_start":
+        plan.source_plugin = "live_monitor"
+    return plan
+
+
+@pytest.mark.parametrize(
+    "kind", ["dynamic", "tweet", "live_start", "live_end", "pinned"]
+)
 async def test_filtered_first_capture_retains_cutoff_in_cursor_transaction(
     isolated_push_db, kind
 ):
     factory, _ = isolated_push_db
     store = PushQueueStore()
-    plan = request("100:5", "1001", event_type=kind)
-    if kind == "tweet":
-        plan.platform, plan.source_plugin = "x", "x_monitor"
+    plan = event_request(kind, "100:5")
     source = (plan.source_plugin, plan.source_key)
-    # A dynamic event carries its full pre-fetch roster even for a one-target batch.
-    groups = ["1001", "1002"] if kind == "dynamic" else ["1001"]
+    # Include the continuous member even when the first channel submits only 1001.
+    groups = (
+        ["1001", "1002"] if kind in ("dynamic", "tweet", "live_start") else ["1001"]
+    )
     plan.subscription_scope = await capture_subscriptions(*source, groups, [])
     plan.observed_at = utcnow() - timedelta(minutes=5)
     plan.event_time_reliable = False
@@ -245,14 +256,15 @@ async def test_cleanup_closes_original_recipient_without_inventing_a_receipt(
     ]
 
 
+@pytest.mark.parametrize("kind", ["dynamic", "tweet", "live_start"])
 @pytest.mark.parametrize("other", [False, True])
 async def test_replacement_before_first_poll_returns_does_not_inherit_event(
-    isolated_push_db, other
+    isolated_push_db, other, kind
 ):
     factory, _ = isolated_push_db
     store = PushQueueStore()
-    source = ("dynamic_monitor", "100")
-    plan = request("123", "1001")
+    plan = event_request(kind, "123")
+    source = plan.source_plugin, plan.source_key
     if other:
         plan.targets.append(PlannedTarget("group", "1002"))
     groups = ["1001", "1002"]
@@ -278,13 +290,14 @@ async def test_replacement_before_first_poll_returns_does_not_inherit_event(
     assert (await store.enqueue(replace(replay, event_id="124"))).action == "created"
 
 
+@pytest.mark.parametrize("kind", ["dynamic", "tweet", "live_start"])
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("later_scope", [None, {"group:1001": "", "group:1002": ""}])
-async def test_dynamic_roster_does_not_expand_on_video_replay(
-    isolated_push_db, empty, later_scope
+async def test_original_roster_does_not_expand_on_replay(
+    isolated_push_db, empty, later_scope, kind
 ):
     store = PushQueueStore()
-    first = request("roster", "1001")
+    first = event_request(kind, "roster")
     first.subscription_scope = {} if empty else {"group:1001": ""}
     first.event_time_reliable = False
     first.observed_at = utcnow()
@@ -297,10 +310,72 @@ async def test_dynamic_roster_does_not_expand_on_video_replay(
         ] == 1
     replay = replace(
         first,
-        event_type="video",
+        event_type="video" if kind == "dynamic" else kind,
         observed_at=utcnow(),
         targets=[PlannedTarget("group", "1002")],
         subscription_scope=later_scope,
     )
     assert (await PushQueueStore().enqueue(replay)).action == "skipped"
+    assert not await store.count_pending()
+
+
+@pytest.mark.parametrize("kind", ["dynamic", "tweet", "live_start"])
+async def test_legacy_retirement_keeps_late_receipts_without_approving(
+    isolated_push_db, kind
+):
+    factory, _ = isolated_push_db
+    store = PushQueueStore()
+    plan = event_request(kind, "100:202")
+    item = await store.enqueue(plan)
+    async with factory() as db, db.begin():
+        await store.revoke_removed(
+            db,
+            plan.source_plugin,
+            plan.source_key,
+            {("group", "1002"), ("group", "1003")},
+        )
+    receipt = replace(
+        plan,
+        targets=[
+            PlannedTarget("group", "1002", status="sent"),
+            PlannedTarget("group", "1003"),
+        ],
+    )
+    assert (await store.enqueue(receipt)).action == "already_expired"
+    assert (await store.get_item(item.item_id)).status == "expired"
+    assert not await store.count_pending()
+    assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
+        0
+    ] == 1
+    async with factory() as db:
+        assert (await read_decisions(db, plan))[0] == {"group:1002": "sent"}
+    retry = replace(plan, targets=[PlannedTarget("group", "1002")])
+    assert (await store.enqueue(retry)).action == "already_completed"
+    assert not await store.count_pending()
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+async def test_live_alias_uses_its_own_first_roster(isolated_push_db, cleanup):
+    store = PushQueueStore()
+    base = event_request("live_start", "100:202")
+    for key, group in (("100", "1001"), ("0100", "1002")):
+        plan = replace(
+            base,
+            source_key=key,
+            targets=[PlannedTarget("group", group, status="sent")],
+            subscription_scope={f"group:{group}": ""},
+        )
+        assert (await store.enqueue(plan)).added_targets == 1
+    if cleanup:
+        assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
+            0
+        ] == 2
+    late = replace(
+        base,
+        source_key="0100",
+        event_id="0100:202",
+        targets=[PlannedTarget("group", "1003")],
+        subscription_scope={"group:1002": "", "group:1003": ""},
+    )
+    assert (await store.enqueue(late)).action == "skipped"
     assert not await store.count_pending()

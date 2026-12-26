@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import batched
 
-from sqlalchemy import select, tuple_, update
+from sqlalchemy import and_, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from shared.adapter.ids import normalize_target_id
-from shared.db.models import PushBatch, PushQueueItem, PushQueueTarget, PushTargetClock
+from shared.db.models import (
+    PushAttempt,
+    PushBatch,
+    PushPlanTarget,
+    PushQueueItem,
+    PushQueueTarget,
+    PushTargetClock,
+)
 from shared.push.outbox import lock_claim
 from shared.push.plan_store import active_status
 from shared.push.receipts import interrupt_attempts
@@ -27,6 +35,8 @@ from shared.push.types import (
     QUEUE_STATUS_COMPLETED,
     QUEUE_STATUS_EXPIRED,
     SENDABLE_TARGET_STATUSES,
+    TARGET_STATUS_FAILED,
+    TARGET_STATUS_PENDING,
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
@@ -84,12 +94,10 @@ def project_status(item: PushQueueItem, now: datetime) -> None:
         else QUEUE_STATUS_EXPIRED
     )
     item.resolved_at = now if item.status in TERMINAL_QUEUE_STATUSES else None
-    # A different late-confirmed live end recipient can still be eligible.
-    item.recipients_retired = (
-        item.status == QUEUE_STATUS_EXPIRED
-        and bool(item.targets)
-        and all(t.status == TARGET_STATUS_UNSUBSCRIBED for t in item.targets)
-    )
+    # Only active snapshots reach settlement. Ending the last recipient
+    # (including a partial ignore) cannot invalidate the event or its siblings.
+    # Explicit source expiry is recorded separately by the store.
+    item.recipients_retired = item.status == QUEUE_STATUS_EXPIRED
 
 
 def settle_batch(
@@ -97,7 +105,6 @@ def settle_batch(
     results: Collection[str],
     now: datetime,
     *,
-    interrupted: bool,
     reason: str,
 ) -> bool:
     """Replay one count per audited item. Never infer an operator's abort request."""
@@ -116,11 +123,13 @@ def settle_batch(
     if batch.status != BATCH_STATUS_RUNNING:
         return False
 
+    # Runtime interruption is counted only for affected plans. A late
+    # shutdown cannot undo an already resolved rejection or success.
     batch.status = settled_batch_status(
         batch.total_items,
         completed,
         batch.aborted_items,
-        interrupted=batch.abort_requested or interrupted or not batch.total_items,
+        interrupted=batch.abort_requested or not batch.total_items,
     )
     batch.finished_at = batch.updated_at = now
     if batch.status == BATCH_STATUS_ABORTED:
@@ -186,6 +195,81 @@ async def restore_interrupted_clocks(
                 )
 
 
+async def current_failures(
+    db: AsyncSession, item_ids: list[int], batch_id: int | None
+) -> set[int]:
+    """A handler result or the last submitted part can prove a failure before audit."""
+    t, plan, attempt = PushQueueTarget, PushPlanTarget, PushAttempt
+    last_receipt = (
+        select(attempt.status)
+        .where(
+            attempt.target_pk == t.id,
+            attempt.batch_id == t.owner_batch_id,
+            attempt.status.in_(("confirmed", "rejected", "unknown")),
+        )
+        .order_by(attempt.id.desc())
+        .limit(1)
+        .correlate(t)
+        .scalar_subquery()
+    )
+    failures = (
+        select(t.id)
+        .outerjoin(
+            plan, and_(plan.target_pk == t.id, plan.batch_id == t.owner_batch_id)
+        )
+        .where(
+            t.item_id.in_(item_ids),
+            t.owner_batch_id.is_not(None),
+            t.status.in_(SENDABLE_TARGET_STATUSES),
+            or_(
+                plan.failure_recorded.is_(True),
+                last_receipt.in_(("rejected", "unknown")),
+            ),
+        )
+    )
+    if batch_id is not None:
+        failures = failures.where(t.owner_batch_id == batch_id)
+    return set(await db.scalars(failures))
+
+
+def unfinished_targets(
+    members: list[PushQueueTarget], failures: set[int], ambiguous: set[int]
+) -> set[int]:
+    """Distinguish this plan's failures from status inherited at approval."""
+    unfinished = set()
+    for target in members:
+        if target.id in failures:
+            if target.status == TARGET_STATUS_PENDING:
+                # Rejection committed before the handler's aggregate result.
+                target.status = TARGET_STATUS_FAILED
+                target.last_error = "平台已拒绝本次发送"
+        elif target.status in SENDABLE_TARGET_STATUSES and target.id not in ambiguous:
+            unfinished.add(target.id)
+    return unfinished
+
+
+def plan_outcome(
+    members: list[PushQueueTarget], *, requested: bool, interrupted: bool
+) -> tuple[str, bool]:
+    """A runtime stop only interrupts work that still had no final result."""
+    aborted = requested or interrupted
+    outcome = attempt_outcome(members, aborted)
+    counted = (
+        interrupted
+        or outcome == OUTCOME_ABORTED
+        or (requested and outcome == OUTCOME_PARTIAL)
+    )
+    return outcome, counted
+
+
+@dataclass(frozen=True)
+class FinalizedItem:
+    item: PushQueueItem
+    outcome: str
+    counted_as_aborted: bool = False
+    unfinished: frozenset[int] = frozenset()
+
+
 async def finalize_item(
     db: AsyncSession,
     item_id: int,
@@ -195,7 +279,7 @@ async def finalize_item(
     reason: str | None,
     batch_id: int | None,
     claim_token: str | None,
-) -> tuple[str, str] | None:
+) -> FinalizedItem | None:
     """Release only this job's recipients and serialize with enqueue and expiration."""
     if batch_id is not None and not await lock_claim(db, batch_id, claim_token):
         return None
@@ -207,16 +291,12 @@ async def finalize_item(
             .execution_options(populate_existing=True)
         )
         if item is None:
-            return (
-                None
-                if batch_id is not None
-                else (QUEUE_STATUS_COMPLETED, OUTCOME_FAILED)
-            )
+            return None
         if item.status in TERMINAL_QUEUE_STATUSES:
             return (
                 None
                 if batch_id is not None
-                else (item.status, item.last_outcome or OUTCOME_EXPIRED)
+                else FinalizedItem(item, item.last_outcome or OUTCOME_EXPIRED)
             )
         members = [t for t in item.targets if t.owner_batch_id == batch_id]
         if batch_id is not None and not members:
@@ -232,22 +312,35 @@ async def finalize_item(
         )
         if not changed.rowcount:
             continue
+        # Read facts while the plan still owns the targets. Interrupting an
+        # in-flight request may itself create an unknown receipt.
+        failures = set()
+        batch = await db.get(PushBatch, batch_id) if batch_id is not None else None
+        if batch_id is not None and any(
+            t.status in SENDABLE_TARGET_STATUSES for t in members
+        ):
+            failures = await current_failures(db, [item_id], batch_id)
+        ambiguous = set()
         pending = [t for t in members if t.in_flight_part is not None]
         if pending:
-            batch = None
             facts = {}
             if batch_id is not None:
                 facts = await interrupt_attempts(db, batch_id, [t.id for t in pending])
-                batch = await db.get(PushBatch, batch_id)
             intervals = {}
             for target in pending:
-                interrupt_target(target, batch, intervals, facts.get(target.id))
+                if interrupt_target(target, batch, intervals, facts.get(target.id)):
+                    ambiguous.add(target.id)
             await restore_interrupted_clocks(db, now, intervals)
+        unfinished = unfinished_targets(members, failures, ambiguous)
+        outcome, counted = plan_outcome(
+            members,
+            requested=batch.abort_requested if batch else aborted,
+            interrupted=bool(ambiguous or (aborted and unfinished)),
+        )
         for target in members:
             target.owner_batch_id = None
         project_status(item, now)
-        outcome = attempt_outcome(members, aborted)
         item.last_outcome = outcome
         item.status_reason = reason
-        return item.status, outcome
+        return FinalizedItem(item, outcome, counted, frozenset(unfinished))
     raise RuntimeError(f"消息 {item_id} 并发更新，未能结束投递")

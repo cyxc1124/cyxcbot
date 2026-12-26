@@ -22,6 +22,25 @@ from shared.push import PreparedPushMessage
 dispatcher_env = _fixture
 
 
+@pytest.mark.parametrize("scope", ["group", "user"])
+@pytest.mark.parametrize(
+    "address,channel", [("010001", "official_qq"), ("OPENID_B", "onebot")]
+)
+async def test_conflicting_channel_never_reaches_transport(scope, address, channel):
+    with pytest.raises(ValueError, match="通道"):
+        PlannedTarget(scope, address, channel=channel)
+
+    # Existing persisted rows must also agree with the actual wire destination.
+    guard = SimpleNamespace(
+        target=SimpleNamespace(
+            target_type=scope, target_id=address.lstrip("0"), channel=channel
+        )
+    )
+    send = outbound.send_group if scope == "group" else outbound.send_user
+    with pytest.raises(DeliveryCancelledError, match="通道"):
+        await send(address, Message("test"), can_send=guard)
+
+
 def req(**kw):
     return PushEnqueueRequest(
         platform="bilibili",
@@ -114,6 +133,8 @@ async def test_onebot_requires_message_id(
     "status, body, expected",
     [
         (200, {"id": "sent"}, "sent"),
+        (200, {"id": "sent", "timestamp": ""}, "uncertain"),
+        (200, {"id": "sent", "timestamp": "0"}, "sent"),
         (200, {}, "uncertain"),
         (200, {"id": " "}, "uncertain"),
         (200, {"code": 40034101}, "uncertain"),

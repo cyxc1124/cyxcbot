@@ -58,6 +58,7 @@ from shared.push.types import (
     KNOWN_CHANNELS,
     QUEUE_STATUS_IGNORED,
     QUEUE_STATUS_PENDING,
+    REASON_OFFLINE_BACKLOG,
     REASON_ONLINE_TIMEOUT,
     SENDABLE_TARGET_STATUSES,
     TRIGGER_MODE_AUTO,
@@ -230,6 +231,11 @@ class PushDispatcher:
         # A second check after a delayed grant owns a transport slot.
         self._final_checks = {ch: asyncio.Semaphore(2) for ch in KNOWN_CHANNELS}
         self._preparation_slots = asyncio.Semaphore(16)
+        # No single class of renders (including dual-channel messages) may
+        # consume the entire shared preparation budget.
+        self._channel_preparation = {
+            ch: asyncio.Semaphore(15) for ch in (*KNOWN_CHANNELS, None)
+        }
         self._check_waiters: dict[asyncio.Task, int] = {}
         self._check_started: dict[asyncio.Task, float] = {}
 
@@ -446,6 +452,14 @@ class PushDispatcher:
         from shared.config.service import get_config_service
         from shared.push.policy import read_policy, stricter_timeout
 
+        # The policy lock can outlive a connection. Never promote a candidate
+        # onto a replacement connection, even if the event clock is ahead.
+        admission = self._epochs()
+        if epochs is not None:
+            admission = {
+                ch: epoch for ch, epoch in admission.items() if epochs.get(ch) == epoch
+            }
+        auto_targets = set(auto_targets)
         snapshot = await read_policy(session, lock=bool(auto_targets))
         config = get_config_service()
         config.observe_push_policy(
@@ -466,23 +480,28 @@ class PushDispatcher:
         # Source eligibility is an upper bound. A reconnect after polling or a
         # late render must never promote historical posts to automatic delivery.
         deadline = None
-        if auto_targets and is_dynamic_post(request):
+        if auto_targets:
             approved = set()
             reason = request.enqueue_reason
             for target in request.targets:
                 key = (target.target_type, target.target_id)
                 if key not in auto_targets:
                     continue
+                channel = target.resolved_channel()
                 decision = self.channel_service.decide_for_channel(
-                    target.resolved_channel(),
+                    channel,
                     request.event_time,
                     event_time_reliable=request.event_time_reliable,
                 )
-                if decision.action == "auto":
+                if (
+                    decision.action == "auto"
+                    and admission.get(channel)
+                    == self.channel_service.get_state(channel).epoch
+                ):
                     approved.add(key)
                 elif not reason:
-                    reason = decision.reason
-            if approved:
+                    reason = decision.reason or REASON_OFFLINE_BACKLOG
+            if approved and is_dynamic_post(request):
                 # Committed limits apply immediately. A relaxation also requires
                 # a successful reload, even if a callback failed after load().
                 minutes = stricter_timeout(
@@ -506,7 +525,7 @@ class PushDispatcher:
             auto_rate_limit_enabled=auto_rate_limit_enabled,
             auto_deadline_at=deadline,
             reopen_terminal=reopen_terminal,
-            epochs=self._epochs() if epochs is None else epochs,
+            epochs=admission,
             closing=lambda: self._closing,
         )
         if staged.ticket:
