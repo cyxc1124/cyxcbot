@@ -67,3 +67,5 @@ node ../scripts/secure_npm.cjs start       # 本地预览（http://localhost:300
 ```bash
 ./.venv/bin/pytest tests/test_push_{import_stops,legacy_delivery_journal,legacy_qq_receipts,legacy_sdk_hooks,live_permit,x_body_receipts}.py
 ```
+
+使用 `tests/test_push_legacy_hook_results.py` 检查前置钩子拦截、后置钩子替换结果和真实消息回执之间的区别。

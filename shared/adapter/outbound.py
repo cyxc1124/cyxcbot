@@ -10,6 +10,7 @@ import time
 from asyncio import CancelledError, timeout
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ from nonebot.adapters.qq.exception import ActionFailed as QQActionFailed
 from nonebot.adapters.qq.exception import NetworkError as QQNetworkError
 from nonebot.adapters.qq.exception import UnauthorizedException
 from nonebot.drivers import HTTPClientMixin, Request, Response
+from nonebot.exception import MockApiException
 from nonebot.log import logger
 
 from shared.adapter.bots import (
@@ -421,11 +423,52 @@ class _OneBotPostAdapter:
         return await OneBotAdapter._call_api(view, self.bot, api, **data)
 
 
+class _ApiCallSkippedError(RuntimeError):
+    """前置钩子阻止提交。旧监控保留目标，下轮再试。"""
+
+
+async def _legacy_call_api(bot, post, api: str, params: dict):
+    """保留 SDK 钩子，但旧监控只使用实际协议调用的结果。"""
+    owner = bot._bot if isinstance(bot, _QQPostBot) else bot
+    calling = owner._calling_api_hook | bot._calling_api_hook
+    called = owner._called_api_hook | bot._called_api_hook
+    if not calling and not called:
+        return await post(bot, api, **params)
+    invoked = False
+
+    async def submit(_, api, **data):
+        nonlocal invoked
+        invoked = True
+        return await post(bot, api, **data)
+
+    async def before(hook, _, api, data):
+        await hook(owner, api, data)
+
+    async def after(hook, _, exc, api, data, result):
+        # 后置钩子可替换返回值或原地修改异常。两者均不能改变已收到的回执。
+        if exc is not None:
+            try:
+                exc = deepcopy(exc)
+            except Exception:
+                exc = RuntimeError(str(exc))
+        try:
+            await hook(owner, exc, api, data, deepcopy(result))
+        except* MockApiException:
+            pass
+
+    view = SimpleNamespace(
+        adapter=SimpleNamespace(_call_api=submit),
+        _calling_api_hook={partial(before, hook) for hook in calling},
+        _called_api_hook={partial(after, hook) for hook in called},
+    )
+    result = await BaseBot.call_api(view, api, **params)
+    if not invoked:
+        raise _ApiCallSkippedError("调用钩子阻止了消息提交")
+    return result
+
+
 async def _legacy_onebot_post(sender: _OneBotPostAdapter, api: str, params: dict):
     """Keep the native SDK hooks, but verify the envelope before the SDK strips it."""
-
-    async def invoke(hook, _, *args):
-        return await hook(sender.bot, *args)
 
     def handoff():
         if not sender.guard() or (
@@ -435,7 +478,6 @@ async def _legacy_onebot_post(sender: _OneBotPostAdapter, api: str, params: dict
             raise DeliveryCancelledError("推送目标已取消")
         sender.submitted = True
 
-    accepted = None
     outcome = None
 
     async def submit(api, data):
@@ -447,7 +489,7 @@ async def _legacy_onebot_post(sender: _OneBotPostAdapter, api: str, params: dict
         return await sender._http(api, data, handoff)
 
     async def post(_, api, **data):
-        nonlocal accepted, outcome
+        nonlocal outcome
         try:
             accepted = await submit(api, data)
         except Exception as exc:
@@ -459,15 +501,10 @@ async def _legacy_onebot_post(sender: _OneBotPostAdapter, api: str, params: dict
             raise
         else:
             outcome = "sent" if _confirmed_onebot_receipt(accepted) else "uncertain"
-            return accepted.copy() if isinstance(accepted, dict) else accepted
+            return accepted
 
-    view = SimpleNamespace(
-        adapter=SimpleNamespace(_call_api=post),
-        _calling_api_hook={partial(invoke, h) for h in sender.bot._calling_api_hook},
-        _called_api_hook={partial(invoke, h) for h in sender.bot._called_api_hook},
-    )
     try:
-        await BaseBot.call_api(view, api, **params)
+        return await _legacy_call_api(sender.bot, post, api, params)
     except CancelledError:
         if outcome is not None and isinstance(sender.guard, RequireReceipt):
             raise DeliveryInterrupted(outcome) from None
@@ -480,7 +517,6 @@ async def _legacy_onebot_post(sender: _OneBotPostAdapter, api: str, params: dict
         if sender.submitted:
             raise OneBotDeliveryUncertainError() from None
         raise
-    return accepted
 
 
 async def _send_onebot_part(
@@ -725,9 +761,15 @@ class _QQPostBot(QQBot):
     """SDK 的调用视图，只给本次发送使用独立的传输代理，其余状态沿用原实例。"""
 
     def __init__(
-        self, bot: QQBot, can_send: Callable[[], bool] | None, slot: Callable | None
+        self,
+        bot: QQBot,
+        can_send: Callable[[], bool] | None,
+        slot: Callable | None,
+        *,
+        passive: bool = False,
     ) -> None:
         object.__setattr__(self, "_bot", bot)
+        object.__setattr__(self, "_passive", passive)
         object.__setattr__(self, "adapter", _QQPostAdapter(bot.adapter, can_send, slot))
 
     def __getattr__(self, name: str) -> Any:
@@ -735,6 +777,11 @@ class _QQPostBot(QQBot):
 
     def __setattr__(self, name: str, value: Any) -> None:
         setattr(self._bot, name, value)
+
+    async def call_api(self, api: str, **data: Any) -> Any:
+        if self._passive:
+            return await super().call_api(api, **data)
+        return await _legacy_call_api(self, self.adapter._call_api, api, data)
 
     async def _request(self, request: Request) -> Any:
         try:
@@ -850,7 +897,7 @@ async def _official_post_bot(
         if isinstance(api, API) and (can_send is not None or native):
             if can_send is not None and not can_send():
                 raise DeliveryCancelledError("推送目标已取消")
-            sender = _QQPostBot(bot, can_send, slot)
+            sender = _QQPostBot(bot, can_send, slot, passive=passive)
             try:
                 yield sender
             except CancelledError:
@@ -1264,7 +1311,11 @@ async def send_group(
                 if exc.outcome == "sent" and on_part_sent is not None:
                     await on_part_sent(1)
                 raise
-            except DeliveryCancelledError, OneBotDeliveryUncertainError:
+            except (
+                DeliveryCancelledError,
+                OneBotDeliveryUncertainError,
+                _ApiCallSkippedError,
+            ):
                 raise
             except Exception as exc:
                 if getattr(can_send, "in_flight", False):
@@ -1326,7 +1377,11 @@ async def send_user(
                 if exc.outcome == "sent" and on_part_sent is not None:
                     await on_part_sent(1)
                 raise
-            except DeliveryCancelledError, OneBotDeliveryUncertainError:
+            except (
+                DeliveryCancelledError,
+                OneBotDeliveryUncertainError,
+                _ApiCallSkippedError,
+            ):
                 raise
             except Exception as exc:
                 if getattr(can_send, "in_flight", False):
