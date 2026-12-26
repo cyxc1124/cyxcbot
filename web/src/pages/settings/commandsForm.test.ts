@@ -97,17 +97,54 @@ describe('buildCommandPatch', () => {
     expect(buildCommandPatch(saved, first, COMMAND_FIELDS, '!')).toEqual({
       command_aliases: { status: { enabled: false } },
       command_extra_prefixes: ['!'],
+      command_expected: {
+        command_aliases: { status: { enabled: true } },
+        command_extra_prefixes: ['!', '.'],
+      },
     })
     expect(buildCommandPatch(saved, second, COMMAND_FIELDS, '!\n.')).toEqual({
       command_aliases: { status: { triggers: ['新状态'] }, live_status: { triggers: ['直播中'] } },
+      command_expected: {
+        command_aliases: { status: { triggers: ['status'] }, live_status: { triggers: ['直播状态', '查直播', 'live'] } },
+      },
     })
   })
 
   it('keeps explicit prefix clearing and ignores formatting-only edits', () => {
     const form = buildForm(saved)
     form.status!.text = '\n status \nstatus\n'
-    expect(buildCommandPatch(saved, form, COMMAND_FIELDS, '  ')).toEqual({ command_extra_prefixes: [] })
+    expect(buildCommandPatch(saved, form, COMMAND_FIELDS, '  ')).toEqual({
+      command_extra_prefixes: [],
+      command_expected: { command_extra_prefixes: ['!', '.'] },
+    })
     expect(buildCommandPatch(saved, form, COMMAND_FIELDS, ' ! \n.\n')).toMatchObject({ type: 'info' })
+  })
+
+  it('compares the committed values, and an uncertain reversal against the last attempted values', () => {
+    const pending = {
+      ...saved,
+      command_saved: {
+        command_aliases: { status: { enabled: true, triggers: ['stored'] } },
+        command_extra_prefixes: ['?'],
+      },
+    }
+    const form = buildForm(pending)
+    form.status!.text = 'updated'
+    const attempt = { command_aliases: { status: { triggers: ['updated'] } }, command_extra_prefixes: [] }
+    const guarded = {
+      ...attempt,
+      command_expected: {
+        command_aliases: { status: { triggers: ['stored'] } },
+        command_extra_prefixes: ['?'],
+      },
+    }
+    expect(buildCommandPatch(pending, form, COMMAND_FIELDS, '')).toEqual(guarded)
+    expect(buildCommandPatch(pending, form, COMMAND_FIELDS, '', attempt)).toEqual(guarded)
+    form.status!.text = 'stored'
+    expect(buildCommandPatch(pending, form, COMMAND_FIELDS, '?', attempt)).toEqual({
+      ...guarded.command_expected,
+      command_expected: attempt,
+    })
   })
 
   it('only sends the changed Rust command and uses the saved result as the next baseline', () => {
@@ -116,12 +153,14 @@ describe('buildCommandPatch', () => {
     form.rust_player_bind!.enabled = false
     expect(buildCommandPatch(saved, form, fields)).toEqual({
       command_aliases: { rust_player_bind: { enabled: false } },
+      command_expected: { command_aliases: { rust_player_bind: { enabled: true } } },
     })
     const updated = baseSettings({ rust_player_bind: { enabled: false, triggers: ['新绑定'] } })
     const next = buildForm(updated, fields)
     next.rust_player_bind!.text = ''
     expect(buildCommandPatch(updated, next, fields)).toEqual({
       command_aliases: { rust_player_bind: { triggers: [] } },
+      command_expected: { command_aliases: { rust_player_bind: { triggers: ['新绑定'] } } },
     })
   })
 })
@@ -136,6 +175,7 @@ it.each([
     const unchanged = buildForm(effective, fields)
     expect(buildCommandPatch(effective, unchanged, fields, undefined, prior)).toEqual({
       command_aliases: { [id]: { enabled: false } },
+      command_expected: { command_aliases: { [id]: { enabled: true } } },
     })
     const afterRefresh = {
       ...effective,
@@ -150,6 +190,7 @@ it.each([
     loaded[id]!.enabled = false
     expect(buildCommandPatch(afterRefresh, loaded, fields)).toEqual({
       command_aliases: { [id]: { enabled: false } },
+      command_expected: { command_aliases: { [id]: { enabled: true } } },
     })
   },
 )

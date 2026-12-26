@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { getSettings } from '../api/client'
 import type { Settings } from '../api/types'
 import {
@@ -7,7 +7,6 @@ import {
 } from '../constants/commandAliases'
 import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
-import { createRetryHandler } from '../utils/retryLoad'
 import {
   buildCommandPatch,
   buildForm,
@@ -29,20 +28,30 @@ export function useRustPlayerCommands() {
     setSyncedSettings(settings)
     setForm(buildForm(settings, RUST_PLAYER_COMMAND_FIELDS))
   }, [])
-  const { busy: saving, unconfirmed, submit, verify, reload } = useCommandSave(onRead, '群管命令已保存')
+  const { busy: saving, conflict, unconfirmed, submit, verify, reload } = useCommandSave(onRead, '群管命令已保存')
 
+  const read = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => read.current?.abort(), [])
   const load = useCallback(async () => {
+    read.current?.abort()
+    const controller = new AbortController()
+    read.current = controller
     try {
-      onRead(await getSettings())
+      const data = await getSettings(controller.signal)
+      if (controller.signal.aborted) return
+      onRead(data)
       setError('')
     } catch (err) {
-      setError(formatApiError(err, '加载失败'))
+      if (!controller.signal.aborted) setError(formatApiError(err, '加载失败'))
     } finally {
-      setLoading(false)
+      if (!controller.signal.aborted) setLoading(false)
     }
   }, [onRead])
 
-  const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load])
+  const retryLoad = useCallback(() => {
+    setLoading(true)
+    void load()
+  }, [load])
 
   useMountAsync(load)
 
@@ -72,6 +81,7 @@ export function useRustPlayerCommands() {
     loading,
     error,
     saving,
+    conflict,
     unconfirmed: !!unconfirmed,
     differs: commandSettingsDiffer(syncedSettings, RUST_PLAYER_COMMAND_FIELDS),
     verify,

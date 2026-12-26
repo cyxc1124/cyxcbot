@@ -1,4 +1,4 @@
-import { useLocation } from 'react-router-dom'
+import { matchPath, useLocation } from 'react-router-dom'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { LazyRouteOutlet } from '../../components/LazyRouteOutlet'
@@ -36,5 +36,9 @@ function SettingsLayoutContent() {
 }
 
 export function SettingsLayout() {
-  return <SettingsProvider><SettingsLayoutContent /></SettingsProvider>
+  // Each command editor needs a fresh database baseline. A response from a
+  // previous route can only update its own (now unmounted) provider.
+  const { pathname } = useLocation()
+  const scope = matchPath('/system/commands', pathname) || matchPath('/ai-image/command', pathname)
+  return <SettingsProvider key={scope?.pattern.path}><SettingsLayoutContent /></SettingsProvider>
 }

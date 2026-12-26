@@ -3,12 +3,13 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
+  useLayoutEffect,
   useState,
   type ReactNode,
 } from 'react'
 import { useLoadingOnKeyChange } from '../../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../../hooks/useMountAsync'
-import { createRetryHandler } from '../../utils/retryLoad'
 import {
   getConnectionsStatus,
   getSettings,
@@ -74,22 +75,32 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
   const [bilibili, setBilibili] = useState<BilibiliConnectionStatus | null>(null)
 
+  // A command editor must not reuse a pending GET from a previous route.
+  const read = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => read.current?.abort(), [])
   const load = useCallback(async () => {
+    read.current?.abort()
+    const controller = new AbortController()
+    read.current = controller
     try {
-      const [data, connections] = await Promise.all([getSettings(), getConnectionsStatus()])
+      const [data, connections] = await Promise.all([getSettings(controller.signal), getConnectionsStatus()])
+      if (controller.signal.aborted) return
       setSettings(data)
       setBilibili(connections.bilibili)
       setError('')
     } catch (err) {
-      setError(formatApiError(err, '加载失败'))
+      if (!controller.signal.aborted) setError(formatApiError(err, '加载失败'))
     } finally {
-      setLoading(false)
+      if (!controller.signal.aborted) setLoading(false)
     }
   }, [setLoading])
 
   useMountAsync(load)
 
-  const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load, setLoading])
+  const retryLoad = useCallback(() => {
+    setLoading(true)
+    void load()
+  }, [load, setLoading])
 
   const savePartial = useCallback(async (payload: SettingsPatch) => {
     setSaving(true)

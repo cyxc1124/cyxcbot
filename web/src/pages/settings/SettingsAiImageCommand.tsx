@@ -12,7 +12,7 @@ const FIELD = AI_IMAGE_COMMAND_FIELDS[0]
 export function SettingsAiImageCommandPage() {
   const { showToast } = useToast()
   const { settings, formDisabled, setSettings } = useSettingsForm()
-  const { busy: saving, unconfirmed, submit, verify, reload } = useCommandSave(setSettings, '设置已保存')
+  const { busy: saving, conflict, unconfirmed, submit, verify, reload } = useCommandSave(setSettings, '设置已保存')
   const [form, setForm] = useState(() => buildForm(settings, AI_IMAGE_COMMAND_FIELDS))
   const [syncedSettings, setSyncedSettings] = useState(settings)
   const value = form[FIELD.id]!
@@ -50,7 +50,7 @@ export function SettingsAiImageCommandPage() {
         )}
       </div>
 
-      <CommandSettingsNotice uncertain={!!unconfirmed} differs={commandSettingsDiffer(settings, AI_IMAGE_COMMAND_FIELDS)} busy={saving} verify={verify} reload={reload} />
+      <CommandSettingsNotice conflict={conflict} uncertain={!!unconfirmed} differs={commandSettingsDiffer(settings, AI_IMAGE_COMMAND_FIELDS)} busy={saving} verify={verify} reload={reload} />
 
       <CommandAliasCard
         field={FIELD}
@@ -61,7 +61,7 @@ export function SettingsAiImageCommandPage() {
         onReset={() => update({ enabled: true, text: FIELD.defaultTriggers.join('\n') })}
       />
 
-      <button type="submit" className="btn-primary" disabled={disabled}>{saving ? '保存中…' : '保存设置'}</button>
+      <button type="submit" className="btn-primary" disabled={disabled || conflict}>{saving ? '保存中…' : '保存设置'}</button>
     </form>
   )
 }

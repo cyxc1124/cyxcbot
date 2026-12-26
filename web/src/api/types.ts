@@ -257,6 +257,11 @@ export interface Settings {
   link_parser_shared_media_dir_resolved: string
 }
 
+export interface CommandSettingsPatch {
+  command_aliases?: Record<string, Partial<CommandAliasEntry>>
+  command_extra_prefixes?: string[]
+}
+
 export type SettingsUpdate = Partial<
   Omit<
     Settings,
@@ -268,12 +273,15 @@ export type SettingsUpdate = Partial<
     | 'proxies'
     | 'official_qq'
     | 'command_aliases'
+    | 'command_extra_prefixes'
+    | 'command_saved'
     | 'command_prefixes'
     | 'link_parser_shared_media_dir_default'
     | 'link_parser_shared_media_dir_resolved'
   >
-> & {
-  command_aliases?: Record<string, Partial<CommandAliasEntry>>
+> & CommandSettingsPatch & {
+  /** 只校验此次命令修改涉及字段的原值。 */
+  command_expected?: CommandSettingsPatch
   x_api_bearer?: string
   ai_image_openai_api_key?: string
   official_qq_app_id?: string

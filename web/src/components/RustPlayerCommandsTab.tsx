@@ -9,7 +9,7 @@ import {
 import { useRustPlayerCommands } from '../hooks/useRustPlayerCommands'
 
 export function RustPlayerCommandsTab() {
-  const { form, loading, error, saving, unconfirmed, differs, verify, reload, retryLoad, updateField, handleReset, handleSubmit } =
+  const { form, loading, error, saving, conflict, unconfirmed, differs, verify, reload, retryLoad, updateField, handleReset, handleSubmit } =
     useRustPlayerCommands()
 
   if (loading && !error && RUST_PLAYER_COMMAND_FIELDS.every((field) => !form[field.id])) {
@@ -25,7 +25,7 @@ export function RustPlayerCommandsTab() {
 
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
-      <CommandSettingsNotice uncertain={unconfirmed} differs={differs} busy={saving} verify={verify} reload={reload} />
+      <CommandSettingsNotice conflict={conflict} uncertain={unconfirmed} differs={differs} busy={saving} verify={verify} reload={reload} />
 
       {RUST_PLAYER_COMMAND_FIELDS.map((field) => {
         const value = form[field.id]
@@ -43,7 +43,7 @@ export function RustPlayerCommandsTab() {
         )
       })}
 
-      <button type="submit" className="btn-primary" disabled={saving || loading || !!error}>
+      <button type="submit" className="btn-primary" disabled={saving || loading || !!error || conflict}>
         {saving ? '保存中…' : '保存群管命令'}
       </button>
     </form>

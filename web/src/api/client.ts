@@ -349,7 +349,7 @@ export const putPassword = (data: ChangePasswordRequest) =>
   changeSession('/auth/password', { method: 'PUT', body: JSON.stringify(data) })
 
 // Settings
-export const getSettings = () => request<Settings>('/settings')
+export const getSettings = (signal?: AbortSignal) => request<Settings>('/settings', { signal })
 
 export const patchSettings = (data: SettingsUpdate) =>
   request<Settings>('/settings', { method: 'PATCH', body: JSON.stringify(data) })

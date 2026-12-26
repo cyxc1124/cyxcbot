@@ -1,4 +1,4 @@
-import type { CommandAliasEntry, Settings, SettingsUpdate } from '../../api/types'
+import type { CommandAliasEntry, CommandSettingsPatch, Settings } from '../../api/types'
 import {
   COMMAND_FIELDS,
   DEFAULT_EXTRA_PREFIXES,
@@ -43,17 +43,25 @@ function changedLines(text: string, original: string): string[] | undefined {
   if (lines.join('\n') !== parseLines(original).join('\n')) return lines
 }
 
-export type CommandPatch = Pick<SettingsUpdate, 'command_aliases' | 'command_extra_prefixes'>
+export type CommandRequest = CommandSettingsPatch & { command_expected: CommandSettingsPatch }
+
+// An explicit change after an uncertain write may be reversing that write.
+// A retry of the same value still compares against the original baseline.
+function expectedLines(original: string[], prior: string[] | undefined, desired: string[]) {
+  return prior && prior.join('\n') !== desired.join('\n') ? prior : original
+}
 
 export function buildCommandPatch(
   saved: Settings,
   form: CommandForm,
   fields: readonly CommandField[],
   extraPrefixesText?: string,
-  unconfirmed?: CommandPatch,
-): CommandPatch | { type: 'info' | 'error'; message: string } {
+  unconfirmed?: CommandSettingsPatch,
+): CommandRequest | { type: 'info' | 'error'; message: string } {
   const baseline = buildForm(saved, fields)
-  const patch: CommandPatch = {}
+  const stored = saved.command_saved ?? saved
+  const patch: CommandSettingsPatch = {}
+  const expected: CommandSettingsPatch = {}
   for (const { id, label } of fields) {
     const value = form[id]
     const original = baseline[id]
@@ -65,24 +73,43 @@ export function buildCommandPatch(
     // 开关和触发词可由不同管理员分别修改，未改动的字段留给服务端合并。
     const changes: Partial<CommandAliasEntry> = {}
     const prior = unconfirmed?.command_aliases?.[id]
-    if (value.enabled !== original.enabled || prior?.enabled !== undefined) changes.enabled = value.enabled
+    const basis: Partial<CommandAliasEntry> = {}
+    if (value.enabled !== original.enabled || prior?.enabled !== undefined) {
+      changes.enabled = value.enabled
+      basis.enabled = prior?.enabled !== undefined && prior.enabled !== value.enabled ? prior.enabled : original.enabled
+    }
     const triggers = changedLines(value.text, original.text)
-    if (triggers || prior?.triggers) changes.triggers = triggers ?? parseLines(value.text)
+    if (triggers || prior?.triggers) {
+      changes.triggers = triggers ?? parseLines(value.text)
+      basis.triggers = expectedLines(
+        stored.command_aliases[id]?.triggers ?? parseLines(original.text),
+        prior?.triggers,
+        changes.triggers,
+      )
+    }
     if (Object.keys(changes).length) {
       patch.command_aliases ??= {}
+      expected.command_aliases ??= {}
       patch.command_aliases[id] = changes
+      expected.command_aliases[id] = basis
     }
   }
   if (extraPrefixesText !== undefined) {
     const prefixes = changedLines(extraPrefixesText, buildExtraPrefixesText(saved))
-    if (prefixes || unconfirmed?.command_extra_prefixes) patch.command_extra_prefixes = prefixes ?? parseLines(extraPrefixesText)
+    if (prefixes || unconfirmed?.command_extra_prefixes) {
+      patch.command_extra_prefixes = prefixes ?? parseLines(extraPrefixesText)
+      expected.command_extra_prefixes = expectedLines(
+        stored.command_extra_prefixes ?? DEFAULT_EXTRA_PREFIXES,
+        unconfirmed?.command_extra_prefixes,
+        patch.command_extra_prefixes,
+      )
+    }
   }
   if (!patch.command_aliases && !patch.command_extra_prefixes) {
     return { type: 'info', message: '命令设置没有变化' }
   }
-  return patch
+  return { ...patch, command_expected: expected }
 }
-
 
 export function commandSettingsDiffer(settings: Settings | null, fields: readonly CommandField[], includePrefixes = false) {
   if (!settings?.command_saved) return false

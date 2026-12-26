@@ -62,6 +62,7 @@ describe('AI image detection command', () => {
     submit()
     expect(savePartial).toHaveBeenCalledWith({
       command_aliases: { ai_image_detect: { triggers: ['鉴图', '是AI吗'] } },
+      command_expected: { command_aliases: { ai_image_detect: { triggers: ['鉴图'] } } },
     })
   })
 
@@ -75,6 +76,7 @@ describe('AI image detection command', () => {
     submit()
     expect(savePartial).toHaveBeenCalledWith({
       command_aliases: { ai_image_detect: { enabled: false } },
+      command_expected: { command_aliases: { ai_image_detect: { enabled: true } } },
     })
   })
 
@@ -89,6 +91,7 @@ describe('AI image detection command', () => {
     submit()
     expect(savePartial).toHaveBeenCalledWith({
       command_aliases: { ai_image_detect: { enabled: false, triggers: [] } },
+      command_expected: { command_aliases: { ai_image_detect: { enabled: true, triggers: ['鉴图'] } } },
     })
   })
 })
