@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import event, func, insert, select
+from sqlalchemy import event, func, insert, select, text
 from test_push_queue import isolated_push_db as _isolated_push_db
 
 from shared.db.defaults import utcnow
@@ -161,8 +161,12 @@ async def test_cleanup_cannot_restore_a_superseded_pin_decision(
 
     read, resume = asyncio.Event(), asyncio.Event()
     write = decisions._write_decisions
+    holder = None
 
     async def pause(db, entries):
+        nonlocal holder
+        if db.get_bind().dialect.name == "postgresql":
+            holder = await db.scalar(select(func.pg_backend_pid()))
         read.set()
         await resume.wait()
         await write(db, entries)
@@ -174,7 +178,26 @@ async def test_cleanup_cannot_restore_a_superseded_pin_decision(
     try:
         async with asyncio.timeout(3):
             await read.wait()
-            fresh = await store.enqueue(pin, reopen_terminal=True)
+            if holder is None:
+                fresh = await store.enqueue(pin, reopen_terminal=True)
+            else:
+                # PostgreSQL holds the cleanup row lock until commit. Confirm
+                # that rotation is blocked before allowing cleanup to proceed.
+                rotate = asyncio.create_task(store.enqueue(pin, reopen_terminal=True))
+                try:
+                    async with session() as observer:
+                        while not await observer.scalar(
+                            text(
+                                "SELECT EXISTS (SELECT FROM pg_stat_activity "
+                                "WHERE :holder = ANY(pg_blocking_pids(pid)))"
+                            ),
+                            {"holder": holder},
+                        ):
+                            await asyncio.sleep(0.01)
+                    assert not rotate.done()
+                finally:
+                    resume.set()
+                    fresh = await rotate
             assert fresh.item_id != old.item_id
     finally:
         resume.set()

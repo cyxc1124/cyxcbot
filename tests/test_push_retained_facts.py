@@ -30,7 +30,9 @@ async def test_filtered_first_capture_retains_cutoff_in_cursor_transaction(
     if kind == "tweet":
         plan.platform, plan.source_plugin = "x", "x_monitor"
     source = (plan.source_plugin, plan.source_key)
-    plan.subscription_scope = await capture_subscriptions(*source, ["1001"], [])
+    # A dynamic event carries its full pre-fetch roster even for a one-target batch.
+    groups = ["1001", "1002"] if kind == "dynamic" else ["1001"]
+    plan.subscription_scope = await capture_subscriptions(*source, groups, [])
     plan.observed_at = utcnow() - timedelta(minutes=5)
     plan.event_time_reliable = False
     kept = {("group", "1002")}
@@ -274,3 +276,31 @@ async def test_replacement_before_first_poll_returns_does_not_inherit_event(
     else:
         assert not result.accepted and not await store.count_pending()
     assert (await store.enqueue(replace(replay, event_id="124"))).action == "created"
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("later_scope", [None, {"group:1001": "", "group:1002": ""}])
+async def test_dynamic_roster_does_not_expand_on_video_replay(
+    isolated_push_db, empty, later_scope
+):
+    store = PushQueueStore()
+    first = request("roster", "1001")
+    first.subscription_scope = {} if empty else {"group:1001": ""}
+    first.event_time_reliable = False
+    first.observed_at = utcnow()
+    result = await store.enqueue(first)
+    if not empty:
+        await store.mark_target_outcome(result.item_id, "group", "1001", status="sent")
+        await store.finalize_item_after_attempt(result.item_id)
+        assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
+            0
+        ] == 1
+    replay = replace(
+        first,
+        event_type="video",
+        observed_at=utcnow(),
+        targets=[PlannedTarget("group", "1002")],
+        subscription_scope=later_scope,
+    )
+    assert (await PushQueueStore().enqueue(replay)).action == "skipped"
+    assert not await store.count_pending()

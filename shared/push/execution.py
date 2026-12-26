@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from nonebot.log import logger
@@ -120,6 +121,18 @@ def check_deadline(active: _ActiveBatchState) -> None:
 _PIPELINES_PER_CHANNEL = 32
 
 
+def _live_auto_interval() -> float:
+    from shared.config.service import get_config_service
+
+    config = get_config_service()
+    if (
+        config.push_effective_version is not None
+        and config.push_effective["push_auto_rate_limit_enabled"]
+    ):
+        return config.push_effective["push_target_interval_seconds"]
+    return 0.0
+
+
 class BatchExecution:
     """One committed plan. Every pipeline is keyed by recipient, never by plugin."""
 
@@ -139,7 +152,12 @@ class BatchExecution:
         self.ids = ids
         self.actor = actor
         self.at_all = at_all
-        self.interval = interval
+        self.rate_options = dict(
+            mode="auto" if active.automatic else "manual",
+            interval_seconds=interval,
+            auto_rate_limit_enabled=active.auto_rate_limit_enabled,
+            live_interval=_live_auto_interval if active.automatic else None,
+        )
         self.epochs: dict[int, int] = {}
         self.validation_channels: dict[int, str | None] = {}
         self.prepared: dict[
@@ -200,7 +218,15 @@ class BatchExecution:
             self.validation_channels[item_id] = (
                 next(iter(channels)) if len(channels) == 1 else None
             )
-        return pipelines
+        channels = defaultdict(list)
+        for key in pipelines:
+            channels[key[0]].append(key)
+        for keys in channels.values():
+            if len(keys) > _PIPELINES_PER_CHANNEL:
+                await self.dispatcher.rate_limiter.prioritize_ready(
+                    keys, self.dispatcher.session, **self.rate_options
+                )
+        return [[pipelines[key] for key in keys] for keys in channels.values()]
 
     async def run(self):
         pipelines = await wait_with_abort(
@@ -212,14 +238,12 @@ class BatchExecution:
             self.active.initialized = True
             check_deadline(self.active)
             # A mixed plan must keep making progress when one channel stalls.
-            # Workers take an entire recipient history in chronological order.
-            channels = defaultdict(list)
-            for (channel, _, _), work in pipelines.items():
-                channels[channel].append(work)
-            for queue in channels.values():
-                remaining = iter(queue)
+            # Prefer recipients that can run now over those already waiting
+            # on a lease or cooldown. The actual lease remains authoritative.
+            for histories in pipelines:
+                queue = deque(map(deque, histories))
                 for _ in range(min(len(queue), _PIPELINES_PER_CHANNEL)):
-                    tasks.append(asyncio.create_task(self._drain(remaining)))
+                    tasks.append(asyncio.create_task(self._drain(queue)))
             group = asyncio.gather(*tasks)
             await asyncio.shield(group)
         except BaseException as exc:
@@ -238,11 +262,18 @@ class BatchExecution:
                 await self._release_prepared(item_id)
             await self.finish()
 
-    async def _drain(self, remaining):
-        for work in remaining:
-            if self.active.abort_event.is_set() or self.deadline_reached.is_set():
-                break
-            await self._pipeline(work)
+    async def _drain(self, queue):
+        while (
+            queue
+            and not self.active.abort_event.is_set()
+            and not self.deadline_reached.is_set()
+        ):
+            history = queue.popleft()
+            await self._pipeline((history.popleft(),))
+            # Do not monopolize a worker during the interval before the
+            # recipient's next message. Only this worker can requeue its tail.
+            if history:
+                queue.append(history)
 
     async def _release_prepared(self, item_id):
         entry = self.prepared.pop(item_id, None)
@@ -514,7 +545,7 @@ class BatchExecution:
             raise DispatchAbortedError("通道已变化")
         return task.result()
 
-    async def _validate(self, item, registration, target, *, fresh):
+    async def _validate(self, item, registration, target, *, fresh, since):
         async def fetch():
             handler = self._require_handler(item, registration)
             try:
@@ -533,10 +564,18 @@ class BatchExecution:
         checks = self.dispatcher._checks
         waiters = self.dispatcher._check_waiters
         check = checks.get(key)
-        if check is None or check.done():
+        started = self.dispatcher._check_started
+        # A waiter can share a query that is still queued, or one started
+        # after it became eligible. An older query may already have a result.
+        if (
+            check is None
+            or check.done()
+            or (since is not None and started.get(check, since) < since)
+        ):
 
             async def limited_fetch():
                 async with self.dispatcher._validation_slots[channel]:
+                    started[asyncio.current_task()] = monotonic()
                     return await fetch()
 
             check = checks[key] = asyncio.create_task(limited_fetch())
@@ -551,15 +590,18 @@ class BatchExecution:
             waiters[check] -= 1
             if not waiters[check]:
                 del waiters[check]
+                started.pop(check, None)
                 if checks.get(key) is check:
                     del checks[key]
                 if not check.done():
                     check.cancel()
                     await asyncio.gather(check, return_exceptions=True)
 
-    async def _valid(self, item, registration, target=None, *, fresh=False):
+    async def _valid(self, item, registration, target=None, *, fresh=False, since=None):
         self._require_handler(item, registration)
-        validation = await self._validate(item, registration, target, fresh=fresh)
+        validation = await self._validate(
+            item, registration, target, fresh=fresh, since=since
+        )
         self._require_handler(item, registration)
         if validation.status == "valid":
             return True
@@ -781,19 +823,23 @@ class BatchExecution:
             if not await self._subscribed(registration, item, target):
                 await self._unsubscribe(item, target, registration)
             return
+        eligible = monotonic()
         async with self.dispatcher.rate_limiter.acquire_slot(
             target.channel,
             target.target_type,
             target.target_id,
-            mode="auto" if self.active.automatic else "manual",
-            interval_seconds=self.interval,
-            auto_rate_limit_enabled=self.active.auto_rate_limit_enabled,
+            **self.rate_options,
             abort_events=self._stop_events(target),
             session=self.dispatcher.session,
         ) as lease:
             if not self._online(target):
                 raise DispatchAbortedError("通道已变化")
-            if not await self._valid(item, registration, target):
+            if not await self._valid(
+                item,
+                registration,
+                target,
+                since=monotonic() if lease.delayed else eligible,
+            ):
                 return
             current = await wait_with_abort(
                 lambda: self.store.get_claimed_target(
@@ -1194,7 +1240,11 @@ class _PartGuard:
     async def acquire_submission(self, *, checked: bool = False) -> bool:
         async def validate(*, fresh=False):
             valid = await self.execution._valid(
-                self.item, self.registration, self.target, fresh=fresh
+                self.item,
+                self.registration,
+                self.target,
+                fresh=fresh,
+                since=monotonic(),
             )
             self.source_blocked = not valid
             return valid

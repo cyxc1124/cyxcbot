@@ -30,7 +30,7 @@ from shared.push.channel_state import (
     ChannelAvailabilityService,
     get_channel_availability_service,
 )
-from shared.push.decisions import _event_key, _sources
+from shared.push.decisions import DYNAMIC_SCOPE, _event_key, _sources
 from shared.push.ingestion import same_event
 from shared.push.permit import invalidate
 from shared.push.queue_store import (
@@ -122,7 +122,9 @@ async def _item_records(session: AsyncSession, item_id: int, event_id: str | Non
         PushDecision.decision == QUEUE_STATUS_IGNORED,
         item.status == QUEUE_STATUS_IGNORED,
     )
+    # The full capture roster is eligibility evidence, not a sibling's receipt.
     foreign_decision = exists().where(
+        PushDecision.decision != DYNAMIC_SCOPE,
         PushDecision.event_key.in_(_sources(*event_identity)),
         or_(
             PushDecision.event_key != _event_key(*event_identity),
@@ -229,6 +231,7 @@ class PushDispatcher:
         self._final_checks = {ch: asyncio.Semaphore(2) for ch in KNOWN_CHANNELS}
         self._preparation_slots = asyncio.Semaphore(16)
         self._check_waiters: dict[asyncio.Task, int] = {}
+        self._check_started: dict[asyncio.Task, float] = {}
 
         self._closing = False
         self._approval_lock = asyncio.Lock()

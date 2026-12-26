@@ -17,6 +17,7 @@ from sqlalchemy import (
     and_,
     case,
     delete,
+    event,
     exists,
     func,
     insert,
@@ -42,7 +43,12 @@ from shared.db.models import (
     PushQueueTarget,
     PushSubscriptionState,
 )
-from shared.push.decisions import preserve_decisions
+from shared.push.decisions import (
+    _event_key,
+    close_pin_rounds,
+    orphaned_pin_ids,
+    preserve_decisions,
+)
 from shared.push.ingestion import freeze_segments, ingest
 from shared.push.live_sources import (
     _event_ids,
@@ -69,7 +75,8 @@ from shared.push.plan_store import (
     reserve_part,
 )
 from shared.push.receipts import checkpoint, outcome, reservation
-from shared.push.tasks import bounded_priority, sqlite_contention
+from shared.push.subscriptions import _locked_state
+from shared.push.tasks import finish_handoff, sqlite_contention
 from shared.push.types import (
     ACTION_EXPIRE,
     ACTION_IGNORE,
@@ -79,6 +86,7 @@ from shared.push.types import (
     OUTCOME_EXPIRED,
     OUTCOME_IGNORED,
     OUTCOME_PARTIAL,
+    PLUGIN_DYNAMIC_MONITOR,
     PLUGIN_LIVE_MONITOR,
     QUEUE_STATUS_COMPLETED,
     QUEUE_STATUS_EXPIRED,
@@ -196,8 +204,24 @@ class PushQueueStore:
             yield
             return
         await self._sqlite_writer.acquire()
-        with bounded_priority(self._sqlite_writer):
+        owned = True
+
+        def release(session):
+            nonlocal owned
+            if owned and not session.in_nested_transaction():
+                owned = False
+                self._sqlite_writer.release()
+
+        # SQLite's busy loop does not preserve arrival order. Keep our FIFO
+        # through the real transaction, including slow fsync. Do not wait for
+        # a caller to process a late commit reply after the transaction ends.
+        event.listen(db.sync_session, "after_commit", release)
+        try:
             yield
+        finally:
+            event.remove(db.sync_session, "after_commit", release)
+            if owned:
+                self._sqlite_writer.release()
 
     @asynccontextmanager
     async def worker_transaction(self, db: AsyncSession):
@@ -683,7 +707,16 @@ class PushQueueStore:
         attempt_id: int | None = None,
     ) -> PushQueueTarget | None:
         """Read current ownership and progress without holding a transaction during send."""
-        async with _use_session(None) as db:
+        # A cancelled SQLite cursor can retain a read lock and block the
+        # disconnect that cancelled it. Drain this local lookup before exit.
+        return await finish_handoff(
+            self._read_claimed_target(item_id, batch_id, target_id, attempt_id)
+        )
+
+    async def _read_claimed_target(
+        self, item_id: int, batch_id: int, target_id: int, attempt_id: int | None
+    ) -> PushQueueTarget | None:
+        async with get_session() as db:
             filters = [
                 PushQueueTarget.id == target_id,
                 PushQueueItem.id == item_id,
@@ -732,7 +765,7 @@ class PushQueueStore:
 
     async def plan_epochs(self, batch_id: int) -> dict[int, int]:
         """Only these recipient rows belong to this plan, regardless of later merges."""
-        async with _use_session(None) as db:
+        async with get_session() as db:
             return dict(
                 (
                     await db.execute(
@@ -1073,6 +1106,85 @@ class PushQueueStore:
 
         return ignored_ids, results
 
+    async def _expire_pin_rounds(
+        self,
+        db: AsyncSession,
+        source: str,
+        reason: str,
+        *,
+        anchor: PushQueueItem | None = None,
+        exclude_event_id: str | None = None,
+        actor: str = "system",
+        batch_id: int | None = None,
+    ) -> int:
+        """Serialize a pin's closure with rotation, including every active snapshot."""
+        await _locked_state(db, PLUGIN_DYNAMIC_MONITOR, source)
+        item = PushQueueItem
+        stmt = select(
+            item.id, item.platform, item.event_id, item.observed_at, item.status
+        ).where(
+            item.source_plugin == PLUGIN_DYNAMIC_MONITOR,
+            item.source_key == source,
+            item.event_type == EVENT_TYPE_PINNED,
+            ~item.dedupe_key.startswith("archived:"),
+        )
+        if anchor is not None:
+            stmt = stmt.where(
+                item.platform == anchor.platform, item.event_id == anchor.event_id
+            )
+        elif exclude_event_id is not None:
+            stmt = stmt.where(item.event_id != exclude_event_id)
+        if batch_id is not None:
+            stmt = stmt.add_columns(
+                item.targets.any(PushQueueTarget.owner_batch_id == batch_id).label(
+                    "owned"
+                )
+            )
+        rows = (await db.execute(stmt.order_by(item.id).with_for_update())).all()
+        active = {row.id for row in rows if row.status in ACTIVE_QUEUE_STATUSES}
+        approved = {row.id for row in rows if batch_id is not None and row.owned}
+        if anchor is not None:
+            # A delayed validation for an archived ID or an obsolete owner
+            # cannot close the round which replaced it.
+            if not any(row.id == anchor.id for row in rows):
+                return 0
+            if batch_id is not None and (
+                anchor.id not in active or anchor.id not in approved
+            ):
+                return 0
+        for pk in active:
+            invalidate(db, item_id=pk)
+
+        count = len(active)
+        if anchor is not None and anchor.id in active:
+            active.remove(anchor.id)
+            if not await self._expire_snapshot(
+                anchor.id, reason=reason, actor=actor, batch_id=batch_id, session=db
+            ):
+                return 0
+        for pk in sorted(active):
+            if not await self._expire_snapshot(
+                pk,
+                reason=reason,
+                session=db,
+                actor=actor if pk in approved else "system",
+                batch_id=batch_id if pk in approved else None,
+            ):
+                raise ValueError("置顶消息已变化，无法完整关闭本轮置顶")
+        events = {}
+        for row in rows:
+            key = _event_key(row.platform, EVENT_TYPE_PINNED, source, row.event_id)
+            at = ensure_utc(row.observed_at)
+            events[key] = min(at, events.get(key, at))
+        await close_pin_rounds(
+            db,
+            source,
+            events,
+            by_source=anchor is None,
+            exclude_event_id=exclude_event_id,
+        )
+        return count
+
     async def expire_item(
         self,
         item_id: int,
@@ -1083,14 +1195,58 @@ class PushQueueStore:
         batch_id: Optional[int] = None,
         session: Optional[AsyncSession] = None,
     ) -> bool:
-        """Mark an active queue item as expired (e.g., superseded pin or ended live)."""
+        """Source expiry closes a whole pin round. A retirement only affects its snapshot."""
+        async with _use_session(session) as db:
+            if not recipients_retired:
+                anchor = await db.scalar(
+                    select(PushQueueItem)
+                    .options(defer(PushQueueItem.payload_json))
+                    .where(
+                        PushQueueItem.id == item_id,
+                        PushQueueItem.source_plugin == PLUGIN_DYNAMIC_MONITOR,
+                        PushQueueItem.event_type == EVENT_TYPE_PINNED,
+                    )
+                )
+                if anchor is not None:
+                    return bool(
+                        await self._expire_pin_rounds(
+                            db,
+                            anchor.source_key,
+                            reason,
+                            anchor=anchor,
+                            actor=actor,
+                            batch_id=batch_id,
+                        )
+                    )
+            return await self._expire_snapshot(
+                item_id,
+                reason=reason,
+                recipients_retired=recipients_retired,
+                actor=actor,
+                batch_id=batch_id,
+                session=db,
+            )
+
+    async def _expire_snapshot(
+        self,
+        item_id: int,
+        *,
+        reason: str,
+        session: AsyncSession,
+        recipients_retired: bool = False,
+        actor: str = "system",
+        batch_id: int | None = None,
+    ) -> bool:
         now = utcnow()
         _retry = object()
 
         async def _attempt_expire(db: AsyncSession) -> Any:
             row = await db.scalar(
                 select(PushQueueItem)
-                .options(selectinload(PushQueueItem.targets))
+                .options(
+                    defer(PushQueueItem.payload_json),
+                    selectinload(PushQueueItem.targets),
+                )
                 .where(PushQueueItem.id == item_id)
                 .execution_options(populate_existing=True)
             )
@@ -1160,20 +1316,11 @@ class PushQueueStore:
             await self.record_delivery(entry, session=db)
             return True
 
-        if session is None:
-            for _ in range(5):
-                async with _use_session(None) as db:
-                    result = await _attempt_expire(db)
-                    if result is not _retry:
-                        return bool(result)
-            return False
-
-        async with _use_session(session) as db:
-            for _ in range(5):
-                result = await _attempt_expire(db)
-                if result is not _retry:
-                    return bool(result)
-            return False
+        for _ in range(5):
+            result = await _attempt_expire(session)
+            if result is not _retry:
+                return bool(result)
+        return False
 
     async def revoke_removed(
         self,
@@ -1310,6 +1457,24 @@ class PushQueueStore:
         source = str(source_key)
         sources = live_room_variants(source) if live else [source]
         async with _use_session(session) as db:
+            expired_count = 0
+            if (
+                source_plugin == PLUGIN_DYNAMIC_MONITOR
+                and EVENT_TYPE_PINNED in event_types
+            ):
+                expired_count = await self._expire_pin_rounds(
+                    db,
+                    source,
+                    reason,
+                    exclude_event_id=str(exclude_event_id)
+                    if exclude_event_id is not None
+                    else None,
+                )
+                event_types = [
+                    kind for kind in event_types if kind != EVENT_TYPE_PINNED
+                ]
+                if not event_types:
+                    return expired_count
             stmt = select(PushQueueItem.id).where(
                 PushQueueItem.source_plugin == source_plugin,
                 PushQueueItem.source_key.in_(sources),
@@ -1321,9 +1486,8 @@ class PushQueueStore:
                 excluded = _event_ids(source, event) if live else [event]
                 stmt = stmt.where(PushQueueItem.event_id.not_in(excluded))
             row_ids = list((await db.scalars(stmt)).all())
-            expired_count = 0
             for row_id in row_ids:
-                if await self.expire_item(int(row_id), reason=reason, session=db):
+                if await self._expire_snapshot(int(row_id), reason=reason, session=db):
                     expired_count += 1
             return expired_count
 
@@ -1440,6 +1604,9 @@ class PushQueueStore:
         from shared.push.recovery import recover_interrupted
 
         async with _use_session(session) as db:
+            if batch_id is None:
+                for item_id in await orphaned_pin_ids(db):
+                    await self.expire_item(item_id, reason="同轮置顶已失效", session=db)
             reverted, aborted = await recover_interrupted(
                 self,
                 db,
