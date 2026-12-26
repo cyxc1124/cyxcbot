@@ -36,6 +36,7 @@ from shared.db.models import (
     PushAttempt,
     PushBatch,
     PushChannelState,
+    PushDecision,
     PushDeliveryRecord,
     PushDispatchJob,
     PushPlanTarget,
@@ -45,6 +46,7 @@ from shared.db.models import (
 )
 from shared.push.channel_state import ChannelAvailabilityService
 from shared.push.decisions import (
+    _PIN_ROUND,
     _event_key,
     close_events,
     orphaned_event_ids,
@@ -61,6 +63,7 @@ from shared.push.live_sources import (
     removable_live_items,
 )
 from shared.push.media import collect_referenced_media_names, prune_unreferenced_media
+from shared.push.outbox import lock_claim
 from shared.push.permit import invalidate, retry_policy_miss
 from shared.push.pin_origins import (
     load_pin_facts,
@@ -76,7 +79,7 @@ from shared.push.plan_store import (
     pending_for_admin,
     reserve_part,
 )
-from shared.push.receipts import checkpoint, outcome, reservation
+from shared.push.receipts import StaleReceiptError, checkpoint, outcome, reservation
 from shared.push.stops import record_stop
 from shared.push.subscriptions import _locked_state, canonical_scope
 from shared.push.tasks import finish_handoff, sqlite_contention
@@ -377,6 +380,24 @@ class PushQueueStore:
             )
             if row is not None:
                 await load_pin_facts(db, [row])
+                if row.event_type == EVENT_TYPE_PINNED:
+                    # The rotation marker survives cleanup of individual bodies.
+                    # A newer pin of the same post gets a different marker.
+                    key = _event_key(
+                        row.platform, row.event_type, row.source_key, row.event_id
+                    )
+                    row._pin_round_id = await db.scalar(
+                        select(PushDecision.id).where(
+                            PushDecision.event_key == key,
+                            PushDecision.decision == _PIN_ROUND,
+                            select(PushQueueItem.id)
+                            .where(
+                                PushQueueItem.id == row.id,
+                                ~PushQueueItem.dedupe_key.startswith("archived:"),
+                            )
+                            .exists(),
+                        )
+                    )
                 if session is None:
                     db.expunge_all()
             return row
@@ -934,6 +955,78 @@ class PushQueueStore:
                 sent_at=sent_at,
             )
 
+    async def unsubscribe_members(
+        self,
+        db: AsyncSession,
+        batch_id: int,
+        targets: list[PushQueueTarget],
+        observed_at: datetime,
+        channel_service: ChannelAvailabilityService,
+    ) -> None:
+        """Apply one complete roster observation, retaining each sender's reservation."""
+        reason = "目标已取消订阅或停用"
+        for target in targets:
+            invalidate(db, target_pk=target.id)
+        if len(targets) == 1:
+            target = targets[0]
+            await self.mark_target_outcome(
+                target.item_id,
+                target.target_type,
+                target.target_id,
+                batch_id=batch_id,
+                status=TARGET_STATUS_UNSUBSCRIBED,
+                error=reason,
+                observed_at=observed_at,
+                channel_service=channel_service,
+                session=db,
+            )
+            return
+
+        if not await lock_claim(db, batch_id, allow_legacy=False):
+            raise StaleReceiptError("执行权已失效")
+        t = PushQueueTarget
+        statuses = (*SENDABLE_TARGET_STATUSES, TARGET_STATUS_UNSUBSCRIBED)
+        for page in batched(sorted(target.id for target in targets), _MAINTENANCE_PAGE):
+            owned = list(
+                await db.scalars(
+                    select(t.id)
+                    .where(
+                        t.id.in_(page),
+                        t.owner_batch_id == batch_id,
+                        or_(
+                            t.status.in_(statuses),
+                            t.sent_at >= observed_at,
+                            and_(
+                                t.status == TARGET_STATUS_REJECTED,
+                                t.updated_at >= observed_at,
+                            ),
+                        ),
+                    )
+                    .order_by(t.id)
+                    .with_for_update()
+                )
+            )
+            if not owned:
+                continue
+            await record_stop(
+                db,
+                batch_id,
+                "unsubscribed",
+                target_pks=owned,
+                now=observed_at,
+                channel_service=channel_service,
+            )
+            await db.execute(
+                update(t)
+                .where(t.id.in_(owned), t.status.in_(SENDABLE_TARGET_STATUSES))
+                .values(
+                    status=TARGET_STATUS_UNSUBSCRIBED,
+                    last_error=reason,
+                    updated_at=utcnow(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+
     async def update_item_media(
         self,
         item_id: int,
@@ -1304,9 +1397,10 @@ class PushQueueStore:
         actor: str = "system",
         batch_id: Optional[int] = None,
         session: Optional[AsyncSession] = None,
+        observed_at: datetime | None = None,
     ) -> bool:
         """Source expiry closes an event. A retirement only affects its snapshot."""
-        observed_at = utcnow()
+        observed_at = ensure_utc(observed_at) or utcnow()
         async with _use_session(session) as db:
             if not recipients_retired:
                 anchor = await db.scalar(
@@ -1316,6 +1410,8 @@ class PushQueueStore:
                     .execution_options(populate_existing=True)
                 )
                 if anchor is not None:
+                    if anchor.dedupe_key.startswith("archived:"):
+                        return False
                     return bool(
                         await self._expire_events(
                             db,

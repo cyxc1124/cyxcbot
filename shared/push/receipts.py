@@ -120,7 +120,15 @@ async def recorded_receipt(
 
 
 async def _lock_target(
-    db, item_id, target_type, target_id, batch_id, *, strict, allow_unsubscribed=False
+    db,
+    item_id,
+    target_type,
+    target_id,
+    batch_id,
+    *,
+    strict,
+    allow_unsubscribed=False,
+    observed_stop=None,
 ):
     """Serialize with settlement even on SQLite, where SELECT FOR UPDATE is ignored."""
     t = PushQueueTarget
@@ -170,6 +178,20 @@ async def _lock_target(
         target is not None
         and target.status not in SENDABLE_TARGET_STATUSES
         and not (allow_unsubscribed and target.status == TARGET_STATUS_UNSUBSCRIBED)
+        and not (
+            observed_stop is not None
+            and (
+                (
+                    target.status == TARGET_STATUS_SENT
+                    and target.sent_at is not None
+                    and ensure_utc(target.sent_at) >= observed_stop
+                )
+                or (
+                    target.status == TARGET_STATUS_REJECTED
+                    and ensure_utc(target.updated_at) >= observed_stop
+                )
+            )
+        )
         and not (
             target.status
             in (TARGET_STATUS_UNSUBSCRIBED, TARGET_STATUS_SKIPPED, TARGET_STATUS_SENT)
@@ -529,13 +551,19 @@ async def outcome(
         observed_at = utcnow()
     token = active_claim(batch_id) if batch_id is not None else None
     strict = attempt_id is not None or token is not None
+    source_stop = (
+        token is not None
+        and status == TARGET_STATUS_UNSUBSCRIBED
+        and attempt_id is None
+    )
     t = await _lock_target(
         db,
         item_id,
         target_type,
         target_id,
         batch_id,
-        strict=strict,
+        strict=strict and not source_stop,
+        observed_stop=observed_at if source_stop else None,
         allow_unsubscribed=token is not None
         and status in (TARGET_STATUS_REJECTED, TARGET_STATUS_UNSUBSCRIBED),
     )
@@ -543,7 +571,9 @@ async def outcome(
         if attempt_id is not None:
             raise StaleReceiptError("目标已结算")
         return
-    if t.in_flight_part is not None or attempt_id is not None:
+    # A sibling's roster check can stop this recipient while it owns a
+    # reservation. Only that reservation's sender may settle its receipt.
+    if attempt_id is not None or (t.in_flight_part is not None and not source_stop):
         if batch_id is None or t.in_flight_part is None:
             raise StaleReceiptError("找不到对应的在途请求")
         await _finish_attempt(db, t, batch_id, attempt_id, "unknown")
@@ -569,7 +599,7 @@ async def outcome(
             now=observed_at,
             channel_service=channel_service,
         )
-        if t.status == TARGET_STATUS_UNSUBSCRIBED:
+        if t.status not in SENDABLE_TARGET_STATUSES:
             return
     if batch_id is not None and status in (
         TARGET_STATUS_FAILED,

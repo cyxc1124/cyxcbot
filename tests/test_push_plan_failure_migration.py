@@ -81,16 +81,35 @@ def test_plan_failure_migration_resumes_and_repairs(
 
 
 @pytest.mark.parametrize(
-    "definition",
-    ["TEXT", "BOOLEAN NOT NULL", "BOOLEAN DEFAULT 0", "BOOLEAN AS (epoch > 0)"],
+    "definition,index",
+    [
+        ("TEXT", None),
+        ("BOOLEAN NOT NULL", None),
+        ("BOOLEAN DEFAULT 0", None),
+        ("BOOLEAN AS (epoch > 0)", None),
+        ("BOOLEAN CHECK ({col} IS NULL OR {col} = 0)", None),
+        ('BOOLEAN CHECK ("{col}" IS NOT FALSE)', None),
+        ("BOOLEAN CHECK ({col} IS NOT NULL)", None),
+        ("BOOLEAN", "({col})"),
+        ("BOOLEAN", "(batch_id, {col}) WHERE {col} IS TRUE"),
+        ("BOOLEAN", "(batch_id) WHERE {col} IS TRUE"),
+        ("BOOLEAN", "(batch_id) WHERE {col} IS NULL"),
+    ],
 )
 def test_plan_failure_migration_rejects_incompatible_column(
-    upgraded_dispatch_db, definition, previous, revision, column
+    upgraded_dispatch_db, definition, index, previous, revision, column
 ):
     cfg, engine = upgraded_dispatch_db
     command.upgrade(cfg, previous)
     with engine.begin() as db:
-        db.exec_driver_sql(f"ALTER TABLE {_TABLE} ADD COLUMN {column} {definition}")
+        db.exec_driver_sql(
+            f"ALTER TABLE {_TABLE} ADD COLUMN {column} {definition.format(col=column)}"
+        )
+        if index:
+            db.exec_driver_sql(
+                f"CREATE UNIQUE INDEX prior_flag ON {_TABLE} {index.format(col=column)}"
+            )
+    repair_alembic_version_if_needed(str(engine.url))
     with pytest.raises(RuntimeError, match=column):
         command.upgrade(cfg, revision)
     with engine.begin() as db:
@@ -100,6 +119,54 @@ def test_plan_failure_migration_rejects_incompatible_column(
         repair_alembic_version_if_needed(str(engine.url))
     with engine.connect() as db:
         assert _version(db) is None
+
+
+def test_plan_failure_migration_accepts_compatible_constraints(
+    upgraded_dispatch_db, previous, revision, column
+):
+    cfg, engine = upgraded_dispatch_db
+    command.upgrade(cfg, previous)
+    with engine.begin() as db:
+        db.exec_driver_sql(
+            f"ALTER TABLE {_TABLE} ADD COLUMN {column} BOOLEAN "
+            f"CHECK ({column} IN (0, 1)) CHECK (epoch >= 0)"
+        )
+        db.exec_driver_sql(f"CREATE INDEX prior_flag ON {_TABLE} ({column})")
+        db.exec_driver_sql(
+            f"CREATE UNIQUE INDEX prior_plan ON {_TABLE} (target_pk, {column}, batch_id)"
+        )
+        db.exec_driver_sql(
+            f"CREATE UNIQUE INDEX prior_partial ON {_TABLE} (target_pk, batch_id) WHERE {column}"
+        )
+        db.exec_driver_sql(
+            f"CREATE UNIQUE INDEX prior_nulls ON {_TABLE} ({column}) WHERE {column} IS NULL"
+        )
+        db.exec_driver_sql(
+            "INSERT INTO shared_db_pushqueuetarget "
+            "(id,item_id,channel,target_type,target_id,updated_at) "
+            "VALUES (8,3,'onebot','group','101',CURRENT_TIMESTAMP)"
+        )
+        db.exec_driver_sql(
+            f"INSERT INTO {_TABLE} (batch_id,target_pk,epoch,start_part,"
+            f"approved_version,plan_fingerprint,{column}) "
+            "VALUES (5,7,1,2,3,'old',1),(5,8,1,2,3,'new',NULL)"
+        )
+    command.upgrade(cfg, revision)
+    command.upgrade(cfg, revision)
+    with engine.begin() as db:
+        assert _version(db) == revision
+        db.exec_driver_sql("DELETE FROM alembic_version")
+    repair_alembic_version_if_needed(str(engine.url))
+    with engine.begin() as db:
+        assert _version(db) == revision
+        assert db.exec_driver_sql(
+            f"SELECT {column} FROM {_TABLE} ORDER BY target_pk"
+        ).all() == [(1,), (None,)]
+        for value in (True, False, None):
+            assert (
+                db.exec_driver_sql(f"UPDATE {_TABLE} SET {column}=?", (value,)).rowcount
+                == 2
+            )
 
 
 @pytest.mark.parametrize("url", ["sqlite://", "postgresql://"])

@@ -79,3 +79,9 @@ node ../scripts/secure_npm.cjs start       # 本地预览（http://localhost:300
 ```bash
 ./.venv/bin/pytest tests/test_push_{import_stops,legacy_delivery_journal,legacy_qq_receipts,legacy_sdk_hooks,live_permit,x_body_receipts}.py
 ```
+
+统一投递另行运行以下用例。模拟发送器在 `before_part()` 成功后，还需在交接点调用 `take_permit()`。未消费许可的预留不能证明已经发出。登录、刷新和上传只检查是否绑定账号，正文另核对交接次数和时钟。
+
+```bash
+./.venv/bin/pytest tests/test_push_{source_observation,auth_throttle,segment_receipts,command_observation,plan_failure_migration}.py
+```

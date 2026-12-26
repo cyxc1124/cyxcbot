@@ -32,7 +32,7 @@ from shared.push.channel_state import (
 )
 from shared.push.decisions import DYNAMIC_SCOPE, _event_key, _sources
 from shared.push.ingestion import same_event
-from shared.push.permit import invalidate
+from shared.push.permit import pending_abort, wait_pending_abort
 from shared.push.policy import effective_deadline
 from shared.push.queue_store import (
     PushQueueStore,
@@ -52,7 +52,7 @@ from shared.push.settings import (
     online_deadline,
     validate_push_target_interval,
 )
-from shared.push.settlement import record_stop
+from shared.push.stops import record_batch_abort, record_stop
 from shared.push.types import (
     ACTION_EXPIRE,
     ACTION_IGNORE,
@@ -735,6 +735,7 @@ class PushDispatcher:
 
     async def _claim_plan(self, active, ticket):
         """Both trigger modes take one durable job, never a list from a caller."""
+        await wait_pending_abort(active.batch_id)
         if not ticket or self._closing or active.abort_event.is_set():
             return None
         bid = active.batch_id
@@ -880,15 +881,9 @@ class PushDispatcher:
     ) -> Optional[PushBatch]:
         """Stop submission durably. Only local callers normally wait for receipts."""
         requested_at = utcnow()
-        local = self._active_batches.get(batch_id)
-        if wait_for_completion and local is not None and local.claim is None:
-            local.abort_event.set()
 
         async def request():
-            # Stop this batch before waiting for any SQL lock. A late approval
-            # handoff must still pass take_job's durable abort check.
             async with self.session() as db, db.begin():
-                invalidate(db, batch_id=batch_id)
                 # Take locks in claim order. An unclaimed job can be swept
                 # immediately. Never shorten the lease of a live receipt owner.
                 await db.execute(
@@ -925,12 +920,8 @@ class PushDispatcher:
                     )
                 ):
                     return False
-                await record_stop(
-                    db,
-                    batch_id,
-                    "aborted",
-                    now=requested_at,
-                    channel_service=self.channel_service,
+                await record_batch_abort(
+                    db, batch_id, requested_at, channel_service=self.channel_service
                 )
                 if await db.get(PushDispatchJob, batch_id) is None:
                     # Legacy empty plans have no worker or receipts to drain.
@@ -944,7 +935,11 @@ class PushDispatcher:
                 active.abort_event.set()
             return True
 
-        if await finish_handoff(request()) and wait_for_completion:
+        # A pending request blocks submission. Only a committed abort can
+        # stop the worker, including one still waiting to claim its job.
+        with pending_abort(batch_id):
+            accepted = await finish_handoff(request())
+        if accepted and wait_for_completion:
             await self.wait_for_batch(batch_id)
             await self._finalize_orphaned_aborted_batch(
                 batch_id, staged_only=True, local_only=False

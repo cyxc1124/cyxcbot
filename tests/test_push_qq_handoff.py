@@ -134,11 +134,13 @@ async def test_onebot_uses_approved_mention_and_respects_x_batch(monkeypatch, ba
         source_plugin="x_monitor" if batch else "dynamic_monitor"
     )
     guard.at_all = batch
+    guard.confirm_onebot_segment = AsyncMock()
     send = AsyncMock(return_value={"message_id": 1})
     bot = SimpleNamespace(send_group_msg=send)
     monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: [bot])
     await outbound.send_group("10001", Message("body"), at_all=True, can_send=guard)
     send.assert_awaited_once_with(group_id=10001, message=Message("body"))
+    assert guard.confirm_onebot_segment.await_count == int(batch)
 
 
 @pytest.mark.parametrize("code", [40054005, 40054013])

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Collection
+from contextlib import contextmanager
 from typing import NamedTuple
 from weakref import WeakValueDictionary
 
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from shared.adapter.ids import live_room_number
-from shared.push.types import PLUGIN_LIVE_MONITOR
+from shared.push.types import PLUGIN_LIVE_MONITOR, dedupe_kind_for_event_type
 
 type _Scope = tuple[object, ...]
 _PENDING = "push.pending_invalidations"
@@ -31,6 +32,17 @@ class _Fence:
         self.writers = 0
         self.open = asyncio.Event()
         self.open.set()
+        self.expiry_turn: asyncio.Lock | None = None
+
+    def close(self):
+        self.generation += 1
+        self.writers += 1
+        self.open.clear()
+
+    def release(self):
+        self.writers -= 1
+        if self.writers == 0:
+            self.open.set()
 
 
 # Permits and open transactions are the only strong owners. Retiring a queue
@@ -56,9 +68,7 @@ def _release(session: Session, transaction) -> None:
     if transaction.parent is not None:
         return
     for gate in session.info.pop(_PENDING, ()):
-        gate.writers -= 1
-        if gate.writers == 0:
-            gate.open.set()
+        gate.release()
 
 
 def live_recipient(
@@ -70,6 +80,54 @@ def live_recipient(
     if number and sep and live_room_number(prefix) == number:
         event_id = f"{number}:{suffix}"
     return number or room, event_type, event_id, member
+
+
+def _event_scope(item) -> _Scope:
+    source, event = item.source_key, item.event_id
+    kind = dedupe_kind_for_event_type(item.event_type)
+    if item.source_plugin == PLUGIN_LIVE_MONITOR:
+        source, kind, event, _ = live_recipient(source, kind, event, "")
+    return (
+        "event",
+        item.source_plugin,
+        item.platform,
+        source,
+        kind,
+        event,
+        getattr(item, "_pin_round_id", None),
+    )
+
+
+@contextmanager
+def pending_abort(batch_id: int):
+    """Retire permits before scheduling the abort transaction, even on rollback."""
+    gate = _fence(("batch", batch_id))
+    gate.close()
+    try:
+        yield
+    finally:
+        gate.release()
+
+
+async def wait_pending_abort(batch_id: int) -> None:
+    """Let a concurrent abort finish before opening a claim transaction."""
+    gate = _fence(("batch", batch_id))
+    while gate.writers:
+        await gate.open.wait()
+
+
+@contextmanager
+def pending_expiry(item):
+    """Fence every body at observation, before even scheduling the first SQL read."""
+    gate = _fence(_event_scope(item))
+    gate.close()
+    if gate.expiry_turn is None:
+        gate.expiry_turn = asyncio.Lock()
+    try:
+        # Concurrent observations must not commit a later stop before the first.
+        yield gate.expiry_turn
+    finally:
+        gate.release()
 
 
 def invalidate(
@@ -109,9 +167,7 @@ def invalidate(
         gate = _fence((name, value))
         if gate not in pending:
             pending.add(gate)
-            gate.generation += 1
-            gate.writers += 1
-            gate.open.clear()
+            gate.close()
 
 
 def retry_policy_miss(operation):
@@ -213,6 +269,7 @@ class SubmissionPermit:
         scopes = [
             ("source", source),
             ("membership", member),
+            _event_scope(item),
             ("item", item.id),
             ("target", target.id),
             ("batch", batch_id),

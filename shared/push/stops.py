@@ -1,11 +1,11 @@
-"""First witnessed stop of each still-owned plan member."""
+"""First witnessed stop of each fixed plan member."""
 
 from __future__ import annotations
 
 from collections.abc import Collection
 from datetime import datetime
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import ColumnElement, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.db.defaults import utcnow
@@ -61,7 +61,7 @@ async def record_stop(
 ) -> None:
     """Never treat an earlier plan for the same target as its current owner."""
     at = ensure_utc(now) or utcnow()
-    p, t, job = PushPlanTarget, PushQueueTarget, PushDispatchJob
+    p, t = PushPlanTarget, PushQueueTarget
     owners = (
         select(t.owner_batch_id, t.id)
         .where(t.owner_batch_id.is_not(None))
@@ -88,6 +88,36 @@ async def record_stop(
     keys = tuple_(p.batch_id, p.target_pk).in_(owners)
     if disconnected is not None:
         keys &= p.epoch == epoch
+    await _record_matching(db, keys, reason, at, channel_service)
+
+
+async def record_batch_abort(
+    db: AsyncSession,
+    batch_id: int,
+    requested_at: datetime,
+    *,
+    channel_service: ChannelAvailabilityService,
+) -> None:
+    """Called only after accepting an abort, in that same transaction."""
+    p, t = PushPlanTarget, PushQueueTarget
+    owned = select(t.id).where(t.owner_batch_id == batch_id).correlate(None)
+    # Expiry can release the target while the abort waits for its first lock.
+    # A later stop in this plan proves it was still owned at request time.
+    # Only correct that fixed plan, never the target or a subsequent plan.
+    keys = (p.batch_id == batch_id) & (
+        p.target_pk.in_(owned) | (p.stopped_at > requested_at)
+    )
+    await _record_matching(db, keys, "aborted", requested_at, channel_service)
+
+
+async def _record_matching(
+    db: AsyncSession,
+    keys: ColumnElement[bool],
+    reason: str,
+    at: datetime,
+    channel_service: ChannelAvailabilityService | None,
+) -> None:
+    p, t, job = PushPlanTarget, PushQueueTarget, PushDispatchJob
     if db.get_bind().dialect.name == "postgresql":
         # A concurrent settlement can clear ownership while this statement
         # waits for a member lock. Recheck it in a fresh READ COMMITTED snapshot.

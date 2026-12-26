@@ -32,6 +32,28 @@ DYNAMIC_MONITOR_ROOT = PLUGINS_ROOT / "dynamic_monitor"
 LIVE_MONITOR_ROOT = PLUGINS_ROOT / "live_monitor"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def restore_monitor_modules():
+    # These tests load individual files under their real import names. Never
+    # leave a stand-in package in place for matcher tests in the next module.
+    def managed(name):
+        return name in {
+            "plugins",
+            "utils.screenshot",
+            "nonebot_plugin_apscheduler",
+            "nonebot_plugin_orm",
+        } or name.startswith(
+            ("plugins.live_monitor", "plugins.dynamic_monitor", "plugins.x_monitor")
+        )
+
+    original = {k: v for k, v in sys.modules.items() if managed(k)}
+    yield
+    for name in tuple(sys.modules):
+        if managed(name) and name not in original:
+            del sys.modules[name]
+    sys.modules.update(original)
+
+
 def _ensure_package(name: str, path: Path) -> types.ModuleType:
     if name in sys.modules:
         module = sys.modules[name]

@@ -225,6 +225,9 @@ async def approve_release(
 
                 saved = await read_policy(session, lock=True)
                 config = get_config_service()
+                # This read can precede the settings writer's COMMIT reply,
+                # even when the command itself is rejected or rolls back.
+                config.observe_push_policy(saved)
                 interval = max(
                     saved.release_interval(config.push_effective),
                     config.pending_release_interval,

@@ -122,6 +122,10 @@ class LoggedQQApiError(Exception):
         super().__init__(f"{status_code or code} {message}")
 
 
+class QQPreparationThrottledError(LoggedQQApiError):
+    """鉴权或上传受限。这些接口的混合业务码不能证明正文被去重或拒收。"""
+
+
 class QQDeliveryUncertainError(RuntimeError):
     """旧监控只保留错误文本。明确区分未知结果与成功，并阻止自动重放。"""
 
@@ -167,6 +171,8 @@ def can_switch_qq_account(code: int | None) -> bool:
 
 
 def is_qq_throttled(exc: BaseException) -> bool:
+    if isinstance(exc, QQPreparationThrottledError):
+        return True
     code = qq_api_code(exc)
     # 即使 HTTP 同时报告频控，明确的去重和拒收也不再重发。
     return code == 40034100 or (
@@ -183,7 +189,7 @@ def has_qq_message_id(receipt: object) -> bool:
 
 def is_qq_send_rejection(exc: BaseException) -> bool:
     """仅明确拒绝消息的回执允许解除在途登记。网关错误即使带业务码也待核实。"""
-    if isinstance(exc, QQDeliveryUncertainError):
+    if isinstance(exc, (QQDeliveryUncertainError, QQPreparationThrottledError)):
         return False
     if has_qq_message_id(getattr(exc, "body", None)) or has_qq_message_id(exc):
         return False
