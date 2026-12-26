@@ -18,6 +18,9 @@ sidebar_position: 2
 
 ### 推送队列与恢复
 
+用 `./.venv/bin/pytest tests/test_push_cursor_proof.py tests/test_push_legacy_time.py tests/test_push_monitor_capture.py tests/test_push_core_rejection.py tests/test_push_x_legacy_evidence.py` 核对分段凭据、历史时间、旧 X 停止原因与拒收回执。在采集、制卡和进程重启前后退订再加入，确认持续订阅者仍从原进度续发。分段用例应同时覆盖顺序交换、审批后补录、恢复、前缀移除和正文段数变化。提交应答丢失时应在重复恢复后仍然拒绝普通放行。
+
+
 接收人证据、运行批次清理及动态和直播创建事务的专项测试使用 `./.venv/bin/pytest tests/test_push_recipient_evidence.py tests/test_push_retention_expiry.py tests/test_push_target_transactions.py`。验证旧记录重导、别名顺序、退订后轮换、确认后外部失效和恢复两次。
 
 在独立临时库运行 `./.venv/bin/pytest tests/test_push_roster.py tests/test_push_asset_*.py tests/test_push_execution_counts.py tests/test_push_recovery_contract.py`。重点核对同事件两份正文、实际订阅、清理前后与中断重启的结果。按实际升级版本验证空库、旧计划、有历史记录的草稿库和重复升级，检查原始成员、媒体、目标时钟及批次审计。禁止将真实账号作为投递测试目标。

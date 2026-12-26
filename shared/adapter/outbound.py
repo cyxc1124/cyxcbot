@@ -26,6 +26,7 @@ from nonebot.adapters.onebot.v11.exception import ActionFailed as OneBotActionFa
 from nonebot.adapters.onebot.v11.exception import (
     ApiNotAvailable as OneBotApiNotAvailable,
 )
+from nonebot.adapters.onebot.v11.exception import NetworkError as OneBotNetworkError
 from nonebot.adapters.onebot.v11.message import Message
 from nonebot.adapters.qq import Bot as QQBot
 from nonebot.adapters.qq.exception import ActionFailed as QQActionFailed
@@ -73,6 +74,23 @@ OFFICIAL_C2C_REPLY_LIMIT = 4
 _official_locks: dict[str, asyncio.Lock] = {}
 _official_last_sent: dict[str, float] = {}
 PartProgressCallback = Callable[[int], Awaitable[None]]
+
+
+class RequireReceipt:
+    """原监控的活动检查，要求真实回执，不申请推送队列的发送许可。"""
+
+    def __init__(self, active: Callable[[], bool] | None):
+        self.active = active
+
+    def __call__(self) -> bool:
+        return self.active is None or self.active()
+
+
+class OneBotDeliveryUncertainError(RuntimeError):
+    message = "OneBot 送达待核实"
+
+    def __init__(self):
+        super().__init__(self.message)
 
 
 class OfficialReplyLimitError(RuntimeError):
@@ -331,7 +349,7 @@ def _validate_onebot_envelope(result: Any) -> None:
         or (result.get("status") == "ok" and result.get("retcode", 0) in (0, "0"))
     ):
         return
-    raise RuntimeError("OneBot 回执状态无法确认，送达待核实")
+    raise OneBotDeliveryUncertainError()
 
 
 class _OneBotHttpReceipt(HTTPClientMixin):
@@ -522,6 +540,46 @@ class _OneBotPostAdapter:
                 await self.guard.not_sent()
 
 
+async def _legacy_onebot_post(sender: _OneBotPostAdapter, api: str, params: dict):
+    """Keep the native SDK hooks, but verify the envelope before the SDK strips it."""
+
+    async def invoke(hook, _, *args):
+        return await hook(sender.bot, *args)
+
+    def handoff():
+        if not sender.guard():
+            raise DeliveryCancelledError("推送目标已取消")
+        sender.submitted = True
+
+    accepted = None
+
+    async def post(_, api, **data):
+        nonlocal accepted
+        if not sender.native:
+            handoff()
+            accepted = await sender.adapter._call_api(sender.bot, api, **data)
+        elif sender.socket is not None:
+            accepted = await sender._websocket(api, data, handoff)
+        else:
+            accepted = await sender._http(api, data, handoff)
+        return accepted
+
+    view = SimpleNamespace(
+        adapter=SimpleNamespace(_call_api=post),
+        _calling_api_hook={partial(invoke, h) for h in sender.bot._calling_api_hook},
+        _called_api_hook={partial(invoke, h) for h in sender.bot._called_api_hook},
+    )
+    try:
+        await BaseBot.call_api(view, api, **params)
+    except DeliveryCancelledError, OneBotActionFailed:
+        raise
+    except Exception:
+        if sender.submitted:
+            raise OneBotDeliveryUncertainError() from None
+        raise
+    return accepted
+
+
 async def _send_onebot_part(
     can_send: Callable[[], bool] | None,
     bot: Any,
@@ -536,7 +594,7 @@ async def _send_onebot_part(
     try:
         sender = None
         if (
-            take is not None
+            (take is not None or isinstance(can_send, RequireReceipt))
             and isinstance(bot, OneBot)
             and isinstance(send, partial)
             and getattr(send.func, "__func__", None) is OneBot.call_api
@@ -547,14 +605,19 @@ async def _send_onebot_part(
             sender = _OneBotPostAdapter(bot, can_send)
         if at_all_fallback is not None:
             prefix = await _onebot_prefix(
-                sender if sender is not None and sender.native else bot,
+                sender
+                if take is not None and sender is not None and sender.native
+                else bot,
                 str(params["group_id"]),
                 at_all_fallback,
                 can_send,
             )
             params["message"] = prefix + params["message"]
         if sender is not None:
-            receipt = await hooks.invoke(sender.post, api, params)
+            if isinstance(can_send, RequireReceipt):
+                receipt = await _legacy_onebot_post(sender, api, params)
+            else:
+                receipt = await hooks.invoke(sender.post, api, params)
         else:
             await _before_part(can_send)
             if take is not None and not take():
@@ -562,13 +625,23 @@ async def _send_onebot_part(
                 raise DeliveryCancelledError("发送许可已失效")
             async with timeout(_PUSH_REQUEST_TIMEOUT if take is not None else None):
                 receipt = await send(**params)
+    except (TimeoutError, OneBotNetworkError) as exc:
+        if isinstance(can_send, RequireReceipt):
+            raise OneBotDeliveryUncertainError() from exc
+        raise
     except OneBotActionFailed as exc:
+        if isinstance(can_send, RequireReceipt) and not _onebot_explicit_rejection(
+            exc.info
+        ):
+            raise OneBotDeliveryUncertainError() from exc
         if getattr(can_send, "in_flight", False) and _onebot_explicit_rejection(
             exc.info
         ):
             await can_send.not_sent(attempted=True)
         raise
-    if not getattr(can_send, "in_flight", False):
+    if not isinstance(can_send, RequireReceipt) and not getattr(
+        can_send, "in_flight", False
+    ):
         return
     # SDK 对异步受理同样返回 data。只认可实际的消息号，部分实现使用有符号 int32。
     if (
@@ -581,6 +654,8 @@ async def _send_onebot_part(
             mid = int(mid)
         if type(mid) is int and mid != 0:
             return
+    if isinstance(can_send, RequireReceipt):
+        raise OneBotDeliveryUncertainError()
     raise RuntimeError("OneBot 未返回有效消息号，送达待核实")
 
 
@@ -1094,8 +1169,10 @@ async def _send_official_parts(
                         can_send=can_send,
                         hooks=hooks,
                     )
-                    if getattr(can_send, "in_flight", False) or (
-                        event is None and isinstance(receipt, dict)
+                    if (
+                        getattr(can_send, "in_flight", False)
+                        or isinstance(can_send, RequireReceipt)
+                        or (event is None and isinstance(receipt, dict))
                     ):
                         _check_qq_receipt(receipt)
                     if limited:
@@ -1363,7 +1440,7 @@ async def send_group(
                     message=message,
                     at_all_fallback=at_all_fallback if at_all else None,
                 )
-            except DeliveryCancelledError:
+            except DeliveryCancelledError, OneBotDeliveryUncertainError:
                 raise
             except Exception as exc:
                 if getattr(can_send, "in_flight", False):
@@ -1442,7 +1519,7 @@ async def send_user(
                     user_id=int(uid),
                     message=message,
                 )
-            except DeliveryCancelledError:
+            except DeliveryCancelledError, OneBotDeliveryUncertainError:
                 raise
             except Exception as exc:
                 if getattr(can_send, "in_flight", False):

@@ -198,7 +198,7 @@ def is_terminal_qq_error_text(error: str | None) -> bool:
         code = int((error or "").split(maxsplit=1)[0])
     except ValueError, IndexError:
         return False
-    return code in _TERMINAL
+    return is_terminal_qq_code(code)
 
 
 def note_qq_api_error(exc: BaseException, *, target: str) -> LoggedQQApiError | None:

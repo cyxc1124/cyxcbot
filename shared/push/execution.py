@@ -841,7 +841,14 @@ class BatchExecution:
             )
 
     async def _send(self, item, target, registration, prepared, guard, lease):
+        from shared.push.legacy_compat import legacy_x_layout_matches
         from shared.push.media import onebot_body_fingerprint, restored_onebot_body
+
+        if not legacy_x_layout_matches(item, target, prepared, at_all=self.at_all):
+            self.reasons[item.id].append(
+                "旧 X 群提醒与正文的分段位置无法核实，暂停续发"
+            )
+            return False
 
         start, _ = resolve_effective_start(target, at_all=self.at_all)
         fingerprint = prepared.body_fingerprint()
@@ -909,6 +916,9 @@ class BatchExecution:
         prefix = at_all and target.channel in prepared.at_all_prefix_channels
         body_parts = prepared.total_parts_by_channel.get(target.channel)
         total = body_parts + int(prefix) if body_parts is not None else None
+        if target.part_progress and at_all and not prefix:
+            self.reasons[item.id].append("群提醒布局发生变化，无法核实原分段")
+            return False
         # Dropping a prefix renumbers the wire cursor, not the reserved DB offset.
         guard.at_all = at_all
         guard.prefix = prefix
@@ -925,6 +935,8 @@ class BatchExecution:
                 fingerprint,
                 compatible_fingerprints=compatible,
                 restored_from=restored_from,
+                prefix=prefix,
+                frozen_segments=prepared.frozen_segments,
                 total_parts=total,
             )
 

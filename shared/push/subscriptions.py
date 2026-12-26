@@ -14,7 +14,7 @@ from shared.adapter.ids import live_room_number, normalize_target_id
 from shared.db.defaults import utcnow
 from shared.db.models import PushSubscriptionState
 from shared.push.permit import invalidate
-from shared.push.types import PLUGIN_LIVE_MONITOR, ensure_utc
+from shared.push.types import PLUGIN_LIVE_MONITOR, ensure_utc, from_unix_timestamp
 
 
 def canonical_member(name: str) -> str:
@@ -164,6 +164,17 @@ async def _members(db, plugin, key, recipients, lock, event_time):
             .filter_by(source_plugin=plugin, source_key=key)
             .execution_options(populate_existing=True)
         )
+    return members_at(row, recipients, event_time)
+
+
+def members_at(
+    row: PushSubscriptionState | None,
+    recipients: Iterable[str],
+    event_time: datetime | None,
+    *,
+    legacy_pending: bool = False,
+) -> dict[str, str]:
+    """Apply subscription history to an already loaded row, including a batched restore."""
     if row is None or row.members is None:
         return dict.fromkeys(recipients, "")
     members = canonical_scope(row.members.items())
@@ -173,12 +184,42 @@ async def _members(db, plugin, key, recipients, lock, event_time):
     for name in recipients:
         if name not in members:
             continue
+        if (
+            legacy_pending
+            and members[name]
+            and (published is None or name not in starts)
+        ):
+            # 旧快照没有订阅 ID，不能把当前身份补写成原身份。
+            continue
         if published is not None and name in starts:
             joined = ensure_utc(datetime.fromisoformat(starts[name]))
             if published < joined:
                 continue
         scope[name] = members[name]
     return scope
+
+
+def pending_members(
+    row: PushSubscriptionState | None,
+    groups: list[str],
+    users: list[str],
+    *,
+    observed_at: float | None,
+    event_time: float | None = None,
+) -> tuple[list[str], list[str]]:
+    """Keep the saved addresses and order, never rebuilding an emptied pending list."""
+    if row is None or row.members is None or not (groups or users):
+        return groups, users
+    times = [at for at in (observed_at, event_time) if at is not None]
+    cutoff = from_unix_timestamp(min(times)) if times else None
+    group_keys = [(value, canonical_member(f"group:{value}")) for value in groups]
+    user_keys = [(value, canonical_member(f"user:{value}")) for value in users]
+    names = (name for _, name in group_keys + user_keys)
+    eligible = members_at(row, names, cutoff, legacy_pending=True)
+    return (
+        [value for value, name in group_keys if name in eligible],
+        [value for value, name in user_keys if name in eligible],
+    )
 
 
 async def sync_live_starts(db: AsyncSession, sources: set[str]) -> None:

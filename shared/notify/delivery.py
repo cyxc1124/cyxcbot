@@ -87,6 +87,45 @@ DeliveryProgressCallback = Callable[[str, str, int], Awaitable[None]]
 PENDING_DELIVERY_MAX_AGE_SECONDS = 6 * 3600
 
 
+def valid_snapshot_time(value: object) -> float | None:
+    if type(value) in (int, float) and 0 < value <= time.time():
+        return value
+    return None
+
+
+def pending_event_time(data: dict) -> float | None:
+    if data.get("event_time_reliable") is True:
+        return valid_snapshot_time(data.get("event_time"))
+    return None
+
+
+def pending_observed_at(data: dict) -> float | None:
+    # 旧版会把首次加载时间回写为 created_at，单凭该字段无法核实原观测。
+    if data.get("created_at_verified") is True:
+        created = valid_snapshot_time(data.get("created_at"))
+        observed = valid_snapshot_time(data.get("observed_at", created))
+        if created and observed and observed <= created:
+            return observed
+    return None
+
+
+@dataclass(eq=False)
+class DeliveryCapture:
+    """本次采集开始时的收件人。异步准备期间热重载只能缩小这份名单。"""
+
+    source: str
+    groups: list[str]
+    users: list[str]
+    observed_at: float = field(default_factory=time.time)
+
+
+def retain_recipients(
+    delivery: DeliveryCapture | PendingDelivery, groups: list[str], users: list[str]
+) -> None:
+    delivery.groups = [gid for gid in delivery.groups if gid in groups]
+    delivery.users = [uid for uid in delivery.users if uid in users]
+
+
 @dataclass
 class PendingDelivery:
     message: Message
@@ -96,6 +135,9 @@ class PendingDelivery:
     group_starts: dict[str, int] = field(default_factory=dict)
     user_starts: dict[str, int] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
+    created_at_verified: bool = True
+    observed_at: float | None = None
+    verified_event_time: float | None = None
     _media_references: dict[str, tuple[str, float]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -104,7 +146,7 @@ class PendingDelivery:
         return (now or time.time()) - self.created_at > PENDING_DELIVERY_MAX_AGE_SECONDS
 
     def to_data(self) -> dict:
-        return {
+        data = {
             "message": externalize_segments(
                 [
                     {"type": segment.type, "data": segment.data}
@@ -118,10 +160,17 @@ class PendingDelivery:
             "group_starts": self.group_starts,
             "user_starts": self.user_starts,
             "created_at": self.created_at,
+            "created_at_verified": self.created_at_verified,
         }
+        if self.observed_at is not None:
+            data["observed_at"] = self.observed_at
+        if self.verified_event_time is not None:
+            data.update(event_time=self.verified_event_time, event_time_reliable=True)
+        return data
 
     @classmethod
     def from_data(cls, data: dict) -> "PendingDelivery":
+        observed_at = pending_observed_at(data)
         return cls(
             message=Message(
                 MessageSegment(**segment)
@@ -132,6 +181,9 @@ class PendingDelivery:
             at_all=data["at_all"],
             group_starts=data["group_starts"],
             user_starts=data["user_starts"],
-            # 旧状态没有时间戳：从加载时开始计时。
-            created_at=data.get("created_at", time.time()),
+            # 无来源的旧时间仍可用于重试计时，首次补写后沿用同一起点。
+            created_at=valid_snapshot_time(data.get("created_at")) or time.time(),
+            created_at_verified=observed_at is not None,
+            observed_at=observed_at if "observed_at" in data else None,
+            verified_event_time=pending_event_time(data),
         )

@@ -52,6 +52,7 @@ from shared.push.types import (
     QUEUE_STATUS_IGNORED,
     QUEUE_STATUS_PENDING,
     SENDABLE_TARGET_STATUSES,
+    TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
     TERMINAL_QUEUE_STATUSES,
@@ -214,7 +215,10 @@ async def _merge_evidence(
                     current.owner_batch_id,
                     {
                         "confirm": "legacy_confirmed",
+                        "reject": "legacy_rejected",
                         "advance": "legacy_progress",
+                        "partial_unknown": "legacy_conflict",
+                        "metadata": "legacy_progress",
                         "conflict": "legacy_conflict",
                     }[action],
                     target_pk=current.id,
@@ -232,19 +236,29 @@ async def _merge_evidence(
                 await mark_import_conflict(db, current)
             current.status = TARGET_STATUS_UNCERTAIN
             current.last_error = "历史回执与原分段计划冲突，送达待核实"
+        elif action == "partial_unknown":
+            current.status = TARGET_STATUS_UNCERTAIN
+            current.last_error = plan.last_error or "后续分段送达待核实"
+        elif action == "reject":
+            current.status = TARGET_STATUS_REJECTED
+            current.last_error = plan.last_error or "历史投递已被明确拒绝"
         elif action == "confirm":
             current.status = TARGET_STATUS_SENT
             current.sent_at = ensure_utc(plan.sent_at) or now
             current.last_error = None
         # The approved cursor and any reservation still describe the actual
         # transport. Importing a completion must never advance either of them.
-        if action in ("advance", "metadata") or (action == "confirm" and not sealed):
+        if action in ("advance", "partial_unknown", "metadata") or (
+            action == "confirm" and not sealed
+        ):
             if plan.part_progress > current.part_progress:
                 current.part_progress = plan.part_progress
                 current.had_at_all_prefix = plan.had_at_all_prefix
             if current.total_parts is None:
                 current.total_parts = plan.total_parts
-            if not current.plan_fingerprint:
+            if not current.plan_fingerprint and (
+                not current.part_progress or action in ("advance", "partial_unknown")
+            ):
                 current.plan_fingerprint = plan.plan_fingerprint
         if db.is_modified(current):
             current.updated_at = now
@@ -319,6 +333,47 @@ async def _merge(
     return EnqueueOutcome(action, item.id, item.dedupe_key, len(additions))
 
 
+async def _hold_legacy_x_replays(db, request, plans, scope, rows, match, now):
+    """A deferred X roster can predate rendering and even a template change.
+
+    A later stop belongs to the same original recipient. It can withdraw
+    ordinary replay, never attest a different snapshot's cursor or success.
+    """
+    stops = {
+        name: replace(plan, status=TARGET_STATUS_UNCERTAIN, evidence_kind="conflict")
+        for name, plan in plans.items()
+        if plan.status
+        in (TARGET_STATUS_SENT, TARGET_STATUS_REJECTED, TARGET_STATUS_UNCERTAIN)
+        or plan.part_progress
+    }
+    if not stops:
+        return
+    for row in rows:
+        if row is match or row.status not in ACTIVE_QUEUE_STATUSES:
+            continue
+        payload = _payload(row.payload_json) or {}
+        if "legacy_fingerprint" not in payload:
+            continue
+        # The old full roster owns the event even if preparing the tweet
+        # changed its fingerprint. Explicitly scoped, separate snapshots
+        # without this roster flag can only attest their own exact body.
+        if request.subscription_scope is not None and not any(
+            str(data.get("legacy_fingerprint") or "").startswith(X_ROSTER_PREFIX)
+            for data in (payload, request.payload or {})
+        ):
+            continue
+        observations = {}
+        for target in row.targets:
+            name = member_name(target)
+            if name not in stops or target.subscription_id != scope[name]:
+                continue
+            observations[name] = stops[name]
+        if observations:
+            await _merge(
+                db, row, request, Roster(observations=observations), scope, now
+            )
+
+
 async def ingest(
     db: AsyncSession,
     request: PushEnqueueRequest,
@@ -341,7 +396,8 @@ async def ingest(
     plans = index_targets(request)
     for name, plan in plans.items():
         if (
-            plan.status in (TARGET_STATUS_SENT, TARGET_STATUS_UNCERTAIN)
+            plan.status
+            in (TARGET_STATUS_SENT, TARGET_STATUS_UNCERTAIN, TARGET_STATUS_REJECTED)
             or plan.part_progress
             or plan.total_parts is not None
             or plan.plan_fingerprint
@@ -497,6 +553,8 @@ async def ingest(
 
     # Old queue rows may have no original roster. A modern capture can
     # substantiate a receipt for a known member, never reconstruct an old list.
+    if request.event_type == EVENT_TYPE_TWEET and legacy_request(request):
+        await _hold_legacy_x_replays(db, request, plans, scope, rows, match, now)
     roster = resolve_roster(
         plans,
         scope,

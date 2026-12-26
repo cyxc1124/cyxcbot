@@ -30,6 +30,7 @@ STOP_REASONS = {
     "unverifiable": "当前状态无法核实",
     "not_sent": "本次未提交",
     "unsubscribed": "目标已取消订阅或停用",
+    "legacy_rejected": "历史投递已被明确拒绝",
     "legacy_confirmed": "已补录同一正文的送达记录",
     "legacy_progress": "已补录同一正文的分段进度",
     "legacy_conflict": "补录进度与原计划冲突，等待核实",
