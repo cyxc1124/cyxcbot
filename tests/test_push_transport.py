@@ -119,7 +119,14 @@ async def test_onebot_requires_message_id(
         (200, {"code": 40034101}, "uncertain"),
         (200, {"code": 40054010, "id": "conflicting"}, "uncertain"),
         (202, {"code": 40054010}, "uncertain"),
+        (400, {"code": 40054010, "id": "conflicting"}, "uncertain"),
+        (401, {"id": "conflicting"}, "uncertain"),
+        (403, {"id": "conflicting"}, "uncertain"),
+        (404, {"id": "conflicting"}, "uncertain"),
+        (405, {"id": "conflicting"}, "uncertain"),
+        (429, {"id": "conflicting"}, "uncertain"),
         (400, {"code": 40054010}, "sent"),
+        (400, {"code": 40054010, "id": " "}, "sent"),
         (403, {"code": 40034101}, "sent"),
         (502, {"code": 502}, "uncertain"),
         (503, {"code": 40054010}, "uncertain"),
@@ -134,7 +141,7 @@ async def test_qq_message_receipt(
     from nonebot.drivers import Response
     from yarl import URL
 
-    calls = []
+    calls, authorizations = [], []
 
     class Transport:
         _call_api = Adapter._call_api
@@ -147,6 +154,7 @@ async def test_qq_message_receipt(
 
         async def request(self, request):
             if request.url.path == "/ready":
+                authorizations.append(self)
                 return Response(200, content=b'{"access_token":"","expires_in":3600}')
             assert request.url.path.endswith("/messages")
             calls.append((self, request.json["content"]))
@@ -155,7 +163,7 @@ async def test_qq_message_receipt(
             return Response(status, content=json.dumps(body).encode())
 
     # 自动调度不能重试单一账号，人工放行不能切换到另一个账号继续尝试。
-    automatic = status == 502
+    automatic = status in {429, 502}
     bots = [
         Bot(Transport(), str(i), SimpleNamespace(id=str(i), secret=""))
         for i in range(1 if automatic else 2)
@@ -165,17 +173,18 @@ async def test_qq_message_receipt(
     target = await _dispatch_text(
         dispatcher_env, scope, "OPENID_B", automatic=automatic
     )
-    if status == 400:
+    if status == 400 and expected == "sent":
         assert calls == [
             (bots[0].adapter, "hello https://example.invalid/"),
             (bots[0].adapter, "hello"),
         ]
-    elif status == 403:
+    elif status == 403 and expected == "sent":
         assert calls == [
             (bot.adapter, "hello https://example.invalid/") for bot in bots
         ]
     else:
         assert len(calls) == 1
+        assert authorizations == [bots[0].adapter]
     assert target.status == expected
     assert target.part_progress == int(expected == "sent")
 

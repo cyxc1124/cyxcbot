@@ -3,8 +3,10 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from nonebot.adapters import Bot as BaseBot
 from nonebot.adapters.onebot.store import ResultStore
 from nonebot.adapters.onebot.v11 import Adapter, Bot
+from nonebot.adapters.onebot.v11.config import Config
 from nonebot.drivers import Request, Response
 from nonebot.drivers.fastapi import FastAPIWebSocket
 from sqlalchemy import select
@@ -15,6 +17,7 @@ from test_push_transport import dispatcher_env as dispatcher_env
 
 from shared.adapter import outbound
 from shared.db.models import PushAttempt, PushDispatchJob, PushTargetClock
+from shared.push.permit import SubmissionPermit
 
 
 async def facts(dispatcher):
@@ -106,7 +109,10 @@ async def test_onebot_http_response_facts(
     assert len(clocks) == 1 and phases == ["closed"]
 
 
-@pytest.mark.parametrize("arrival", ["during_send", "after_send"])
+@pytest.mark.parametrize(
+    "arrival",
+    ["during_send", "after_send", "send_failure", "send_cancel", "fetch_cancel"],
+)
 async def test_onebot_ws_immediate_echo(dispatcher_env, monkeypatch, arrival):
     dispatcher = dispatcher_env[1]
     store = ResultStore()
@@ -114,6 +120,7 @@ async def test_onebot_ws_immediate_echo(dispatcher_env, monkeypatch, arrival):
     receiver_finished = asyncio.Event()
     frames = asyncio.Queue()
     requests = []
+    sender = None
     echo_order = []
     monkeypatch.setattr(Adapter, "_result_store", store)
 
@@ -131,6 +138,11 @@ async def test_onebot_ws_immediate_echo(dispatcher_env, monkeypatch, arrival):
             (int(data["echo"]) in store._futures, reply["data"]["message_id"])
         )
         # The OneBot SDK uses this entry point when its receive loop sees a frame.
+        if arrival in {"send_failure", "send_cancel"}:
+            # 唤醒发送协程排在 SDK 的 fetch 协程之前，回执已到达。
+            receiver_finished.set()
+        if arrival == "fetch_cancel":
+            sender.cancel()
         Adapter.json_to_event(reply)
         receiver_finished.set()
 
@@ -138,14 +150,20 @@ async def test_onebot_ws_immediate_echo(dispatcher_env, monkeypatch, arrival):
         return {"type": "websocket.connect"}
 
     async def asgi_send(frame):
+        nonlocal sender
         if frame["type"] == "websocket.accept":
             return
+        sender = asyncio.current_task()
         request = json.loads(frame["text"])
         requests.append(request)
         frames.put_nowait(request)
-        if arrival == "during_send":
+        if arrival in {"during_send", "send_failure", "send_cancel"}:
             # The same protocol frame is visible to the peer as the send yields.
             await receiver_finished.wait()
+            if arrival == "send_failure":
+                raise OSError("disconnected")
+            if arrival == "send_cancel":
+                raise asyncio.CancelledError
 
     websocket = FastAPIWebSocket(
         request=Request("GET", "ws://onebot.invalid/"),
@@ -191,3 +209,114 @@ async def test_onebot_ws_immediate_echo(dispatcher_env, monkeypatch, arrival):
         assert len(clocks) == 1 and phases == ["closed"]
     finally:
         await asyncio.wait_for(server, 1)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["missing", "conflicting", "rejected", "timeout", "echo_at_timeout"]
+)
+async def test_onebot_ws_failure_requires_unambiguous_echo(
+    dispatcher_env, monkeypatch, outcome
+):
+    store = ResultStore()
+    monkeypatch.setattr(Adapter, "_result_store", store)
+    requests, backup = [], []
+    if outcome == "echo_at_timeout":
+        fetch = store.fetch
+
+        async def expire_on_wakeup(seq, wait):
+            # 让 SDK 超时回调先于已收到 echo 的等待任务恢复，模拟同轮到达。
+            async with asyncio.timeout(0):
+                return await fetch(seq, wait)
+
+        monkeypatch.setattr(store, "fetch", expire_on_wakeup)
+
+    async def send(frame):
+        echo = json.loads(frame)["echo"]
+        requests.append(echo)
+        if outcome == "timeout":
+            return
+        if outcome == "echo_at_timeout":
+            Adapter.json_to_event(
+                dict(echo=echo, status="ok", data={"message_id": 753})
+            )
+            return
+        if outcome != "missing":
+            reply = dict(echo=echo, status="failed", retcode=100)
+            if outcome == "conflicting":
+                reply["data"] = {"message_id": 753}
+            Adapter.json_to_event(reply)
+        raise OSError("disconnected")
+
+    class Transport:
+        _call_api = Adapter._call_api
+        connections = {"1": SimpleNamespace(send=send)}
+        config = SimpleNamespace(api_timeout=0.05)
+        _result_store = store
+
+    bots = [Bot(Transport(), "1"), _http_bot(monkeypatch, backup)]
+    monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: bots)
+    target = await _dispatch_text(dispatcher_env, "user", "10001")
+    attempts, clocks, phases = await facts(dispatcher_env[1])
+    assert len(requests) == 1 and not store._futures
+    if outcome == "echo_at_timeout":
+        assert not backup
+        assert (target.status, target.part_progress) == ("sent", 1)
+        assert attempts == [("body:0", "confirmed")]
+    elif outcome == "rejected":
+        assert backup == ["/send_private_msg"]
+        assert (target.status, target.part_progress) == ("sent", 1)
+        assert attempts == [("body:0", "rejected"), ("body:0", "confirmed")]
+    else:
+        assert not backup
+        assert (target.status, target.part_progress) == ("uncertain", 0)
+        assert attempts == [("body:0", "unknown")]
+    assert len(clocks) == 1 and phases == ["closed"]
+
+
+@pytest.mark.parametrize("route", ["removed", "closed", "invalid", "no_backup"])
+async def test_onebot_no_route_does_not_consume_permit(
+    dispatcher_env, monkeypatch, route
+):
+    first_posts, backup_posts, permits = [], [], []
+    first = _http_bot(monkeypatch, first_posts)
+    backup = _http_bot(monkeypatch, backup_posts)
+    first.adapter._result_store = ResultStore()
+    first.adapter.onebot_config = Config(
+        onebot_api_roots={"1": "ftp://onebot.invalid/"} if route == "invalid" else {}
+    )
+
+    async def send(frame):
+        first_posts.append(frame)
+
+    socket = SimpleNamespace(send=send, closed=False)
+    first.adapter.connections["1"] = socket
+
+    async def disconnect(bot, api, data):
+        if bot is first:
+            if route == "closed":
+                socket.closed = True
+            else:
+                first.adapter.connections.clear()
+
+    take = SubmissionPermit.take
+
+    def capture(permit, attempt):
+        permits.append(attempt)
+        return take(permit, attempt)
+
+    monkeypatch.setattr(SubmissionPermit, "take", capture)
+    monkeypatch.setattr(BaseBot, "_calling_api_hook", {disconnect})
+    bots = [first] if route == "no_backup" else [first, backup]
+    monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: bots)
+    target = await _dispatch_text(dispatcher_env, "user", "10001")
+    attempts, clocks, phases = await facts(dispatcher_env[1])
+    assert not first_posts and phases == ["closed"]
+    if route == "no_backup":
+        assert not permits and not clocks
+        assert attempts == [("body:0", "not_sent")]
+        assert (target.status, target.part_progress) == ("failed", 0)
+    else:
+        assert backup_posts == ["/send_private_msg"]
+        assert len(permits) == len(clocks) == 1
+        assert attempts == [("body:0", "not_sent"), ("body:0", "confirmed")]
+        assert (target.status, target.part_progress) == ("sent", 1)

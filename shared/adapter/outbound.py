@@ -23,8 +23,12 @@ from nonebot.adapters.onebot.store import ResultStore
 from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter
 from nonebot.adapters.onebot.v11 import Bot as OneBot
 from nonebot.adapters.onebot.v11.exception import ActionFailed as OneBotActionFailed
+from nonebot.adapters.onebot.v11.exception import (
+    ApiNotAvailable as OneBotApiNotAvailable,
+)
 from nonebot.adapters.onebot.v11.message import Message
 from nonebot.adapters.qq import Bot as QQBot
+from nonebot.adapters.qq.exception import ActionFailed as QQActionFailed
 from nonebot.adapters.qq.exception import NetworkError as QQNetworkError
 from nonebot.adapters.qq.exception import UnauthorizedException
 from nonebot.drivers import HTTPClientMixin, Request, Response
@@ -44,6 +48,7 @@ from shared.adapter.inbound import (
     user_id_of,
 )
 from shared.adapter.qq_errors import (
+    has_qq_message_id,
     is_qq_send_rejection,
     note_qq_api_error,
     qq_api_code,
@@ -349,6 +354,9 @@ class _OneBotHttpReceipt(HTTPClientMixin):
         return self.driver.stream_request(*args, **kwargs)
 
     async def request(self, setup: Request) -> Response:
+        # WS 断开且未配置 API 根地址时，SDK 会拼出相对路径 None/<api>。
+        if setup.url.scheme not in {"http", "https"} or not setup.url.host:
+            raise OneBotApiNotAvailable
         self.take()
         response = await self.driver.request(setup)
         if 200 <= response.status_code < 300 and response.content:
@@ -371,28 +379,32 @@ class _OneBotPostAdapter:
 
     async def _websocket(self, adapter, socket, api, data):
         store = adapter._result_store
-        waiter = None
+        waiter = reply = None
         seq = store.get_seq()
 
+        def received() -> bool:
+            return (
+                reply is not None
+                and reply.done()
+                and not reply.cancelled()
+                and reply.exception() is None
+            )
+
         async def send(frame):
-            nonlocal waiter
+            nonlocal waiter, reply
             self._take()
             if isinstance(store, ResultStore):
-                # The SDK installs its echo listener on entry to fetch(). Run
-                # that step synchronously before the socket can yield a reply.
+                # SDK 在 fetch 入口登记 echo。发送前保留该 Future，避免同轮取消
+                # 或超时清理掉已收到的回执，此时 fetch 任务可能尚未恢复。
                 waiter = asyncio.create_task(
                     store.fetch(seq, data.get("_timeout", adapter.config.api_timeout)),
                     eager_start=True,
                 )
+                reply = getattr(store, "_futures", {}).get(seq, waiter)
             try:
                 await socket.send(frame)
             except Exception, asyncio.CancelledError:
-                if (
-                    waiter is None
-                    or not waiter.done()
-                    or waiter.cancelled()
-                    or waiter.exception()
-                ):
+                if not received():
                     raise
 
         async def fetch(number, wait):
@@ -401,10 +413,10 @@ class _OneBotPostAdapter:
             else:
                 try:
                     result = await asyncio.shield(waiter)
-                except asyncio.CancelledError:
-                    if not waiter.done() or waiter.cancelled():
+                except asyncio.CancelledError, TimeoutError:
+                    if not received():
                         raise
-                    result = waiter.result()
+                    result = reply.result()
             _validate_onebot_envelope(result)
             return result
 
@@ -435,7 +447,7 @@ class _OneBotPostAdapter:
                 async with timeout(_PUSH_REQUEST_TIMEOUT):
                     return await adapter._call_api(self.bot, api, **data)
             socket = adapter.connections.get(self.bot.self_id)
-            if socket:
+            if socket and not getattr(socket, "closed", False):
                 async with timeout(_PUSH_REQUEST_TIMEOUT):
                     return await self._websocket(adapter, socket, api, data)
             else:
@@ -507,11 +519,12 @@ async def _send_onebot_part(
 
 
 def _check_qq_receipt(receipt: Any) -> None:
-    if isinstance(receipt, dict):
-        mid, code = receipt.get("id"), receipt.get("code")
-    else:
-        mid, code = getattr(receipt, "id", None), getattr(receipt, "code", None)
-    if not isinstance(mid, str) or not mid.strip() or code not in (None, 0, "0"):
+    code = (
+        receipt.get("code")
+        if isinstance(receipt, dict)
+        else getattr(receipt, "code", None)
+    )
+    if not has_qq_message_id(receipt) or code not in (None, 0, "0"):
         raise RuntimeError("官方 QQ 未返回有效消息回执，送达待核实")
 
 
@@ -620,6 +633,11 @@ class _QQPostAdapter:
             request.timeout = _PUSH_REQUEST_TIMEOUT
             async with timeout(_PUSH_REQUEST_TIMEOUT):
                 response = await self._adapter.request(request)
+        # SDK 遇 401 会主动重发，遇 404/405 会丢弃响应体，必须先检查矛盾回执。
+        if response.status_code in {401, 404, 405} and has_qq_message_id(
+            QQActionFailed(response).body
+        ):
+            raise RuntimeError("官方 QQ 错误响应同时带有消息 ID，送达待核实")
         if response.status_code == 401:
             not_sent = getattr(self._can_send, "not_sent", None)
             if not_sent is not None:
