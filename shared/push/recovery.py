@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -44,6 +45,8 @@ from shared.push.types import (
     QUEUE_STATUS_SENDING,
     REASON_CHANNEL_OFFLINE,
     REASON_ONLINE_TIMEOUT,
+    SENDABLE_TARGET_STATUSES,
+    TARGET_STATUS_FAILED,
     TARGET_STATUS_PENDING,
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
@@ -138,6 +141,43 @@ async def _expired_receipts(
     return facts
 
 
+async def _current_failures(
+    db: AsyncSession, item_ids: list[int], batch_id: int | None
+) -> set[int]:
+    """A handler result or the last submitted part can prove a failure before audit."""
+    t, plan, attempt = PushQueueTarget, PushPlanTarget, PushAttempt
+    last_receipt = (
+        select(attempt.status)
+        .where(
+            attempt.target_pk == t.id,
+            attempt.batch_id == t.owner_batch_id,
+            attempt.status.in_(("confirmed", "rejected", "unknown")),
+        )
+        .order_by(attempt.id.desc())
+        .limit(1)
+        .correlate(t)
+        .scalar_subquery()
+    )
+    failures = (
+        select(t.id)
+        .outerjoin(
+            plan, and_(plan.target_pk == t.id, plan.batch_id == t.owner_batch_id)
+        )
+        .where(
+            t.item_id.in_(item_ids),
+            t.owner_batch_id.is_not(None),
+            t.status.in_(SENDABLE_TARGET_STATUSES),
+            or_(
+                plan.failure_recorded.is_(True),
+                last_receipt.in_(("rejected", "unknown")),
+            ),
+        )
+    )
+    if batch_id is not None:
+        failures = failures.where(t.owner_batch_id == batch_id)
+    return set(await db.scalars(failures))
+
+
 async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
     # Expiration can release non-flight members before their batch is audited.
     plans = (
@@ -193,6 +233,8 @@ async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
                 plans.where(PushQueueTarget.item_id.in_(expired))
             ):
                 membership[target_pk].add(bid)
+        active = [r.id for r in items if r.status not in TERMINAL_QUEUE_STATUSES]
+        failures = await _current_failures(db, active, batch_id) if active else set()
         pending = defaultdict(list)
         for row in items:
             for target in row.targets:
@@ -205,7 +247,7 @@ async def _item_pages(db: AsyncSession, batch_id: int | None, page_size: int):
         interrupted = {}
         for bid, target_ids in pending.items():
             interrupted.update(await interrupt_attempts(db, bid, target_ids))
-        yield items, membership, receipts, interrupted
+        yield items, membership, receipts, interrupted, failures
 
 
 def _audit_result(
@@ -216,6 +258,7 @@ def _audit_result(
     prior: str | None,
     receipts: dict[tuple[int, int], set[str]],
     *,
+    unfinished: bool = False,
     timed_out: bool = False,
     channels_lost: bool = False,
 ) -> tuple[str, bool, str | None] | None:
@@ -243,11 +286,7 @@ def _audit_result(
             if in_flight or "unknown" in facts
             else "事件失效前已发出的请求收到回执"
         )
-    unfinished = in_flight or (
-        not timed_out
-        and not terminal
-        and any(t.status == TARGET_STATUS_PENDING for t in members)
-    )
+    unfinished = in_flight or (unfinished and not timed_out)
     # Initial channel loss interrupts the current approval. A failed or
     # uncertain target can still carry the result of an earlier approval.
     outcome = attempt_outcome(
@@ -309,7 +348,7 @@ async def recover_interrupted(
             offline_auto = True
     reverted = 0
     intervals = {}
-    async for items, membership, receipts, interrupted in _item_pages(
+    async for items, membership, receipts, interrupted, failures in _item_pages(
         db, batch_id, page_size
     ):
         history = []
@@ -318,6 +357,7 @@ async def recover_interrupted(
             by_batch = defaultdict(list)
             in_flight = set()
             released = []
+            ambiguous = set()
             for target in row.targets:
                 owner = target.owner_batch_id
                 if batch_id is not None and owner not in (None, batch_id):
@@ -336,6 +376,7 @@ async def recover_interrupted(
                         interrupted.get(target.id),
                     ):
                         in_flight.add(owner)
+                        ambiguous.add(target.id)
                         if terminal and target.status == TARGET_STATUS_UNCERTAIN:
                             target.last_error = (
                                 "提醒已失效，在途请求送达情况未知，不能重发"
@@ -345,12 +386,25 @@ async def recover_interrupted(
             timed_out = False
             for bid, members in by_batch.items():
                 batch = batches[bid]
+                unfinished = set()
+                if not terminal:
+                    for t in members:
+                        if t.id in failures:
+                            if t.status == TARGET_STATUS_PENDING:
+                                # Rejection committed before the handler's aggregate result.
+                                t.status = TARGET_STATUS_FAILED
+                                t.last_error = "平台已拒绝本次发送"
+                        elif (
+                            t.status in SENDABLE_TARGET_STATUSES
+                            and t.id not in ambiguous
+                        ):
+                            unfinished.add(t.id)
                 timed_out = bool(
                     deadline_reached
                     and not terminal
                     and not batch.abort_requested
                     and batch.trigger_mode == TRIGGER_MODE_AUTO
-                    and any(t.status == TARGET_STATUS_PENDING for t in members)
+                    and unfinished
                 )
                 result = _audit_result(
                     members,
@@ -359,6 +413,7 @@ async def recover_interrupted(
                     bid in in_flight,
                     outcomes[bid].get(row.id),
                     receipts,
+                    unfinished=bool(unfinished),
                     timed_out=timed_out,
                     channels_lost=channels_lost and not timed_out,
                 )
@@ -388,6 +443,18 @@ async def recover_interrupted(
                         else f"{cause}，按已确认的投递进度结算"
                     ),
                 )
+                if unfinished:
+                    # Keep the old error and verification requirement on the queue,
+                    # but do not charge a previous attempt to this approval's audit.
+                    entry = replace(
+                        entry,
+                        targets=tuple(
+                            replace(snapshot, status=TARGET_STATUS_PENDING, error=None)
+                            if t.id in unfinished
+                            else snapshot
+                            for t, snapshot in zip(members, entry.targets, strict=True)
+                        ),
+                    )
                 history.append(store._record_values(entry, now))
                 outcomes[bid][row.id] = counted_outcome(outcome, counted)
 

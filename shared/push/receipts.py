@@ -10,7 +10,12 @@ from sqlalchemy import exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.db.defaults import utcnow
-from shared.db.models import PushAttempt, PushDispatchJob, PushQueueTarget
+from shared.db.models import (
+    PushAttempt,
+    PushDispatchJob,
+    PushPlanTarget,
+    PushQueueTarget,
+)
 from shared.push.outbox import active_claim, claim_is_current, lock_claim
 from shared.push.permit import LocalReservation
 from shared.push.tasks import finish_handoff
@@ -356,6 +361,22 @@ async def checkpoint(
     t.part_progress = part_progress
     if (
         receipt == "confirmed"
+        and t.status == TARGET_STATUS_FAILED
+        and part_progress != total_parts
+    ):
+        # An automatic retry can advance past a failed part within one plan.
+        # A later interruption then concerns the remaining body.
+        await db.execute(
+            update(PushPlanTarget)
+            .where(
+                PushPlanTarget.batch_id == batch_id,
+                PushPlanTarget.target_pk == t.id,
+                PushPlanTarget.failure_recorded.is_(True),
+            )
+            .values(failure_recorded=False)
+        )
+    if (
+        receipt == "confirmed"
         and body_acknowledged
         and total_parts
         and part_progress == total_parts
@@ -399,14 +420,28 @@ async def outcome(
         if t.status != TARGET_STATUS_UNSUBSCRIBED:
             t.status = TARGET_STATUS_UNCERTAIN
         return
-    if t.status == TARGET_STATUS_UNCERTAIN and status != TARGET_STATUS_UNSUBSCRIBED:
-        return
     if part_progress is not None and t.part_progress > part_progress:
         return
     if status == TARGET_STATUS_SENT and strict:
         # Managed completion is written only by the last confirmed body checkpoint.
         # A handler's aggregate success cannot overrule a missing or rejected part.
         status, error = TARGET_STATUS_FAILED, "缺少完整的正文送达回执"
+    if batch_id is not None and status in (
+        TARGET_STATUS_FAILED,
+        TARGET_STATUS_UNCERTAIN,
+    ):
+        # A local failure may leave the target identical to the previous approval,
+        # including an unresolved unknown. It need not have a transport attempt.
+        await db.execute(
+            update(PushPlanTarget)
+            .where(
+                PushPlanTarget.batch_id == batch_id,
+                PushPlanTarget.target_pk == t.id,
+            )
+            .values(failure_recorded=True)
+        )
+    if t.status == TARGET_STATUS_UNCERTAIN and status != TARGET_STATUS_UNSUBSCRIBED:
+        return
     if not strict:
         if part_progress is not None:
             t.part_progress = part_progress

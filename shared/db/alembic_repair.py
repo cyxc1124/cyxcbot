@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from shared.db.command_schema import has_push_command
 from shared.db.dispatch_schema import pending_dispatch_ddl
+from shared.db.plan_failure_schema import has_plan_failure
 from shared.security.database_url import mask_database_url
 
 _SYNC_URL_PREFIXES = (
@@ -130,6 +131,8 @@ def infer_alembic_revision(probe: SchemaProbe) -> str:
                 probe.column_exists("shared_db_pushcommand", col)
                 for col in ("command_key", "request_signature", "result", "created_at")
             ):
+                if probe.column_exists("shared_db_pushplantarget", "failure_recorded"):
+                    return "3e7d01b5ac92"
                 return "7a941ec40f63"
             return "73f05d0a29e4"
         return "6cf18ad7e0f9"
@@ -232,6 +235,7 @@ def _run_repair_on_connection(conn: Connection) -> None:
     inspector = inspect(conn)
     pending = pending_dispatch_ddl(inspector)
     has_push_command(inspector)
+    has_plan_failure(inspector)
     inferred = infer_alembic_revision(probe)
     # 三表建完也可能尚未回填决定。空标记且仍有回填来源时，让 Alembic
     # 重放幂等迁移，避免仅凭表名跳过数据恢复。

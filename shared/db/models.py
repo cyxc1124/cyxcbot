@@ -954,6 +954,7 @@ class PushPlanTarget(Model):
     )
     epoch: Mapped[int] = mapped_column(Integer, nullable=False)
     start_part: Mapped[int] = mapped_column(Integer, nullable=False)
+    failure_recorded: Mapped[Optional[bool]] = mapped_column(Boolean, default=False)
     approved_version: Mapped[int] = mapped_column(Integer, nullable=False)
     plan_fingerprint: Mapped[str] = mapped_column(
         String(128), nullable=False, default=""
