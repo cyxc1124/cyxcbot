@@ -222,6 +222,11 @@ async def test_partial_ignore_and_retirement_do_not_expire_sibling(
     retired = await store.get_item(first.item_id)
     assert retired.recipients_retired
     assert [t.status for t in retired.targets] == ["unsubscribed", "skipped"]
+    assert await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)) == (
+        0,
+        0,
+    )
+    await store.recover_interrupted_items()
     if cleanup:
         assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
             0

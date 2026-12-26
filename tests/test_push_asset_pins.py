@@ -128,6 +128,11 @@ async def test_cleanup_never_persists_a_sibling_reservation(isolated_push_db):
         )
         await store.finalize_item_after_attempt(second, batch_id=bid, aborted=True)
     await store.ignore_items([second])
+    # The worker has only finished the item. Keep its plan until batch settlement.
+    assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
+        0
+    ] == 0
+    await store.recover_interrupted_items()
     assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
         0
     ] == 1

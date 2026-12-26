@@ -137,6 +137,7 @@ def build_request_from_legacy_pending_delivery(
                 target_id=gid_str,
                 channel=channel_for_target_id(gid_str),
                 status=TARGET_STATUS_SENT,
+                evidence_kind="whole",
             )
         )
     for uid in normalize_target_ids(confirmed_users or []):
@@ -148,6 +149,7 @@ def build_request_from_legacy_pending_delivery(
                 target_id=uid_str,
                 channel=channel_for_target_id(uid_str),
                 status=TARGET_STATUS_SENT,
+                evidence_kind="whole",
             )
         )
 
@@ -210,6 +212,7 @@ def build_request_from_legacy_pending_delivery(
         event_time_reliable=bool(event_time_reliable and event_time is not None),
         observed_at=observed_at,
         enqueue_reason=enqueue_reason,
+        imported_pending=True,
         summary=summary,
         source_url=source_url,
         media_status=media_status,
@@ -341,6 +344,7 @@ def build_request_from_legacy_x_pending(
                 target_id=gid_str,
                 channel=ch,
                 status=TARGET_STATUS_SENT if is_done else TARGET_STATUS_PENDING,
+                evidence_kind="whole" if is_done else "cursor",
                 part_progress=prog,
                 plan_fingerprint=clean_fp,
                 had_at_all_prefix=bool(
@@ -358,6 +362,7 @@ def build_request_from_legacy_x_pending(
                 target_id=str(uid),
                 channel=channel_for_target_id(str(uid)),
                 status=TARGET_STATUS_SENT if is_done else TARGET_STATUS_PENDING,
+                evidence_kind="whole" if is_done else "cursor",
                 part_progress=0 if is_done else max(0, int(offset)),
                 plan_fingerprint=clean_fp,
                 had_at_all_prefix=False,
@@ -396,6 +401,7 @@ def build_request_from_legacy_x_pending(
         event_time=event_time,
         event_time_reliable=bool(event_time_reliable and event_time is not None),
         enqueue_reason=enqueue_reason,
+        imported_pending=True,
         summary=summary,
         source_url=f"https://x.com/{username}/status/{tweet_id}",
         media_status=media_status,

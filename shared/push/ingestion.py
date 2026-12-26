@@ -241,7 +241,7 @@ async def _merge_evidence(
         if action in ("advance", "metadata") or (action == "confirm" and not sealed):
             if plan.part_progress > current.part_progress:
                 current.part_progress = plan.part_progress
-                current.had_at_all_prefix |= plan.had_at_all_prefix
+                current.had_at_all_prefix = plan.had_at_all_prefix
             if current.total_parts is None:
                 current.total_parts = plan.total_parts
             if not current.plan_fingerprint:
@@ -340,7 +340,12 @@ async def ingest(
         )
     plans = index_targets(request)
     for name, plan in plans.items():
-        if plan.status == TARGET_STATUS_SENT or plan.part_progress:
+        if (
+            plan.status in (TARGET_STATUS_SENT, TARGET_STATUS_UNCERTAIN)
+            or plan.part_progress
+            or plan.total_parts is not None
+            or plan.plan_fingerprint
+        ):
             # Fence a concurrent handoff before even waiting for the SQLite
             # writer. A rollback will require a fresh read of this membership.
             if not db.in_transaction():
@@ -407,7 +412,13 @@ async def ingest(
             request.event_type == EVENT_TYPE_DYNAMIC
             and captured is None
             and bool(event_rows)
-            and all(row.status == QUEUE_STATUS_EXPIRED for row in event_rows)
+            and (request.payload or {}).get("is_pinned") is not False
+            and all(
+                row.status == QUEUE_STATUS_EXPIRED
+                and not row.recipients_retired
+                and (_payload(row.payload_json) or {}).get("is_pinned") is not False
+                for row in event_rows
+            )
         )
         new_cycle = (
             reopen_terminal
