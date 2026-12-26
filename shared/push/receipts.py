@@ -77,6 +77,45 @@ def reservation(batch_id: int, attempt_id: int):
     )
 
 
+async def recorded_receipt(
+    db: AsyncSession,
+    batch_id: int,
+    target_pk: int,
+    attempt_id: int,
+    part_key: str,
+    result: str,
+) -> bool:
+    """Verify the outcome of a specific transaction whose COMMIT reply was lost."""
+    a, t = PushAttempt, PushQueueTarget
+    # Only the current worker can resume. Never let a previous attempt stand
+    # in for a new reservation, even if both used the same body part.
+    latest = (
+        select(func.max(a.id))
+        .where(a.target_pk == target_pk)
+        .correlate(None)
+        .scalar_subquery()
+    )
+    return (
+        await db.scalar(
+            select(a.id)
+            .join(t, t.id == a.target_pk)
+            .where(
+                a.id == attempt_id,
+                a.id == latest,
+                a.target_pk == target_pk,
+                a.batch_id == batch_id,
+                a.claim_token == active_claim(batch_id),
+                a.part_key == part_key,
+                a.status == result,
+                t.owner_batch_id == batch_id,
+                t.in_flight_part.is_(None),
+                claim_is_current(batch_id, allow_legacy=False),
+            )
+        )
+        is not None
+    )
+
+
 async def _lock_target(db, item_id, target_type, target_id, batch_id, *, strict):
     """Serialize with settlement even on SQLite, where SELECT FOR UPDATE is ignored."""
     t = PushQueueTarget
@@ -277,7 +316,11 @@ async def checkpoint(
     had_at_all_prefix: bool | None,
     keep_in_flight: bool,
     body_acknowledged: bool,
-) -> None:
+    rejection_reason: str | None = None,
+    terminal_rejected: bool = False,
+) -> int | None:
+    """Return the new attempt id for a missing part, which has no reservation."""
+    missing_id = None
     token = active_claim(batch_id) if batch_id is not None else None
     strict = attempt_id is not None or receipt is not None or token is not None
     t = await _lock_target(db, item_id, target_type, target_id, batch_id, strict=strict)
@@ -327,9 +370,24 @@ async def checkpoint(
             # unknown or imported success keeps its independent queue status.
             if not keep_in_flight:
                 t.in_flight_part = None
+            if rejection_reason:
+                await db.execute(
+                    update(PushPlanTarget)
+                    .where(
+                        PushPlanTarget.batch_id == batch_id,
+                        PushPlanTarget.target_pk == t.id,
+                    )
+                    .values(failure_reason=rejection_reason)
+                )
             if t.status in SENDABLE_TARGET_STATUSES and not was_unknown:
-                t.status = TARGET_STATUS_FAILED
-                t.last_error = "平台已拒绝本次发送"
+                # The source coroutine may be cancelled during COMMIT. Persist
+                # the protocol's final decision with the attempt and clock.
+                t.status = (
+                    TARGET_STATUS_REJECTED
+                    if terminal_rejected
+                    else TARGET_STATUS_FAILED
+                )
+                t.last_error = rejection_reason or "平台已拒绝本次发送"
             return
         t.in_flight_part = part_progress - 1 if keep_in_flight else None
         if receipt != "confirmed":
@@ -386,15 +444,16 @@ async def checkpoint(
                 or part_key != f"body:{part_progress - 1 - int(prefix)}"
             ):
                 raise StaleReceiptError("缺失素材与当前分段不匹配")
-            db.add(
-                PushAttempt(
-                    target_pk=t.id,
-                    batch_id=batch_id,
-                    claim_token=token,
-                    part_key=part_key,
-                    status="missing",
-                )
+            missing = PushAttempt(
+                target_pk=t.id,
+                batch_id=batch_id,
+                claim_token=token,
+                part_key=part_key,
+                status="missing",
             )
+            db.add(missing)
+            await db.flush()
+            missing_id = missing.id
             # Do not skip an unknown post. A later manual retry must still be
             # able to reach it after the source media becomes available again.
             bound = total_parts
@@ -404,7 +463,7 @@ async def checkpoint(
             if was_unknown or bound is None or part_progress >= bound:
                 # Nothing follows a missing tail. Leave it reachable when the
                 # original media is restored, even if the caption was received.
-                return
+                return missing_id
         elif was_unknown:
             return
     _set_plan(t, total_parts, plan_fingerprint, had_at_all_prefix)
@@ -435,6 +494,7 @@ async def checkpoint(
         t.status = TARGET_STATUS_SENT
         t.sent_at = utcnow()
         t.last_error = None
+    return missing_id
 
 
 async def outcome(

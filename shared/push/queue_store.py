@@ -676,14 +676,30 @@ class PushQueueStore:
         compatible_fingerprints: frozenset[str] = frozenset(),
         restored_from: str | None = None,
         total_parts: int | None = None,
+        prefix: bool = False,
+        frozen_segments: bool = False,
     ) -> bool:
         """Bind the prepared body before the first packet, even if the process dies mid-send."""
         async with get_session() as db, self.worker_transaction(db):
             t = PushQueueTarget
+            # Compare body counts, since removing a confirmed prefix shifts
+            # the wire cursor but must leave the remaining body unchanged.
+            constraints = []
+            stored_total = total_parts
+            if offset:
+                if not frozen_segments:
+                    constraints.append(t.plan_fingerprint != "")
+                same_count = t.total_parts.is_(None)
+                if total_parts is not None:
+                    prior_prefix = case((t.had_at_all_prefix.is_(True), 1), else_=0)
+                    stored_total = total_parts - int(prefix) + prior_prefix
+                    same_count = or_(same_count, t.total_parts == stored_total)
+                constraints.append(same_count)
             res = await db.execute(
                 update(t)
                 .where(
                     t.id == target_pk,
+                    *constraints,
                     can_submit(batch_id),
                     can_restore_onebot(batch_id, restored_from)
                     if restored_from is not None
@@ -696,9 +712,7 @@ class PushQueueStore:
                 .values(
                     plan_fingerprint=fingerprint,
                     **(
-                        {"total_parts": total_parts}
-                        if offset == 0 and total_parts is not None
-                        else {}
+                        {"total_parts": stored_total} if total_parts is not None else {}
                     ),
                 )
             )
@@ -829,10 +843,12 @@ class PushQueueStore:
         attempt_id: int | None = None,
         receipt: str | None = None,
         part_key: str | None = None,
-    ) -> None:
-        """Persist a transport result or a missing-media cursor step."""
+        rejection_reason: str | None = None,
+        terminal_rejected: bool = False,
+    ) -> int | None:
+        """Persist a transport result and return the attempt id for missing media."""
         async with self._writer(session) as db:
-            await checkpoint(
+            return await checkpoint(
                 db,
                 item_id,
                 target_type,
@@ -840,6 +856,8 @@ class PushQueueStore:
                 batch_id=batch_id,
                 attempt_id=attempt_id,
                 receipt=receipt,
+                rejection_reason=rejection_reason,
+                terminal_rejected=terminal_rejected,
                 part_key=part_key,
                 part_progress=part_progress,
                 total_parts=total_parts,

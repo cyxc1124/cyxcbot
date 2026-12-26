@@ -648,8 +648,12 @@ async def test_official_x_persists_parts_and_cursor_across_restart(
         if isinstance(value, Path):
             value = value.read_bytes()
         accepted.append((destination, segment.type, value))
+        return {"id": "ok"}
 
-    onebot = SimpleNamespace(send_group_msg=AsyncMock(), send_private_msg=AsyncMock())
+    onebot = SimpleNamespace(
+        send_group_msg=AsyncMock(return_value={"message_id": 12}),
+        send_private_msg=AsyncMock(return_value={"message_id": 13}),
+    )
     official = SimpleNamespace(send_to_group=send, send_to_c2c=send)
     monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: [onebot])
     monkeypatch.setattr(outbound, "iter_official_bots", lambda: [official])
@@ -700,6 +704,7 @@ async def test_official_x_persists_parts_and_cursor_across_restart(
             assert set(targets.split(",")) == {
                 f"{scope}-openid@1",
                 "1001@done" if scope == "group" else "2002@done",
+                "@confirmed:1001" if scope == "group" else "@confirmed:2002",
             }
             assert row.pending_tweet_id.startswith("200#roster:v2:")
             assert row.last_tweet_id == "100"
@@ -793,6 +798,7 @@ async def test_x_legacy_pending_restarts_and_saves_new_checkpoints(
                 )
                 assert targets == target_id
         accepted.append(segment.type)
+        return {"id": "ok"} if official else {"message_id": 99}
 
     onebot = SimpleNamespace(
         send_group_msg=AsyncMock(side_effect=send),
@@ -858,7 +864,7 @@ async def test_official_live_retry_restores_snapshot_targets_and_parts(
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from plugins.live_monitor import sender, state_store
+    from plugins.live_monitor import state_store
     from plugins.live_monitor.config import Config
     from plugins.live_monitor.live_monitor import LiveMonitor, api_manager
     from plugins.live_monitor.models import LiveRoomState
@@ -866,6 +872,8 @@ async def test_official_live_retry_restores_snapshot_targets_and_parts(
     from shared.adapter.qq_errors import LoggedQQApiError
     from utils.bilibili_api import RoomInfo, UserInfo
 
+    # Reload tests can leave the parent package pointing at a stale module.
+    sender = sys.modules["plugins.live_monitor.sender"]
     _, factory, _, LiveMonitorState = db_context
     monkeypatch.setattr(state_store, "get_session", lambda: factory())
     monkeypatch.setattr(state_store, "LiveMonitorState", LiveMonitorState)
@@ -1067,6 +1075,7 @@ async def test_x_retry_reconciles_recipients_after_restart(
                 raise asyncio.CancelledError
             raise RuntimeError("temporary failure")
         accepted[target] += 1
+        return {"id": "ok"} if official else {"message_id": 99}
 
     onebot = SimpleNamespace(
         send_group_msg=AsyncMock(side_effect=send),

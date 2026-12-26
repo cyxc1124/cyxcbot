@@ -11,6 +11,7 @@ from test_push_queue import isolated_push_db as _isolated_push_db
 
 from shared.db.defaults import utcnow
 from shared.db.models import DynamicMonitorState, PushQueueItem
+from shared.notify.x_delivery import CONFIRMED_TARGET
 from shared.push import (
     PlannedTarget,
     PushQueueStore,
@@ -295,7 +296,7 @@ async def test_legacy_x_aliases_keep_receipt_and_highest_compatible_offset(
     isolated_push_db, reverse
 ):
     store = PushQueueStore()
-    groups = [("01001", 0), ("1001", -1)]
+    groups = [("01001", 0), ("1001", CONFIRMED_TARGET)]
     users = [("01001", 1), ("1001", 3)]
     if reverse:
         groups.reverse()

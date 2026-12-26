@@ -19,6 +19,7 @@ from shared.notify.delivery import DeliveryCancelledError
 from shared.push import outbox
 from shared.push.live_sources import route_live_item
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
+from shared.push.receipts import recorded_receipt
 from shared.push.settlement import record_stop, settle_batch, settle_execution
 from shared.push.types import (
     BATCH_STATUS_RUNNING,
@@ -508,8 +509,14 @@ class BatchExecution:
         )
 
     async def _send(self, item, target, handler, prepared, guard, lease):
+        from shared.push.legacy_compat import legacy_x_layout_matches
         from shared.push.media import onebot_body_fingerprint
 
+        if not legacy_x_layout_matches(item, target, prepared, at_all=self.at_all):
+            self.reasons[item.id].append(
+                "旧 X 群提醒与正文的分段位置无法核实，暂停续发"
+            )
+            return False
         start, _ = resolve_effective_start(target, at_all=self.at_all)
         fingerprint = prepared.body_fingerprint()
         compatible = prepared.compatible_fingerprints
@@ -547,6 +554,9 @@ class BatchExecution:
         prefix = at_all and target.channel in prepared.at_all_prefix_channels
         body_parts = prepared.total_parts_by_channel.get(target.channel)
         total = body_parts + int(prefix) if body_parts is not None else None
+        if target.part_progress and at_all and not prefix:
+            self.reasons[item.id].append("群提醒布局发生变化，无法核实原分段")
+            return False
         # Dropping a prefix renumbers the wire cursor, not the reserved DB offset.
         guard.prefix = prefix
         guard.offset = target.part_progress
@@ -560,7 +570,10 @@ class BatchExecution:
             fingerprint,
             compatible_fingerprints=compatible,
             total_parts=total,
+            prefix=prefix,
+            frozen_segments=prepared.frozen_segments,
         ):
+            self.reasons[item.id].append("无法核实原分段计划或正文段数，已停止发送")
             return False
 
         async def checkpoint(next_part: int):
@@ -579,24 +592,21 @@ class BatchExecution:
         async def outcome(status: str, error: str | None):
             clock = lease.capture_attempt() if guard.in_flight else None
 
-            async def persist():
-                async with self.dispatcher.session() as db, db.begin():
-                    if clock is not None:
-                        await db.merge(clock)
-                    await self.store.mark_target_outcome(
-                        item.id,
-                        target.target_type,
-                        target.target_id,
-                        status=status,
-                        error=error,
-                        batch_id=self.batch_id,
-                        attempt_id=guard.attempt_id,
-                        session=db,
-                    )
+            async def persist(db):
+                await self.store.mark_target_outcome(
+                    item.id,
+                    target.target_type,
+                    target.target_id,
+                    status=status,
+                    error=error,
+                    batch_id=self.batch_id,
+                    attempt_id=guard.attempt_id,
+                    session=db,
+                )
 
             try:
                 await guard.release_network()
-                await _retry_write(persist)
+                await guard._write_receipt("unknown", clock, persist)
             except Exception, asyncio.CancelledError:
                 # Recovery needs the reservation to reconstruct an unwritten clock.
                 self.deferred.add(item.id)
@@ -633,7 +643,7 @@ class BatchExecution:
         # missing-media cursor cannot turn an unconfirmed request into a receipt.
         if guard.completed:
             return False
-        error = result.error
+        error = guard.rejection_reason or result.error
         if guard.in_flight:
             status = TARGET_STATUS_UNCERTAIN
             error = "送达待核实，重发可能重复"
@@ -642,7 +652,7 @@ class BatchExecution:
         ):
             await self._stop(item.id, "not_sent", target.id)
             return False
-        elif result.terminal_rejected:
+        elif guard.terminal_rejected or result.terminal_rejected:
             status = TARGET_STATUS_REJECTED
         elif guard.unsubscribed:
             status = TARGET_STATUS_UNSUBSCRIBED
@@ -678,8 +688,10 @@ class _PartGuard:
         self.offset = self.next_part = target.part_progress
         self.total: int | None = None
         self.attempt_id: int | None = None
+        self.rejection_reason: str | None = None
         self.completed = False
         self.rejected = False
+        self.terminal_rejected = False
         self.blocked = False
         self.unsubscribed = False
         self.write_failed = False
@@ -707,11 +719,15 @@ class _PartGuard:
     def track_requests(self):
         self.tracking = True
 
-    def can_retry(self) -> bool:
+    def can_retry(self, *, pending_rejection: bool = False) -> bool:
         # Switching bots, replacing expired media and retrying the same target
         # must not give the current segment a new budget.
         budget = self.execution.budgets[self.target.id]
-        return budget.rejections < 2 and budget.uploads <= 2
+        return (
+            not self.terminal_rejected
+            and budget.rejections + int(pending_rejection) < 2
+            and budget.uploads <= 2
+        )
 
     def claim_reauth(self) -> bool:
         budget = self.execution.budgets[self.target.id]
@@ -839,6 +855,41 @@ class _PartGuard:
             await self.not_sent()
         return False
 
+    async def _write_receipt(self, receipt, clock, write):
+        """Retry just this write. A lost acknowledgement can also mean success."""
+        run = self.execution
+        key = self.part_key
+        written = None
+
+        async def committed():
+            if written is None:
+                return False
+            # The clock and receipt were part of the same transaction. Read
+            # from a fresh session so a rollback cannot look like a commit.
+            async with run.dispatcher.session() as db:
+                return await recorded_receipt(
+                    db, run.batch_id, self.target.id, written, key, receipt
+                )
+
+        async def persist():
+            nonlocal written
+            if await committed():
+                return
+            async with (
+                run.dispatcher.session() as db,
+                run.store.worker_transaction(db),
+            ):
+                if clock is not None:
+                    await db.merge(clock)
+                missing_id = await write(db)
+                written = self.attempt_id if self.attempt_id is not None else missing_id
+
+        try:
+            await _retry_write(persist, on_retry=self.release_network)
+        except Exception:
+            if not await committed():
+                raise
+
     async def finish_part(self, next_part, *, receipt, **details):
         run = self.execution
         key = self.part_key
@@ -848,8 +899,12 @@ class _PartGuard:
             else None
         )
 
+        if receipt == "rejected":
+            details["rejection_reason"] = self.rejection_reason
+            details["terminal_rejected"] = self.terminal_rejected
+
         async def checkpoint(db=None, *, keep_in_flight=False):
-            await run.store.update_target_progress(
+            return await run.store.update_target_progress(
                 self.item.id,
                 self.target.target_type,
                 self.target.target_id,
@@ -863,21 +918,22 @@ class _PartGuard:
                 **details,
             )
 
-        async def persist():
-            async with run.dispatcher.session() as db, db.begin():
-                if clock is not None:
-                    await db.merge(clock)
-                await checkpoint(db)
-
         try:
-            await _retry_write(persist, on_retry=self.release_network)
+            await self._write_receipt(receipt, clock, checkpoint)
         except Exception, asyncio.CancelledError:
             self.write_failed = True
             run.deferred.add(self.item.id)
             if receipt in ("confirmed", "rejected"):
                 # The clock table alone may be blocked. A retained reservation
                 # lets recovery rebuild the deadline without replaying the part.
-                await checkpoint(keep_in_flight=True)
+                async with (
+                    run.dispatcher.session() as db,
+                    run.store.worker_transaction(db),
+                ):
+                    if not await recorded_receipt(
+                        db, run.batch_id, self.target.id, self.attempt_id, key, receipt
+                    ):
+                        await checkpoint(db, keep_in_flight=True)
             raise
         self.attempt_id = None
         if receipt in ("confirmed", "rejected"):
@@ -890,6 +946,7 @@ class _PartGuard:
             # The store deliberately left its cursor on the unresolved request.
             self.blocked = True
             raise DeliveryCancelledError("正文媒体缺失，恢复素材后再核实放行")
+        self.rejection_reason = None
         run.budgets.pop(self.target.id, None)
         self.offset = self.next_part = next_part
         self.blocked = next_part == self.total
@@ -903,6 +960,18 @@ class _PartGuard:
                 self.blocked = True
             else:
                 self.target.status = current.status
+
+    def remember_terminal_rejection(
+        self, message: str, *, alternative: bool = False
+    ) -> None:
+        if self.in_flight:
+            self.remember_rejection(message)
+            if not alternative or not self.can_retry(pending_rejection=True):
+                self.terminal_rejected = self.blocked = True
+
+    def remember_rejection(self, message: str) -> None:
+        if self.in_flight:
+            self.rejection_reason = message
 
     async def not_sent(self, *, attempted=False, reauth=False):
         if self.in_flight and not self.write_failed:

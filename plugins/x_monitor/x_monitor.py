@@ -16,6 +16,7 @@ from nonebot.log import logger
 from nonebot_plugin_orm import get_session
 from sqlalchemy import select
 
+from shared.adapter.ids import normalize_target_id
 from shared.config.service import get_config_service
 from shared.config.shared_media import chmod_shared_media_file, ensure_shared_media_dir
 from shared.db.models import XTarget
@@ -28,6 +29,7 @@ from shared.notify.delivery import (
     PENDING_DELIVERY_MAX_AGE_SECONDS,
     empty_delivery_result,
 )
+from shared.notify.x_delivery import COMPLETED_TARGET, UNKNOWN_TARGET, pending_offsets
 from utils.x_api import TweetItem, XApiClient, XUser, create_session
 from utils.x_api.client import TimelineCatchup
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
@@ -40,7 +42,7 @@ from .check_logic import (
     should_initialize_after_first_poll,
 )
 from .config import Config
-from .delivery_retry import COMPLETED_TARGET, ROSTER_PREFIX, failed_targets_with_resume
+from .delivery_retry import ROSTER_PREFIX, failed_targets_with_resume, stopped_target
 from .poll_scheduler import register_poll_job, remove_poll_job
 from .sender import XSender
 from .state_store import XMonitorStateStore
@@ -653,22 +655,27 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             expected_fp = ""
             full_roster = True
             pending = self._pending_tweet_delivery.get(username)
-            completed_groups: set[str] = set()
-            completed_users: set[str] = set()
+            stopped_groups: dict[str, int] = {}
+            stopped_users: dict[str, int] = {}
             if pending and pending[0] == tweet.id:
                 full_roster = pending[1].startswith(ROSTER_PREFIX)
                 expected_fp = pending[1].removeprefix(ROSTER_PREFIX)
-                group_starts = dict(pending[2])
-                user_starts = dict(pending[3])
-                completed_groups = {
-                    gid
-                    for gid, start in pending[2]
-                    if start == COMPLETED_TARGET and gid in configured_groups
+
+                def starts(entries, configured):
+                    offsets = pending_offsets(entries)
+                    return {
+                        name: offsets[key]
+                        for name in configured
+                        if (key := normalize_target_id(name)) in offsets
+                    }
+
+                group_starts = starts(pending[2], configured_groups)
+                user_starts = starts(pending[3], configured_users)
+                stopped_groups = {
+                    gid: start for gid, start in group_starts.items() if start < 0
                 }
-                completed_users = {
-                    uid
-                    for uid, start in pending[3]
-                    if start == COMPLETED_TARGET and uid in configured_users
+                stopped_users = {
+                    uid: start for uid, start in user_starts.items() if start < 0
                 }
                 retained_groups = [
                     gid for gid in configured_groups if gid in group_starts
@@ -676,12 +683,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 retained_users = [uid for uid in configured_users if uid in user_starts]
                 if (
                     not full_roster
-                    and not any(
-                        group_starts[gid] != COMPLETED_TARGET for gid in retained_groups
-                    )
-                    and not any(
-                        user_starts[uid] != COMPLETED_TARGET for uid in retained_users
-                    )
+                    and not any(group_starts[gid] >= 0 for gid in retained_groups)
+                    and not any(user_starts[uid] >= 0 for uid in retained_users)
                 ):
                     # shortcut: old states omit successful recipients; replacement prefers a possible duplicate to a missed tweet.
                     full_roster = True
@@ -708,8 +711,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     self.last_tweet_ids[username] = tweet.id
                 await self._persist_state(username, check_generation=check_generation)
                 return True
-            group_ids = [gid for gid in group_ids if gid not in completed_groups]
-            user_ids = [uid for uid in user_ids if uid not in completed_users]
+            group_ids = [gid for gid in group_ids if gid not in stopped_groups]
+            user_ids = [uid for uid in user_ids if uid not in stopped_users]
 
             if check_generation is not None and not self._check_still_valid(
                 username, check_generation
@@ -718,6 +721,11 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
             # 旧指纹未记录群前缀策略，无法确认下标含义，按新计划从头重试。
             if expected_fp != plan_fp:
+                # 未知结果仍禁发，已确认的旧段数不能继承新指纹。
+                for stopped in (stopped_groups, stopped_users):
+                    for target, marker in stopped.items():
+                        if marker < UNKNOWN_TARGET:
+                            stopped[target] = UNKNOWN_TARGET
                 group_starts = {}
                 user_starts = {}
                 expected_fp = ""
@@ -727,9 +735,9 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self._pending_tweet_delivery[username] = (
                 tweet.id,
                 progress_fp,
-                [(gid, COMPLETED_TARGET) for gid in sorted(completed_groups)]
+                sorted(stopped_groups.items())
                 + [(gid, group_starts.get(gid, 0)) for gid in group_ids],
-                [(uid, COMPLETED_TARGET) for uid in sorted(completed_users)]
+                sorted(stopped_users.items())
                 + [(uid, user_starts.get(uid, 0)) for uid in user_ids],
             )
             await self._persist_state(username, check_generation=check_generation)
@@ -742,6 +750,9 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 current = self._pending_tweet_delivery.get(username)
                 if not current or current[0] != tweet.id:
                     return
+                if next_part < 0:
+                    stopped = stopped_groups if kind == "group" else stopped_users
+                    stopped[target] = next_part
                 groups, users = list(current[2]), list(current[3])
                 targets = groups if kind == "group" else users
                 targets[:] = [
@@ -795,9 +806,9 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self._pending_tweet_delivery[username] = (
                 tweet.id,
                 progress_fp,
-                [(gid, COMPLETED_TARGET) for gid in sorted(completed_groups)]
+                sorted(stopped_groups.items())
                 + [(target, group_starts.get(target, 0)) for target in group_ids],
-                [(uid, COMPLETED_TARGET) for uid in sorted(completed_users)]
+                sorted(stopped_users.items())
                 + [(target, user_starts.get(target, 0)) for target in user_ids],
             )
             if group_ids or user_ids:
@@ -820,18 +831,22 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 return False
             failed_groups, failed_users = failed_targets_with_resume(delivery)
             failed_groups = [
-                pair for pair in failed_groups if is_target_active("group", pair[0])
+                pair
+                for pair in failed_groups
+                if pair[0] not in stopped_groups and is_target_active("group", pair[0])
             ]
             failed_users = [
-                pair for pair in failed_users if is_target_active("user", pair[0])
+                pair
+                for pair in failed_users
+                if pair[0] not in stopped_users and is_target_active("user", pair[0])
             ]
             if full_roster:
-                known_groups = completed_groups | {
+                known_groups = stopped_groups.keys() | {
                     target.target_id
                     for target in delivery.targets
                     if target.target_type == "group"
                 }
-                known_users = completed_users | {
+                known_users = stopped_users.keys() | {
                     target.target_id
                     for target in delivery.targets
                     if target.target_type == "user"
@@ -875,28 +890,23 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     check_generation,
                 )
 
-            retrying = {("group", tid) for tid, _ in failed_groups} | {
-                ("user", tid) for tid, _ in failed_users
-            }
+            for target in delivery.targets:
+                # 旧发送器只汇总成功时保留禁发，整条成功须有最后一段的真实回执。
+                evidence = (
+                    COMPLETED_TARGET if target.success else stopped_target(target.error)
+                )
+                if evidence is not None:
+                    stopped = (
+                        stopped_groups
+                        if target.target_type == "group"
+                        else stopped_users
+                    )
+                    stopped.setdefault(target.target_id, evidence)
             self._pending_tweet_delivery[username] = (
                 tweet.id,
                 progress_fp,
-                [(gid, COMPLETED_TARGET) for gid in sorted(completed_groups)]
-                + [
-                    (target.target_id, COMPLETED_TARGET)
-                    for target in delivery.targets
-                    if target.target_type == "group"
-                    and ("group", target.target_id) not in retrying
-                ]
-                + failed_groups,
-                [(uid, COMPLETED_TARGET) for uid in sorted(completed_users)]
-                + [
-                    (target.target_id, COMPLETED_TARGET)
-                    for target in delivery.targets
-                    if target.target_type == "user"
-                    and ("user", target.target_id) not in retrying
-                ]
-                + failed_users,
+                sorted(stopped_groups.items()) + failed_groups,
+                sorted(stopped_users.items()) + failed_users,
             )
             await self._persist_state(username, check_generation=check_generation)
             failed_targets = [

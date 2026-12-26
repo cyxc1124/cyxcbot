@@ -1,7 +1,6 @@
 """X 推文消息发送模块。"""
 
 from collections.abc import Callable
-from hashlib import sha256
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Union
 
@@ -10,8 +9,14 @@ from nonebot.log import logger
 
 from shared.adapter.bots import iter_onebot_bots, messaging_bots
 from shared.adapter.ids import is_numeric_qq_id
-from shared.adapter.outbound import convert_onebot_message, send_group, send_user
-from shared.adapter.qq_errors import LoggedQQApiError
+from shared.adapter.outbound import (
+    OneBotDeliveryUncertainError,
+    RequireReceipt,
+    convert_onebot_message,
+    send_group,
+    send_user,
+)
+from shared.adapter.qq_errors import LoggedQQApiError, QQDeliveryUncertainError
 from shared.config.message_templates import XMessageTemplates
 from shared.notify.at_all import X_AT_ALL_FALLBACK, resolve_at_all_prefix
 from shared.notify.delivery import (
@@ -22,23 +27,26 @@ from shared.notify.delivery import (
     empty_delivery_result,
 )
 from shared.notify.message_template import build_message_from_template
+from shared.notify.x_delivery import (
+    CONFIRMED_TARGET,
+    reply_batches,
+)
+from shared.notify.x_delivery import (
+    plan_fingerprint as _plan_fingerprint,
+)
 from utils.x_api import TweetItem
 from utils.x_api.models import TweetMediaItem
 
 from .delivery_retry import (
-    COMPLETED_TARGET,
-    batch_plan_fingerprint,
     normalize_batch_start,
+    stopped_target,
 )
 
 SegmentPart = Union[MessageSegment, str]
 
-_MEDIA_SEG_TYPES = frozenset({"video", "image"})
-MAX_MEDIA_PER_MESSAGE = 10
-
 
 class XSender:
-    """X 推文发送器；进度回调以 COMPLETED_TARGET 标记整个目标已完成。"""
+    """X 推文发送器；进度回调以 CONFIRMED_TARGET 标记整个目标已完成。"""
 
     def __init__(self, templates: Optional[XMessageTemplates] = None):
         self.templates = templates or XMessageTemplates()
@@ -88,7 +96,12 @@ class XSender:
 
         batches = reply_batches(message)
         if not batches:
-            batches = [message]
+            return DeliveryResult(
+                [
+                    TargetDelivery("group", name, False, "没有可发送的推文正文")
+                    for name in group_ids
+                ]
+            )
         expected_fp = (expected_fingerprint or "").strip()
         plan_fp = _plan_fingerprint(batches, at_all_enabled=at_all_enabled)
 
@@ -112,20 +125,25 @@ class XSender:
             if is_target_active is not None and not is_target_active("group", group_id):
                 continue
             start = max(0, int(starts.get(group_id, 0) or 0))
-            targets.append(
-                await self._send_group_batches(
-                    group_id,
-                    batches,
-                    start=start,
-                    at_all_enabled=at_all_enabled,
-                    expected_fingerprint=expected_fp,
-                    actual_fingerprint=plan_fp,
-                    on_progress=on_progress,
-                    can_send=(lambda target=group_id: is_target_active("group", target))
-                    if is_target_active is not None
-                    else None,
+            result = await self._send_group_batches(
+                group_id,
+                batches,
+                start=start,
+                at_all_enabled=at_all_enabled,
+                expected_fingerprint=expected_fp,
+                actual_fingerprint=plan_fp,
+                on_progress=on_progress,
+                can_send=RequireReceipt(
+                    lambda target=group_id: is_target_active("group", target)
                 )
+                if is_target_active is not None
+                else RequireReceipt(None),
             )
+            if not result.success and on_progress is not None:
+                evidence = stopped_target(result.error)
+                if evidence is not None:
+                    await on_progress(result.target_type, result.target_id, evidence)
+            targets.append(result)
         return DeliveryResult(targets=targets)
 
     async def _send_group_batches(
@@ -186,11 +204,16 @@ class XSender:
                     await on_progress(
                         "group",
                         group_id,
-                        COMPLETED_TARGET if sent == len(prepared) else sent,
+                        CONFIRMED_TARGET if sent == len(prepared) else sent,
                     )
             logger.info("X 推文消息已发送到群组 {}", group_id)
             return TargetDelivery("group", group_id, True)
-        except (LoggedQQApiError, DeliveryCancelledError) as exc:
+        except (
+            LoggedQQApiError,
+            QQDeliveryUncertainError,
+            OneBotDeliveryUncertainError,
+            DeliveryCancelledError,
+        ) as exc:
             return TargetDelivery("group", group_id, False, f"resume_from:{sent}:{exc}")
         except Exception as exc:
             logger.opt(exception=True).error(
@@ -217,7 +240,12 @@ class XSender:
 
         batches = reply_batches(message)
         if not batches:
-            batches = [message]
+            return DeliveryResult(
+                [
+                    TargetDelivery("user", name, False, "没有可发送的推文正文")
+                    for name in user_ids
+                ]
+            )
         expected_fp = (expected_fingerprint or "").strip()
         plan_fp = _plan_fingerprint(batches, at_all_enabled=at_all_enabled)
 
@@ -241,19 +269,24 @@ class XSender:
             if is_target_active is not None and not is_target_active("user", user_id):
                 continue
             start = max(0, int(starts.get(user_id, 0) or 0))
-            targets.append(
-                await self._send_user_batches(
-                    user_id,
-                    batches,
-                    start=start,
-                    expected_fingerprint=expected_fp,
-                    actual_fingerprint=plan_fp,
-                    on_progress=on_progress,
-                    can_send=(lambda target=user_id: is_target_active("user", target))
-                    if is_target_active is not None
-                    else None,
+            result = await self._send_user_batches(
+                user_id,
+                batches,
+                start=start,
+                expected_fingerprint=expected_fp,
+                actual_fingerprint=plan_fp,
+                on_progress=on_progress,
+                can_send=RequireReceipt(
+                    lambda target=user_id: is_target_active("user", target)
                 )
+                if is_target_active is not None
+                else RequireReceipt(None),
             )
+            if not result.success and on_progress is not None:
+                evidence = stopped_target(result.error)
+                if evidence is not None:
+                    await on_progress(result.target_type, result.target_id, evidence)
+            targets.append(result)
         return DeliveryResult(targets=targets)
 
     async def _send_user_batches(
@@ -300,11 +333,16 @@ class XSender:
                     await on_progress(
                         "user",
                         user_id,
-                        COMPLETED_TARGET if sent == len(batches) else sent,
+                        CONFIRMED_TARGET if sent == len(batches) else sent,
                     )
             logger.info("X 推文消息已发送到好友 {}", user_id)
             return TargetDelivery("user", user_id, True)
-        except (LoggedQQApiError, DeliveryCancelledError) as exc:
+        except (
+            LoggedQQApiError,
+            QQDeliveryUncertainError,
+            OneBotDeliveryUncertainError,
+            DeliveryCancelledError,
+        ) as exc:
             return TargetDelivery("user", user_id, False, f"resume_from:{sent}:{exc}")
         except Exception as exc:
             logger.opt(exception=True).error(
@@ -329,6 +367,8 @@ class XSender:
     ) -> TargetDelivery:
         message = Message([segment for batch in batches for segment in batch])
         part_count = len(convert_onebot_message(message))
+        if not part_count:
+            return TargetDelivery(target_type, target_id, False, "没有可发送的推文正文")
         ok, start, error = normalize_batch_start(
             start,
             part_count,
@@ -346,7 +386,7 @@ class XSender:
                 await on_progress(
                     target_type,
                     target_id,
-                    COMPLETED_TARGET if next_part == part_count else next_part,
+                    CONFIRMED_TARGET if next_part == part_count else next_part,
                 )
 
         try:
@@ -361,7 +401,12 @@ class XSender:
                 )
             logger.info("X 推文消息已发送到官方会话 {}", target_id)
             return TargetDelivery(target_type, target_id, True)
-        except (LoggedQQApiError, DeliveryCancelledError) as exc:
+        except (
+            LoggedQQApiError,
+            QQDeliveryUncertainError,
+            OneBotDeliveryUncertainError,
+            DeliveryCancelledError,
+        ) as exc:
             return TargetDelivery(
                 target_type, target_id, False, f"resume_from:{sent}:{exc}"
             )
@@ -405,11 +450,6 @@ class XSender:
         return group_result.merge(user_result)
 
 
-def _plan_fingerprint(batches: List[Message], *, at_all_enabled: bool) -> str:
-    legacy = batch_plan_fingerprint([_batch_kind_key(batch) for batch in batches])
-    return "v2:" + sha256(f"{at_all_enabled}:{legacy}".encode()).hexdigest()
-
-
 def _video_parts(file_path: Path) -> Iterable[SegmentPart]:
     if not file_path.exists():
         return []
@@ -450,91 +490,3 @@ def _media_parts(tweet: TweetItem) -> Iterable[SegmentPart]:
         else:
             parts.extend(_image_parts(item.file_path))
     return parts
-
-
-def _chunk_media(media: Message, *, size: int = MAX_MEDIA_PER_MESSAGE) -> list[Message]:
-    chunks: list[Message] = []
-    current = Message()
-    count = 0
-    for seg in media:
-        if count >= size:
-            chunks.append(current)
-            current = Message()
-            count = 0
-        current.append(seg)
-        count += 1
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def _text_image_batches(non_video: Message) -> list[Message]:
-    """文字 + 图片可同条（对齐抖音图集）；图片过多再拆。"""
-    if not non_video:
-        return []
-    image_count = sum(1 for seg in non_video if seg.type == "image")
-    if image_count <= MAX_MEDIA_PER_MESSAGE:
-        return [non_video]
-
-    images = Message([seg for seg in non_video if seg.type == "image"])
-    caption = Message([seg for seg in non_video if seg.type != "image"])
-    chunks = _chunk_media(images)
-    if not caption:
-        return chunks
-    first_image = next(
-        (i for i, seg in enumerate(non_video) if seg.type == "image"), None
-    )
-    first_caption = next(
-        (i for i, seg in enumerate(non_video) if seg.type != "image"), None
-    )
-    if (
-        first_caption is not None
-        and first_image is not None
-        and first_caption < first_image
-    ):
-        return [caption, *chunks]
-    return [*chunks, caption]
-
-
-def reply_batches(message: Message) -> list[Message]:
-    """对齐抖音：视频必须单独发；文字与图片可同条。
-
-    单次扫描保序：遇到视频先冲刷已有文字/图，再发该视频批，避免
-    ``video, image, video`` 被重排成 ``video, video, image``。
-    """
-    if not message:
-        return []
-
-    batches: list[Message] = []
-    pending = Message()
-
-    def flush_pending() -> None:
-        nonlocal pending
-        if pending:
-            batches.extend(_text_image_batches(pending))
-            pending = Message()
-
-    for seg in message:
-        if seg.type == "video":
-            flush_pending()
-            batches.append(Message([seg]))
-            continue
-        if seg.type == "text" and not str(seg.data.get("text", "")).strip():
-            continue
-        pending.append(seg)
-    flush_pending()
-    return batches
-
-
-def _batch_kind_key(batch: Message) -> str:
-    kinds: list[str] = []
-    for seg in batch:
-        if seg.type == "video":
-            kinds.append("v")
-        elif seg.type == "image":
-            kinds.append("i")
-        elif seg.type == "text":
-            kinds.append("t")
-        else:
-            kinds.append("x")
-    return "".join(kinds) or "e"

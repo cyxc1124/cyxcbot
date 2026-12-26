@@ -113,8 +113,16 @@ def _merge_aliases(rows: list[PlannedTarget]) -> PlannedTarget:
         TARGET_STATUS_UNSUBSCRIBED,
     ):
         return winner
+    # Never manufacture proof for a cursor using an unrelated renderer hint.
+    # A complete, independent receipt does not rely on an earlier offset.
     if (
-        len(fingerprints) > 1
+        (
+            status != TARGET_STATUS_SENT
+            and fingerprints
+            and any(r.part_progress and not r.plan_fingerprint for r in rows)
+        )
+        or any(r.evidence_kind == "conflict" for r in rows)
+        or len(fingerprints) > 1
         or len(totals) > 1
         or len(layouts) > 1
         or any(
@@ -148,13 +156,15 @@ def _merge_aliases(rows: list[PlannedTarget]) -> PlannedTarget:
             total_parts=None if _whole_receipt(winner) else total,
             plan_fingerprint=fingerprint,
         )
-    progress = max(row.part_progress for row in rows)
+    cursor = max(rows, key=lambda row: row.part_progress)
     return replace(
         winner,
         total_parts=total,
-        plan_fingerprint=fingerprint,
-        part_progress=progress,
-        had_at_all_prefix=next(iter(layouts), False),
+        plan_fingerprint=cursor.plan_fingerprint
+        if cursor.part_progress
+        else fingerprint,
+        part_progress=cursor.part_progress,
+        had_at_all_prefix=bool(cursor.part_progress and cursor.had_at_all_prefix),
     )
 
 
@@ -237,7 +247,9 @@ def evidence_for(
     request: PushEnqueueRequest,
     *,
     sealed: bool,
-) -> Literal["skip", "confirm", "advance", "conflict", "metadata"]:
+) -> Literal[
+    "skip", "confirm", "reject", "advance", "partial_unknown", "conflict", "metadata"
+]:
     """A full receipt proves the body independently of a later renderer's cursor."""
     if member.status not in SENDABLE_TARGET_STATUSES:
         return "skip"
@@ -249,22 +261,40 @@ def evidence_for(
         return "skip"
     payload = request.payload or {}
     kind = payload.get("snapshot_kind")
+    # A matching legacy stop can withdraw a retry even without a usable body.
+    # It never establishes a successful delivery or a new offset.
+    if legacy_request(request) and plan.status == TARGET_STATUS_REJECTED:
+        if (
+            member.in_flight_part is not None
+            or member.status == TARGET_STATUS_UNCERTAIN
+        ):
+            return "conflict"
+        return "reject"
+    uncertain = plan.status == TARGET_STATUS_UNCERTAIN
+    if plan.evidence_kind == "conflict":
+        return "conflict"
     if (
         payload.get("missing_legacy_body")
         or (kind == "pending_delivery" and not payload.get("segments"))
         or (kind == "x_legacy_pending" and not payload.get("plan_fingerprint"))
     ):
+        if (uncertain or confirmed) and member.status != TARGET_STATUS_UNCERTAIN:
+            return "conflict"
         return "skip"
     trusted = bool(payload) and (
         request.subscription_scope is not None or legacy_request(request)
     )
-    uncertain = plan.status == TARGET_STATUS_UNCERTAIN
-    if plan.evidence_kind == "conflict" or (
-        uncertain and (member.status != TARGET_STATUS_UNCERTAIN or advances)
-    ):
-        return "conflict"
     # Approval freezes the send cursor, not the admission of contradictory
     # evidence. Compare even equal or lower offsets before the sealed gate.
+    if not confirmed and (
+        (plan.part_progress and not plan.plan_fingerprint and member.plan_fingerprint)
+        or (
+            member.part_progress
+            and not member.plan_fingerprint
+            and plan.plan_fingerprint
+        )
+    ):
+        return "conflict"
     if trusted or uncertain:
         prior = PlannedTarget(
             member.target_type,
@@ -276,6 +306,36 @@ def evidence_for(
         )
         if _merge_aliases([prior, plan]).evidence_kind == "conflict":
             return "conflict"
+    if uncertain:
+        if member.status != TARGET_STATUS_UNCERTAIN:
+            # An unresolved next segment does not invalidate the preceding
+            # receipts from the very same layout. Never skip a local reservation.
+            if (
+                trusted
+                and advances
+                and plan.plan_fingerprint
+                and member.in_flight_part is None
+            ):
+                return "partial_unknown"
+            return "conflict"
+        if advances:
+            return "conflict"
+    # An approval freezes the starting position. A newly discovered bound
+    # can still disprove a later render, including after recovery or failure.
+    if (
+        trusted
+        and not confirmed
+        and not advances
+        and (
+            (member.total_parts is None and plan.total_parts is not None)
+            or (
+                not member.part_progress
+                and not member.plan_fingerprint
+                and plan.plan_fingerprint
+            )
+        )
+    ):
+        return "metadata"
     if uncertain:
         # Reobserving the same unknown is not new evidence against an
         # explicit retry. Incompatible layouts were fenced above.
@@ -310,7 +370,6 @@ def evidence_for(
                     member.total_parts is not None
                     and plan.part_progress >= member.total_parts
                 )
-                or (member.plan_fingerprint and not plan.plan_fingerprint)
             )
         )
     )

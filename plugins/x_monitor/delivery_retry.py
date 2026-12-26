@@ -2,12 +2,48 @@
 
 from __future__ import annotations
 
-from shared.adapter.qq_errors import is_terminal_qq_error_text
+from shared.adapter.outbound import OneBotDeliveryUncertainError
+from shared.adapter.qq_errors import QQDeliveryUncertainError, is_terminal_qq_error_text
 from shared.notify.delivery import DeliveryResult
+from shared.notify.x_delivery import (
+    COMPLETED_TARGET as COMPLETED_TARGET,
+)
+from shared.notify.x_delivery import (
+    CONFIRMED_TARGET,
+    QUEUED_TARGET,
+    REJECTED_TARGET,
+    UNKNOWN_TARGET,
+)
+from shared.notify.x_delivery import (
+    ROSTER_PREFIX as ROSTER_PREFIX,
+)
+from shared.notify.x_delivery import (
+    batch_plan_fingerprint as batch_plan_fingerprint,
+)
 
-# A completed target remains in the pending roster so replacements cannot resend it.
-COMPLETED_TARGET = -1
-ROSTER_PREFIX = "roster:"
+# 老解析器跳过 @ 起始的空 ID 项。保留 @done 作为降级时的禁发决定。
+_EVIDENCE = {
+    CONFIRMED_TARGET: "confirmed",
+    REJECTED_TARGET: "rejected",
+    QUEUED_TARGET: "queued",
+    UNKNOWN_TARGET: "unknown",
+}
+_VALUES = {label: value for value, label in _EVIDENCE.items()}
+
+
+def stopped_target(error: str | None) -> int | None:
+    text = str(error or "")
+    if text.startswith("resume_from:"):
+        text = text.split(":", 2)[-1]
+    if (
+        text.endswith(QQDeliveryUncertainError.message)
+        or text == OneBotDeliveryUncertainError.message
+    ):
+        # 在旧的 (id, int) 接口上保留未知发生前的已确认段数。
+        return UNKNOWN_TARGET - parse_resume_from(error)
+    if is_terminal_qq_error_text(text):
+        return REJECTED_TARGET
+    return None
 
 
 def failed_target_ids(delivery: DeliveryResult) -> tuple[list[str], list[str]]:
@@ -23,10 +59,7 @@ def failed_targets_with_resume(
     groups: list[tuple[str, int]] = []
     users: list[tuple[str, int]] = []
     for target in delivery.targets:
-        error = str(target.error or "")
-        if error.startswith("resume_from:"):
-            error = error.split(":", 2)[-1]
-        if target.success or is_terminal_qq_error_text(error):
+        if target.success or stopped_target(target.error) is not None:
             continue
         resume = parse_resume_from(target.error)
         item = (target.target_id, resume)
@@ -48,16 +81,6 @@ def parse_resume_from(error: str | None) -> int:
         return max(0, int(rest[1]))
     except ValueError:
         return 0
-
-
-def batch_plan_fingerprint(batch_kinds: list[str], *, at_all: bool = False) -> str:
-    """Stable fingerprint from per-batch kind strings (e.g. ``tti``, ``v``)."""
-    parts: list[str] = []
-    if at_all:
-        parts.append("a")
-    for kind in batch_kinds:
-        parts.append(str(kind or "e"))
-    return "|".join(parts)
 
 
 def normalize_batch_start(
@@ -133,36 +156,47 @@ def encode_pending_targets(targets: list[tuple[str, int]]) -> str:
         if not tid:
             continue
         try:
-            idx = max(0, int(start))
+            idx = int(start)
         except TypeError, ValueError:
             idx = 0
-        parts.append(
-            f"{tid}@done"
-            if start == COMPLETED_TARGET
-            else f"{tid}@{idx}"
-            if idx
-            else tid
-        )
+        if idx < 0:
+            parts.append(f"{tid}@done")
+            if idx != COMPLETED_TARGET:
+                marker = _EVIDENCE[max(idx, UNKNOWN_TARGET)]
+                offset = f":{UNKNOWN_TARGET - idx}" if idx < UNKNOWN_TARGET else ""
+                parts.append(f"@{marker}:{tid}{offset}")
+        else:
+            parts.append(f"{tid}@{idx}" if idx else tid)
     return ",".join(parts)
 
 
 def decode_pending_targets(raw: str | None) -> list[tuple[str, int]]:
     result: list[tuple[str, int]] = []
-    for part in decode_pending_ids(raw):
-        if "@" in part:
-            tid, _, idx_raw = part.partition("@")
-            tid = tid.strip()
-            if not tid:
-                continue
-            try:
-                result.append(
-                    (
-                        tid,
-                        COMPLETED_TARGET if idx_raw == "done" else max(0, int(idx_raw)),
-                    )
-                )
-            except ValueError:
-                result.append((tid, 0))
+    parts = decode_pending_ids(raw)
+    for index, part in enumerate(parts):
+        tid, _, value = part.partition("@")
+        tid = tid.strip()
+        if not tid:
+            continue
+        if value == "done":
+            offset = COMPLETED_TARGET
+            # 仅识别紧随本目标的附加证据，孤立或损坏的标记不能补出成功。
+            if index + 1 < len(parts) and parts[index + 1].startswith("@"):
+                marker, _, rest = parts[index + 1][1:].partition(":")
+                target, sep, progress = rest.partition(":")
+                if target == tid and marker in _VALUES:
+                    if not sep:
+                        offset = _VALUES[marker]
+                    elif (
+                        marker == "unknown"
+                        and progress.isdecimal()
+                        and len(progress) <= 9
+                    ):
+                        offset = UNKNOWN_TARGET - int(progress)
         else:
-            result.append((part, 0))
+            try:
+                offset = max(0, int(value or 0))
+            except ValueError:
+                offset = 0
+        result.append((tid, offset))
     return result

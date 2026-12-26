@@ -30,6 +30,7 @@ class DynamicItem:
         avatar: str = "",
         forward_text: str = "",
         stats: dict[str, int] | None = None,
+        timestamp_from_api: bool = False,
     ):
         self.forward_text = forward_text
         self.avatar = avatar
@@ -38,6 +39,7 @@ class DynamicItem:
         self.uid = uid
         self.name = name
         self.timestamp = int(timestamp) if isinstance(timestamp, str) else timestamp
+        self.timestamp_from_api = timestamp_from_api
         self.type = dynamic_type
         self.title = title
         self.content = content

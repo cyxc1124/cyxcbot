@@ -11,6 +11,7 @@ from test_push_receipts import start
 
 from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushDeliveryRecord, PushPlanTarget
+from shared.notify.x_delivery import CONFIRMED_TARGET
 from shared.push import (
     PlannedTarget,
     PushQueueStore,
@@ -50,7 +51,7 @@ async def legacy_requests(factory, kind):
                 "100",
                 tweet_id="201",
                 fingerprint=f"fp{text}",
-                group_entries=[(target, -1 if sent else 0)],
+                group_entries=[(target, CONFIRMED_TARGET if sent else 0)],
                 user_entries=[],
             )
         else:
@@ -63,6 +64,7 @@ async def legacy_requests(factory, kind):
                 pending_data={
                     "groups": [] if sent else [target],
                     "created_at": stamp,
+                    "created_at_verified": True,
                     "message": [{"type": "text", "data": {"text": text}}],
                 },
                 confirmed_groups=[target] if sent else [],
@@ -342,7 +344,7 @@ async def test_legacy_x_roster_flag_and_alias_handoffs(isolated_push_db, reverse
     assert [(t.target_id, t.part_progress) for t in initial.targets] == [(B, 1)]
     store = PushQueueStore()
     item = (await store.enqueue(initial)).item_id
-    assert (await store.enqueue(plan("fp", [(B, -1)]))).item_id == item
+    assert (await store.enqueue(plan("fp", [(B, CONFIRMED_TARGET)]))).item_id == item
     assert (await store.get_item(item)).status == "completed"
 
 

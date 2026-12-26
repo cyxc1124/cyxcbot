@@ -5,8 +5,10 @@ UP主动态监控核心模块
 
 import asyncio
 from collections import defaultdict
+from functools import cached_property
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Set
+from weakref import WeakSet
 
 import aiohttp
 from nonebot.adapters.onebot.v11.message import Message
@@ -19,7 +21,12 @@ from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
 from shared.monitor.check_cycle import CheckCycleLogger
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
-from shared.notify.delivery import PendingDelivery
+from shared.notify.delivery import (
+    DeliveryCapture,
+    PendingDelivery,
+    retain_recipients,
+    valid_snapshot_time,
+)
 from utils.bilibili_api import DynamicFetcher
 from utils.screenshot import (
     close_screenshot_service,
@@ -113,6 +120,19 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
     def _uid_list(self) -> List[str]:
         return list(self.config.dynamic_monitor_mapping.keys())
+
+    @cached_property
+    def _captures(self) -> WeakSet[DeliveryCapture]:
+        return WeakSet()
+
+    def _capture(self, uid: str) -> DeliveryCapture:
+        capture = DeliveryCapture(
+            uid,
+            list(self.config.dynamic_monitor_mapping.get(uid, [])),
+            list(self.config.dynamic_monitor_user_mapping.get(uid, [])),
+        )
+        self._captures.add(capture)
+        return capture
 
     def _is_active_uid(self, uid: str) -> bool:
         return uid in self.config.dynamic_monitor_mapping
@@ -247,6 +267,21 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         old_uids = set(self.config.dynamic_monitor_mapping.keys())
         self.config = Config.from_service()
         new_uids_set = set(self.config.dynamic_monitor_mapping.keys())
+
+        # UID 仍启用时，单个目标的退订不会改变 UID 代次。同步剔除退订者，
+        # 避免同一地址在拉取、截图或发包等待期间重新加入后继承本次投递。
+        for capture in self._captures:
+            retain_recipients(
+                capture,
+                self.config.dynamic_monitor_mapping.get(capture.source, []),
+                self.config.dynamic_monitor_user_mapping.get(capture.source, []),
+            )
+        for (uid, _, _), pending in self._pending_targets.items():
+            retain_recipients(
+                pending,
+                self.config.dynamic_monitor_mapping.get(uid, []),
+                self.config.dynamic_monitor_user_mapping.get(uid, []),
+            )
 
         removed_uids = old_uids - new_uids_set
         for uid in removed_uids:
@@ -395,6 +430,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             if self.initialized_uids.get(uid)
             else None
         )
+        capture = self._capture(uid)
         result = await self.fetcher.fetch_user_dynamics(
             uid, cookie=cookie, after_id=after_id
         )
@@ -484,6 +520,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                             new_pinned_id,
                             current_pinned_id,
                             check_generation,
+                            capture=capture,
                         ),
                         target=(uid, check_generation),
                     )
@@ -506,7 +543,11 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         if to_deliver:
             self._spawn_delivery_task(
                 self._deliver_new_dynamics(
-                    uid, to_deliver, check_generation, persist_pinned=pinned_updated
+                    uid,
+                    to_deliver,
+                    check_generation,
+                    persist_pinned=pinned_updated,
+                    capture=capture,
                 ),
                 target=(uid, check_generation),
             )
@@ -524,8 +565,10 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         check_generation: int,
         *,
         persist_pinned: bool = False,
+        capture: DeliveryCapture | None = None,
     ) -> None:
         """后台按 ID 顺序投递动态，失败时保留游标待下次重试。"""
+        capture = capture or self._capture(uid)
         async with self._delivery_locks[uid]:
             delivered_dynamic_ids: List[int] = []
             for dynamic in sorted(dynamics, key=lambda x: x.id):
@@ -537,7 +580,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 if not self._check_still_valid(uid, check_generation):
                     break
                 delivered = await self._send_dynamic_notification(
-                    uid, dynamic, check_generation=check_generation
+                    uid, dynamic, check_generation=check_generation, capture=capture
                 )
                 if not delivered:
                     logger.warning(
@@ -569,8 +612,11 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         new_pinned_id: int,
         current_pinned_id: Optional[int],
         check_generation: int,
+        *,
+        capture: DeliveryCapture | None = None,
     ) -> None:
         """后台投递置顶动态变更通知。"""
+        capture = capture or self._capture(uid)
         async with self._delivery_locks[uid]:
             if self.pinned_dynamic_ids.get(uid) == new_pinned_id:
                 return
@@ -582,6 +628,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 pinned_dynamic,
                 is_pinned=True,
                 check_generation=check_generation,
+                capture=capture,
             )
             if not should_update_pinned_id:
                 logger.warning("UP主 {} 置顶动态通知投递失败，保留旧置顶游标", uid)
@@ -669,6 +716,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         is_pinned: bool = False,
         *,
         check_generation: Optional[int] = None,
+        capture: DeliveryCapture | None = None,
     ) -> bool:
         """发送动态通知；重试复用消息快照，并跳过已确认发送的分段。"""
         if check_generation is not None and not self._check_still_valid(
@@ -680,12 +728,14 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         pending_targets = self._pending_targets
         pending = pending_targets.get(pending_key)
         if pending is None:
-            if not self.config.dynamic_monitor_mapping.get(
-                uid, []
-            ) and not self.config.dynamic_monitor_user_mapping.get(uid, []):
-                logger.warning("UP主 {} 没有配置推送目标", uid)
-                return False
+            capture = capture or self._capture(uid)
+            if not capture.groups and not capture.users:
+                logger.debug("UP主 {} 本次采集已无推送目标", uid)
+                return True
 
+            published_at = None
+            if not is_pinned and getattr(dynamic, "timestamp_from_api", False) is True:
+                published_at = valid_snapshot_time(dynamic.timestamp)
             dynamic.name = await self._resolve_author_name(dynamic)
             if check_generation is not None and not self._check_still_valid(
                 uid, check_generation
@@ -711,28 +761,23 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             )
             pending = PendingDelivery(
                 Message(message),
-                list(self.config.dynamic_monitor_mapping.get(uid, [])),
-                list(self.config.dynamic_monitor_user_mapping.get(uid, [])),
+                list(capture.groups),
+                list(capture.users),
                 self.config.dynamic_at_all.get(uid, False),
+                observed_at=capture.observed_at,
+                verified_event_time=published_at,
             )
             pending_targets[pending_key] = pending
 
         # 已移除的目标不再投递；新增目标从下一条动态开始。
-        pending.groups = [
-            gid
-            for gid in pending.groups
-            if gid in self.config.dynamic_monitor_mapping.get(uid, [])
-        ]
-        pending.users = [
-            user_id
-            for user_id in pending.users
-            if user_id in self.config.dynamic_monitor_user_mapping.get(uid, [])
-        ]
-        if not pending.groups and not pending.users:
-            await self._persist_state(uid, check_generation=check_generation)
-            return True
-
+        retain_recipients(
+            pending,
+            self.config.dynamic_monitor_mapping.get(uid, []),
+            self.config.dynamic_monitor_user_mapping.get(uid, []),
+        )
         await self._persist_state(uid, check_generation=check_generation)
+        if not pending.groups and not pending.users:
+            return True
 
         async def checkpoint(target_type: str, target_id: str, next_part: int) -> None:
             starts = (
@@ -753,7 +798,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 if target_type == "group"
                 else self.config.dynamic_monitor_user_mapping
             )
-            return target_id in mapping.get(uid, [])
+            original = pending.groups if target_type == "group" else pending.users
+            return target_id in original and target_id in mapping.get(uid, [])
 
         delivery = await self.sender.send_message(
             pending.message,
@@ -788,7 +834,9 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         failed_users: List[str] = []
         rejected: List[str] = []
         for target in delivery.targets:
-            if target.success:
+            if target.success or not is_target_active(
+                target.target_type, target.target_id
+            ):
                 continue
             label = f"{target.target_type}:{target.target_id}"
             if is_terminal_qq_error_text(target.error):
