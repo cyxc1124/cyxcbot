@@ -179,12 +179,15 @@ async def _tighten_jobs(session: AsyncSession, minutes: int) -> None:
         )
         .order_by(Job.batch_id)
     )
+    # A newly effective limit cannot have stopped a job before that policy
+    # was applied. Never extend an earlier, already approved deadline.
+    effective_at = utcnow()
     deadlines: dict[int, datetime] = {}
     for row in rows:
         try:
-            deadline = online_deadline(row, minutes)
+            deadline = max(effective_at, online_deadline(row, minutes))
         except ValueError, OverflowError:
-            deadline = utcnow()
+            deadline = effective_at
         previous = ensure_utc(row.auto_deadline_at)
         if previous is None or deadline < previous:
             deadlines[row.batch_id] = deadline

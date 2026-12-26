@@ -64,3 +64,5 @@ node ../scripts/secure_npm.cjs start       # 本地预览（http://localhost:300
 - 测试配置见 `tests/conftest.py`
 
 推送平台的跨模块回归包括 `tests/test_push_boundary_races.py`、`test_push_retention_join.py`、`test_push_deadline_join.py`、`test_push_protocol_capacity.py` 和 `test_push_legacy_compat.py`。分别覆盖配置变更和接收范围、运行批次的清理、截止后的回执归属、双通道竞争及旧插件重试。外部协议使用本地模拟传输。
+
+用 `./.venv/bin/pytest tests/test_push_approved_evidence.py tests/test_push_receipt_commit.py tests/test_push_stop_order.py tests/test_push_qq_handoff.py` 复验批准后补录、提交应答丢失、停机回滚、首次停止原因、官方回执和分段交接。SQLite 写锁测试使用 `PRAGMA` 和第二条本地连接，须留在 SQLite 套件中。两种数据库共用回滚和重试等待期间的停机测试。

@@ -398,13 +398,31 @@ class PushDispatcher:
         active = self._active_batches.get(bid)
         if active is not None:
             check_deadline(active)
-            if active.claim and active.deadline_reached.is_set():
-                # The owner cancels its initial reads or drains any real receipts.
-                # A second recovery transaction would race that settlement.
-                return
-        task = asyncio.create_task(self._recover_due(bid), name=f"push-timeout-{bid}")
+        if active and active.claim and active.deadline_reached.is_set():
+            # A submitted request may take much longer than the remaining
+            # deadline. Save the observation without taking over its receipt.
+            work = self._record_deadline(active.claim, deadline)
+        else:
+            work = self._recover_due(bid)
+        task = asyncio.create_task(work, name=f"push-timeout-{bid}")
         self._reapers.add(task)
         task.add_done_callback(self._reapers.discard)
+
+    async def _record_deadline(self, claim: outbox.Claim, deadline: datetime) -> None:
+        try:
+            async with self.session() as db, db.begin():
+                if await outbox.lock_claim(db, claim.batch_id, claim.token):
+                    await record_stop(
+                        db,
+                        claim.batch_id,
+                        "deadline",
+                        now=deadline,
+                        channel_service=self.channel_service,
+                    )
+        except Exception:
+            logger.opt(exception=True).warning(
+                "记录批次 {} 截止失败，结算时重试", claim.batch_id
+            )
 
     async def _recover_due(self, bid, *, shutdown=False):
         try:
@@ -859,6 +877,7 @@ class PushDispatcher:
         self, batch_id: int, *, actor="admin", wait_for_completion: bool = True
     ) -> Optional[PushBatch]:
         """Stop submission durably. Only local callers normally wait for receipts."""
+        requested_at = utcnow()
         local = self._active_batches.get(batch_id)
         if wait_for_completion and local is not None and local.claim is None:
             local.abort_event.set()
@@ -904,16 +923,13 @@ class PushDispatcher:
                     )
                 ):
                     return False
-                cutoff = ensure_utc(
-                    await db.scalar(
-                        select(PushDispatchJob.auto_deadline_at).where(
-                            PushDispatchJob.batch_id == batch_id
-                        )
-                    )
+                await record_stop(
+                    db,
+                    batch_id,
+                    "aborted",
+                    now=requested_at,
+                    channel_service=self.channel_service,
                 )
-                if cutoff is not None and cutoff <= utcnow():
-                    await record_stop(db, batch_id, "deadline", now=cutoff)
-                await record_stop(db, batch_id, "aborted")
                 if await db.get(PushDispatchJob, batch_id) is None:
                     # Legacy empty plans have no worker or receipts to drain.
                     await db.execute(

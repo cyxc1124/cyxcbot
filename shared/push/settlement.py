@@ -14,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, selectinload
 
 from shared.adapter.ids import normalize_target_id
-from shared.db.defaults import utcnow
 from shared.db.models import (
     PushAttempt,
     PushBatch,
@@ -25,6 +24,10 @@ from shared.db.models import (
     PushQueueTarget,
     PushTargetClock,
 )
+from shared.push.channel_state import (
+    ChannelAvailabilityService,
+    get_channel_availability_service,
+)
 from shared.push.outbox import lock_claim
 from shared.push.plan_store import active_status
 from shared.push.receipts import interrupt_attempts
@@ -34,6 +37,8 @@ from shared.push.settlement_rules import (
     classify_member,
     classify_plan,
 )
+from shared.push.stops import record_stop as record_stop
+from shared.push.stops import remember_stop
 from shared.push.types import (
     ACTION_PUSH,
     ACTION_RELEASE,
@@ -217,39 +222,12 @@ async def restore_interrupted_clocks(
                 )
 
 
-async def record_stop(
-    db: AsyncSession,
-    batch_id: int,
-    reason: str,
-    *,
-    item_id: int | None = None,
-    target_pk: int | None = None,
-    now: datetime | None = None,
-) -> None:
-    """First cause wins. Never stamp an already settled member of this batch."""
-    target = PushQueueTarget
-    owners = select(target.id).where(target.owner_batch_id == batch_id)
-    if item_id is not None:
-        owners = owners.where(target.item_id == item_id)
-    if target_pk is not None:
-        owners = owners.where(target.id == target_pk)
-    await db.execute(
-        update(PushPlanTarget)
-        .where(
-            PushPlanTarget.batch_id == batch_id,
-            PushPlanTarget.target_pk.in_(owners),
-            PushPlanTarget.stop_reason.is_(None),
-        )
-        .values(stop_reason=reason, stopped_at=now or utcnow())
-        .execution_options(synchronize_session=False)
-    )
-
-
 @dataclass
 class _Evidence:
     plan: PushPlanTarget
     target: PushQueueTarget
     managed: bool
+    deadline: datetime | None
     receipts: list[tuple[str, str]]
 
 
@@ -268,7 +246,7 @@ async def _load_members(
     p, t, a = PushPlanTarget, PushQueueTarget, PushAttempt
     for bids in batched(batch_ids, 400):
         plans = await db.execute(
-            select(p, PushDispatchJob.batch_id)
+            select(p, PushDispatchJob.batch_id, PushDispatchJob.auto_deadline_at)
             .join(t, t.id == p.target_pk)
             .outerjoin(PushDispatchJob, PushDispatchJob.batch_id == p.batch_id)
             .where(t.item_id.in_(item_ids), p.batch_id.in_(bids))
@@ -276,9 +254,9 @@ async def _load_members(
             .with_for_update(of=p)
             .execution_options(populate_existing=True)
         )
-        for plan, job in plans:
+        for plan, job, deadline in plans:
             target = targets[plan.target_pk]
-            member = _Evidence(plan, target, job is not None, [])
+            member = _Evidence(plan, target, job is not None, ensure_utc(deadline), [])
             indexed[plan.batch_id, plan.target_pk] = member
             members[plan.batch_id, target.item_id].append(member)
         receipts = await db.execute(
@@ -313,8 +291,16 @@ async def expire_members(
     for (bid, _), members in plans.items():
         for member in members:
             plan, target = member.plan, member.target
-            if target.owner_batch_id == bid and not plan.stop_reason:
-                plan.stop_reason, plan.stopped_at = "source_expired", now
+            if target.owner_batch_id == bid:
+                remember_stop(
+                    plan,
+                    "source_expired",
+                    now,
+                    deadline=member.deadline,
+                    lost_at=get_channel_availability_service().lost_at(
+                        target.channel, plan.epoch
+                    ),
+                )
             if (batch_id if batch_id is not None else target.owner_batch_id) == bid:
                 snapshots[target.id] = classify_member(
                     target, plan, member.receipts, managed=member.managed, expired=True
@@ -404,6 +390,7 @@ async def settle_page(
     reason: str | None = None,
     recovery: bool = False,
     startup: bool = False,
+    channel_service: ChannelAvailabilityService | None = None,
 ) -> int:
     """Apply plan facts, clocks, ownership and audit in the caller's locked transaction."""
     rows_by_id = {row.id: row for row in items}
@@ -461,6 +448,17 @@ async def settle_page(
                 and target.id not in ambiguous
             ):
                 fallback = None
+            if not startup and target.owner_batch_id == bid:
+                channels = channel_service or get_channel_availability_service()
+                remember_stop(
+                    member.plan,
+                    fallback,
+                    now,
+                    deadline=member.deadline
+                    if not recovery or fallback in ("deadline", "channel_lost")
+                    else None,
+                    lost_at=channels.lost_at(target.channel, member.plan.epoch),
+                )
             result = _member_result(
                 member,
                 batch,
@@ -540,6 +538,7 @@ async def settle_execution(
     *,
     stop: str | None = None,
     reason: str | None = None,
+    channel_service: ChannelAvailabilityService | None = None,
 ) -> str | None:
     """The caller holds the worker and batch locks. Retry only the local commit."""
     audit = PushDeliveryRecord
@@ -558,7 +557,15 @@ async def settle_execution(
         return None
     outcomes = {batch.id: {}}
     await settle_page(
-        store, db, [item], {batch.id: batch}, outcomes, now, stop=stop, reason=reason
+        store,
+        db,
+        [item],
+        {batch.id: batch},
+        outcomes,
+        now,
+        stop=stop,
+        reason=reason,
+        channel_service=channel_service,
     )
     return outcomes[batch.id].get(item_id)
 

@@ -9,6 +9,8 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field
+from datetime import datetime
+from itertools import batched
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -25,7 +27,7 @@ from shared.push.live_sources import route_live_item
 from shared.push.media import EMPTY_MEDIA_NOTE, empty_materialized_body
 from shared.push.permit import LocalReservation, SubmissionPermit, read_current_policy
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
-from shared.push.receipts import discard_unsubmitted
+from shared.push.receipts import discard_unsubmitted, recorded_receipt
 from shared.push.settings import is_dynamic_post
 from shared.push.settlement import (
     record_stop,
@@ -158,7 +160,7 @@ class BatchExecution:
         self.remaining: dict[int, int] = defaultdict(int)
         self.reasons: dict[int, list[str]] = defaultdict(list)
         self.aborted: set[int] = set()
-        self.stops: dict[int, dict[int, str]] = defaultdict(dict)
+        self.stops: dict[int, dict[int, datetime]] = defaultdict(dict)
         self.deadline_reached = active.deadline_reached
         self.finished: dict[int, str] = {}
         self.deferred: set[int] = set()
@@ -350,16 +352,33 @@ class BatchExecution:
     async def _persist_stops(self, item_id: int):
         async with self.dispatcher.session() as db, self.store.worker_transaction(db):
             if await outbox.lock_claim(db, self.batch_id, allow_legacy=False):
-                for target_pk, reason in self.stops[item_id].items():
-                    await record_stop(
-                        db, self.batch_id, reason, item_id=item_id, target_pk=target_pk
-                    )
+                by_time = defaultdict(list)
+                for target_pk, lost_at in self.stops[item_id].items():
+                    by_time[lost_at].append(target_pk)
+                for lost_at, targets in by_time.items():
+                    for group in batched(sorted(targets), 400):
+                        await record_stop(
+                            db,
+                            self.batch_id,
+                            "channel_lost",
+                            item_id=item_id,
+                            target_pks=group,
+                            now=lost_at,
+                            channel_service=self.dispatcher.channel_service,
+                        )
 
     async def _stop(self, item_id: int, reason: str, target_pk: int | None = None):
+        observed_at = utcnow()
         async with self.dispatcher.session() as db, self.store.worker_transaction(db):
             if await outbox.lock_claim(db, self.batch_id, allow_legacy=False):
                 await record_stop(
-                    db, self.batch_id, reason, item_id=item_id, target_pk=target_pk
+                    db,
+                    self.batch_id,
+                    reason,
+                    item_id=item_id,
+                    target_pk=target_pk,
+                    now=observed_at,
+                    channel_service=getattr(self.dispatcher, "channel_service", None),
                 )
 
     async def _settle_item(self, item_id: int, aborted: bool) -> str | None:
@@ -382,6 +401,7 @@ class BatchExecution:
                 if aborted and not self.stops.get(item_id)
                 else None,
                 reason="；".join(dict.fromkeys(self.reasons[item_id])) or None,
+                channel_service=getattr(self.dispatcher, "channel_service", None),
             )
 
     def _sendable(self, target):
@@ -690,7 +710,12 @@ class BatchExecution:
             finally:
                 self.remaining[item.id] -= 1
                 if not self._online(target) and not self.active.abort_event.is_set():
-                    self.stops[item.id][target.id] = "channel_lost"
+                    self.stops[item.id][target.id] = (
+                        self.dispatcher.channel_service.lost_at(
+                            target.channel, self.epochs[target.id]
+                        )
+                        or utcnow()
+                    )
                 if not self.remaining[item.id]:
                     await self._release_prepared(item.id)
                     await self._finish_item(item.id)
@@ -885,6 +910,7 @@ class BatchExecution:
         body_parts = prepared.total_parts_by_channel.get(target.channel)
         total = body_parts + int(prefix) if body_parts is not None else None
         # Dropping a prefix renumbers the wire cursor, not the reserved DB offset.
+        guard.at_all = at_all
         guard.prefix = prefix
         guard.offset = target.part_progress
         guard.next_part = start
@@ -928,27 +954,21 @@ class BatchExecution:
                 guard.reservation.forget()
             clock = guard.submission_clock if guard.in_flight else None
 
-            async def persist():
-                async with (
-                    self.dispatcher.session() as db,
-                    self.store.worker_transaction(db),
-                ):
-                    if clock is not None:
-                        await db.merge(clock)
-                    await self.store.mark_target_outcome(
-                        item.id,
-                        target.target_type,
-                        target.target_id,
-                        status=status,
-                        error=error,
-                        batch_id=self.batch_id,
-                        attempt_id=guard.attempt_id,
-                        session=db,
-                    )
+            async def persist(db):
+                await self.store.mark_target_outcome(
+                    item.id,
+                    target.target_type,
+                    target.target_id,
+                    status=status,
+                    error=error,
+                    batch_id=self.batch_id,
+                    attempt_id=guard.attempt_id,
+                    session=db,
+                )
 
             try:
                 await guard.release_network()
-                await _retry_write(persist)
+                await guard._write_receipt("unknown", clock, persist)
             except Exception, asyncio.CancelledError:
                 # Recovery needs the reservation to reconstruct an unwritten clock.
                 self.deferred.add(item.id)
@@ -1021,7 +1041,7 @@ class BatchExecution:
             if not self.deadline_reached.is_set() and self._online(target):
                 await self._stop(item.id, "not_sent", target.id)
             return False
-        elif result.terminal_rejected:
+        elif guard.terminal_rejected or result.terminal_rejected:
             status = TARGET_STATUS_REJECTED
         elif guard.unsubscribed:
             await self._unsubscribe(item, target, registration)
@@ -1058,6 +1078,7 @@ class _PartGuard:
         self.initial_check = False
         self.tracking = False
         self.handed_off = False
+        self.at_all = False
         self.prefix = False
         self.offset = self.next_part = target.part_progress
         self.total: int | None = None
@@ -1068,6 +1089,7 @@ class _PartGuard:
         self.rejection_reason: str | None = None
         self.completed = False
         self.rejected = False
+        self.terminal_rejected = False
         self.blocked = False
         self.source_blocked = False
         self.unsubscribed = False
@@ -1096,11 +1118,15 @@ class _PartGuard:
     def track_requests(self):
         self.tracking = True
 
-    def can_retry(self) -> bool:
+    def can_retry(self, *, pending_rejection: bool = False) -> bool:
         # Switching bots, replacing expired media and retrying the same target
         # must not give the current segment a new budget.
         budget = self.execution.budgets[self.target.id]
-        return budget.rejections < 2 and budget.uploads <= 2
+        return (
+            not self.terminal_rejected
+            and budget.rejections + int(pending_rejection) < 2
+            and budget.uploads <= 2
+        )
 
     def claim_reauth(self) -> bool:
         budget = self.execution.budgets[self.target.id]
@@ -1398,6 +1424,41 @@ class _PartGuard:
             await self.not_sent()
         return False
 
+    async def _write_receipt(self, receipt, clock, write):
+        """Retry just this write. A lost acknowledgement can also mean success."""
+        run = self.execution
+        key = self.part_key
+        written = None
+
+        async def committed():
+            if written is None:
+                return False
+            # The clock and receipt were part of the same transaction. Read
+            # from a fresh session so a rollback cannot look like a commit.
+            async with run.dispatcher.session() as db:
+                return await recorded_receipt(
+                    db, run.batch_id, self.target.id, written, key, receipt
+                )
+
+        async def persist():
+            nonlocal written
+            if await committed():
+                return
+            async with (
+                run.dispatcher.session() as db,
+                run.store.worker_transaction(db),
+            ):
+                if clock is not None:
+                    await db.merge(clock)
+                missing_id = await write(db)
+                written = self.attempt_id if self.attempt_id is not None else missing_id
+
+        try:
+            await _retry_write(persist, on_retry=self.release_network)
+        except Exception:
+            if not await committed():
+                raise
+
     async def finish_part(self, next_part, *, receipt, **details):
         async def record_known_receipt():
             # The send deadline cancels requests that still lack a response.
@@ -1421,9 +1482,10 @@ class _PartGuard:
         clock = self.submission_clock if delivered else None
         if receipt == "rejected":
             details["rejection_reason"] = self.rejection_reason
+            details["terminal_rejected"] = self.terminal_rejected
 
         async def checkpoint(db=None, *, keep_in_flight=False):
-            await run.store.update_target_progress(
+            return await run.store.update_target_progress(
                 self.item.id,
                 self.target.target_type,
                 self.target.target_id,
@@ -1437,17 +1499,8 @@ class _PartGuard:
                 **details,
             )
 
-        async def persist():
-            async with (
-                run.dispatcher.session() as db,
-                run.store.worker_transaction(db),
-            ):
-                if clock is not None:
-                    await db.merge(clock)
-                await checkpoint(db)
-
         try:
-            await _retry_write(persist, on_retry=self.release_network)
+            await self._write_receipt(receipt, clock, checkpoint)
         except (Exception, asyncio.CancelledError) as exc:
             self.write_failed = True
             run.deferred.add(self.item.id)
@@ -1486,6 +1539,14 @@ class _PartGuard:
                 self.blocked = True
             else:
                 self.target.status = current.status
+
+    def remember_terminal_rejection(
+        self, message: str, *, alternative: bool = False
+    ) -> None:
+        if self.in_flight and self.submission_clock is not None:
+            self.remember_rejection(message)
+            if not alternative or not self.can_retry(pending_rejection=True):
+                self.terminal_rejected = self.blocked = True
 
     def remember_rejection(self, message: str) -> None:
         if self.in_flight and self.submission_clock is not None:

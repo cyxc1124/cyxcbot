@@ -118,15 +118,48 @@ class LoggedQQApiError(Exception):
         super().__init__(f"{code} {message}")
 
 
-def qq_api_code(exc: BaseException) -> int | None:
+class QQDeliveryUncertainError(RuntimeError):
+    """旧监控只保留错误文本。明确区分未知结果与成功，并阻止自动重放。"""
+
+    message = "官方 QQ 送达待核实，已停止自动重试"
+
+    def __init__(self, code: int | None = None):
+        self.code = code
+        prefix = f"{code} " if code in _TERMINAL else ""
+        super().__init__(prefix + self.message)
+
+
+def qq_api_code(exc: object) -> int | None:
+    # QQ SDK 对非对象 JSON 也会尝试调用 body.get()。
+    body = exc if isinstance(exc, dict) else getattr(exc, "body", None)
+    if body is not None and not isinstance(body, dict):
+        return None
     code = getattr(exc, "code", None)
-    if code is None and isinstance(body := getattr(exc, "body", None), dict):
+    if code is None and body is not None:
         code = body.get("code")
     if type(code) is int:
         return code
-    if isinstance(code, str) and code.isdecimal():
+    if isinstance(code, str) and len(code) <= 10 and code.isdecimal():
         return int(code)
     return None
+
+
+def is_terminal_qq_code(code: int | None) -> bool:
+    return code in _TERMINAL
+
+
+def can_switch_qq_account(code: int | None) -> bool:
+    """权限或关系仅对当前账号失效时允许切换，拒收、去重和内容限制不能靠换号处理。"""
+    return not is_terminal_qq_code(code) or code in {
+        304004,
+        304036,
+        40034101,
+        40034105,
+        40034127,
+        40054002,
+        40054003,
+        40054004,
+    }
 
 
 def is_qq_throttled(exc: BaseException) -> bool:
@@ -142,6 +175,8 @@ def has_qq_message_id(receipt: object) -> bool:
 
 def is_qq_send_rejection(exc: BaseException) -> bool:
     """仅明确拒绝消息的回执允许解除在途登记。网关错误即使带业务码也待核实。"""
+    if isinstance(exc, QQDeliveryUncertainError):
+        return False
     if has_qq_message_id(getattr(exc, "body", None)) or has_qq_message_id(exc):
         return False
     if isinstance(exc, ApiNotAvailable):
@@ -157,6 +192,8 @@ def is_qq_send_rejection(exc: BaseException) -> bool:
 
 def is_terminal_qq_error_text(error: str | None) -> bool:
     """判断当前通知是否应终止重试，不按日志级别推断。"""
+    if error == QQDeliveryUncertainError.message:
+        return True
     try:
         code = int((error or "").split(maxsplit=1)[0])
     except ValueError, IndexError:

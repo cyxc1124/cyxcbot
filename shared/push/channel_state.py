@@ -90,6 +90,7 @@ class ChannelAvailabilityService:
         self._connected_in_process: set[str] = set()
         self._instances: dict[str, tuple[Any, ...]] = {}
         self._pending: dict[str, ChannelAvailability] = {}
+        self._losses: dict[str, tuple[int, datetime]] = {}
         self._retries: dict[str, asyncio.Task[None]] = {}
         self._phase = RuntimePhase.INITIALIZING
         self._on_ready: Callable[[], None] | None = None
@@ -130,6 +131,7 @@ class ChannelAvailabilityService:
         self._connected_in_process.clear()
         self._instances.clear()
         self._pending.clear()
+        self._losses.clear()
         for task in self._retries.values():
             task.cancel()
         self._retries.clear()
@@ -353,6 +355,11 @@ class ChannelAvailabilityService:
             channel, ensure_utc(at) or self._now(), connected=still_connected
         )
 
+    def lost_at(self, channel: str, epoch: int) -> datetime | None:
+        """Only a live observation can date the end of this specific generation."""
+        loss = self._losses.get(channel)
+        return loss[1] if loss and loss[0] == epoch else None
+
     def connection_unchanged(self, channel: str) -> bool:
         previous = self._instances.get(channel)
         if not previous:
@@ -388,6 +395,9 @@ class ChannelAvailabilityService:
         abort = False
         if target.available and (not connected or replaced):
             abort = published.available
+            if abort:
+                # Reconnects can coalesce while the first write waits for SQL.
+                self._losses[channel] = published.epoch, now
             target = replace(
                 target, available=False, epoch=target.epoch + 1, unavailable_since=now
             )
@@ -478,6 +488,8 @@ class ChannelAvailabilityService:
             if row is None:
                 row = PushChannelState(channel=target.channel)
                 session.add(row)
+            loss = self._losses.get(target.channel)
+            old_epoch = row.epoch
             row.available = target.available
             row.epoch = max(row.epoch or 0, target.epoch, 1)
             row.unavailable_since = target.unavailable_since or row.unavailable_since
@@ -486,6 +498,17 @@ class ChannelAvailabilityService:
                 target.last_seen_available_at or row.last_seen_available_at
             )
             row.updated_at = self._now()
+            if loss and old_epoch == loss[0] and target.epoch > loss[0]:
+                from shared.push.stops import record_stop
+
+                await record_stop(
+                    session,
+                    None,
+                    "channel_lost",
+                    disconnected=(target.channel, loss[0]),
+                    now=loss[1],
+                    channel_service=self,
+                )
             return replace(
                 target,
                 epoch=row.epoch,
