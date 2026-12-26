@@ -5,6 +5,7 @@ from dataclasses import replace
 from time import monotonic
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import func, select
 from test_push_admin_api import _claim_request
 from test_push_admin_api import api_env as _api_env
@@ -131,19 +132,29 @@ async def test_failed_mixed_command_stays_rejected_after_alias_conflict_clears(a
     assert applied["push_version"] == 2
 
 
-async def test_status_handler_cannot_mix_old_trigger_and_new_prefix(
-    api_env, monkeypatch
-):
+@pytest.fixture
+def status_handler():
+    # Import before api_env patches the global service factory. Otherwise the
+    # plugin keeps a reference to a disposed test database after this test.
     import nonebot
 
     nonebot.init()
-    import shared.status_check_policy as permission
     from plugins.status_check import status_checker
+
+    return status_checker
+
+
+async def test_status_handler_cannot_mix_old_trigger_and_new_prefix(
+    status_handler, api_env, monkeypatch
+):
+    import shared.status_check_policy as permission
     from shared.config.command_aliases import command_prefixes, match_plain
     from shared.status_check_policy import is_status_check_allowed
 
     env = api_env
     cfg = env["cfg"]
+    status_checker = status_handler
+    monkeypatch.setattr(status_checker, "get_config_service", lambda: cfg)
     old_config = {
         "command_aliases": {"status": {"triggers": ["local-old"]}},
         "command_extra_prefixes": ["!"],

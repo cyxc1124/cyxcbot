@@ -212,7 +212,8 @@ async def test_prefixed_alias_only_runs_one_real_command_handler(
         status_checker, "get_bot_status", AsyncMock(return_value="机器人状态")
     )
     monkeypatch.setattr(
-        "shared.config.command_aliases.command_prefixes", lambda: frozenset({"/"})
+        "shared.config.command_aliases._configured_command_starts",
+        lambda: frozenset({"/"}),
     )
     replies = []
 
@@ -262,7 +263,8 @@ async def test_prefix_required_alias_preserves_real_status_reply(
         status_checker, "get_bot_status", AsyncMock(return_value="机器人状态")
     )
     monkeypatch.setattr(
-        "shared.config.command_aliases.command_prefixes", lambda: frozenset({"/"})
+        "shared.config.command_aliases._configured_command_starts",
+        lambda: frozenset({"/"}),
     )
     finish = AsyncMock(side_effect=FinishedException)
     monkeypatch.setattr(status_checker.status_cmd, "finish", finish)
@@ -433,7 +435,8 @@ async def test_status_shadow_only_considers_commands_supported_in_event_scope(
         status_checker, "get_bot_status", AsyncMock(return_value="机器人状态")
     )
     monkeypatch.setattr(
-        "shared.config.command_aliases.command_prefixes", lambda: frozenset({"/"})
+        "shared.config.command_aliases._configured_command_starts",
+        lambda: frozenset({"/"}),
     )
     finish = AsyncMock(side_effect=FinishedException)
     monkeypatch.setattr(status_checker.status_cmd, "finish", finish)
