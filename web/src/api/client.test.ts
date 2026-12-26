@@ -160,6 +160,18 @@ describe('cookie sessions', () => {
 })
 
 describe('admin page ownership', () => {
+  it('reads each command editor baseline independently from earlier in-flight snapshots', async () => {
+    const earlier = new AbortController()
+    const current = new AbortController()
+    const stale = getSettings(earlier.signal)
+    const fresh = getSettings(current.signal)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    earlier.abort()
+    await expect(stale).rejects.toBeInstanceOf(ApiClientError)
+    replies[1]({ command_extra_prefixes: ['?'] })
+    await expect(fresh).resolves.toEqual({ command_extra_prefixes: ['?'] })
+  })
+
   it('binds settings and push reads and writes to the same operator', async () => {
     fetchMock.mockImplementation(async () => Response.json({}))
     await getSettings()
