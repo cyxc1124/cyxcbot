@@ -11,7 +11,11 @@ from nonebot.log import logger
 from shared.adapter.bots import is_console_bot
 from shared.adapter.inbound import group_id_of, is_group_event, is_tome, plaintext_of
 from shared.adapter.outbound import send_event_message, send_event_text
-from shared.config.command_aliases import command_aliases_for_event, match_plain
+from shared.config.command_aliases import (
+    CommandDispatch,
+    handler_aliases,
+    match_plain,
+)
 from shared.config.service import get_config_service
 from shared.onebot.lifecycle import stop_monitor_if_no_bots
 
@@ -69,7 +73,9 @@ dynamic_command = on_message(priority=5, block=False)
 
 
 @dynamic_command.handle()
-async def handle_dynamic_commands(bot: Bot, event: Event):
+async def handle_dynamic_commands(
+    bot: Bot, event: Event, dispatch: CommandDispatch = None
+):
     """处理动态查询命令"""
     if not is_group_event(event):
         return
@@ -105,8 +111,8 @@ async def handle_dynamic_commands(bot: Bot, event: Event):
     #     return
 
     # 检查是否是动态查询命令（触发词可在 Web Admin 设置 → 命令 中自定义）
-    command_aliases = await command_aliases_for_event(
-        get_config_service().get_snapshot(), bot, event
+    command_aliases = await handler_aliases(
+        get_config_service().get_snapshot(), bot, event, dispatch
     )
     mentioned = is_tome(event)
     is_latest = match_plain(

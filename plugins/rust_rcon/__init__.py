@@ -5,6 +5,11 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, PrivateMessageEv
 from nonebot.log import logger
 from nonebot.plugin import PluginMetadata
 
+from shared.config.command_aliases import (
+    CommandDispatch,
+    command_prefixes,
+    handler_dispatch,
+)
 from shared.config.rust_rcon import is_qq_allowed_for_binding, match_rust_rcon_binding
 from shared.config.rust_rcon_custom import (
     collect_explicit_mention_qq_ids,
@@ -106,26 +111,43 @@ async def _handle_custom_command(
     event: GroupMessageEvent,
     text: str,
     snap,
+    matching,
+    prefixes: frozenset[str],
 ) -> bool:
     """Handle custom command when matched. Returns True if handled."""
     enabled_binding_ids = {
-        binding.id for binding in snap.rust_rcon_bindings if binding.enabled
+        binding.id for binding in matching.rust_rcon_bindings if binding.enabled
     }
     matched = match_rust_rcon_custom_command(
         text,
-        snap.rust_rcon_custom_commands,
+        matching.rust_rcon_custom_commands,
         enabled_binding_ids=enabled_binding_ids,
+        prefixes=prefixes,
     )
     if matched is None:
         return False
 
-    command, remainder = matched
+    original, remainder = matched
+    # 匹配基准固定，但不能沿用已撤销的白名单或已删除的指令。
+    command = next(
+        (
+            item
+            for item in snap.rust_rcon_custom_commands
+            if item.id == original.id
+            and item.enabled
+            and item.name == original.name
+            and item.binding_id == original.binding_id
+        ),
+        None,
+    )
+    if command is None:
+        return True
     binding = next(
         (item for item in snap.rust_rcon_bindings if item.id == command.binding_id),
         None,
     )
     if binding is None or not binding.enabled:
-        return False
+        return True
 
     user_id = str(event.user_id)
     # 自定义指令用指令级 QQ 白名单（与绑定级任意 RCON 白名单独立）；不在名单时静默忽略。
@@ -174,9 +196,13 @@ async def _handle_custom_command(
 
 @rust_rcon_cmd.handle()
 async def handle_rust_rcon(
-    bot: Bot, event: GroupMessageEvent | PrivateMessageEvent
+    bot: Bot,
+    event: GroupMessageEvent | PrivateMessageEvent,
+    dispatch: CommandDispatch = None,
 ) -> None:
     snap = get_config_service().get_snapshot()
+    matching = handler_dispatch(bot, event, dispatch).resolve(snap)
+    prefixes = command_prefixes(matching.command_extra_prefixes)
 
     if isinstance(event, GroupMessageEvent):
         if not event.is_tome():
@@ -184,7 +210,7 @@ async def handle_rust_rcon(
         if not is_rust_rcon_enabled(snap, group_id=str(event.group_id)):
             return
         text = event.get_plaintext().strip()
-        if await _handle_custom_command(event, text, snap):
+        if await _handle_custom_command(event, text, snap, matching, prefixes):
             return
     elif isinstance(event, PrivateMessageEvent):
         if not is_rust_rcon_enabled(snap, user_id=str(event.user_id), is_private=True):
@@ -193,11 +219,23 @@ async def handle_rust_rcon(
     else:
         return
 
-    matched = match_rust_rcon_binding(text, snap.rust_rcon_bindings)
+    matched = match_rust_rcon_binding(
+        text, matching.rust_rcon_bindings, prefixes=prefixes
+    )
     if matched is None:
         return
 
-    binding, command = matched
+    original, command = matched
+    binding = next(
+        (
+            item
+            for item in snap.rust_rcon_bindings
+            if item.id == original.id and item.enabled and item.alias == original.alias
+        ),
+        None,
+    )
+    if binding is None:
+        return
     user_id = str(event.user_id)
     # 绑定级 QQ 白名单仅约束此处任意 RCON 命令；积分商城 giveto 见 rust_player._handle_shop_redeem。
     if not is_qq_allowed_for_binding(binding, user_id):
