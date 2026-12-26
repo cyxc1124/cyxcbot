@@ -89,7 +89,11 @@ async def test_detail_keeps_each_live_snapshot_separate_after_cleanup(
 
 async def test_event_only_legacy_records_require_an_unambiguous_non_pin(api_env):
     store = api_env["store"]
-    request = replace(_claim_request("1001"), summary="first")
+    request = replace(
+        _claim_request("1001"),
+        summary="first",
+        subscription_scope={"group:1001": "", "group:1002": ""},
+    )
     first = await store.enqueue(request)
     old = await _legacy_record(store, request)
     (record,) = (await _api(api_env, f"queue/{first.item_id}"))["records"]

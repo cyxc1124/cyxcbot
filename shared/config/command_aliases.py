@@ -17,7 +17,9 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Annotated, Dict, List
+
+from nonebot.params import Depends
 
 if TYPE_CHECKING:
     from shared.config.types import AppConfigSnapshot
@@ -170,6 +172,52 @@ def merge_partial_command_aliases(current: dict, patch: Dict[str, dict]) -> dict
     return merged
 
 
+class _CommandDispatch:
+    """Pin only the command matching snapshot on first use."""
+
+    def __init__(self) -> None:
+        self._snapshot: AppConfigSnapshot | None = None
+
+    def resolve(self, current: AppConfigSnapshot) -> AppConfigSnapshot:
+        if self._snapshot is None:
+            self._snapshot = current
+        return self._snapshot
+
+
+async def _new_dispatch() -> _CommandDispatch:
+    return _CommandDispatch()
+
+
+# NoneBot 的依赖缓存跨规则和处理器共享，生命周期恰好是一次 handle_event。
+# 只固定命令归属，执行前的权限与业务检查仍读取当时的配置。
+CommandDispatch = Annotated[_CommandDispatch | None, Depends(_new_dispatch)]
+
+
+def handler_dispatch(
+    bot: object, event: object, dispatch: CommandDispatch
+) -> _CommandDispatch:
+    """A direct handler call has no NoneBot dependency cache. Scope it to the event."""
+    if dispatch is not None:
+        return dispatch
+    cached = getattr(event, "_command_dispatch", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is bot:
+        return cached[1]
+    current = _CommandDispatch()
+    try:
+        setattr(event, "_command_dispatch", (bot, current))
+    except AttributeError, TypeError, ValueError:
+        pass
+    return current
+
+
+async def handler_aliases(
+    snapshot: AppConfigSnapshot, bot: object, event: object, dispatch: CommandDispatch
+) -> Dict[str, CommandAliasEntry]:
+    return await command_aliases_for_event(
+        snapshot, bot, event, handler_dispatch(bot, event, dispatch)
+    )
+
+
 _EVENT_CACHE_ATTR = "_command_aliases_cache"
 
 
@@ -188,20 +236,26 @@ def event_prefixes(config, prefixes: frozenset[str] | None) -> frozenset[str] | 
 
 
 async def command_aliases_for_event(
-    snapshot: AppConfigSnapshot, bot: object, event: object
+    snapshot: AppConfigSnapshot,
+    bot: object,
+    event: object,
+    dispatch: CommandDispatch = None,
 ) -> Dict[str, CommandAliasEntry]:
     """Limit arbitration to commands enabled for this actor and chat scope.
 
-    同一条消息会被多个 ``on_message`` 处理器各调用一次，结果只取决于
-    (snapshot, bot, event)，因此挂在 event 上复用；配置热重载换了 snapshot
-    即失效。返回值为共享对象，调用方不得修改。
+    一次 NoneBot 分发由 ``CommandDispatch`` 依赖提供同一份匹配快照。
+    同一 (snapshot, bot, event) 共享计算，直接调用时传入新快照仍会重算。
+    返回值为共享对象，调用方不得修改。
     """
-    cached = getattr(event, _EVENT_CACHE_ATTR, None)
+    if dispatch is not None:
+        snapshot = dispatch.resolve(snapshot)
+    cache_owner = dispatch if dispatch is not None else event
+    cached = getattr(cache_owner, _EVENT_CACHE_ATTR, None)
     if isinstance(cached, tuple) and cached[0] is snapshot and cached[1] is bot:
         return await asyncio.shield(cached[2])
     task = asyncio.ensure_future(_scope_command_aliases(snapshot, bot, event))
     try:
-        setattr(event, _EVENT_CACHE_ATTR, (snapshot, bot, task))
+        setattr(cache_owner, _EVENT_CACHE_ATTR, (snapshot, bot, task))
     except AttributeError, TypeError:
         return await task
     # shield：某个处理器被取消时不连带取消其它处理器共享的计算。

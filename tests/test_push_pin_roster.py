@@ -1,4 +1,4 @@
-"""Split observations must preserve the original pin audience and their decisions."""
+"""Split observations must preserve the original audience and their decisions."""
 
 from dataclasses import replace
 from datetime import timedelta
@@ -29,7 +29,8 @@ URL = "/api/v1/dynamic-targets"
         "joined_during_fetch_cleanup",
     ],
 )
-async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
+@pytest.mark.parametrize("kind", ["pinned", "dynamic"])
+async def test_split_pin_continuous_audience(api_env, monkeypatch, case, kind):
     dispatcher = api_env["dispatcher"]
     monkeypatch.setattr(targets, "get_session", dispatcher.session)
     client, headers = api_env["client"], api_env["admin_headers"]
@@ -56,7 +57,7 @@ async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
                 request,
                 session=db,
                 auto_targets=set() if first else {("group", B)},
-                reopen_terminal=first,
+                reopen_terminal=first and kind == "pinned",
             )
 
     async def scope():
@@ -88,7 +89,9 @@ async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
         await change([A, B])
     request = replace(
         _claim_request(A),
-        event_type="pinned",
+        event_type=kind,
+        event_time=None,
+        event_time_reliable=False,
         observed_at=utcnow(),
         subscription_scope=captured,
     )
@@ -101,10 +104,12 @@ async def test_split_pin_continuous_audience(api_env, monkeypatch, case):
         await approve(first.item_id)
     if case.endswith("cleanup"):
         await dispatcher.store.cleanup_terminal_items(now=utcnow() + timedelta(days=31))
+        await dispatcher.store.recover_interrupted_items()
     current = await scope()
     assert (current[f"group:{B}"] != captured[f"group:{B}"]) == replaced
     late = replace(
         request,
+        event_type="video" if kind == "dynamic" else kind,
         targets=[
             PlannedTarget("group", group) for group in ((B, C) if joined else (B,))
         ],

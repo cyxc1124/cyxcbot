@@ -61,7 +61,23 @@ async def test_stop_cancels_initial_reads_before_any_submission(
                     )
                     await channels.record_channel_connected("onebot")
                 else:
-                    await _api(api_env, f"batches/{bid}/abort", {}, status=202)
+                    response = await api_env["client"].post(
+                        f"/api/v1/push/batches/{bid}/abort",
+                        headers=api_env["admin_headers"],
+                        json={},
+                    )
+                    # A plan blocked before submission has no outstanding
+                    # receipt. It may finish before the API rereads its phase.
+                    observed = response.json()["batch"]
+                    assert observed["abort_requested"]
+                    assert (
+                        response.status_code,
+                        observed["execution_phase"],
+                        observed["status"],
+                    ) in {
+                        (202, "stopping", "running"),
+                        (200, "finished", "aborted"),
+                    }
                 await dispatcher.wait_for_batch(bid)
                 async with dispatcher.session() as db:
                     assert (await db.get(PushDispatchJob, bid)).phase == outbox.CLOSED

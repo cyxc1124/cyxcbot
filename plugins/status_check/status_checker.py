@@ -16,7 +16,11 @@ from shared.adapter.inbound import (
     user_id_of,
 )
 from shared.adapter.outbound import send_matcher_reply
-from shared.config.command_aliases import command_aliases_for_event, match_plain
+from shared.config.command_aliases import (
+    CommandDispatch,
+    handler_aliases,
+    match_plain,
+)
 from shared.config.service import get_config_service
 from shared.monitor.system_metrics import (
     detect_container_environment,
@@ -47,7 +51,9 @@ status_cmd = on_message(priority=5, block=False)
 
 
 @status_cmd.handle()
-async def handle_status_command(bot: Bot, event: Event):
+async def handle_status_command(
+    bot: Bot, event: Event, dispatch: CommandDispatch = None
+):
     """处理状态查询命令"""
     if not is_group_event(event) and not is_private_event(event):
         return
@@ -58,7 +64,7 @@ async def handle_status_command(bot: Bot, event: Event):
     if not match_plain(
         text,
         "status",
-        await command_aliases_for_event(config, bot, event),
+        await handler_aliases(config, bot, event, dispatch),
         is_tome=mentioned,
     ):
         return

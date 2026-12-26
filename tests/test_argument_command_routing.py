@@ -10,7 +10,11 @@ from nonebot.adapters.onebot.v11 import Bot, Message, MessageSegment
 from nonebot.exception import FinishedException
 from test_live_monitor_command_handlers import _command_snapshot, _scoped_event
 
-from shared.config.command_aliases import normalize_command_aliases, validation_error
+from shared.config.command_aliases import (
+    _new_dispatch,
+    normalize_command_aliases,
+    validation_error,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -33,9 +37,9 @@ def _event(message, scope="onebot-group"):
     return event
 
 
-async def _run(handler, bot, event):
+async def _run(handler, bot, event, **kwargs):
     try:
-        await handler(bot, event)
+        await handler(bot, event, **kwargs)
     except FinishedException:
         pass
 
@@ -140,7 +144,8 @@ async def test_rcon_prefix_remainder_collisions_use_concrete_group_inputs(
     for index, (prefixes, expected) in enumerate(
         ((old_prefixes, old_rcon), (new_prefixes, new_rcon))
     ):
-        # 热重载会替换整个 snapshot；命令仲裁结果按 snapshot 缓存在事件上。
+        # 模拟两次独立的 NoneBot 分发。每次仍使用同一个事件对象和两个处理器。
+        dispatch = await _new_dispatch()
         snap = replace(snap, command_extra_prefixes=prefixes)
         if edit_alias:
             snap = replace(
@@ -164,8 +169,9 @@ async def test_rcon_prefix_remainder_collisions_use_concrete_group_inputs(
             else status_checker.handle_status_command,
             bot,
             event,
+            dispatch=dispatch,
         )
-        await _run(rcon_plugin.handle_rust_rcon, bot, event)
+        await _run(rcon_plugin.handle_rust_rcon, bot, event, dispatch=dispatch)
         assert status_finish.await_count == (index if edit_alias else 1)
         assert rcon_finish.await_count == int(expected)
         assert execute.await_count == int(expected and (custom or " " in text))

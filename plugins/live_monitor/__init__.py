@@ -14,7 +14,8 @@ from shared.adapter.bots import is_console_bot
 from shared.adapter.inbound import group_id_of, is_group_event, is_tome, plaintext_of
 from shared.adapter.outbound import send_matcher_reply
 from shared.config.command_aliases import (
-    command_aliases_for_event,
+    CommandDispatch,
+    handler_aliases,
     match_command_arg,
     match_plain,
 )
@@ -91,14 +92,14 @@ live_status_cmd = on_message(priority=10, block=False)
 
 
 @live_status_cmd.handle()
-async def handle_live_status(bot: Bot, event: Event):
+async def handle_live_status(bot: Bot, event: Event, dispatch: CommandDispatch = None):
     """处理直播状态查询命令"""
     if not is_group_event(event):
         return
     text = plaintext_of(event)
     snap = get_config_service().get_snapshot()
     room_id_arg = match_command_arg(
-        text, "live_status", await command_aliases_for_event(snap, bot, event)
+        text, "live_status", await handler_aliases(snap, bot, event, dispatch)
     )
     if room_id_arg is None:
         return
@@ -200,7 +201,7 @@ list_monitor_cmd = on_message(priority=10, block=False)
 
 
 @list_monitor_cmd.handle()
-async def handle_list_monitor(bot: Bot, event: Event):
+async def handle_list_monitor(bot: Bot, event: Event, dispatch: CommandDispatch = None):
     """列出当前监控的房间"""
     if not is_group_event(event):
         return
@@ -209,7 +210,7 @@ async def handle_list_monitor(bot: Bot, event: Event):
     if not match_plain(
         text,
         "live_monitor_list",
-        await command_aliases_for_event(snap, bot, event),
+        await handler_aliases(snap, bot, event, dispatch),
         is_tome=is_tome(event),
     ):
         return

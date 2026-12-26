@@ -127,8 +127,17 @@ def qq_api_code(exc: BaseException) -> int | None:
     return None
 
 
+def has_qq_message_id(receipt: object) -> bool:
+    mid = (
+        receipt.get("id") if isinstance(receipt, dict) else getattr(receipt, "id", None)
+    )
+    return isinstance(mid, str) and bool(mid.strip())
+
+
 def is_qq_send_rejection(exc: BaseException) -> bool:
     """仅明确拒绝消息的回执允许解除在途登记。网关错误即使带业务码也待核实。"""
+    if has_qq_message_id(getattr(exc, "body", None)) or has_qq_message_id(exc):
+        return False
     if isinstance(exc, ApiNotAvailable):
         # SDK 会把 404 和 405 转成不带 HTTP 状态的异常。
         return True

@@ -17,9 +17,9 @@ from shared.db.models import PushAttempt, PushPlanTarget, PushQueueItem, PushQue
 from shared.push.decisions import (
     pin_transition,
     preserve_observation,
-    preserve_pin_scope,
+    preserve_original_scope,
     read_decisions,
-    read_pin_scope,
+    read_original_scope,
     remember_pin_round,
 )
 from shared.push.live_sources import _event_ids, live_room_variants
@@ -310,13 +310,15 @@ async def ingest(
             plans[name] = target
 
     captured = request.subscription_scope
+    original_scope = None
+    pinned = request.event_type == EVENT_TYPE_PINNED
+    freeze_scope = pinned or request.event_type in (
+        EVENT_TYPE_DYNAMIC,
+        EVENT_TYPE_VIDEO,
+    )
 
     async def subscriptions(at: datetime, *, lock: bool) -> dict[str, str]:
         names = plans.keys()
-        if captured is not None and request.event_type == EVENT_TYPE_PINNED:
-            # A split enqueue must also remember a replacement in the original
-            # roster if this call only carries the other protocol's targets.
-            names = names | captured.keys()
         return await capture_subscriptions(
             request.source_plugin,
             str(request.source_key),
@@ -335,8 +337,7 @@ async def ingest(
     replaced = {
         name: identity
         for name, identity in (captured or {}).items()
-        if scope.get(name) != identity
-        and (name in scope or request.event_type == EVENT_TYPE_PINNED)
+        if name in scope and scope[name] != identity
     }
     plans = {
         k: v
@@ -345,8 +346,7 @@ async def ingest(
     }
     # A pin transition belongs to the event, even if the first channel lost
     # all its recipients. Rotate the old decisions before recording the cutoff.
-    pinned = request.event_type == EVENT_TYPE_PINNED
-    if plans or pinned:
+    if plans or pinned or (freeze_scope and captured is not None):
         event_rows = await _event_rows(db, request)
         new_cycle = reopen_terminal and all(
             row.status in TERMINAL_QUEUE_STATUSES for row in event_rows
@@ -359,7 +359,7 @@ async def ingest(
         decisions, original_cutoff = await read_decisions(
             db, request, reopen_terminal=new_cycle, scope=scope
         )
-        if new_cycle and not decisions:
+        if new_cycle and not decisions and (pinned or original_cutoff is None):
             if pinned:
                 await remember_pin_round(db, request, observed)
             for row in event_rows:
@@ -376,17 +376,24 @@ async def ingest(
                 return EnqueueOutcome(
                     "already_expired", event_rows[0].id if event_rows else 0, key
                 )
-            original_scope = await read_pin_scope(db, request)
-            if original_scope is None and not event_rows and original_cutoff is None:
-                if captured is not None:
-                    original_scope = captured
-                    await preserve_pin_scope(db, request, cutoff, captured)
+
+        # The first capture can span several channels and outlive every snapshot.
+        # Never infer an old event's roster from a later poll or the current mapping.
+        if freeze_scope:
+            if original_cutoff is not None:
+                original_scope = await read_original_scope(db, request)
+            elif not event_rows and captured is not None:
+                original_scope = captured
+                await preserve_original_scope(db, request, cutoff, captured)
             if original_scope is not None:
                 plans = {
                     name: plan
                     for name, plan in plans.items()
                     if original_scope.get(name) == scope[name]
                 }
+                if not plans:
+                    return EnqueueOutcome("skipped", 0, key)
+                replaced = {}
 
     if not plans or replaced:
         await preserve_observation(db, request, cutoff, replaced)
@@ -400,6 +407,9 @@ async def ingest(
     match = next((row for row in rows if _matches(row, request, signature)), None)
     original = match or (rows[0] if rows else None)
     original_id = original.id if original else 0
+    # A retired first channel does not close the event for a proven original member.
+    if original_scope is not None and original and original.recipients_retired:
+        allow_reopen_expired = True
     ignored = next((row for row in rows if row.status == QUEUE_STATUS_IGNORED), None)
     if ignored or "*" in decisions:
         return EnqueueOutcome("ignored", ignored.id if ignored else original_id, key)

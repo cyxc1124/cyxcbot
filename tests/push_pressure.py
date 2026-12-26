@@ -11,6 +11,8 @@ from test_push_admin_api import api_env as api_env
 from test_push_admin_contract import _api
 from test_push_pressure import traffic as traffic
 
+from shared.push.execution import BatchExecution, _PartGuard
+
 
 def _progress(batch):
     return {
@@ -207,8 +209,77 @@ async def test_sustained_submission_and_abort(traffic, channel, peer, at_all):
     assert max(head.times[15], other.times[0]) < min(head.times[-1], other.times[-1])
 
 
-async def test_continuous_mixed_five_minutes(traffic):
+def _trace_submission(traffic, monkeypatch):
+    """Record the actual critical path without inserting extra awaits or timers."""
+    times = {}
+    acquire = BatchExecution._acquire_network
+    reserve = _PartGuard._reserve
+    take = _PartGuard.take_permit
+
+    async def acquired(run, stack, target, revalidate):
+        row = times.setdefault(target.target_id, {})
+        result = await acquire(run, stack, target, revalidate)
+        if result:
+            row["grant"] = monotonic()
+        return result
+
+    async def reserved(guard):
+        row = times[guard.target.target_id]
+        row["begin_reserve"] = monotonic()
+        result = await reserve(guard)
+        row["reserved"] = monotonic()
+        return result
+
+    def consume(guard):
+        result = take(guard)
+        if result:
+            times[guard.target.target_id]["permit"] = monotonic()
+        return result
+
+    monkeypatch.setattr(BatchExecution, "_acquire_network", acquired)
+    monkeypatch.setattr(_PartGuard, "_reserve", reserved)
+    monkeypatch.setattr(_PartGuard, "take_permit", consume)
+    return times
+
+
+def _submission_metrics(traffic, times):
+    rows = []
+    stages = ["wait_for_grant", "before_reserve", "reserve", "final_check", "handoff"]
+    for batch in traffic.batches:
+        for group, sent in zip(batch.posts, batch.times, strict=True):
+            row = times[group]
+            points = [
+                traffic.eligible[group],
+                row["grant"],
+                row["begin_reserve"],
+                row["reserved"],
+                row["permit"],
+                sent,
+            ]
+            assert points == sorted(points)
+            durations = dict(
+                zip(
+                    stages,
+                    (round((b - a) * 1000, 2) for a, b in pairwise(points)),
+                    strict=True,
+                )
+            )
+            rows.append(
+                {
+                    "batch": batch.batch_id,
+                    "ms": durations,
+                    "total_ms": round((sent - points[0]) * 1000, 2),
+                }
+            )
+    return {
+        "stage_max_ms": {k: max(r["ms"][k] for r in rows) for k in stages},
+        "slowest_target": max(rows, key=lambda row: row["total_ms"]),
+    }
+
+
+async def test_continuous_mixed_five_minutes(traffic, monkeypatch):
     """Keep both protocols busy across a full lease and several polling cycles."""
+    times = _trace_submission(traffic, monkeypatch)
     duration, sample = 300, 10
     start = monotonic()
     large, probes = [], []
@@ -255,6 +326,7 @@ async def test_continuous_mixed_five_minutes(traffic):
                 "sample_s": sample,
                 "by_protocol": series,
                 **fairness,
+                **_submission_metrics(traffic, times),
                 "batches": len(traffic.batches),
                 "posts_in_window": sum(map(sum, series.values())),
                 "posts_per_s": round(sum(map(sum, series.values())) / duration, 2),

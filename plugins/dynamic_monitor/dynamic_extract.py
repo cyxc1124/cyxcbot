@@ -18,7 +18,8 @@ from shared.adapter.inbound import (
 )
 from shared.adapter.outbound import send_event_message
 from shared.config.command_aliases import (
-    command_aliases_for_event,
+    CommandDispatch,
+    handler_aliases,
     parse_extract_dynamic_id,
 )
 from shared.config.message_templates import DynamicMessageTemplates
@@ -131,7 +132,9 @@ def _subscription_allowed(event: Event) -> bool:
     return is_user_dynamic_subscribed(user_id_of(event), snap)
 
 
-async def _handle_extract(bot: Bot, event: Event) -> None:
+async def _handle_extract(
+    bot: Bot, event: Event, dispatch: CommandDispatch = None
+) -> None:
     user_id = user_id_of(event)
     if is_group_event(event) and user_id == str(getattr(bot, "self_id", "")):
         return
@@ -139,7 +142,7 @@ async def _handle_extract(bot: Bot, event: Event) -> None:
     message_text = event.get_plaintext().strip()
     snap = get_config_service().get_snapshot()
     dynamic_id = parse_extract_dynamic_id(
-        message_text, await command_aliases_for_event(snap, bot, event)
+        message_text, await handler_aliases(snap, bot, event, dispatch)
     )
     if dynamic_id is None:
         return
@@ -196,14 +199,18 @@ async def _handle_extract(bot: Bot, event: Event) -> None:
 
 
 @group_dynamic_extract.handle()
-async def handle_group_dynamic_extract(bot: Bot, event: Event):
+async def handle_group_dynamic_extract(
+    bot: Bot, event: Event, dispatch: CommandDispatch = None
+):
     if not is_group_event(event):
         return
-    await _handle_extract(bot, event)
+    await _handle_extract(bot, event, dispatch)
 
 
 @private_dynamic_extract.handle()
-async def handle_private_dynamic_extract(bot: Bot, event: Event):
+async def handle_private_dynamic_extract(
+    bot: Bot, event: Event, dispatch: CommandDispatch = None
+):
     if not is_private_event(event):
         return
-    await _handle_extract(bot, event)
+    await _handle_extract(bot, event, dispatch)

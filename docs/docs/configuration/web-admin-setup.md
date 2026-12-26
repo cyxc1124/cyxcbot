@@ -87,7 +87,7 @@ Cookie 与账号列表通过现有 `WEB_SECRET_KEY` 加密保存到数据库，�
 ## 8. 自定义消息模板与命令
 
 - **消息模板**：各平台侧栏下的「消息模板」（如 `/bilibili/templates`、`/x/templates`、`/douyin/templates`）
-- **系统 → 命令**：核心命令触发词与习惯性前缀（Rust 群管命令在 `/rust/remote/commands`）
+- **系统 → 命令**：核心命令触发词与习惯性前缀（Rust 群管命令在 `/rust/remote/commands`）。同一条消息首次匹配命令时固定触发词和前缀，其他处理器沿用该版本。热重载对下一次分发生效，执行前仍检查当前权限。
 
 ## 9. （可选）配置 Rust 群管
 

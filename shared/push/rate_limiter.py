@@ -27,13 +27,14 @@ from typing import Literal, Optional
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy import exists, func, select
+from sqlalchemy import exists, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
 from shared.db.models import PushQueueTarget, PushTargetClock
 from shared.push.settings import DEFAULT_PUSH_TARGET_INTERVAL_SECONDS
+from shared.push.tasks import finish_handoff
 from shared.push.types import CHANNEL_OFFICIAL_QQ, ensure_utc
 
 TargetKey = tuple[str, str, str]  # (channel, target_type, target_id)
@@ -93,6 +94,10 @@ class SlotLease:
     auto_rate_limit_enabled: bool
     abort_events: tuple[asyncio.Event, ...]
     session: SessionFactory | None
+    # Only active automatic sends consult the live floor. A relaxation can
+    # never reduce the immutable interval already approved for this lease.
+    live_interval: Callable[[], float] | None = None
+    delayed: bool = False
     _sent: bool = False
     _waited_until: float = float("-inf")
 
@@ -138,7 +143,10 @@ class SlotLease:
         # Only wall time survives restart. Use monotonic elapsed time within a process.
         if self.session is None or self.state.last_sent_at is not None:
             return
-        async with self.session() as db:
+        await finish_handoff(self._read_clocks(self.session))
+
+    async def _read_clocks(self, session: SessionFactory) -> None:
+        async with session() as db:
             if self.key[0] == CHANNEL_OFFICIAL_QQ:
                 reply = await db.get(
                     PushTargetClock, (_OFFICIAL_REPLY_CLOCK, *self.key[1:])
@@ -150,11 +158,14 @@ class SlotLease:
             saved = await db.get(PushTargetClock, self.key)
             if saved is None:
                 return
-            last = ensure_utc(saved.last_sent_at)
-            self.state.last_sent_at = self.limiter._restore_monotonic(last)
-            if saved.manual_deadline is not None:
-                gap = (ensure_utc(saved.manual_deadline) - last).total_seconds()
-                self.state.manual_deadline = self.state.last_sent_at + gap
+            self.restore_sent(saved)
+
+    def restore_sent(self, saved: PushTargetClock) -> None:
+        last = ensure_utc(saved.last_sent_at)
+        self.state.last_sent_at = self.limiter._restore_monotonic(last)
+        if saved.manual_deadline is not None:
+            gap = (ensure_utc(saved.manual_deadline) - last).total_seconds()
+            self.state.manual_deadline = self.state.last_sent_at + gap
 
     def remaining_wait(self) -> float:
         gap = self.limiter._effective_interval(
@@ -163,6 +174,8 @@ class SlotLease:
             interval_seconds=self.interval_seconds,
             auto_rate_limit_enabled=self.auto_rate_limit_enabled,
         )
+        if self.live_interval is not None:
+            gap = max(gap, self.live_interval())
         now = max(self._waited_until, self.limiter._clock())
         remaining = 0.0
         if self.key[0] == CHANNEL_OFFICIAL_QQ:
@@ -182,6 +195,7 @@ class SlotLease:
         # A newly queued manual batch can extend an automatic send's deadline.
         while (remaining := max(delay, self.remaining_wait())) > 0:
             deadline = max(self._waited_until, self.limiter._clock()) + remaining
+            self.delayed = True
             await self.limiter._sleep_with_abort(remaining, self.abort_events)
             # A completed sleep satisfies this deadline even when the injected
             # clock has not advanced. Only a longer interval needs another wait.
@@ -220,6 +234,68 @@ class TargetRateLimiter:
             state = _TargetClockState()
             self._targets[key] = state
         return state
+
+    async def prioritize_ready(
+        self,
+        keys: list[TargetKey],
+        session: SessionFactory,
+        *,
+        mode: SendMode,
+        interval_seconds: float,
+        auto_rate_limit_enabled: bool,
+        live_interval: Callable[[], float] | None,
+    ) -> None:
+        """Preview cold clocks for large batches without taking or modifying leases."""
+        cold = []
+        for key in keys:
+            state = self._targets.get(key)
+            if state is None or (not state.busy and state.last_sent_at is None):
+                cold.append(key)
+                if key[0] == CHANNEL_OFFICIAL_QQ:
+                    cold.append((_OFFICIAL_REPLY_CLOCK, *key[1:]))
+        saved = {}
+        if cold:
+            c = PushTargetClock
+            async with session() as db:
+                for start in range(0, len(cold), 300):
+                    rows = await db.scalars(
+                        select(c).where(
+                            tuple_(c.channel, c.target_type, c.target_id).in_(
+                                cold[start : start + 300]
+                            )
+                        )
+                    )
+                    for row in rows:
+                        saved[row.channel, row.target_type, row.target_id] = row
+
+        def delay(key):
+            state = self._targets.get(key)
+            if state and state.busy:
+                return float("inf")
+            if state is None or state.last_sent_at is None:
+                state = _TargetClockState()
+                if key[0] == CHANNEL_OFFICIAL_QQ:
+                    reply = saved.get((_OFFICIAL_REPLY_CLOCK, *key[1:]))
+                    if reply is not None:
+                        state.last_reply_at = self._restore_monotonic(
+                            reply.last_sent_at
+                        )
+            preview = SlotLease(
+                self,
+                key,
+                state,
+                mode,
+                interval_seconds,
+                auto_rate_limit_enabled,
+                (),
+                None,
+                live_interval,
+            )
+            if state.last_sent_at is None and key in saved:
+                preview.restore_sent(saved[key])
+            return preview.remaining_wait()
+
+        keys.sort(key=delay)
 
     def last_sent_at(
         self, channel: str, target_type: str, target_id: str
@@ -373,6 +449,7 @@ class TargetRateLimiter:
         auto_rate_limit_enabled: bool = False,
         abort_events: tuple[asyncio.Event, ...] = (),
         session: SessionFactory | None = None,
+        live_interval: Callable[[], float] | None = None,
     ) -> AsyncIterator[SlotLease]:
         """Acquire a rate-limited send slot for one target across all plugins."""
         key: TargetKey = (channel, target_type, normalize_target_id(target_id))
@@ -391,6 +468,8 @@ class TargetRateLimiter:
             auto_rate_limit_enabled,
             abort_events,
             session,
+            live_interval=live_interval,
+            delayed=state.busy,
         )
         try:
             await self._wait_for_turn(

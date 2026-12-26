@@ -3,18 +3,21 @@
 from datetime import datetime
 from itertools import batched
 
-from sqlalchemy import and_, bindparam, delete, exists, or_, select
+from sqlalchemy import and_, bindparam, delete, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from shared.adapter.ids import live_room_number, normalize_target_id
 from shared.db.models import PushAttempt, PushDecision, PushQueueItem, PushQueueTarget
 from shared.push.types import (
+    ACTIVE_QUEUE_STATUSES,
     EVENT_TYPE_LIVE_END,
     EVENT_TYPE_LIVE_START,
     EVENT_TYPE_PINNED,
     PLATFORM_BILIBILI,
+    PLUGIN_DYNAMIC_MONITOR,
     QUEUE_STATUS_EXPIRED,
     QUEUE_STATUS_IGNORED,
     TARGET_STATUS_REJECTED,
@@ -29,6 +32,7 @@ from shared.push.types import (
 )
 
 _OBSERVED = "observed"
+DYNAMIC_SCOPE = "dynamic_scope"
 _PIN_SCOPE = "pin_scope"
 _PIN_ROUND = "pin_round"
 
@@ -112,7 +116,7 @@ async def read_decisions(
             continue
         at = ensure_utc(at)
         cutoff = min(cutoff, at) if cutoff else at
-        if decision == _PIN_SCOPE:
+        if decision in (_PIN_SCOPE, DYNAMIC_SCOPE):
             continue
         if decision == _OBSERVED:
             # A replacement may already have joined before the poll returned.
@@ -128,6 +132,7 @@ async def read_decisions(
         if (
             decisions.get(target) in (None, TARGET_STATUS_UNSUBSCRIBED)
             or decision == TARGET_STATUS_SENT
+            or (target == "*" and decision == QUEUE_STATUS_EXPIRED)
         ):
             decisions[target] = decision
     return decisions, cutoff
@@ -191,7 +196,11 @@ async def remember_pin_round(
     await db.flush()
 
 
-async def read_pin_scope(
+def _scope_marker(request: PushEnqueueRequest) -> str:
+    return _PIN_SCOPE if request.event_type == EVENT_TYPE_PINNED else DYNAMIC_SCOPE
+
+
+async def read_original_scope(
     db: AsyncSession, request: PushEnqueueRequest
 ) -> dict[str, str] | None:
     key = _event_key(
@@ -201,7 +210,8 @@ async def read_pin_scope(
         (
             await db.execute(
                 select(PushDecision.target_key, PushDecision.subscription_id).where(
-                    PushDecision.event_key == key, PushDecision.decision == _PIN_SCOPE
+                    PushDecision.event_key == key,
+                    PushDecision.decision == _scope_marker(request),
                 )
             )
         ).all()
@@ -211,7 +221,7 @@ async def read_pin_scope(
     return scope
 
 
-async def preserve_pin_scope(
+async def preserve_original_scope(
     db: AsyncSession,
     request: PushEnqueueRequest,
     cutoff: datetime,
@@ -220,12 +230,90 @@ async def preserve_pin_scope(
     key = _event_key(
         request.platform, request.event_type, request.source_key, request.event_id
     )
+    marker = _scope_marker(request)
     entries = {
-        (key, name, identity, _PIN_SCOPE, None): cutoff
+        (key, name, identity, marker, None): cutoff
         for name, identity in captured.items()
     }
-    entries[key, "*", "", _PIN_SCOPE, None] = cutoff
+    entries[key, "*", "", marker, None] = cutoff
     await _write_decisions(db, entries)
+
+
+async def close_pin_rounds(
+    db: AsyncSession,
+    source: str,
+    events: dict[str, datetime],
+    *,
+    by_source: bool,
+    exclude_event_id: str | None,
+) -> None:
+    """Close the current rounds under the same source lock used by rotation."""
+    if by_source:
+        # A filtered first channel, or a completed and collected snapshot, may
+        # leave no queue row. The ledger still identifies that exact round.
+        prefix = _event_key(PLATFORM_BILIBILI, EVENT_TYPE_PINNED, source, "")
+        key = PushDecision.event_key
+        closed = func.count().filter(
+            PushDecision.target_key == "*",
+            PushDecision.decision == QUEUE_STATUS_EXPIRED,
+        )
+        prior = await db.execute(
+            select(key, func.min(PushDecision.created_at), closed)
+            .where(key.startswith(prefix, autoescape=True))
+            .group_by(key)
+        )
+        for name, at, already_closed in prior:
+            if already_closed:
+                events.pop(name, None)
+            elif name.startswith(prefix) and name[len(prefix) :] != exclude_event_id:
+                events.setdefault(name, ensure_utc(at))
+    await _write_decisions(
+        db,
+        {(key, "*", "", QUEUE_STATUS_EXPIRED, None): at for key, at in events.items()},
+    )
+
+
+async def orphaned_pin_ids(db: AsyncSession) -> list[int]:
+    """Find pre-upgrade snapshots left active after a sibling closed their round."""
+    item = PushQueueItem
+    sibling = aliased(item)
+    expired = exists().where(
+        sibling.platform == item.platform,
+        sibling.source_plugin == item.source_plugin,
+        sibling.source_key == item.source_key,
+        sibling.event_type == item.event_type,
+        sibling.event_id == item.event_id,
+        ~sibling.dedupe_key.startswith("archived:"),
+        sibling.status == QUEUE_STATUS_EXPIRED,
+        sibling.recipients_retired.is_(False),
+    )
+    # The original expired snapshot may have been collected already.
+    closed = exists().where(
+        PushDecision.event_key
+        == (
+            item.platform
+            + ":pinned:"
+            + func.trim(item.source_key)
+            + ":"
+            + func.trim(item.event_id)
+        ),
+        PushDecision.decision == QUEUE_STATUS_EXPIRED,
+        PushDecision.target_key == "*",
+    )
+    return list(
+        await db.scalars(
+            select(func.min(item.id))
+            .where(
+                item.source_plugin == PLUGIN_DYNAMIC_MONITOR,
+                item.event_type == EVENT_TYPE_PINNED,
+                item.status.in_(ACTIVE_QUEUE_STATUSES),
+                ~item.dedupe_key.startswith("archived:"),
+                or_(expired, closed),
+            )
+            .group_by(item.source_key, item.platform, item.event_id)
+            .order_by(item.source_key)
+        )
+    )
 
 
 async def preserve_observation(

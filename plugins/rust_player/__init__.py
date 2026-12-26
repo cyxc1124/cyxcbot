@@ -5,7 +5,7 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot.log import logger
 from nonebot.plugin import PluginMetadata
 
-from shared.config.command_aliases import command_aliases_for_event
+from shared.config.command_aliases import CommandDispatch, handler_aliases
 from shared.config.rust_player import (
     bind_trigger_hint,
     is_bind_command,
@@ -64,14 +64,16 @@ async def _rust_player_startup() -> None:
 
 
 @rust_player_cmd.handle()
-async def handle_rust_player(bot: Bot, event: GroupMessageEvent) -> None:
+async def handle_rust_player(
+    bot: Bot, event: GroupMessageEvent, dispatch: CommandDispatch = None
+) -> None:
     if not isinstance(event, GroupMessageEvent):
         return
     if not event.is_tome():
         return
 
     snap = get_config_service().get_snapshot()
-    command_aliases = await command_aliases_for_event(snap, bot, event)
+    command_aliases = await handler_aliases(snap, bot, event, dispatch)
     text = event.get_plaintext().strip()
     group_id = str(event.group_id)
     user_id = str(event.user_id)

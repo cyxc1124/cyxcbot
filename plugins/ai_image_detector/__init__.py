@@ -15,7 +15,9 @@ from shared.adapter.outbound import send_event_message
 from shared.config.ai_image import VisionProviderRecord, detection_fingerprint
 from shared.config.command_aliases import (
     CommandAliasEntry,
-    command_aliases_for_event,
+    CommandDispatch,
+    event_prefixes,
+    handler_aliases,
     match_plain,
     resolve_entry,
 )
@@ -50,9 +52,11 @@ _CACHED_NOTES = {
 }
 
 
-async def is_ai_image_command(bot: Bot, event: MessageEvent) -> bool:
-    aliases = await command_aliases_for_event(
-        get_config_service().get_snapshot(), bot, event
+async def is_ai_image_command(
+    bot: Bot, event: MessageEvent, dispatch: CommandDispatch = None
+) -> bool:
+    aliases = await handler_aliases(
+        get_config_service().get_snapshot(), bot, event, dispatch
     )
     entry = aliases.get(COMMAND_ID)
     if entry is None or not entry.enabled:
@@ -69,6 +73,7 @@ async def is_ai_image_command(bot: Bot, event: MessageEvent) -> bool:
         plaintext_of(event).casefold(),
         COMMAND_ID,
         folded,
+        prefixes=event_prefixes(aliases, None),
         is_tome=event.reply is not None and is_group_event(event) and is_tome(event),
     )
 
