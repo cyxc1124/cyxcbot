@@ -455,6 +455,9 @@ async def _legacy_call_api(bot, post, api: str, params: dict):
     called = owner._called_api_hook | bot._called_api_hook
     if not calling and not called:
         return await post(bot, api, **params)
+    if isinstance(bot, OneBot) and "message" in params:
+        # 钩子可以改本次正文，但不能改写后续目标与重试共用的快照。
+        params = {**params, "message": deepcopy(params["message"])}
     invoked = False
 
     async def submit(_, api, **data):
@@ -786,11 +789,15 @@ class _QQPostAdapter:
             if (
                 self._slot is None
                 and before_upload is not None
-                and request.url != self._adapter.get_auth_base()
+                and (
+                    request.method == "PUT"
+                    or request.url != self._adapter.get_auth_base()
+                )
             ):
-                # 逐请求核对执行权，来源复核只在准备上传和提交文件时进行。
+                # 预签名地址不固定。每次 PUT（含重试）都可能实际传出媒体数据。
                 await before_upload(
-                    revalidate=request.url.path.endswith(("/upload_prepare", "/files"))
+                    revalidate=request.method == "PUT"
+                    or request.url.path.endswith(("/upload_prepare", "/files"))
                 )
             return await self._adapter.request(request)
         if self._slot is None:

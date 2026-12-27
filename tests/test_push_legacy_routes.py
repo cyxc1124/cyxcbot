@@ -180,3 +180,38 @@ async def test_url_rejection_preserves_only_real_push_content(
         assert rejected.value.code == 40054010
         assert posted == [text]
         assert not confirmed
+
+
+@pytest.mark.parametrize("stage", ["before", "after", "redirect"])
+@pytest.mark.parametrize("transport", ["http", "ws"])
+async def test_hook_body_change_belongs_to_one_target(monkeypatch, stage, transport):
+    calls = []
+    bot = _onebot(monkeypatch, calls, "sent", transport)
+    message = Message("shared")
+
+    async def before(owner, api, data):
+        if data["group_id"] == 10001 and stage != "after":
+            data["message"][0].data["text"] = "custom"
+            if stage == "redirect":
+                data["group_id"] = 20002
+
+    async def after(owner, exc, api, data, result):
+        if data["group_id"] == 10001 and stage == "after":
+            data["message"][0].data["text"] = "custom"
+
+    monkeypatch.setattr(bot, "_calling_api_hook", {before})
+    monkeypatch.setattr(bot, "_called_api_hook", {after})
+
+    async def send(target):
+        await outbound.send_group(
+            target, message, can_send=outbound.RequireReceipt(None)
+        )
+
+    if stage == "redirect":
+        with pytest.raises(outbound._ApiCallSkippedError):
+            await send("10001")
+    else:
+        await send("10001")
+    await send("10002")
+    assert str(message) == "shared"
+    assert len(calls) == (1 if stage == "redirect" else 2)
