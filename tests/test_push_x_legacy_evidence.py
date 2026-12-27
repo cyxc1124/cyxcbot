@@ -195,14 +195,23 @@ async def test_onebot_envelope_precedes_the_sdk_message_number(
         driver = Mock(spec=HTTPClientMixin)
         connections = {}
 
+    def answer(action):
+        frames.append(action)
+        if action == "get_group_member_info":
+            return {"status": "ok", "retcode": 0, "data": {"role": "admin"}}
+        return response
+
     async def request(req):
-        frames.append(req.url.path)
-        return Response(200, content=json.dumps(response).encode())
+        return Response(
+            200, content=json.dumps(answer(req.url.path.strip("/"))).encode()
+        )
 
     async def send(frame):
         data = json.loads(frame)
-        frames.append(data["action"])
-        echo.add_result(dict(response, echo=data["echo"]))
+        result = dict(answer(data["action"]), echo=data["echo"])
+        echo.add_result(result)
+        if data["action"] == "get_group_member_info":
+            echo.add_result(result)
 
     peer = Peer()
     peer.driver.request = request
@@ -211,7 +220,6 @@ async def test_onebot_envelope_precedes_the_sdk_message_number(
     bot = Bot(peer, "1")
     sender = _load_sender()
     monkeypatch.setattr(sender, "messaging_bots", lambda: [bot])
-    monkeypatch.setattr(sender, "iter_onebot_bots", lambda: [])
     monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: [bot, bot])
     progress = []
 
@@ -224,11 +232,11 @@ async def test_onebot_envelope_precedes_the_sdk_message_number(
     if status == "ok" and mid:
         assert result.all_succeeded
         assert progress == [("1001", 1), ("1001", CONFIRMED_TARGET)]
-        assert len(frames) == 2
+        assert frames == ["get_group_member_info", "send_group_msg", "send_group_msg"]
     else:
         assert not result.any_succeeded
         assert progress == [("1001", UNKNOWN_TARGET)]
-        assert len(frames) == 1
+        assert frames == ["get_group_member_info", "send_group_msg"]
     assert not echo._futures
 
 

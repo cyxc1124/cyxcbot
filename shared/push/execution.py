@@ -20,17 +20,20 @@ from sqlalchemy.exc import OperationalError
 
 from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
-from shared.db.models import PushBatch, PushDispatchJob
+from shared.db.models import PushBatch
 from shared.notify.delivery import DeliveryCancelledError
 from shared.push import outbox
 from shared.push.live_sources import route_live_item
 from shared.push.media import EMPTY_MEDIA_NOTE, empty_materialized_body
 from shared.push.permit import (
     LocalReservation,
+    SubmissionGuard,
     SubmissionPermit,
     pending_expiry,
     read_current_policy,
+    settlement_guard,
 )
+from shared.push.policy import read_job_deadline
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
 from shared.push.receipts import discard_unsubmitted, recorded_receipt
 from shared.push.settings import is_dynamic_post
@@ -161,6 +164,7 @@ class BatchExecution:
         self._recipients: dict[
             tuple[str, str, str], dict[str, list[PushQueueTarget]]
         ] = defaultdict(dict)
+        self._decisions: dict[int, SubmissionGuard] = {}
         self._roster_writes: dict[int, set[asyncio.Event]] = defaultdict(set)
         self.validation_channels: dict[int, str | None] = {}
         self.prepared: dict[
@@ -193,16 +197,13 @@ class BatchExecution:
         self.epochs = await self.store.plan_epochs(self.batch_id)
         if self.active.automatic:
             async with self.dispatcher.session() as db:
-                deadline = await db.scalar(
-                    select(PushDispatchJob.auto_deadline_at).where(
-                        PushDispatchJob.batch_id == self.batch_id
-                    )
-                )
+                deadline = await read_job_deadline(db, self.batch_id)
             if deadline is not None:
                 self.dispatcher.tighten_deadlines({self.batch_id: deadline})
         pipelines = defaultdict(list)
         for item_id in self.ids:
             item = await self.store.get_item(item_id)
+            self._decisions[item_id] = settlement_guard(self.batch_id, item)
             if item is None:
                 continue
             if item.source_plugin == PLUGIN_LIVE_MONITOR:
@@ -329,33 +330,35 @@ class BatchExecution:
             await outbox.close_jobs(db, [self.batch_id])
 
     async def _finish_item(self, item_id: int):
+        # The last pipeline settles this item. Other recipients can still
+        # finish while this item waits for a source or command transaction.
+        if item_id in self.finished or item_id in self.deferred:
+            return
+        aborted = item_id in self.aborted or self.active.abort_event.is_set()
+        try:
+            # Persist a witnessed stop separately. Failure of the audit
+            # transaction must not erase the reason for the interruption.
+            if self.stops.get(item_id):
+                await _retry_write(lambda: self._persist_stops(item_id))
+            if self.deadline_reached.is_set():
+                await _retry_write(lambda: self._stop(item_id, "deadline"))
+            elif self.active.abort_event.is_set():
+                await _retry_write(lambda: self._stop(item_id, "interrupted"))
+            outcome = await _retry_write(lambda: self._settle_item(item_id, aborted))
+        except Exception as exc:
+            self.deferred.add(item_id)
+            logger.error(
+                "批次 {} 消息 {} 结算失败（{}），保留归属待恢复",
+                self.batch_id,
+                item_id,
+                type(exc).__name__,
+            )
+            return
+        if outcome is None:
+            self.deferred.add(item_id)
+            return
         async with self.finish_lock:
-            if item_id in self.finished or item_id in self.deferred:
-                return
-            aborted = item_id in self.aborted or self.active.abort_event.is_set()
-            try:
-                # Persist a witnessed stop separately. Failure of the audit
-                # transaction must not erase the reason for the interruption.
-                if self.stops.get(item_id):
-                    await _retry_write(lambda: self._persist_stops(item_id))
-                if self.deadline_reached.is_set():
-                    await _retry_write(lambda: self._stop(item_id, "deadline"))
-                elif self.active.abort_event.is_set():
-                    await _retry_write(lambda: self._stop(item_id, "interrupted"))
-                outcome = await _retry_write(
-                    lambda: self._settle_item(item_id, aborted)
-                )
-            except Exception as exc:
-                self.deferred.add(item_id)
-                logger.error(
-                    "批次 {} 消息 {} 结算失败（{}），保留归属待恢复",
-                    self.batch_id,
-                    item_id,
-                    type(exc).__name__,
-                )
-                return
-            if outcome is None:
-                self.deferred.add(item_id)
+            if item_id in self.finished:
                 return
             self.finished[item_id] = outcome
             if outcome == OUTCOME_SUCCESS:
@@ -386,21 +389,38 @@ class BatchExecution:
 
     async def _stop(self, item_id: int, reason: str, target_pk: int | None = None):
         observed_at = utcnow()
-        async with self.dispatcher.session() as db, self.store.worker_transaction(db):
-            if await outbox.lock_claim(db, self.batch_id, allow_legacy=False):
-                await record_stop(
-                    db,
-                    self.batch_id,
-                    reason,
-                    item_id=item_id,
-                    target_pk=target_pk,
-                    now=observed_at,
-                    channel_service=getattr(self.dispatcher, "channel_service", None),
-                )
+
+        async def persist():
+            async with (
+                self.dispatcher.session() as db,
+                self.store.worker_transaction(db),
+            ):
+                if await outbox.lock_claim(db, self.batch_id, allow_legacy=False):
+                    await record_stop(
+                        db,
+                        self.batch_id,
+                        reason,
+                        item_id=item_id,
+                        target_pk=target_pk,
+                        now=observed_at,
+                        channel_service=getattr(
+                            self.dispatcher, "channel_service", None
+                        ),
+                    )
+
+        # A cancelled preparation can leave a queued SQLite UPDATE holding the
+        # writer lock. Drain this local transaction, never the remote check.
+        await finish_handoff(persist())
 
     async def _settle_item(self, item_id: int, aborted: bool) -> str | None:
+        guard = self._decisions.get(item_id)
+        if guard is None:
+            # Cancellation can interrupt initialization between items.
+            guard = settlement_guard(self.batch_id, await self.store.get_item(item_id))
         while True:
-            # Finishing the last pipeline does not release the plan's ownership.
+            # Receipts are already durable. Wait without a database transaction
+            # or a batch progress lock before projecting the immutable audit.
+            await guard.begin()
             for written in tuple(self._roster_writes.get(item_id, ())):
                 await written.wait()
             async with (
@@ -427,10 +447,10 @@ class BatchExecution:
                     reason="；".join(dict.fromkeys(self.reasons[item_id])) or None,
                     channel_service=getattr(self.dispatcher, "channel_service", None),
                 )
-                if not self._roster_writes.get(item_id):
+                if guard.unchanged() and not self._roster_writes.get(item_id):
                     return outcome
-                # A sibling observed a removal while this transaction held the
-                # claim. Release it before waiting, then recompute only the audit.
+                # A decision started during the transaction. Yield the claim
+                # first, then repeat only settlement, including after rollback.
                 await db.rollback()
 
     def _sendable(self, target):
@@ -654,11 +674,7 @@ class BatchExecution:
             if self.deadline_reached.is_set():
                 return None
             async with self.dispatcher.session() as db:
-                return await db.scalar(
-                    select(PushDispatchJob.auto_deadline_at).where(
-                        PushDispatchJob.batch_id == self.batch_id
-                    )
-                )
+                return await read_job_deadline(db, self.batch_id)
 
         deadline = await read_current_policy(read_deadline)
         if deadline is not None:
@@ -1282,6 +1298,53 @@ class _PartGuard:
         except DispatchAbortedError:
             # NoneBot 会捕获钩子异常，交由紧随其后的 before_part 拒绝提交。
             return
+
+    async def before_upload(self, *, revalidate: bool = True) -> None:
+        """Check a media request after SDK readiness, without reserving a message."""
+        run = self.execution
+        guard = SubmissionPermit(
+            run.batch_id,
+            self.item,
+            self.target,
+            None,
+            watch_policy=run.active.automatic,
+        )
+        try:
+            while self() and not self.in_flight:
+                if guard.waiting:
+                    await wait_with_abort(guard.begin, self.lease.abort_events)
+                else:
+                    await guard.begin()
+                current = await wait_with_abort(
+                    lambda: run.store.get_claimed_target(
+                        self.item.id, run.batch_id, self.target.id
+                    ),
+                    self.lease.abort_events,
+                )
+                if not guard.unchanged():
+                    continue
+                if (
+                    current is None
+                    or current.in_flight_part is not None
+                    or current.part_progress != self.offset
+                ):
+                    break
+                if run.active.automatic and current.submission_deadline is not None:
+                    run.dispatcher.tighten_deadlines(
+                        {run.batch_id: current.submission_deadline}
+                    )
+                if not self():
+                    break
+                # An older shared query could predate the upload slot or SDK login.
+                if revalidate and not await self._validate_source():
+                    break
+                if not await self._subscribed():
+                    break
+                if guard.unchanged() and self():
+                    return
+        except DispatchAbortedError:
+            pass
+        raise DeliveryCancelledError("推送目标已取消")
 
     async def wait_for_lock(self, lock: asyncio.Lock) -> bool:
         """Wait for a passive reply without reserving a network slot or a part."""

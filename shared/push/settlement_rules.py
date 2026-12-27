@@ -168,7 +168,12 @@ def classify_plan(
         outcome = OUTCOME_ABORTED
     else:
         outcome = OUTCOME_FAILED
-    counted = interrupted or (requested and (pending or outcome == OUTCOME_PARTIAL))
+    # A no-attempt expiration has only an operation record. Recovery must
+    # not convert it to an abort requested later for a different sibling.
+    audit = not expired or any(m.attempted for m in members)
+    counted = interrupted or (
+        requested and audit and (pending or outcome == OUTCOME_PARTIAL)
+    )
     reasons = [STOP_REASONS[s] for s in stops if s in STOP_REASONS]
     reasons.extend(t.error for t in snapshots if t.error)
     # Prefer stable plan facts over transient worker diagnostics. A later
@@ -183,5 +188,5 @@ def classify_plan(
         stops=frozenset(stops),
         # An unsubmitted expiration already has an operation record. Its
         # immutable stop still contributes to the batch exactly once.
-        audit=not expired or any(m.attempted for m in members),
+        audit=audit,
     )

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Mapping
 
 from sqlalchemy import and_, bindparam, case, event, func, inspect, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from shared.db.defaults import utcnow
 from shared.db.models import (
@@ -22,7 +23,7 @@ from shared.db.models import (
 )
 from shared.db.setting_lock import lock_setting
 from shared.push.after_commit import on_commit
-from shared.push.outbox import CLAIMED, READY
+from shared.push.lifecycle import CLAIMED, READY
 from shared.push.settings import (
     DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
     DEFAULT_PUSH_AUTO_RATE_LIMIT_ENABLED,
@@ -153,6 +154,7 @@ class PolicyActivation:
 
     version: int
     at: datetime | None = None
+    writer: Session | None = field(default=None, repr=False, compare=False)
 
     def observe(self) -> datetime:
         if self.at is None:
@@ -166,10 +168,46 @@ class DeadlineChange:
     previous: datetime | None
     activation: PolicyActivation
 
+    def observe_read(self, reader: Session, cutoff: datetime | None) -> None:
+        writer = self.activation.writer
+        if (
+            self.activation.at is None
+            and self.cutoff == cutoff
+            and writer is not None
+            and reader is not writer
+            and reader.get_bind(mapper=Job) is writer.get_bind(mapper=Job)
+        ):
+            self.activation.observe()
+
     def effective(self) -> datetime:
         # The original window can itself expire while COMMIT is blocked.
         deadline = max(self.cutoff, self.activation.observe())
         return min(self.previous, deadline) if self.previous else deadline
+
+
+def observe_job_deadline(
+    reader: Session,
+    batch_id: int,
+    cutoff: datetime | None,
+) -> datetime | None:
+    """Scalar reads of a job do not emit ORM load or refresh events."""
+    from shared.config.service import get_config_service
+
+    if cutoff is None:
+        return None
+    cutoff = ensure_utc(cutoff)
+    change = get_config_service().push_deadline_changes.get(batch_id)
+    if change is not None:
+        change.observe_read(reader, cutoff)
+    return cutoff
+
+
+async def read_job_deadline(db: AsyncSession, batch_id: int) -> datetime | None:
+    # Closing a reader can yield to a disconnect before the caller sees the value.
+    cutoff = await db.scalar(
+        select(Job.auto_deadline_at).where(Job.batch_id == batch_id)
+    )
+    return observe_job_deadline(db.sync_session, batch_id, cutoff)
 
 
 def effective_deadline(batch_id: int, cutoff: datetime) -> datetime:
@@ -216,7 +254,7 @@ async def _tighten_jobs(session: AsyncSession, minutes: int, version: int) -> No
     )
     # The stored cutoff fences submissions atomically with the policy version.
     # A stop is observable only once that transaction has actually committed.
-    activation = PolicyActivation(version)
+    activation = PolicyActivation(version, writer=session.sync_session)
     prepared_at = utcnow()
     changes: dict[int, DeadlineChange] = {}
     active = set()
@@ -273,28 +311,26 @@ async def _tighten_jobs(session: AsyncSession, minutes: int, version: int) -> No
     # awaits an ACK. Never assign a later read to an earlier stop timestamp.
     writer = session.sync_session
     outer = writer.get_transaction()
-    bind = writer.get_bind(mapper=Job)
 
     @event.listens_for(Job, "load")
     @event.listens_for(Job, "refresh")
     def observe_job(job, context, attrs=None):
-        if (
-            activation.at is not None
-            or context.session is writer
-            or context.session.get_bind(mapper=Job) is not bind
-        ):
+        if activation.at is not None:
             return
         # A partial refresh must not trigger lazy SQL or count stale fields.
         if attrs is None or "auto_deadline_at" in attrs:
             values = inspect(job).dict
             change = changes.get(values.get("batch_id"))
-            if change and ensure_utc(values.get("auto_deadline_at")) == change.cutoff:
-                activation.observe()
+            if change:
+                change.observe_read(
+                    context.session, ensure_utc(values.get("auto_deadline_at"))
+                )
 
     @event.listens_for(writer, "after_transaction_end")
     def end_write(_, transaction):
         if transaction is not outer:
             return
+        activation.writer = None
         event.remove(Job, "load", observe_job)
         event.remove(Job, "refresh", observe_job)
         # A driver can raise after a successful COMMIT. Retain the time, but

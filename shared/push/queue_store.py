@@ -79,6 +79,7 @@ from shared.push.plan_store import (
     pending_for_admin,
     reserve_part,
 )
+from shared.push.policy import observe_job_deadline
 from shared.push.receipts import StaleReceiptError, checkpoint, outcome, reservation
 from shared.push.stops import record_stop
 from shared.push.subscriptions import _locked_state, canonical_scope
@@ -824,6 +825,10 @@ class PushQueueStore:
                     .where(*filters)
                 )
             ).one_or_none()
+            if match is not None:
+                observe_job_deadline(
+                    db.sync_session, batch_id, match[0].submission_deadline
+                )
             if match is None or not _same_subscription(
                 match[0], _original_members(match[1])
             ):

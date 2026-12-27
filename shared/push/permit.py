@@ -260,7 +260,39 @@ def _retire_committed(session: Session) -> None:
         _unsubmitted.difference_update(pending)
 
 
-class SubmissionPermit:
+class SubmissionGuard:
+    """Track eligibility changes while a sender reads committed state."""
+
+    def __init__(self, scopes: Collection[_Scope]):
+        self._gates = tuple(_fence(scope) for scope in scopes)
+        self._generation = None
+
+    @property
+    def waiting(self) -> bool:
+        return any(gate.writers for gate in self._gates)
+
+    async def begin(self) -> None:
+        """Start a new DB read only after competing writers have left."""
+        while True:
+            blocked = next((gate for gate in self._gates if gate.writers), None)
+            if blocked is None:
+                self._generation = tuple(gate.generation for gate in self._gates)
+                return
+            await blocked.open.wait()
+
+    def unchanged(self) -> bool:
+        return self._generation == tuple(gate.generation for gate in self._gates)
+
+
+def settlement_guard(batch_id: int, item) -> SubmissionGuard:
+    """An observation closes the whole round, an abort only this batch."""
+    scopes = [("batch", batch_id)]
+    if item is not None:
+        scopes.append(_event_scope(item))
+    return SubmissionGuard(scopes)
+
+
+class SubmissionPermit(SubmissionGuard):
     """One reservation, one transport entry. No await between take() and send."""
 
     def __init__(self, batch_id, item, target, attempt_id, *, watch_policy):
@@ -278,31 +310,23 @@ class SubmissionPermit:
             recipient = live_recipient(
                 item.source_key, item.event_type, item.event_id, member[-1]
             )
-            scopes.extend((("live_room", recipient[0]), ("live_member", recipient)))
+            scopes.extend(
+                (
+                    ("live_room", recipient[0]),
+                    ("live_member", recipient),
+                    ("live_member", (*recipient[:3], "*")),
+                )
+            )
         if watch_policy:
             scopes.append(("policy", True))
-        self._gates = tuple(_fence(scope) for scope in scopes)
-        self._generation = None
+        super().__init__(scopes)
         self._attempt_id = attempt_id
-
-    @property
-    def waiting(self) -> bool:
-        return any(gate.writers for gate in self._gates)
-
-    async def begin(self) -> None:
-        """Start a new DB read only after competing writers have left."""
-        while True:
-            blocked = next((gate for gate in self._gates if gate.writers), None)
-            if blocked is None:
-                self._generation = tuple(gate.generation for gate in self._gates)
-                return
-            await blocked.open.wait()
 
     def valid(self, attempt_id: int | None) -> bool:
         return (
             attempt_id is not None
             and attempt_id == self._attempt_id
-            and self._generation == tuple(gate.generation for gate in self._gates)
+            and self.unchanged()
         )
 
     def take(self, attempt_id: int | None) -> bool:

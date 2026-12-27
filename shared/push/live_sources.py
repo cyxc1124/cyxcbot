@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 
-from sqlalchemy import and_, or_, select
+from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -19,11 +20,18 @@ from shared.db.defaults import utcnow
 from shared.db.models import (
     LiveMonitorState,
     LiveTarget,
+    PushAttempt,
+    PushPlanTarget,
     PushQueueItem,
     PushQueueTarget,
     PushSubscriptionState,
 )
-from shared.notify.delivery import pending_outcomes
+from shared.notify.delivery import (
+    load_pending_starts,
+    pending_outcomes,
+    pending_part_count,
+)
+from shared.notify.pending_media import inline_segments
 from shared.push.decisions import (
     _event_key,
     _write_decisions,
@@ -32,6 +40,8 @@ from shared.push.decisions import (
 )
 from shared.push.legacy_compat import build_request_from_legacy_live_entry
 from shared.push.permit import invalidate
+from shared.push.roster import STOP_STATUSES
+from shared.push.subscriptions import canonical_member
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
     EVENT_TYPE_LIVE_END,
@@ -39,10 +49,12 @@ from shared.push.types import (
     PLATFORM_BILIBILI,
     PLUGIN_LIVE_MONITOR,
     QUEUE_STATUS_COMPLETED,
+    QUEUE_STATUS_EXPIRED,
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
+    TARGET_STATUS_UNSUBSCRIBED,
 )
 
 
@@ -156,12 +168,89 @@ def _event_ids(room: str, event: str) -> list[str]:
     return [event]
 
 
-def _session_id(row: LiveMonitorState, data: dict) -> str | None:
+def live_session_id(row: LiveMonitorState, data: dict) -> str | None:
     if data.get("session_id"):
         return str(data["session_id"])
     if row.start_time and (room := live_room_number(row.room_id)):
         return f"{room}:{row.start_time}"
     return None
+
+
+def _snapshot_stops(snapshot: dict) -> dict[str, str]:
+    """Retain the original cursor evidence before a merge or removal loses its body."""
+    stops = pending_outcomes(snapshot)
+    message = None
+    for kind in ("group", "user"):
+        for target, offset in load_pending_starts(snapshot, f"{kind}_starts").items():
+            name = f"{kind}:{target}"
+            if not offset or name in stops:
+                continue
+            if message is None:
+                message = Message(
+                    MessageSegment(**segment)
+                    for segment in inline_segments(snapshot.get("message") or [])
+                )
+            if not pending_part_count(
+                message, kind, target, at_all=bool(snapshot.get("at_all")), start=offset
+            ):
+                stops[name] = TARGET_STATUS_UNCERTAIN
+    return stops
+
+
+async def live_stops(
+    db: AsyncSession, row: LiveMonitorState, data: dict, direction: str
+) -> set[str]:
+    """Only suppress a repeat. An alias cannot acknowledge this pending body."""
+    stopped = {
+        canonical_member(name) for name in data.get(f"{direction}_stopped") or {}
+    }
+    for kind in ("group", "user"):
+        stopped.update(
+            f"{kind}:{normalize_target_id(target)}"
+            for target in data.get(f"{direction}_delivered_{kind}s") or []
+        )
+    if session_id := live_session_id(row, data):
+        item = PushQueueItem(
+            platform=PLATFORM_BILIBILI,
+            source_key=row.room_id,
+            event_type=EVENT_TYPE_LIVE_START
+            if direction == "start"
+            else EVENT_TYPE_LIVE_END,
+            event_id=session_id,
+        )
+        # 先查尚未清理的逐目标结果，再查清理时写入的决定。尚未尝试过的
+        # 别名退订不能取消另一侧仍连续的订阅。
+        target = PushQueueTarget
+        rows = await db.execute(
+            select(target.target_type, target.target_id)
+            .join(PushQueueItem)
+            .where(
+                PushQueueItem.source_plugin == PLUGIN_LIVE_MONITOR,
+                PushQueueItem.event_type == item.event_type,
+                PushQueueItem.source_key.in_(live_room_variants(row.room_id)),
+                PushQueueItem.event_id.in_(_event_ids(row.room_id, session_id)),
+                or_(
+                    target.owner_batch_id.is_not(None),
+                    target.in_flight_part.is_not(None),
+                    target.status.in_(STOP_STATUSES - {TARGET_STATUS_UNSUBSCRIBED}),
+                    and_(
+                        target.status == TARGET_STATUS_UNSUBSCRIBED,
+                        or_(
+                            target.part_progress > 0,
+                            exists().where(PushPlanTarget.target_pk == target.id),
+                            exists().where(PushAttempt.target_pk == target.id),
+                        ),
+                    ),
+                ),
+            )
+        )
+        stopped.update(f"{kind}:{normalize_target_id(raw)}" for kind, raw in rows)
+        decisions, _ = await read_decisions(db, item)
+        # Ignore of one snapshot leaves its already captured siblings intact.
+        if decisions.pop("*", None) == QUEUE_STATUS_EXPIRED:
+            stopped.add("*")
+        stopped.update(decisions)
+    return stopped
 
 
 def _pending_ids(data: dict, prefix: str, kind: str) -> list[str]:
@@ -389,8 +478,8 @@ async def merge_live_states(
         invalidate(db, live_room=row.room_id)
         data = json.loads(row.pending_notifications or "{}")
         old = json.loads(previous.pending_notifications or "{}")
-        session = _session_id(row, data)
-        original = _session_id(previous, old)
+        session = live_session_id(row, data)
+        original = live_session_id(previous, old)
         if not original:
             continue
         if (
@@ -417,7 +506,7 @@ async def merge_live_states(
         for entry in (data, old):
             for status in ("start", "end"):
                 snapshot = entry.get(f"pending_{status}_delivery") or {}
-                for name, outcome in pending_outcomes(snapshot).items():
+                for name, outcome in _snapshot_stops(snapshot).items():
                     if outcome != "sent":
                         entry.setdefault(f"{status}_stopped", {})[name] = outcome
         current = members.get(row.room_id)
@@ -505,12 +594,12 @@ async def preserve_live_stops(
     saved = json.loads(row.pending_notifications or "{}")
     if retiring:
         data = saved
-    session = _session_id(row, data)
+    session = live_session_id(row, data)
     if not session:
         return
     entries = {}
     now = utcnow()
-    before = {} if retiring or _session_id(row, saved) != session else saved
+    before = {} if retiring or live_session_id(row, saved) != session else saved
     for direction, event_type in (
         ("start", EVENT_TYPE_LIVE_START),
         ("end", EVENT_TYPE_LIVE_END),
@@ -521,8 +610,8 @@ async def preserve_live_stops(
         stopped = dict(data.get(record) or {})
         if retiring:
             pending = data.get(f"pending_{direction}_delivery") or {}
-            if attempt := pending.get("in_flight"):
-                stopped.setdefault(attempt, TARGET_STATUS_UNCERTAIN)
+            for name, outcome in _snapshot_stops(pending).items():
+                stopped.setdefault(name, outcome)
         for name, result in stopped.items():
             if name not in old:
                 decision = (
@@ -599,6 +688,8 @@ async def _live_conflicts(db, item, claimed, variants, source):
     )
     decisions, _ = await read_decisions(db, item)
     # 整条忽略阻止后来补入的目标；已独立入队的另一份快照只核对重叠收件人。
+    if decisions.get("*") == QUEUE_STATUS_EXPIRED:
+        return claimed, session
     conflicts = claimed.intersection(peers)
     conflicts.update(
         (kind, key) for kind, key in claimed if f"{kind}:{key}" in decisions
@@ -612,7 +703,7 @@ async def _live_conflicts(db, item, claimed, variants, source):
     )
     for row in states:
         data = json.loads(row.pending_notifications)
-        session_id = _session_id(row, data)
+        session_id = live_session_id(row, data)
         if session_id in event_ids:
             if row.room_id == source:
                 session = session_id
@@ -627,12 +718,12 @@ async def _live_conflicts(db, item, claimed, variants, source):
                         )
                     )
             pending = data.get(f"pending_{event}_delivery") or {}
-            in_flight = pending.get("in_flight")
-            stopped = data.get(f"{event}_stopped") or {}
+            stopped = set(_snapshot_stops(pending))
+            stopped.update(
+                canonical_member(k) for k in data.get(f"{event}_stopped") or {}
+            )
             conflicts.update(
-                (kind, key)
-                for kind, key in claimed
-                if f"{kind}:{key}" in stopped or f"{kind}:{key}" == in_flight
+                (kind, key) for kind, key in claimed if f"{kind}:{key}" in stopped
             )
             for kind in ("group", "user"):
                 delivered = data.get(f"{event}_delivered_{kind}s") or []

@@ -253,7 +253,9 @@ async def test_original_identity_and_body_are_both_required(isolated_push_db, ki
     for other in (
         make(B, "A", True),
         replace(proof, subscription_scope={}),
-        replace(proof, subscription_scope=None),
+        replace(
+            proof, subscription_scope=None, observed_at=None, event_time_reliable=False
+        ),
         replace(proof, subscription_scope={f"group:{B}": "other"}),
         replace(proof, subscription_scope={**alias, f"group:{B}": "other"}),
         replace(proof, at_all_configured=True),
@@ -262,6 +264,19 @@ async def test_original_identity_and_body_are_both_required(isolated_push_db, ki
         row = await store.get_item(item)
         assert row.status == "pending" and row.version == 1
     assert not (await store.enqueue(make(C, "C"))).accepted
+    # A time-bound receipt can prevent an ordinary retry but cannot prove delivery.
+    await store.enqueue(
+        replace(
+            proof,
+            subscription_scope=None,
+            event_time=utcnow(),
+            event_time_reliable=True,
+        )
+    )
+    row = await store.get_item(item)
+    assert row.version == 2 and row.targets[0].status == "uncertain"
+    assert row.targets[0].sent_at is None
+    assert not (await store.claim_for_release([item], batch_id=100))[0]
     assert (await store.enqueue(proof)).item_id == item
     row = await store.get_item(item)
     assert row.status == "completed"

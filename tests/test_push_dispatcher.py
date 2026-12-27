@@ -62,6 +62,7 @@ class _VirtualClock:
         self.now = start
         self._waiters: list[tuple[float, int, asyncio.Future[None]]] = []
         self._seq = 0
+        self._changed = asyncio.Event()
 
     def __call__(self) -> float:
         return self.now
@@ -74,6 +75,7 @@ class _VirtualClock:
         self._seq += 1
         self._waiters.append((self.now + delay, self._seq, fut))
         self._waiters.sort(key=lambda entry: (entry[0], entry[1]))
+        self._changed.set()
         try:
             await fut
         finally:
@@ -95,24 +97,35 @@ class _VirtualClock:
         return self.now
 
     async def wait_for_sleepers(self, count: int = 1, *, timeout: float = 5.0) -> None:
-        deadline = asyncio.get_running_loop().time() + timeout
-        while len([w for w in self._waiters if not w[2].done()]) < count:
-            if asyncio.get_running_loop().time() > deadline:
-                raise TimeoutError(f"Timed out waiting for {count} virtual sleepers")
-            await asyncio.sleep(0.005)
+        try:
+            async with asyncio.timeout(timeout):
+                while sum(not w[2].done() for w in self._waiters) < count:
+                    self._changed.clear()
+                    await self._changed.wait()
+        except TimeoutError:
+            raise TimeoutError(
+                f"Timed out waiting for {count} virtual sleepers"
+            ) from None
 
     async def drive_until(self, awaitable, *, timeout: float = 5.0):
         """Run *awaitable* while advancing virtual time whenever tasks are sleeping."""
         task = asyncio.ensure_future(awaitable)
-        deadline = asyncio.get_running_loop().time() + timeout
-        while not task.done():
-            if asyncio.get_running_loop().time() > deadline:
-                task.cancel()
-                raise TimeoutError("Timed out driving virtual clock")
-            await asyncio.sleep(0.005)
-            advanced = await self.advance_to_next()
-            if advanced is None:
-                await asyncio.sleep(0.005)
+
+        def wake(_):
+            self._changed.set()
+
+        task.add_done_callback(wake)
+        try:
+            async with asyncio.timeout(timeout):
+                while not task.done():
+                    self._changed.clear()
+                    if await self.advance_to_next() is None:
+                        await self._changed.wait()
+        except TimeoutError:
+            task.cancel()
+            raise TimeoutError("Timed out driving virtual clock") from None
+        finally:
+            task.remove_done_callback(wake)
         return await task
 
 

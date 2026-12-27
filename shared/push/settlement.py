@@ -30,6 +30,7 @@ from shared.push.channel_state import (
 )
 from shared.push.outbox import lock_claim
 from shared.push.plan_store import active_status
+from shared.push.policy import observe_job_deadline
 from shared.push.receipts import interrupt_attempts
 from shared.push.settlement_rules import (
     MemberResult,
@@ -256,7 +257,8 @@ async def _load_members(
         )
         for plan, job, deadline in plans:
             target = targets[plan.target_pk]
-            member = _Evidence(plan, target, job is not None, ensure_utc(deadline), [])
+            observed = observe_job_deadline(db.sync_session, plan.batch_id, deadline)
+            member = _Evidence(plan, target, job is not None, observed, [])
             indexed[plan.batch_id, plan.target_pk] = member
             members[plan.batch_id, target.item_id].append(member)
         receipts = await db.execute(

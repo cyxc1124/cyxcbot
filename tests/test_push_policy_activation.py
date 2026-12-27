@@ -9,16 +9,18 @@ from push_platform_fixtures import claim_request
 from push_platform_fixtures import isolated_push_db as isolated_push_db
 from push_platform_fixtures import platform_env as platform_env
 from sqlalchemy import select
+from sqlalchemy.util import await_only
 from test_push_collection import _online, _stage
 
 from shared.db.defaults import utcnow
 from shared.db.models import (
     PushAttempt,
+    PushDeliveryRecord,
     PushDispatchJob,
     PushPlanTarget,
     PushTargetClock,
 )
-from shared.push import CHANNEL_ONEBOT, TargetSendResult, ensure_utc
+from shared.push import CHANNEL_ONEBOT, TargetSendResult, ensure_utc, outbox
 from shared.push.policy import TIMEOUT_KEY, DeadlineChange, PolicyActivation
 
 
@@ -128,8 +130,6 @@ def test_original_cutoff_still_applies_while_commit_waits():
 async def test_independent_stop_sees_commit_before_writer_ack(
     platform_env, monkeypatch, stop
 ):
-    from sqlalchemy.util import await_only
-
     d, handler, plan = await _approved(platform_env)
     cfg = platform_env["cfg"]
     async with d.session() as db:
@@ -187,6 +187,72 @@ async def test_independent_stop_sees_commit_before_writer_ack(
         assert list(await db.scalars(select(PushAttempt.status))) == ["confirmed"]
 
 
+@pytest.mark.parametrize("lost_reply", [False, True])
+@pytest.mark.parametrize("disconnect_first", [False, True])
+async def test_refused_claim_observes_committed_cutoff_before_writer_reply(
+    platform_env, monkeypatch, lost_reply, disconnect_first
+):
+    d, _, plan = await _approved(platform_env)
+    cfg = platform_env["cfg"]
+    async with d.session() as db:
+        dialect = db.get_bind().dialect
+    commit = dialect.do_commit
+    visible, resume = asyncio.Event(), asyncio.Event()
+
+    def delay(connection):
+        commit(connection)
+        if not visible.is_set():
+            visible.set()
+            await_only(resume.wait())
+            if lost_reply:
+                raise OSError("policy reply lost")
+
+    async def disconnect():
+        await d.channel_service.record_channel_disconnected(
+            CHANNEL_ONEBOT, still_connected=False
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dialect, "do_commit", delay)
+        save = asyncio.create_task(cfg.set_settings({TIMEOUT_KEY: "1"}))
+        try:
+            await asyncio.wait_for(visible.wait(), 5)
+            if disconnect_first:
+                await disconnect()
+            before = utcnow()
+            async with d.session() as db:
+                assert (
+                    await outbox.take_job(
+                        db, plan.batch_id, d._run_id, "worker", ticket=plan.ticket
+                    )
+                    is None
+                )
+                observed = cfg.pending_push_activation.at
+                if not disconnect_first:
+                    assert observed and before <= observed <= utcnow()
+                await db.rollback()
+            if not disconnect_first:
+                await disconnect()
+        finally:
+            resume.set()
+            if lost_reply:
+                with pytest.raises(OSError, match="policy reply lost"):
+                    await save
+            else:
+                await save
+    await d.reconcile()
+    assert await d.store.recover_interrupted_items() == (0, 0)
+    async with d.session() as db:
+        member = await db.scalar(select(PushPlanTarget))
+        audit = await db.scalar(select(PushDeliveryRecord))
+        if disconnect_first:
+            assert (member.stop_reason, audit.outcome) == ("channel_lost", "aborted")
+        else:
+            assert (member.stop_reason, audit.outcome) == ("deadline", "failed")
+            assert ensure_utc(member.stopped_at) == observed
+        assert not await db.scalar(select(PushAttempt))
+
+
 async def test_policy_rollback_does_not_leak_observers_across_transactions(
     platform_env,
 ):
@@ -200,6 +266,9 @@ async def test_policy_rollback_does_not_leak_observers_across_transactions(
             await apply_policy_update(db, {TIMEOUT_KEY: "1"}, current)
             job = await db.get(PushDispatchJob, plan.batch_id)
             assert ensure_utc(job.auto_deadline_at) <= utcnow()
+            assert await outbox._lock_job(db, plan.batch_id) == ensure_utc(
+                job.auto_deadline_at
+            )
             assert cfg.pending_push_activation.at is None
             await db.rollback()
         assert cfg.pending_push_activation is None

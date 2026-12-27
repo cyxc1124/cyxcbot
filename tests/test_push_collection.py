@@ -3,19 +3,65 @@
 import asyncio
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from push_platform_fixtures import claim_request
 from push_platform_fixtures import isolated_push_db as isolated_push_db
 from push_platform_fixtures import platform_env as platform_env
 from sqlalchemy import select
-from test_push_dispatcher import _FakeHandler
+from test_push_dispatcher import _FakeHandler, _VirtualClock
 
+from shared.db import defaults
 from shared.db.defaults import utcnow
 from shared.db.models import PushAttempt, PushDispatchJob, PushTargetClock
 from shared.push import CHANNEL_ONEBOT
 from shared.push.after_commit import on_commit
 from shared.push.policy import TIMEOUT_KEY
+
+
+class _DispatchClock(_VirtualClock):
+    """Drive UTC, rate limits and the registered cutoff without timing DB work."""
+
+    def __init__(self, dispatcher, monkeypatch):
+        super().__init__()
+        self.start = utcnow()
+        self.dispatcher = dispatcher
+        self.timers = {}
+
+        def now(tz):
+            return self.start.astimezone(tz) + timedelta(seconds=self.now)
+
+        monkeypatch.setattr(defaults, "datetime", SimpleNamespace(now=now))
+        monkeypatch.setattr(dispatcher.rate_limiter, "_clock", self)
+        monkeypatch.setattr(dispatcher.rate_limiter, "_sleep", self.sleep)
+        loop = asyncio.get_running_loop()
+        call_later = loop.call_later
+
+        def schedule(delay, callback, *args, **kwargs):
+            # Keep all watchdogs and non-dispatch timers on the real loop.
+            if callback != dispatcher._deadline_due:
+                return call_later(delay, callback, *args, **kwargs)
+
+            def fire(timer):
+                if not timer.cancelled():
+                    callback(*args)
+
+            timer = loop.create_future()
+            timer.add_done_callback(fire)
+            self.timers[args[0]] = self.now + delay, timer
+            return timer
+
+        monkeypatch.setattr(loop, "call_later", schedule)
+
+    def expire(self, batch_id):
+        due, timer = self.timers[batch_id]
+        active = self.dispatcher._active_batches[batch_id]
+        assert not active.deadline_reached.is_set()
+        assert utcnow() < active.auto_deadline_at
+        self.now = due
+        assert utcnow() == active.auto_deadline_at
+        timer.set_result(None)
 
 
 async def _online(env, minutes=1):
@@ -142,6 +188,7 @@ async def test_lost_timer_reconciles_pending_reservation_without_sending(
     platform_env, monkeypatch
 ):
     d, h, _ = await _online(platform_env)
+    clock = _DispatchClock(d, monkeypatch)
     c = await d.begin_collection("dynamic_monitor", "100", ["10001"], [])
     entered, hold = asyncio.Event(), asyncio.Event()
     read = d.store.get_claimed_target
@@ -158,9 +205,14 @@ async def test_lost_timer_reconciles_pending_reservation_without_sending(
     work = d.start_auto(plan)
     try:
         await asyncio.wait_for(entered.wait(), 2)
+        assert d._deadlines[plan.batch_id][0] == req.event_time + timedelta(minutes=1)
+        old_timer = d._deadlines[plan.batch_id][1]
         d._cancel_deadline(plan.batch_id)
+        assert old_timer.cancelled()
+        clock.now += 1
         await d.reconcile()
         assert plan.batch_id in d._deadlines
+        clock.expire(plan.batch_id)
         await asyncio.wait_for(asyncio.shield(work), 5)
     finally:
         hold.set()
@@ -228,6 +280,7 @@ async def test_auto_late_receipt_keeps_first_stop(
     from shared.push import TargetSendResult
 
     d, handler, _ = await _online(platform_env)
+    clock = _DispatchClock(d, monkeypatch)
     c = await d.begin_collection("dynamic_monitor", "100", ["10001"], [])
     calls = []
 
@@ -235,6 +288,7 @@ async def test_auto_late_receipt_keeps_first_stop(
         assert await can_send.before_part()
         assert can_send.take_permit()
         calls.append(target.target_id)
+        clock.expire(plan.batch_id)
         await d._active_batches[plan.batch_id].deadline_reached.wait()
         if receipt == "confirmed":
             await on_part_sent(1)

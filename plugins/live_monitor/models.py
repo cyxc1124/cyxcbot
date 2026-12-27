@@ -5,10 +5,15 @@ B站直播监控数据模型
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 from shared.notify.delivery import PendingDelivery
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo
+
+if TYPE_CHECKING:
+    from .state_store import LiveHandoff
+
+type HandoffFactory = Callable[[str, str, str, Callable[[], bool]], "LiveHandoff"]
 
 
 @dataclass
@@ -33,6 +38,11 @@ class LiveRoomState:
     # 最近一次开播快照，供离线后补发 pending start 使用
     last_live_room_info: Optional[RoomInfo] = None
     last_live_user_info: Optional[UserInfo] = None
+
+    # 交接复核使用保存本场快照的状态库和场次编号。
+    handoff_factory: HandoffFactory | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def clear_pending_start(self) -> None:
         self.pending_start = False

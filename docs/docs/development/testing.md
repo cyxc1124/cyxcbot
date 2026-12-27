@@ -80,10 +80,10 @@ node ../scripts/secure_npm.cjs start       # 本地预览（http://localhost:300
 ./.venv/bin/pytest tests/test_push_{import_stops,legacy_delivery_journal,legacy_qq_receipts,legacy_sdk_hooks,live_permit,x_body_receipts}.py
 ```
 
-统一投递另行运行以下用例。模拟发送器在 `before_part()` 成功后，还需在交接点调用 `take_permit()`。未消费许可的预留不能证明已经发出。登录、刷新和上传只检查是否绑定账号，正文另核对交接次数和时钟。
+统一投递另行运行以下用例。用 `tests/test_push_settlement_order.py` 核对命令或同轮失效落库前回执已保存、正式审计尚未发布，随后再核对结果和重复恢复。自动截止用可控时钟分别检查截止前一微秒、截止时刻和截止后一微秒。压力测试继续使用真实计时。模拟发送器在 `before_part()` 成功后，还需在交接点调用 `take_permit()`。未消费许可的预留不能证明已经发出。登录和刷新要检查原实例在线，上传还要逐片复查来源和资格，正文另核对交接次数和时钟。
 
 ```bash
 ./.venv/bin/pytest tests/test_push_{source_observation,auth_throttle,segment_receipts,command_observation,plan_failure_migration}.py
 ```
 
-使用 `tests/test_push_legacy_hook_results.py` 检查前置钩子拦截、后置钩子替换结果和真实消息回执之间的区别。
+使用 `tests/test_push_legacy_hook_results.py` 检查前置钩子拦截、后置钩子替换结果和真实消息回执之间的区别。`tests/test_push_legacy_routes.py` 覆盖钩子更改接收人和上传参数、OneBot 角色查询超时、重复回显及同号重连。断线或改投时核对实际请求数，确认没有向错误目标提交消息。官方 QQ 拒绝纯链接时，分别核对主动推送的停止决定和被动回复的提示文字。

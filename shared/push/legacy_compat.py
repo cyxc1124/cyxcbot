@@ -20,9 +20,11 @@ from shared.adapter.ids import normalize_target_id, normalize_target_ids
 from shared.db.defaults import utcnow
 from shared.notify import x_delivery
 from shared.notify.delivery import (
+    load_pending_starts,
     pending_event_time,
     pending_observed_at,
     pending_outcomes,
+    pending_part_count,
 )
 from shared.push.media import (
     EMPTY_MEDIA_NOTE,
@@ -102,6 +104,8 @@ def build_request_from_legacy_pending_delivery(
     Only a verified capture time can establish observation. A verified publish
     time is a separate input and must never be inferred from the retry clock.
     """
+    from nonebot.adapters.onebot.v11.message import Message, MessageSegment
+
     raw_segments = list(pending_data.get("message") or [])
     promoted_segments, stored_refs, missing_refs = promote_pending_segments(
         raw_segments
@@ -125,16 +129,8 @@ def build_request_from_legacy_pending_delivery(
         media_note = None
 
     at_all = bool(pending_data.get("at_all", False))
-
-    def starts(key):
-        progress = {}
-        for raw, offset in (pending_data.get(key) or {}).items():
-            target = normalize_target_id(raw)
-            progress[target] = max(progress.get(target, 0), int(offset or 0))
-        return progress
-
-    group_starts = starts("group_starts")
-    user_starts = starts("user_starts")
+    group_starts = load_pending_starts(pending_data, "group_starts")
+    user_starts = load_pending_starts(pending_data, "user_starts")
 
     targets: list[PlannedTarget] = []
     seen: set[tuple[str, str]] = set()
@@ -194,41 +190,33 @@ def build_request_from_legacy_pending_delivery(
             )
         )
 
-    for gid in normalize_target_ids(pending_data.get("groups") or []):
-        gid_str = str(gid)
-        if ("group", gid_str) in seen:
-            continue
-        seen.add(("group", gid_str))
-        ch = channel_for_target_id(gid_str)
-        prog = group_starts.get(gid_str, 0)
-        targets.append(
-            PlannedTarget(
-                target_type="group",
-                target_id=gid_str,
-                channel=ch,
-                status=TARGET_STATUS_PENDING,
-                part_progress=prog,
-                had_at_all_prefix=bool(
-                    at_all and prog > 0 and ch == CHANNEL_OFFICIAL_QQ
-                ),
+    message = Message(MessageSegment(**segment) for segment in promoted_segments)
+    for kind, starts in (("group", group_starts), ("user", user_starts)):
+        for target in normalize_target_ids(pending_data.get(f"{kind}s") or []):
+            if (kind, target) in seen:
+                continue
+            channel = channel_for_target_id(target)
+            progress = starts.get(target, 0)
+            status = TARGET_STATUS_PENDING
+            if progress and not pending_part_count(
+                message, kind, target, at_all=at_all, start=progress
+            ):
+                status = TARGET_STATUS_UNCERTAIN
+            targets.append(
+                PlannedTarget(
+                    target_type=kind,
+                    target_id=target,
+                    channel=channel,
+                    status=status,
+                    part_progress=progress,
+                    had_at_all_prefix=bool(
+                        kind == "group"
+                        and at_all
+                        and progress
+                        and channel == CHANNEL_OFFICIAL_QQ
+                    ),
+                )
             )
-        )
-
-    for uid in normalize_target_ids(pending_data.get("users") or []):
-        uid_str = str(uid)
-        if ("user", uid_str) in seen:
-            continue
-        seen.add(("user", uid_str))
-        targets.append(
-            PlannedTarget(
-                target_type="user",
-                target_id=uid_str,
-                channel=channel_for_target_id(uid_str),
-                status=TARGET_STATUS_PENDING,
-                part_progress=user_starts.get(uid_str, 0),
-                had_at_all_prefix=False,
-            )
-        )
 
     snapshot_time = pending_observed_at(pending_data)
     observed_at = from_unix_timestamp(snapshot_time)

@@ -144,9 +144,18 @@ async def test_full_upload_pool_does_not_block_other_targets(
 
 
 @pytest.mark.parametrize("scope", ["group", "user"])
-@pytest.mark.parametrize("stop_at", [None, "upload_prepare", "part1"])
+@pytest.mark.parametrize(
+    "stop_at, outcome",
+    [
+        (None, "completed"),
+        ("upload_prepare", "pending"),
+        ("part1", "pending"),
+        ("upload_prepare", "expired"),
+        ("part1", "expired"),
+    ],
+)
 async def test_each_sdk_upload_request_checks_connection(
-    dispatcher_env, monkeypatch, scope, stop_at
+    dispatcher_env, monkeypatch, scope, stop_at, outcome
 ):
     store, dispatcher, _, channels, _ = dispatcher_env
     requests = []
@@ -159,9 +168,12 @@ async def test_each_sdk_upload_request_checks_connection(
             return Response(200, content=b'{"access_token":"","expires_in":3600}')
         requests.append(path)
         if path == stop_at:
-            await channels.record_channel_disconnected(
-                CHANNEL_OFFICIAL_QQ, still_connected=False
-            )
+            if outcome == "expired":
+                await store.expire_item(queued.item_id, reason="closed")
+            else:
+                await channels.record_channel_disconnected(
+                    CHANNEL_OFFICIAL_QQ, still_connected=False
+                )
         if path == "upload_prepare":
             plan = {
                 "upload_id": "video",
@@ -201,5 +213,5 @@ async def test_each_sdk_upload_request_checks_connection(
         expected[: expected.index(stop_at) + 1] if stop_at else expected
     )
     item = await store.get_item(queued.item_id)
-    assert item.status == ("pending" if stop_at else "completed")
+    assert item.status == outcome
     assert item.targets[0].in_flight_part is None

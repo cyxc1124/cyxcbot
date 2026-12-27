@@ -9,10 +9,12 @@ from test_push_receipts import start
 from test_push_roster import KINDS, A, B, legacy_requests
 
 from shared.db.defaults import utcnow
-from shared.db.models import PushAttempt, PushPlanTarget
+from shared.db.models import PushAttempt, PushBatch, PushPlanTarget
 from shared.push import PushQueueStore
+from shared.push.live_sources import live_target_conflicts
 from shared.push.outbox import executing
 from shared.push.permit import SubmissionPermit
+from shared.push.subscriptions import capture_subscriptions, update_subscriptions
 
 
 @pytest.mark.parametrize("kind", [*KINDS, "public"])
@@ -246,3 +248,182 @@ async def test_second_channel_stop_after_first_retires(
         assert not (await store.claim_for_release([out.item_id], batch_id=100))[0]
     else:
         assert not await store.count_pending()
+
+
+@pytest.mark.parametrize("kind", ["dynamic", "video", "pinned", "tweet", "live_start"])
+@pytest.mark.parametrize("outcome", ["sent", "rejected", "uncertain", "pending"])
+async def test_late_stop_needs_existing_recipient_and_body(
+    isolated_push_db, kind, outcome
+):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    make = await legacy_requests(session, kind)
+    original = replace(make(B, "body"), event_time=utcnow(), event_time_reliable=True)
+    first = await store.enqueue(original, reopen_terminal=kind == "pinned")
+    late = replace(
+        original,
+        subscription_scope=None,
+        targets=[
+            replace(original.targets[0], status=outcome),
+            make(A, "body").targets[0],
+        ],
+    )
+    different = replace(late, payload=make(B, "other").payload)
+    await store.enqueue(different)
+    before = await store.get_item(first.item_id)
+    assert len(before.targets) == 1 and before.targets[0].status == "pending"
+    async with session() as db:
+        await store.enqueue(late, session=db)
+        await db.rollback()
+    assert (await store.get_item(first.item_id)).version == before.version
+    await store.enqueue(late)
+    await store.recover_interrupted_items()
+    (member,) = (await store.get_item(first.item_id)).targets
+    assert member.target_id == B and member.sent_at is None
+    assert member.status == ("uncertain" if outcome == "sent" else outcome)
+    async with session() as db, db.begin():
+        db.add(PushBatch(id=100, total_items=1))
+    assert bool((await store.claim_for_release([first.item_id], batch_id=100))[0]) == (
+        outcome == "pending"
+    )
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_approved_exit_is_retained_without_attempt(isolated_push_db, kind):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    make = await legacy_requests(session, kind)
+    req = make(B, "body")
+    first = await store.enqueue(req, reopen_terminal=kind == "pinned")
+    worker, _, _ = await start(session, store, first.item_id)
+    with executing(worker):
+        await store.mark_target_outcome(
+            first.item_id, "group", B, batch_id=worker.batch_id, status="unsubscribed"
+        )
+    await store.recover_interrupted_items()
+    assert (await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)))[
+        0
+    ] == 1
+    assert not (await store.enqueue(req, reopen_terminal=kind == "pinned")).accepted
+    assert (await store.enqueue(make(A, "body"))).accepted
+
+
+@pytest.mark.parametrize("roster", [True, False])
+async def test_changed_x_body_can_only_withdraw_full_roster(isolated_push_db, roster):
+    session, _ = isolated_push_db
+    make = await legacy_requests(session, "tweet")
+    req = make(B, "original")
+    store = PushQueueStore()
+    item = (await store.enqueue(req)).item_id
+    late = make("00" + B, "changed", True)
+    payload = dict(late.payload)
+    if roster:
+        payload["legacy_fingerprint"] = "roster:" + payload["legacy_fingerprint"]
+    await store.enqueue(
+        replace(
+            late,
+            payload=payload,
+            subscription_scope=None,
+            event_time=utcnow(),
+            event_time_reliable=True,
+        )
+    )
+    (target,) = (await store.get_item(item)).targets
+    assert target.status == ("uncertain" if roster else "pending")
+    assert not target.part_progress and target.sent_at is None
+
+
+@pytest.mark.parametrize("event", ["100:201", "100:202"])
+async def test_alias_late_receipt_cannot_join_another_snapshot(isolated_push_db, event):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    source = ("live_monitor", "00100")
+    async with session() as db, db.begin():
+        await update_subscriptions(
+            db, *source, {("group", A), ("group", B)}, fresh=True
+        )
+    scope = await capture_subscriptions(*source, [A, B], [])
+    make = await legacy_requests(session, "live_start")
+    item = (await store.enqueue(make(B, "body"))).item_id
+    peer = replace(
+        make(A, "other"),
+        source_key=source[1],
+        event_id="00100:201",
+        subscription_scope=scope,
+    )
+    await store.enqueue(peer)
+    await store.enqueue(
+        replace(
+            peer,
+            targets=make(B, "other", True).targets,
+            event_id=event,
+            subscription_scope=None,
+        )
+    )
+    row = await store.get_item(item)
+    (target,) = row.targets
+    assert not target.part_progress and target.sent_at is None
+    async with session() as db:
+        assert await live_target_conflicts(db, row, target) == (event == "100:201")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("outcome", ["sent", "rejected", "uncertain", "skipped"])
+async def test_original_member_receipt_before_channel_admission(
+    isolated_push_db, kind, outcome
+):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    make = await legacy_requests(session, kind)
+    item = (
+        await store.enqueue(make(A, "body"), reopen_terminal=kind == "pinned")
+    ).item_id
+    second = make(B, "body")
+    late = replace(
+        second,
+        targets=[replace(second.targets[0], status=outcome)],
+        subscription_scope=None,
+        event_time=utcnow(),
+        event_time_reliable=True,
+    )
+    await store.enqueue(late)
+    if kind != "live_end":
+        assert [t.target_id for t in (await store.get_item(item)).targets] == [A]
+    await store.recover_interrupted_items()
+    await store.enqueue(second)
+    async with session() as db, db.begin():
+        db.add_all([PushBatch(id=i, total_items=1) for i in (101, 102)])
+    assert not (
+        await store.claim_for_release([item], batch_id=101, recipients={("group", B)})
+    )[0]
+    assert (
+        await store.claim_for_release([item], batch_id=102, recipients={("group", A)})
+    )[0]
+
+
+@pytest.mark.parametrize("full", [False, True])
+async def test_changed_x_body_stop_before_admission(isolated_push_db, full):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    make = await legacy_requests(session, "tweet")
+    left = make(A, "old")
+    if full:
+        left.payload["legacy_fingerprint"] = (
+            "roster:" + left.payload["legacy_fingerprint"]
+        )
+    item = (await store.enqueue(left)).item_id
+    late = replace(
+        make(B, "new", True),
+        subscription_scope=None,
+        event_time=utcnow(),
+        event_time_reliable=True,
+    )
+    await store.enqueue(late)
+    await store.recover_interrupted_items()
+    await store.enqueue(replace(make(B, "old"), payload=left.payload))
+    async with session() as db, db.begin():
+        db.add(PushBatch(id=101, total_items=1))
+    claimed, _ = await store.claim_for_release(
+        [item], batch_id=101, recipients={("group", B)}
+    )
+    assert bool(claimed) is not full

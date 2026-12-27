@@ -10,7 +10,7 @@ from push_platform_fixtures import claim_request
 from push_platform_fixtures import isolated_push_db as isolated_push_db
 from push_platform_fixtures import platform_env as platform_env
 from sqlalchemy import select
-from test_push_collection import _online, _stage
+from test_push_collection import _DispatchClock, _online, _stage
 from test_push_dispatcher import dispatcher_env as dispatcher_env
 from test_push_protocol_boundary import _connect
 from test_push_transport import req
@@ -86,8 +86,9 @@ async def test_reload(platform_env, during):
 
 
 @pytest.mark.parametrize("duration", [0, 1.8])
-async def test_clock(platform_env, duration):
+async def test_clock(platform_env, monkeypatch, duration):
     d, h, _ = await _online(platform_env, 1)
+    clock = _DispatchClock(d, monkeypatch)
     cfg = platform_env["cfg"]
     await cfg.set_settings(
         {"push_target_interval_seconds": "2", "push_auto_rate_limit_enabled": "true"}
@@ -100,7 +101,8 @@ async def test_clock(platform_env, duration):
         assert await can_send.before_part() and can_send.take_permit()
         sent.append(utcnow())
         if len(sent) == 1:
-            await asyncio.sleep(duration)
+            clock.now += duration
+            await asyncio.sleep(0)
         await on_part_sent(1)
         return TargetSendResult(True, part_progress=1, total_parts=1)
 
@@ -121,8 +123,10 @@ async def test_clock(platform_env, duration):
     async with d.session() as db:
         first = await db.scalar(select(PushTargetClock))
         assert abs((ensure_utc(first.last_sent_at) - sent[0]).total_seconds()) < 0.3
-    await d.start_auto(two)
+    await clock.drive_until(d.start_auto(two))
     assert len(sent) == 2
+    assert sent[1] - sent[0] == timedelta(seconds=2)
+    assert sent[1] < base + timedelta(seconds=3)
 
 
 @pytest.mark.parametrize("case", ["normal", "legacy", "unused"])

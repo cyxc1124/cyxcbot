@@ -457,8 +457,9 @@ async def test_auto_retry_budget_across_bot_and_protocol(
     assert posts == expected
     # 去链接或换账号发生在单次调用内；频控必须回到执行器再调度。
     assert dispatch.call_count == (1 if first in {40054010, 40034101} else 2)
-    # 每次交接均重新核对原账号在线状态。
-    assert select_bots.call_count == dispatch.call_count + len(posts)
+    # 首次登录、换号登录或 401 刷新也要在鉴权前核对原实例。
+    auth_requests = 1 + int(first in {40034101, 401})
+    assert select_bots.call_count == dispatch.call_count + len(posts) + auth_requests
     target = (await store.get_item(event.item_id)).targets[0]
     assert target.status == "failed" and not target.part_progress
 

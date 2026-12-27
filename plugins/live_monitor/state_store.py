@@ -3,13 +3,14 @@
 import asyncio
 import json
 from collections import defaultdict
+from functools import partial
 from typing import Callable, Dict
 
 from nonebot_plugin_orm import get_session
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shared.adapter.ids import normalize_target_id, normalize_target_ids
+from shared.adapter.ids import normalize_target_id
 from shared.db.models import LiveMonitorState, PushSubscriptionState
 from shared.notify.delivery import (
     PendingDelivery,
@@ -18,13 +19,19 @@ from shared.notify.delivery import (
     valid_snapshot_time,
 )
 from shared.push.live_sources import (
+    live_session_id,
     live_state_scope,
+    live_stops,
     merge_live_states,
     preserve_live_stops,
 )
-from shared.push.permit import invalidate
+from shared.push.permit import SubmissionGuard, invalidate, live_recipient
 from shared.push.subscriptions import canonical_scope, pending_members
-from shared.push.types import PLUGIN_LIVE_MONITOR
+from shared.push.types import (
+    EVENT_TYPE_LIVE_END,
+    EVENT_TYPE_LIVE_START,
+    PLUGIN_LIVE_MONITOR,
+)
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo
 
 from .models import LiveRoomState
@@ -83,6 +90,7 @@ def _restore_pending(
     status: str,
     data: dict,
     subscription: PushSubscriptionState | None,
+    stopped: set[str],
 ) -> None:
     prefix = f"pending_{status}"
     active = data.get(prefix, False)
@@ -106,33 +114,9 @@ def _restore_pending(
             for key, identity in members.items()
             if key.startswith("user:") and identity == ""
         ]
-    start = (data.get("last_live_room_info") or {}).get("live_start_time")
-    groups, users = pending_members(
-        subscription,
-        groups,
-        users,
-        observed_at=pending_observed_at(raw or {}),
-        event_time=valid_snapshot_time(start)
-        if status == "start" and start == state.start_time
-        else None,
+    groups, users = _eligible_members(
+        data, status, state.start_time, subscription, groups, users, stopped
     )
-    sent_groups = set(
-        normalize_target_ids(data.get(f"{status}_delivered_groups") or [])
-    )
-    sent_users = set(normalize_target_ids(data.get(f"{status}_delivered_users") or []))
-    stopped = data.get(f"{status}_stopped") or {}
-    groups = [
-        target
-        for target in groups
-        if normalize_target_id(target) not in sent_groups
-        and f"group:{normalize_target_id(target)}" not in stopped
-    ]
-    users = [
-        target
-        for target in users
-        if normalize_target_id(target) not in sent_users
-        and f"user:{normalize_target_id(target)}" not in stopped
-    ]
     if delivery is not None:
         delivery.groups, delivery.users = groups, users
     # 没有消息体的空名单不能落入按现有映射重新生成的分支。
@@ -140,6 +124,103 @@ def _restore_pending(
     setattr(state, f"{prefix}_groups", groups)
     setattr(state, f"{prefix}_users", users)
     setattr(state, f"{prefix}_delivery", delivery)
+
+
+def _eligible_members(
+    data: dict,
+    status: str,
+    start_time: int | None,
+    subscription: PushSubscriptionState | None,
+    groups: list[str],
+    users: list[str],
+    stopped: set[str],
+) -> tuple[list[str], list[str]]:
+    if "*" in stopped:
+        return [], []
+    start = (data.get("last_live_room_info") or {}).get("live_start_time")
+    return pending_members(
+        subscription,
+        [g for g in groups if f"group:{normalize_target_id(g)}" not in stopped],
+        [u for u in users if f"user:{normalize_target_id(u)}" not in stopped],
+        observed_at=pending_observed_at(data.get(f"pending_{status}_delivery") or {}),
+        event_time=valid_snapshot_time(start)
+        if status == "start" and start == start_time
+        else None,
+    )
+
+
+class LiveHandoff:
+    """Read after the in-flight checkpoint, then guard the SDK handoff without a DB lock."""
+
+    def __init__(
+        self,
+        room_id: str,
+        session_id: str | None,
+        status: str,
+        kind: str,
+        target: str,
+        active: Callable[[], bool],
+    ):
+        self.room_id = room_id
+        self.session_id = session_id
+        self.status = status
+        self.member = f"{kind}:{normalize_target_id(target)}"
+        self.active = active
+        source = (PLUGIN_LIVE_MONITOR, room_id)
+        recipient = live_recipient(
+            room_id,
+            EVENT_TYPE_LIVE_START if status == "start" else EVENT_TYPE_LIVE_END,
+            session_id or "",
+            self.member,
+        )
+        self.guard = SubmissionGuard(
+            (
+                ("source", source),
+                ("membership", (*source, self.member)),
+                ("live_room", recipient[0]),
+                ("live_member", recipient),
+                ("live_member", (*recipient[:3], "*")),
+            )
+        )
+        self.allowed = False
+
+    def __call__(self) -> bool:
+        return self.allowed and self.active() and self.guard.unchanged()
+
+    async def refresh(self) -> None:
+        while self.active():
+            await self.guard.begin()
+            async with get_session() as db:
+                self.allowed = await self._eligible(db)
+            if self.guard.unchanged():
+                return
+        self.allowed = False
+
+    async def _eligible(self, db: AsyncSession) -> bool:
+        row = await db.get(LiveMonitorState, self.room_id)
+        if row is None:
+            return False
+        data = json.loads(row.pending_notifications or "{}")
+        if live_session_id(row, data) != self.session_id:
+            return False
+        pending = data.get(f"pending_{self.status}_delivery") or {}
+        if pending.get("in_flight") != self.member:
+            return False
+        subscription = await db.get(
+            PushSubscriptionState, (PLUGIN_LIVE_MONITOR, self.room_id)
+        )
+        stopped = await live_stops(db, row, data, self.status)
+        kind, _, target = self.member.partition(":")
+        groups, users = _eligible_members(
+            data,
+            self.status,
+            row.start_time,
+            subscription,
+            [target] if kind == "group" else [],
+            [target] if kind == "user" else [],
+            stopped,
+        )
+        return bool(groups or users)
 
 
 class LiveMonitorStateStore:
@@ -191,7 +272,14 @@ class LiveMonitorStateStore:
                             state.start_time = row.start_time
                         data = json.loads(row.pending_notifications or "{}")
                         for status in ("start", "end"):
-                            _restore_pending(state, status, data, memberships[room_id])
+                            stopped = (
+                                await live_stops(session, row, data, status)
+                                if data.get(f"pending_{status}")
+                                else set()
+                            )
+                            _restore_pending(
+                                state, status, data, memberships[room_id], stopped
+                            )
                         room = data.get("last_live_room_info")
                         if room:
                             room["live_status"] = LiveStatus(room["live_status"])
@@ -252,6 +340,8 @@ class LiveMonitorStateStore:
                             )
                     await preserve_live_stops(session, row, data)
                     row.pending_notifications = json.dumps(data, ensure_ascii=False)
+                    session_id = live_session_id(row, data)
+                state.handoff_factory = partial(LiveHandoff, room_id, session_id)
 
     async def delete(self, room_id: str) -> None:
         async with get_session() as session:
