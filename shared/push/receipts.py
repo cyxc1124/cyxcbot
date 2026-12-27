@@ -14,12 +14,14 @@ from shared.db.models import (
     PushAttempt,
     PushDispatchJob,
     PushPlanTarget,
+    PushQueueItem,
     PushQueueTarget,
 )
 from shared.push.outbox import active_claim, claim_is_current, lock_claim
-from shared.push.permit import LocalReservation
+from shared.push.permit import LocalReservation, invalidate, live_recipient
 from shared.push.tasks import finish_handoff
 from shared.push.types import (
+    PLUGIN_LIVE_MONITOR,
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_FAILED,
     TARGET_STATUS_PENDING,
@@ -172,6 +174,20 @@ async def _lock_target(db, item_id, target_type, target_id, batch_id, *, strict)
         )
     ):
         return None
+    # Managed writes already own a frozen member. Standalone imports do not
+    # have a claim to retire a concurrently prepared legacy live handoff.
+    if target is not None and target.owner_batch_id is None:
+        item = await db.get(PushQueueItem, item_id)
+        if item is not None and item.source_plugin == PLUGIN_LIVE_MONITOR:
+            invalidate(
+                db,
+                live_member=live_recipient(
+                    item.source_key,
+                    item.event_type,
+                    item.event_id,
+                    f"{target_type}:{target_id}",
+                ),
+            )
     return target
 
 

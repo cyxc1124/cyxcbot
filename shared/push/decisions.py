@@ -9,7 +9,14 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.adapter.ids import live_room_number, normalize_target_id
-from shared.db.models import PushAttempt, PushDecision, PushQueueItem, PushQueueTarget
+from shared.db.models import (
+    PushAttempt,
+    PushDecision,
+    PushPlanTarget,
+    PushQueueItem,
+    PushQueueTarget,
+)
+from shared.push.permit import invalidate, live_recipient
 from shared.push.subscriptions import canonical_member, canonical_scope
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
@@ -420,6 +427,9 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
                         or_(
                             target.status != TARGET_STATUS_UNSUBSCRIBED,
                             target.part_progress > 0,
+                            # A source can retire an approved member before the
+                            # first reservation without rotating its subscription.
+                            exists().where(PushPlanTarget.target_pk == target.id),
                             exists().where(PushAttempt.target_pk == target.id),
                         ),
                     ),
@@ -460,6 +470,7 @@ async def preserve_decisions(db: AsyncSession, item_ids: list[int]) -> None:
                 TARGET_STATUS_SENT,
                 TARGET_STATUS_REJECTED,
                 TARGET_STATUS_UNCERTAIN,
+                TARGET_STATUS_UNSUBSCRIBED,
             ):
                 # Expiring a snapshot need not change individual pending offsets.
                 # Once the attempts are gone, never rebuild that plan from zero.
@@ -475,6 +486,19 @@ async def _write_decisions(
 ) -> None:
     if not entries:
         return
+    # The legacy poller can be inside an SDK hook and has no queue item ID.
+    # A snapshot ignore affects its own recipients, expiry the entire event.
+    for key, name, _, status, _ in entries:
+        if status == _OBSERVED or (name == "*" and status != QUEUE_STATUS_EXPIRED):
+            continue
+        if not key.startswith(("bilibili:live_start:", "bilibili:live_end:")):
+            continue
+        _, kind, room, event = key.split(":", 3)
+        if not db.in_transaction():
+            await db.begin()
+        invalidate(
+            db, live_member=live_recipient(room, kind, event, canonical_member(name))
+        )
     insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
     table = PushDecision.__table__
     stmt = insert(table)

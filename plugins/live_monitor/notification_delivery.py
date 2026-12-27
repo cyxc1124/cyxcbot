@@ -686,6 +686,7 @@ class LiveNotificationDelivery:
             on_prepared=prepared,
             persist=persist,
             is_target_active=is_target_active,
+            handoff_factory=state.handoff_factory,
         )
         if delivery.all_succeeded:
             return delivery

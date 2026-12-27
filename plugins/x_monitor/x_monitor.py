@@ -16,7 +16,6 @@ from nonebot.log import logger
 from nonebot_plugin_orm import get_session
 from sqlalchemy import select
 
-from shared.adapter.ids import normalize_target_id
 from shared.config.service import get_config_service
 from shared.config.shared_media import chmod_shared_media_file, ensure_shared_media_dir
 from shared.db.models import XTarget
@@ -111,7 +110,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self._delivery_tasks: Set[asyncio.Task] = set()
         # 热重载新增目标的首次基准检查：放后台，避免拖住保存配置的请求
         self._reload_tasks: Set[asyncio.Task] = set()
-        # username -> (tweet_id, failed_groups, failed_users)；部分失败时只重试失败目标
+        # 同一推文的止发名单与可重试进度分开判断，群和好友分别保存。
         self._pending_tweet_delivery: Dict[
             str, tuple[str, str, List[tuple[str, int]], List[tuple[str, int]]]
         ] = {}
@@ -682,16 +681,12 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 full_roster = pending[1].startswith(ROSTER_PREFIX)
                 previous = saved_plan(pending[1].removeprefix(ROSTER_PREFIX))
 
-                def starts(entries, configured, *, group):
-                    offsets = retry_offsets(entries, previous, plan, group=group)
-                    return {
-                        name: offsets[key]
-                        for name in configured
-                        if (key := normalize_target_id(name)) in offsets
-                    }
-
-                group_starts = starts(pending[2], configured_groups, group=True)
-                user_starts = starts(pending[3], configured_users, group=False)
+                group_starts = retry_offsets(
+                    pending[2], previous, plan, group=True, configured=configured_groups
+                )
+                user_starts = retry_offsets(
+                    pending[3], previous, plan, group=False, configured=configured_users
+                )
                 stopped_groups = {
                     gid: start for gid, start in group_starts.items() if start < 0
                 }

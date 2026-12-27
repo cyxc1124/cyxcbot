@@ -63,6 +63,7 @@ from shared.notify.pending_media import MISSING_PENDING_MEDIA
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _OFFICIAL_MIN_INTERVAL = 3.0
+_ROLE_QUERY_TIMEOUT = 3.0
 _QQ_NETWORK_ERRORS = (
     TimeoutError,
     ConnectionError,
@@ -346,6 +347,26 @@ class _OneBotPostAdapter:
         )
         self.driver = getattr(self.adapter, "driver", None)
 
+    def _check_connection(self) -> None:
+        if (
+            self.bot.self_id != self.self_id
+            or self.bot.adapter is not self.adapter
+            or self.adapter.connections.get(self.self_id) is not self.socket
+            or getattr(self.socket, "closed", False)
+            or (self.socket is None and self.adapter.driver is not self.driver)
+            or not any(bot is self.bot for bot in iter_onebot_bots())
+        ):
+            raise OneBotApiNotAvailable
+
+    async def get_group_member_info(self, **params):
+        # 角色查询与正文共用连接和回显保护，查询不占用正文的发送许可。
+        async def query(_, api, **data):
+            if self.socket is not None:
+                return await self._websocket(api, data, self._check_connection)
+            return await self._http(api, data, self._check_connection)
+
+        return await _legacy_call_api(self.bot, query, "get_group_member_info", params)
+
     async def _websocket(self, api, data, handoff: Callable[[], None]):
         adapter = self.adapter
         store = adapter._result_store
@@ -439,6 +460,19 @@ async def _legacy_call_api(bot, post, api: str, params: dict):
     async def submit(_, api, **data):
         nonlocal invoked
         invoked = True
+        # 允许调整正文，禁止改接收人、改上传地址或让上传直接发送消息。
+        missing = object()
+        for key in (
+            "group_id",
+            "user_id",
+            "group_openid",
+            "openid",
+            "presigned_url",
+            "srv_send_msg",
+        ):
+            before, after = params.get(key, missing), data.get(key, missing)
+            if type(before) is not type(after) or before != after:
+                raise _ApiCallSkippedError("调用钩子更改了推送目标或上传参数")
         return await post(bot, api, **data)
 
     async def before(hook, _, api, data):
@@ -471,8 +505,10 @@ async def _legacy_onebot_post(sender: _OneBotPostAdapter, api: str, params: dict
     """Keep the native SDK hooks, but verify the envelope before the SDK strips it."""
 
     def handoff():
+        if sender.native:
+            sender._check_connection()
         if not sender.guard() or (
-            getattr(sender.guard, "live_permit", None) is not None
+            getattr(sender.guard, "permit", None) is not None
             and not sender.guard.ready_to_submit()
         ):
             raise DeliveryCancelledError("推送目标已取消")
@@ -521,43 +557,70 @@ async def _legacy_onebot_post(sender: _OneBotPostAdapter, api: str, params: dict
 
 async def _send_onebot_part(
     can_send: Callable[[], bool] | None,
-    send: Callable[..., Awaitable[Any]],
+    bot: Any,
+    api: str,
+    *,
+    at_all_fallback: str | None = None,
+    reminder_only: bool = False,
     **params: Any,
 ) -> None:
-    await _before_part(can_send)
+    send = getattr(bot, api)
     sender = None
     try:
         if (
-            isinstance(send, partial)
+            isinstance(bot, OneBot)
+            and isinstance(send, partial)
             and getattr(send.func, "__func__", None) is OneBot.call_api
-            and isinstance(send.func.__self__, OneBot)
-            and (
-                not hasattr(can_send, "before_part")
-                or getattr(can_send, "live_permit", None) is not None
-            )
+            and send.func.__self__ is bot
+            and send.args == (api,)
         ):
             if not isinstance(can_send, RequireReceipt) and not hasattr(
                 can_send, "before_part"
             ):
                 can_send = RequireReceipt(can_send)
-            sender = _OneBotPostAdapter(send.func.__self__, can_send)
+            sender = _OneBotPostAdapter(bot, can_send)
+        if at_all_fallback is not None:
+            if can_send is not None and not can_send():
+                raise DeliveryCancelledError("推送目标已取消")
+            resolve = partial(
+                resolve_at_all_prefix,
+                sender if sender is not None and sender.native else bot,
+                str(params["group_id"]),
+                fallback=at_all_fallback,
+            )
             try:
-                receipt = await _legacy_onebot_post(sender, send.args[0], params)
+                async with timeout(_ROLE_QUERY_TIMEOUT):
+                    prefix = await resolve(enabled=True)
+            except TimeoutError:
+                prefix = await resolve(enabled=False)
+            params["message"] = prefix if reminder_only else prefix + params["message"]
+        await _before_part(can_send)
+        if sender is not None:
+            try:
+                receipt = await _legacy_onebot_post(sender, api, params)
             except DeliveryCancelledError:
-                if sender.submitted or getattr(can_send, "live_permit", None) is None:
+                if sender.submitted or getattr(can_send, "permit", None) is None:
                     raise
-                # A pre-call hook can commit or roll back an alias write.
+                # A pre-call hook can commit or roll back a revocation.
                 # Return the untouched attempt and re-read once before retrying.
                 await can_send.not_sent()
                 await _before_part(can_send)
                 try:
-                    receipt = await _legacy_onebot_post(sender, send.args[0], params)
+                    receipt = await _legacy_onebot_post(sender, api, params)
                 except DeliveryCancelledError:
                     if not sender.submitted:
                         await can_send.not_sent()
                     raise
         else:
             receipt = await send(**params)
+    except OneBotApiNotAvailable, _ApiCallSkippedError:
+        if (
+            sender is not None
+            and not sender.submitted
+            and getattr(can_send, "in_flight", False)
+        ):
+            await can_send.not_sent()
+        raise
     except (TimeoutError, OneBotNetworkError) as exc:
         if isinstance(can_send, RequireReceipt):
             raise OneBotDeliveryUncertainError() from exc
@@ -719,6 +782,16 @@ class _QQPostAdapter:
             # SDK 分片上传会自行并发及重鉴权，断线后不能继续提交新分片。
             if self._can_send is not None and not self._can_send():
                 raise DeliveryCancelledError("推送目标已取消")
+            before_upload = getattr(self._can_send, "before_upload", None)
+            if (
+                self._slot is None
+                and before_upload is not None
+                and request.url != self._adapter.get_auth_base()
+            ):
+                # 逐请求核对执行权，来源复核只在准备上传和提交文件时进行。
+                await before_upload(
+                    revalidate=request.url.path.endswith(("/upload_prepare", "/files"))
+                )
             return await self._adapter.request(request)
         if self._slot is None:
             raise DeliveryCancelledError("上传阶段不能提交消息")
@@ -839,11 +912,13 @@ async def _send_official_push_media(
             # SDK 的普通上传及分片上传都经本次调用的代理，自定义实现保持原绑定。
             method = "post_group_" if group_id else "post_c2c_"
             method += "upload" if "file_name" in params else "files"
-            uploader = (
-                _QQPostBot(bot, can_send, None)
-                if getattr(type(bot), method) is getattr(QQBot, method)
-                else bot
-            )
+            if getattr(type(bot), method) is getattr(QQBot, method):
+                uploader = _QQPostBot(bot, can_send, None)
+            else:
+                uploader = bot
+                before_upload = getattr(can_send, "before_upload", None)
+                if before_upload is not None:
+                    await before_upload()
             uploaded = await getattr(uploader, method)(
                 **target, srv_send_msg=False, **params
             )
@@ -1040,6 +1115,7 @@ async def _send_official_parts(
     event: Any | None = None,
     group_id: str | None = None,
     user_id: str | None = None,
+    text_prefix: str = "",
     start: int = 0,
     on_part_sent: PartProgressCallback | None = None,
     can_send: Callable[[], bool] | None = None,
@@ -1123,6 +1199,18 @@ async def _send_official_parts(
                         if qq_api_code(exc) in (40054005, 40054013):
                             raise note_qq_api_error(exc, target=str(target)) from None
                         raise
+                    stripped = None
+                    if kind == "text" and send_value == value:
+                        stripped = strip_urls(value) or None
+                        if event is not None:
+                            stripped = stripped or "（链接已省略）"
+                        elif (
+                            index == 0
+                            and text_prefix
+                            and not strip_urls(value.removeprefix(text_prefix))
+                        ):
+                            # X 首段可能合并群提醒。只有正文回执才允许推进主动推送。
+                            stripped = None
                     if hasattr(can_send, "not_sent"):
                         if not is_qq_send_rejection(exc):
                             raise
@@ -1137,10 +1225,8 @@ async def _send_official_parts(
                         )
                         may_strip = (
                             code == 40054010
-                            and kind == "text"
-                            and send_value == value
-                            and (strip_urls(str(value)) or "（链接已省略）")
-                            != send_value
+                            and stripped is not None
+                            and stripped != send_value
                         )
                         final = terminal and (
                             status == 429
@@ -1175,16 +1261,14 @@ async def _send_official_parts(
                             event, remaining, sequence, accepted=False
                         )
                     if (
-                        kind == "text"
-                        and forbidden
-                        and send_value == value
+                        forbidden
+                        and stripped is not None
+                        and stripped != send_value
                         and (not managed or can_send.can_retry())
                     ):
-                        stripped = strip_urls(str(value)) or "（链接已省略）"
-                        if stripped != send_value:
-                            logger.warning("官方 Bot 拒绝 URL，去掉链接后重试")
-                            send_value = stripped
-                            continue
+                        logger.warning("官方 Bot 拒绝 URL，去掉链接后重试")
+                        send_value = stripped
+                        continue
                     if not managed and throttled and retries < 2:
                         retries += 1
                         await asyncio.sleep(3 * retries)
@@ -1202,6 +1286,7 @@ async def _send_official_to_target(
     *,
     group_id: str | None = None,
     user_id: str | None = None,
+    text_prefix: str = "",
     start: int = 0,
     on_part_sent: PartProgressCallback | None = None,
     can_send: Callable[[], bool] | None = None,
@@ -1233,13 +1318,14 @@ async def _send_official_to_target(
                 parts,
                 group_id=group_id,
                 user_id=user_id,
+                text_prefix=text_prefix,
                 start=next_part,
                 on_part_sent=checkpoint,
                 can_send=can_send,
                 another_account=index + 1 < len(bots),
             )
             return
-        except DeliveryCancelledError, QQDeliveryUncertainError:
+        except DeliveryCancelledError, QQDeliveryUncertainError, _ApiCallSkippedError:
             raise
         except Exception as exc:
             if not hasattr(can_send, "wait_before_part") and (
@@ -1270,6 +1356,8 @@ async def send_group(
     *,
     at_all: bool = False,
     at_all_fallback: str = DYNAMIC_AT_ALL_FALLBACK,
+    reminder_only: bool = False,
+    text_prefix: str = "",
     start: int = 0,
     on_part_sent: PartProgressCallback | None = None,
     can_send: Callable[[], bool] | None = None,
@@ -1295,17 +1383,14 @@ async def send_group(
         last_exc: Exception | None = None
         for bot in bots:
             try:
-                payload = message
-                if at_all:
-                    prefix = await resolve_at_all_prefix(
-                        bot,
-                        gid,
-                        enabled=True,
-                        fallback=at_all_fallback,
-                    )
-                    payload = prefix + message
                 await _send_onebot_part(
-                    can_send, bot.send_group_msg, group_id=int(gid), message=payload
+                    can_send,
+                    bot,
+                    "send_group_msg",
+                    group_id=int(gid),
+                    message=message,
+                    at_all_fallback=at_all_fallback if at_all else None,
+                    reminder_only=reminder_only,
                 )
             except DeliveryInterrupted as exc:
                 if exc.outcome == "sent" and on_part_sent is not None:
@@ -1335,6 +1420,7 @@ async def send_group(
     await _send_official_to_target(
         parts,
         group_id=gid,
+        text_prefix=text_prefix,
         start=start,
         on_part_sent=on_part_sent,
         can_send=can_send,
@@ -1345,6 +1431,7 @@ async def send_user(
     user_id: str,
     message: Message,
     *,
+    text_prefix: str = "",
     start: int = 0,
     on_part_sent: PartProgressCallback | None = None,
     can_send: Callable[[], bool] | None = None,
@@ -1371,7 +1458,7 @@ async def send_user(
         for bot in bots:
             try:
                 await _send_onebot_part(
-                    can_send, bot.send_private_msg, user_id=int(uid), message=message
+                    can_send, bot, "send_private_msg", user_id=int(uid), message=message
                 )
             except DeliveryInterrupted as exc:
                 if exc.outcome == "sent" and on_part_sent is not None:
@@ -1399,6 +1486,7 @@ async def send_user(
     await _send_official_to_target(
         parts,
         user_id=uid,
+        text_prefix=text_prefix,
         start=start,
         on_part_sent=on_part_sent,
         can_send=can_send,

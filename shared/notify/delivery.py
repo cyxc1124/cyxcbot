@@ -151,11 +151,92 @@ def retain_recipients(
 
 
 def pending_outcomes(data: dict) -> dict[str, str]:
-    """停在发送或回写中的旧尝试只能待核实，不能凭进度推断整条送达。"""
-    results = dict(data.get("outcomes") or {})
+    """按目标合并旧止发记录。保留明确拒收，互相矛盾的回执不能确认送达。"""
+    results: dict[str, str] = {}
+
+    def record(name: str, outcome: str) -> None:
+        kind, _, raw = name.partition(":")
+        target = normalize_target_id(raw)
+        if kind not in ("group", "user") or not target:
+            return
+        key = f"{kind}:{target}"
+        previous = results.get(key)
+        if "rejected" in (previous, outcome):
+            results[key] = "rejected"
+        elif outcome == "sent" and previous in (None, "sent"):
+            results[key] = "sent"
+        else:
+            results[key] = "uncertain"
+
+    for name, outcome in (data.get("outcomes") or {}).items():
+        record(name, outcome)
     if attempt := data.get("in_flight"):
-        results.setdefault(attempt, "uncertain")
+        record(attempt, "uncertain")
+
+    message = None
+    totals = {}
+    for kind in ("group", "user"):
+        starts = data.get(f"{kind}_starts") or {}
+        if not starts:
+            continue
+        progress = {}
+        recipients = {normalize_target_id(v) for v in data.get(f"{kind}s") or []}
+        for raw, value in starts.items():
+            offset = int(value or 0)
+            if not offset:
+                continue
+            target = normalize_target_id(raw)
+            name = f"{kind}:{target}"
+            if target not in recipients and name not in results:
+                continue
+            if progress.setdefault(target, offset) != offset:
+                record(name, "uncertain")
+            if results.get(name) != "sent" or not data.get("message"):
+                continue
+            # 分段确认必须与原快照末段一致。独立的整条回执没有游标，不依赖此检查。
+            layout = kind, is_numeric_qq_id(target)
+            if layout not in totals:
+                if message is None:
+                    message = Message(MessageSegment(**s) for s in data["message"])
+                totals[layout] = pending_part_count(
+                    message, kind, target, at_all=bool(data.get("at_all")), start=0
+                )
+            if totals[layout] and offset != totals[layout]:
+                record(name, "uncertain")
     return results
+
+
+def load_pending_starts(data: dict, key: str) -> dict[str, int]:
+    progress = {}
+    for raw, offset in (data.get(key) or {}).items():
+        target = normalize_target_id(raw)
+        progress[target] = max(progress.get(target, 0), int(offset or 0))
+    return progress
+
+
+def pending_start(starts: dict[str, int] | None, target: str) -> int:
+    if not starts:
+        return 0
+    return max(starts.get(normalize_target_id(target), 0), starts.get(target, 0))
+
+
+def pending_part_count(
+    message: Message, kind: str, target: str, *, at_all: bool, start: int
+) -> int:
+    """返回原分段总数。游标之后没有可发送正文时返回零，缺失媒体占位不作回执。"""
+    from shared.adapter.outbound import convert_onebot_message
+
+    if is_numeric_qq_id(target):
+        return int(
+            not start
+            and any(segment.type != MISSING_PENDING_MEDIA for segment in message)
+        )
+    prefix = int(kind == "group" and at_all)
+    parts = convert_onebot_message(message)
+    remaining = parts[max(0, start - prefix) :]
+    if not any(part != MISSING_PENDING_MEDIA for part, _ in remaining):
+        return 0
+    return len(parts) + prefix
 
 
 @dataclass
@@ -227,8 +308,8 @@ class PendingDelivery:
             ],
             outcomes=outcomes,
             at_all=data["at_all"],
-            group_starts=data["group_starts"],
-            user_starts=data["user_starts"],
+            group_starts=load_pending_starts(data, "group_starts"),
+            user_starts=load_pending_starts(data, "user_starts"),
             # 无来源的旧时间仍可用于重试计时，首次补写后沿用同一起点。
             created_at=valid_snapshot_time(data.get("created_at")) or time.time(),
             created_at_verified=observed_at is not None,
@@ -261,19 +342,6 @@ class DeliveryJournal:
     async def save(self) -> None:
         await save_checkpoint(self.persist())
 
-    def part_count(self, kind: str, target: str) -> int:
-        from shared.adapter.outbound import convert_onebot_message
-
-        message = self.pending.message
-        if is_numeric_qq_id(target):
-            return int(
-                any(segment.type != MISSING_PENDING_MEDIA for segment in message)
-            )
-        parts = convert_onebot_message(message)
-        if not any(part != MISSING_PENDING_MEDIA for part, _ in parts):
-            return 0
-        return len(parts) + int(kind == "group" and self.pending.at_all)
-
     async def settle(self, kind: str, target: str, outcome: str | None) -> None:
         pending = self.pending
         pending.in_flight = None
@@ -298,27 +366,47 @@ async def send_pending_target(
     journal: DeliveryJournal | None,
     on_part_sent: DeliveryProgressCallback | None,
 ) -> TargetDelivery | None:
-    name = f"{kind}:{normalize_target_id(target)}"
-    if journal is not None and name in journal.pending.outcomes:
-        return None
-    total = journal.part_count(kind, target) if journal else 0
-    if journal is not None and not total:
-        logger.warning("目标 {} 已无可投递正文，跳过本次通知", name)
-        return None
+    canonical = normalize_target_id(target)
+    name = f"{kind}:{canonical}"
+
+    def unconfirmed() -> TargetDelivery:
+        from shared.adapter.outbound import OneBotDeliveryUncertainError
+
+        logger.warning("目标 {} 缺少正文末段回执，已停止自动重试", name)
+        error = (
+            OneBotDeliveryUncertainError
+            if is_numeric_qq_id(target)
+            else QQDeliveryUncertainError
+        )
+        return TargetDelivery(kind, target, False, error.message)
+
+    total = 0
+    if journal is not None:
+        pending = journal.pending
+        if name in pending.outcomes:
+            return None
+        starts = pending.group_starts if kind == "group" else pending.user_starts
+        start = pending_start(starts, target)
+        total = pending_part_count(
+            pending.message, kind, target, at_all=pending.at_all, start=start
+        )
+        if not total:
+            if start:
+                await journal.settle(kind, target, "uncertain")
+                return unconfirmed()
+            logger.warning("目标 {} 已无可投递正文，跳过本次通知", name)
+            return None
     saving = False
+    confirmed = False
 
     async def progress(next_part: int) -> None:
-        nonlocal saving
+        nonlocal saving, confirmed
         saving = True
+        confirmed = journal is None or next_part == total
         if journal is not None:
-            starts = (
-                journal.pending.group_starts
-                if kind == "group"
-                else journal.pending.user_starts
-            )
-            starts[target] = next_part
+            starts[canonical] = next_part
             # 末段回执和整条送达一并提交，后置钩子取消不能把已确认的消息变为未知。
-            if next_part == total:
+            if confirmed:
                 await journal.settle(kind, target, "sent")
             else:
                 await journal.save()
@@ -333,11 +421,14 @@ async def send_pending_target(
             await journal.save()
             saving = False
         await submit(on_part_sent=progress)
-        result = TargetDelivery(kind, target, True)
+        result = TargetDelivery(kind, target, True) if confirmed else unconfirmed()
     except asyncio.CancelledError as exc:
         # 主动取消时保留分段进度。协议已知的停止决定随取消一并写入。
         if journal is not None and journal.pending.in_flight:
-            await journal.settle(kind, target, getattr(exc, "outcome", None))
+            outcome = getattr(exc, "outcome", None)
+            await journal.settle(
+                kind, target, "uncertain" if outcome == "sent" else outcome
+            )
         raise
     except DeliveryCancelledError:
         if saving:

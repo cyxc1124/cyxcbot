@@ -96,21 +96,31 @@ def retry_offsets(
     current: SavedPlan,
     *,
     group: bool,
+    configured: list[str] | None = None,
 ) -> dict[str, int]:
-    """先按目标核对旧证据，再把名单写到新指纹下。群提醒不影响私聊。"""
+    """按当前名单和正文核对旧证据。退订只撤销可发进度，止发保留到该推文结束。"""
     offsets = pending_offsets(entries)
-    if previous == current or (
+    compatible = previous == current or (
         not group and current.body and previous.body == current.body
-    ):
-        return offsets
+    )
+    active: dict[str, list[str]] = {}
+    for target in configured or ():
+        active.setdefault(normalize_target_id(target), []).append(target)
+    result = {}
     for name, value in offsets.items():
-        if value == CONFIRMED_TARGET:
-            offsets[name] = COMPLETED_TARGET
-        elif value < UNKNOWN_TARGET:
-            offsets[name] = UNKNOWN_TARGET
-        elif value > 0:
-            offsets[name] = 0
-    return offsets
+        removed = configured is not None and name not in active
+        if removed and value >= 0:
+            continue
+        if removed or not compatible:
+            if value == CONFIRMED_TARGET:
+                value = COMPLETED_TARGET
+            elif value < UNKNOWN_TARGET:
+                value = UNKNOWN_TARGET
+            elif value > 0:
+                value = 0
+        for target in active.get(name, [name]):
+            result[target] = value
+    return result
 
 
 def plan_fingerprint(batches: List[Message], *, at_all_enabled: bool) -> str:

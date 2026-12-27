@@ -31,6 +31,7 @@ from shared.push.plan_store import active_status, can_submit
 from shared.push.roster import (
     STOP_STATUSES,
     Roster,
+    bound_stops,
     evidence_for,
     index_targets,
     legacy_request,
@@ -358,7 +359,15 @@ async def _merge(
     return EnqueueOutcome(action, item.id, item.dedupe_key, len(additions))
 
 
-async def _hold_legacy_x_replays(db, request, plans, scope, rows, match, now):
+def _full_x_roster(payload: dict | None) -> bool:
+    return str((payload or {}).get("legacy_fingerprint") or "").startswith(
+        X_ROSTER_PREFIX
+    )
+
+
+async def _hold_legacy_x_replays(
+    db, request, plans, scope, rows, match, now, *, scoped: bool
+):
     """A deferred X roster can predate rendering and even a template change.
 
     A later stop belongs to the same original recipient. It can withdraw
@@ -380,15 +389,16 @@ async def _hold_legacy_x_replays(db, request, plans, scope, rows, match, now):
         # The old full roster owns the event even if preparing the tweet
         # changed its fingerprint. Explicitly scoped, separate snapshots
         # without this roster flag can only attest their own exact body.
-        if request.subscription_scope is not None and not any(
-            str(data.get("legacy_fingerprint") or "").startswith(X_ROSTER_PREFIX)
-            for data in (payload, request.payload or {})
-        ):
+        if scoped and not (_full_x_roster(payload) or _full_x_roster(request.payload)):
             continue
         observations = {}
         for target in row.targets:
             name = member_name(target)
-            if name not in stops or target.subscription_id != scope[name]:
+            if (
+                name not in stops
+                or target.subscription_id != scope[name]
+                or target.channel != stops[name].resolved_channel()
+            ):
                 continue
             observations[name] = stops[name]
         if observations:
@@ -558,8 +568,6 @@ async def ingest(
                     name: plan
                     for name, plan in plans.items()
                     if original_scope.get(name) == scope[name]
-                    # An anonymous receipt cannot override an explicit capture.
-                    and not (captured is None and scope[name])
                 }
                 if not plans:
                     return EnqueueOutcome("skipped", 0, key)
@@ -593,7 +601,45 @@ async def ingest(
     # Old queue rows may have no original roster. A modern capture can
     # substantiate a receipt for a known member, never reconstruct an old list.
     if request.event_type == EVENT_TYPE_TWEET and legacy_request(request):
-        await _hold_legacy_x_replays(db, request, plans, scope, rows, match, now)
+        await _hold_legacy_x_replays(
+            db,
+            request,
+            plans,
+            scope,
+            rows,
+            match,
+            now,
+            scoped=captured is not None or original_scope is not None,
+        )
+    # Event-level stops survive even when no member can join this snapshot.
+    evidence = plans
+    if original_scope is not None and captured is None:
+        plans = bound_stops(evidence, scope, match)
+        # A second channel may not have submitted its zero cursor yet. Its
+        # member is already in the frozen roster. Store the stop without
+        # manufacturing a target, a delivery receipt or an approval.
+        missing = {
+            name: (scope[name], evidence[name].status)
+            for name in evidence.keys() - plans.keys() - decisions.keys()
+            if evidence[name].status in STOP_STATUSES
+        }
+        if missing and (
+            match is not None
+            or not rows
+            or request.source_plugin == PLUGIN_LIVE_MONITOR
+            or (
+                request.event_type == EVENT_TYPE_TWEET
+                and (
+                    _full_x_roster(request.payload)
+                    or any(_full_x_roster(_payload(row.payload_json)) for row in rows)
+                )
+            )
+        ):
+            for row in rows:
+                for target in row.targets:
+                    missing.pop(member_name(target), None)
+            if missing:
+                await preserve_imported_decisions(db, request, first, missing)
     roster = resolve_roster(
         plans,
         scope,
@@ -616,13 +662,15 @@ async def ingest(
         }
         holds = {
             name: (scope[name], TARGET_STATUS_UNCERTAIN)
-            for name in held & plans.keys()
+            for name in held & evidence.keys()
             if name not in roster.additions
             and name not in roster.observations
-            and plans[name].status in STOP_STATUSES
+            and evidence[name].status in STOP_STATUSES
         }
         if holds:
             await preserve_imported_decisions(db, request, first, holds)
+    if not plans:
+        return EnqueueOutcome("skipped", 0, key)
     if roster.blocked:
         if roster.blocked == "ignored":
             original_id = next(

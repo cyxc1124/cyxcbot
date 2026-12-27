@@ -18,6 +18,7 @@ from shared.notify.delivery import (
     DeliveryResult,
     TargetDelivery,
     empty_delivery_result,
+    pending_start,
     send_pending_target,
 )
 from shared.notify.message_template import build_message_from_template
@@ -121,7 +122,7 @@ class DynamicSender:
                     group_id,
                     message,
                     at_all=at_all_enabled,
-                    start=(starts or {}).get(group_id, 0),
+                    start=pending_start(starts, group_id),
                     can_send=(lambda target=group_id: is_target_active("group", target))
                     if is_target_active is not None
                     else None,
@@ -158,7 +159,7 @@ class DynamicSender:
                     send_user,
                     user_id,
                     message,
-                    start=(starts or {}).get(user_id, 0),
+                    start=pending_start(starts, user_id),
                     can_send=(lambda target=user_id: is_target_active("user", target))
                     if is_target_active is not None
                     else None,

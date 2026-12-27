@@ -12,9 +12,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from nonebot.adapters.onebot.v11.message import Message
+from test_config_service_load_perf import _ensure_real_db_modules
 
 from shared.notify.delivery import DeliveryResult, TargetDelivery, aggregate_by_target
 from shared.notify.x_delivery import CONFIRMED_TARGET
+
+# 只替换各监控的写入方法。导入推送模块时要绑定真实 ORM 模型，后续重载也会复用它们。
+_ensure_real_db_modules()
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -100,10 +104,6 @@ def dynamic_monitor_module(monkeypatch):
         MagicMock(scheduler=MagicMock()),
     )
     sys.modules.setdefault(
-        "nonebot_plugin_orm",
-        MagicMock(get_session=MagicMock()),
-    )
-    sys.modules.setdefault(
         "utils.screenshot",
         MagicMock(
             init_screenshot_service=AsyncMock(),
@@ -137,10 +137,6 @@ def live_monitor_module(monkeypatch):
     sys.modules.setdefault(
         "nonebot_plugin_apscheduler",
         MagicMock(scheduler=MagicMock()),
-    )
-    sys.modules.setdefault(
-        "nonebot_plugin_orm",
-        MagicMock(get_session=MagicMock()),
     )
     _load_module(
         "plugins.live_monitor.config",
@@ -505,7 +501,6 @@ async def test_x_mapping_reload_during_onebot_prefix_wait_stops_api(
     bot = SimpleNamespace(send_group_msg=AsyncMock(return_value={"message_id": 99}))
     sender_globals = monitor.sender.send_message.__func__.__globals__
     monkeypatch.setitem(sender_globals, "messaging_bots", lambda: [bot])
-    monkeypatch.setitem(sender_globals, "iter_onebot_bots", lambda: [bot])
     monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: [bot])
 
     async def prefix(*args, **kwargs):
@@ -513,7 +508,7 @@ async def test_x_mapping_reload_during_onebot_prefix_wait_stops_api(
         await asyncio.sleep(0)
         return Message("prefix")
 
-    monkeypatch.setitem(sender_globals, "resolve_at_all_prefix", prefix)
+    monkeypatch.setattr(outbound, "resolve_at_all_prefix", prefix)
     assert await monitor._send_tweet_notification("author", tweet, check_generation=0)
     assert [call.kwargs["group_id"] for call in bot.send_group_msg.await_args_list] == [
         1002,

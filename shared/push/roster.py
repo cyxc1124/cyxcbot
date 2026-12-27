@@ -205,6 +205,22 @@ def index_targets(
     return {name: _merge_aliases(rows) for name, rows in grouped.items()}
 
 
+def bound_stops(
+    plans: dict[str, PlannedTarget],
+    scope: dict[str, str],
+    match: PushQueueItem | None,
+) -> dict[str, PlannedTarget]:
+    """A late unscoped receipt cannot open a snapshot, even for an original member."""
+    existing = {member_name(t) for t in match.targets} if match else set()
+    # index_targets has reduced time-only evidence to a stop. resolve_roster
+    # verifies the specific member's channel and subscription before merging.
+    return {
+        name: plan
+        for name, plan in plans.items()
+        if not scope[name] or (name in existing and plan.status in STOP_STATUSES)
+    }
+
+
 @dataclass
 class Roster:
     observations: dict[str, PlannedTarget] = field(default_factory=dict)

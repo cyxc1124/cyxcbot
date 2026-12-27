@@ -68,4 +68,4 @@ node ../scripts/secure_npm.cjs start       # 本地预览（http://localhost:300
 ./.venv/bin/pytest tests/test_push_{import_stops,legacy_delivery_journal,legacy_qq_receipts,legacy_sdk_hooks,live_permit,x_body_receipts}.py
 ```
 
-使用 `tests/test_push_legacy_hook_results.py` 检查前置钩子拦截、后置钩子替换结果和真实消息回执之间的区别。
+使用 `tests/test_push_legacy_hook_results.py` 检查前置钩子拦截、后置钩子替换结果和真实消息回执之间的区别。`tests/test_push_legacy_routes.py` 覆盖钩子更改接收人和上传参数、OneBot 角色查询超时、重复回显及同号重连。断线或改投时核对实际请求数，确认没有向错误目标提交消息。官方 QQ 拒绝纯链接时，分别核对主动推送的停止决定和被动回复的提示文字。

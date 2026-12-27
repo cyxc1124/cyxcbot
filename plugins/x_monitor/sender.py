@@ -8,7 +8,8 @@ from typing import Dict, Iterable, List, Optional, Union
 from nonebot.adapters.onebot.v11.message import Message, MessageSegment
 from nonebot.log import logger
 
-from shared.adapter.bots import iter_onebot_bots, messaging_bots
+from shared.adapter.bots import iter_onebot_bots as iter_onebot_bots
+from shared.adapter.bots import messaging_bots
 from shared.adapter.ids import is_numeric_qq_id
 from shared.adapter.outbound import (
     DeliveryInterrupted,
@@ -20,7 +21,7 @@ from shared.adapter.outbound import (
 )
 from shared.adapter.qq_errors import LoggedQQApiError, QQDeliveryUncertainError
 from shared.config.message_templates import XMessageTemplates
-from shared.notify.at_all import X_AT_ALL_FALLBACK, resolve_at_all_prefix
+from shared.notify.at_all import X_AT_ALL_FALLBACK
 from shared.notify.delivery import (
     DeliveryCancelledError,
     DeliveryProgressCallback,
@@ -183,24 +184,14 @@ class XSender:
         on_progress: DeliveryProgressCallback | None = None,
         can_send: Callable[[], bool] | None = None,
     ) -> TargetDelivery:
-        prepared: list[Message] = list(batches)
-        if at_all_enabled:
-            prefix = Message(f"{X_AT_ALL_FALLBACK} ")
-            if is_numeric_qq_id(group_id):
-                onebot_bots = iter_onebot_bots()
-                if onebot_bots:
-                    prefix = await resolve_at_all_prefix(
-                        onebot_bots[0],
-                        group_id,
-                        enabled=True,
-                        fallback=X_AT_ALL_FALLBACK,
-                    )
-            prepared = [prefix, *batches]
+        prefix = f"{X_AT_ALL_FALLBACK} " if at_all_enabled else ""
+        prepared = [Message(prefix), *batches] if prefix else batches
         if not is_numeric_qq_id(group_id):
             return await self._send_official_batches(
                 group_id,
                 "group",
                 prepared,
+                text_prefix=prefix,
                 start=start,
                 expected_fingerprint=expected_fingerprint,
                 actual_fingerprint=actual_fingerprint,
@@ -223,7 +214,18 @@ class XSender:
         sent = start
         try:
             for index in range(start, len(prepared)):
-                await send_group(group_id, prepared[index], can_send=can_send)
+                if at_all_enabled and index == 0:
+                    # 提醒独占一个批次。由发送该批次的账号查角色，续发正文无需再查。
+                    await send_group(
+                        group_id,
+                        prepared[index],
+                        at_all=True,
+                        at_all_fallback=X_AT_ALL_FALLBACK,
+                        reminder_only=True,
+                        can_send=can_send,
+                    )
+                else:
+                    await send_group(group_id, prepared[index], can_send=can_send)
                 sent = index + 1
                 if on_progress is not None:
                     await on_progress(
@@ -398,6 +400,7 @@ class XSender:
         expected_fingerprint: str,
         actual_fingerprint: str,
         on_progress: DeliveryProgressCallback | None,
+        text_prefix: str = "",
         can_send: Callable[[], bool] | None = None,
     ) -> TargetDelivery:
         message = Message([segment for batch in batches for segment in batch])
@@ -431,6 +434,7 @@ class XSender:
                     target_id,
                     message,
                     start=start,
+                    text_prefix=text_prefix,
                     on_part_sent=checkpoint,
                     can_send=can_send,
                 )

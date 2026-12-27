@@ -16,10 +16,12 @@ from shared.db.models import (
     PushQueueTarget,
 )
 from shared.push.outbox import active_claim, claim_is_current
+from shared.push.permit import invalidate, live_recipient
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
     BATCH_STATUS_RUNNING,
     CHANNEL_ONEBOT,
+    PLUGIN_LIVE_MONITOR,
     PLUGIN_X_MONITOR,
     QUEUE_STATUS_PENDING,
     QUEUE_STATUS_QUEUED,
@@ -75,6 +77,15 @@ async def freeze_members(
     ]
     if not selected:
         return False
+    if item.source_plugin == PLUGIN_LIVE_MONITOR:
+        for target in selected:
+            member = f"{target.target_type}:{target.target_id}"
+            invalidate(
+                db,
+                live_member=live_recipient(
+                    item.source_key, item.event_type, item.event_id, member
+                ),
+            )
     uncertain = [t for t in selected if t.status == TARGET_STATUS_UNCERTAIN]
     if uncertain:
         # Import the unresolved legacy body before a prefix attempt can hide it.

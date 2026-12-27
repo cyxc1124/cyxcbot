@@ -660,7 +660,7 @@ async def test_official_x_persists_parts_and_cursor_across_restart(
     monkeypatch.setattr(outbound, "iter_official_bots", lambda: [official])
     monkeypatch.setattr(sender, "messaging_bots", lambda: [onebot, official])
     monkeypatch.setattr(
-        sender,
+        outbound,
         "resolve_at_all_prefix",
         AsyncMock(return_value=Message(MessageSegment.at("all"))),
     )
@@ -1318,12 +1318,22 @@ async def test_x_inflight_replacement_retains_cursor_until_new_target_sent(
         name="Author",
         url="",
     )
-    assert not await monitor._send_tweet_notification("author", tweet)
-    assert monitor.last_tweet_ids["author"] == "100"
-    assert await monitor._send_tweet_notification("author", tweet)
-    assert monitor.sender.send_message.await_args.args[1:3] == (
-        (["2002"], []) if scope == "group" else ([], ["2002"])
-    )
+    completed = await monitor._send_tweet_notification("author", tweet)
+    if replace_during == "readd_done":
+        # @done 不能证明送达，但同一推文的止发决定在退订重加后仍有效。
+        assert completed
+        assert "author" not in monitor._pending_tweet_delivery
+        monitor.sender.send_message.assert_awaited_once()
+        assert monitor.sender.send_message.await_args.args[1:3] == (
+            (["1001"], []) if scope == "group" else ([], ["1001"])
+        )
+    else:
+        assert not completed
+        assert monitor.last_tweet_ids["author"] == "100"
+        assert await monitor._send_tweet_notification("author", tweet)
+        assert monitor.sender.send_message.await_args.args[1:3] == (
+            (["2002"], []) if scope == "group" else ([], ["2002"])
+        )
     assert monitor.last_tweet_ids["author"] == "200"
 
 

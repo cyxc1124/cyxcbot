@@ -296,12 +296,12 @@ class BatchExecution:
             raise DispatchAbortedError("通道已变化")
         return task.result()
 
-    async def _validate(self, item, handler, target):
+    async def _validate(self, item, handler, target, *, fresh=False):
         key = (item.id, id(handler), item.version)
         checks = self.dispatcher._checks
         waiters = self.dispatcher._check_waiters
         check = checks.get(key)
-        if check is None or check.done():
+        if fresh or check is None or check.done():
 
             async def fetch():
                 async with self.dispatcher._validation_slots:
@@ -333,8 +333,8 @@ class BatchExecution:
                     check.cancel()
                     await asyncio.gather(check, return_exceptions=True)
 
-    async def _valid(self, item, handler, target=None):
-        validation = await self._validate(item, handler, target)
+    async def _valid(self, item, handler, target=None, *, fresh=False):
+        validation = await self._validate(item, handler, target, fresh=fresh)
         if validation.status == "valid":
             return True
         reason = validation.reason or "暂时无法核实"
@@ -623,6 +623,10 @@ class BatchExecution:
                 on_part_sent=checkpoint,
                 can_send=guard,
             )
+        except DeliveryCancelledError as exc:
+            result = TargetSendResult(
+                success=False, error=str(exc), actually_attempted=False
+            )
         except Exception as exc:
             logger.opt(exception=True).error("发送消息 {} 失败", item.id)
             result = TargetSendResult(success=False, error=str(exc))
@@ -689,7 +693,7 @@ class _PartGuard:
         self.offset = self.next_part = target.part_progress
         self.total: int | None = None
         self.attempt_id: int | None = None
-        self.live_permit: SubmissionPermit | None = None
+        self.permit: SubmissionPermit | None = None
         self.rejection_reason: str | None = None
         self.completed = False
         self.rejected = False
@@ -765,6 +769,51 @@ class _PartGuard:
                 raise DeliveryCancelledError("推送目标已取消")
             yield
 
+    async def before_upload(self, *, revalidate: bool = True) -> None:
+        """Check a media request after SDK readiness, without reserving a message."""
+        run = self.execution
+        guard = SubmissionPermit(
+            run.batch_id,
+            self.item,
+            self.target,
+            None,
+            watch_policy=run.active.automatic,
+        )
+        try:
+            while self() and not self.in_flight:
+                if guard.waiting:
+                    await wait_with_abort(guard.begin, self.lease.abort_events)
+                else:
+                    await guard.begin()
+                current = await run.store.get_claimed_target(
+                    self.item.id, run.batch_id, self.target.id
+                )
+                if not guard.unchanged():
+                    continue
+                if (
+                    current is None
+                    or current.in_flight_part is not None
+                    or current.part_progress != self.offset
+                    or not self()
+                ):
+                    break
+                # An older shared query could predate the upload slot or SDK login.
+                if revalidate and not await run._valid(
+                    self.item, self.handler, self.target, fresh=True
+                ):
+                    break
+                subscribed = await run._subscribed(self.handler, self.item, current)
+                if not guard.unchanged():
+                    continue
+                if not subscribed:
+                    self.unsubscribed = True
+                    break
+                if self():
+                    return
+        except DispatchAbortedError:
+            pass
+        raise DeliveryCancelledError("推送目标已取消")
+
     async def wait_for_lock(self, lock: asyncio.Lock) -> bool:
         """Wait for a passive reply without reserving a network slot or a part."""
 
@@ -784,7 +833,7 @@ class _PartGuard:
             self.in_flight
             and self()
             and self.lease.remaining_wait() <= 0
-            and (self.live_permit is None or self.live_permit.valid(self.attempt_id))
+            and (self.permit is None or self.permit.valid(self.attempt_id))
         )
 
     async def wait_before_part(self, delay: float = 0.0) -> bool:
@@ -836,22 +885,19 @@ class _PartGuard:
             if self.attempt_id is None:
                 return False
             try:
-                if self.item.source_plugin == PLUGIN_LIVE_MONITOR:
-                    self.live_permit = SubmissionPermit(
-                        run.batch_id,
-                        self.item,
-                        self.target,
-                        self.attempt_id,
-                        watch_policy=False,
-                    )
-                    if self.live_permit.waiting:
-                        await self.release_network()
-                        await wait_with_abort(
-                            self.live_permit.begin, self.lease.abort_events
-                        )
-                        await self.not_sent()
-                        continue
-                    await self.live_permit.begin()
+                self.permit = SubmissionPermit(
+                    run.batch_id,
+                    self.item,
+                    self.target,
+                    self.attempt_id,
+                    watch_policy=run.active.automatic,
+                )
+                if self.permit.waiting:
+                    await self.release_network()
+                    await wait_with_abort(self.permit.begin, self.lease.abort_events)
+                    await self.not_sent()
+                    continue
+                await self.permit.begin()
                 self.unsubscribed = not await run._subscribed(
                     self.handler, self.item, self.target
                 )
