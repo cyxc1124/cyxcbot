@@ -18,6 +18,8 @@ sidebar_position: 2
 
 ### 推送队列与恢复
 
+`isolated_push_db` 和 `dispatcher_env` 在同一次 pytest 运行中复用空 SQLite 库的表结构。每个用例使用独立的临时文件和连接，仍可验证锁竞争、事务回滚和重启恢复。需要验证建表或迁移本身时，请单独创建测试库。PostgreSQL 继续按原有方式初始化。
+
 用 `./.venv/bin/pytest tests/test_push_cursor_proof.py tests/test_push_legacy_time.py tests/test_push_monitor_capture.py tests/test_push_core_rejection.py tests/test_push_x_legacy_evidence.py` 核对分段凭据、历史时间、旧 X 停止原因与拒收回执。在采集、制卡和进程重启前后退订再加入，确认持续订阅者仍从原进度续发。分段用例应同时覆盖顺序交换、审批后补录、恢复、前缀移除和正文段数变化。提交应答丢失时应在重复恢复后仍然拒绝普通放行。
 
 
