@@ -262,7 +262,7 @@ def _pending_ids(data: dict, prefix: str, kind: str) -> list[str]:
 
 
 def _clear_pending(data: dict, prefix: str) -> None:
-    for suffix in ("", "_groups", "_users", "_delivery"):
+    for suffix in ("", "_groups", "_users", "_delivery", "_observed_at"):
         data.pop(prefix + suffix, None)
 
 
@@ -296,6 +296,11 @@ def _transfer_pending(current: dict, old: dict, status: str) -> bool:
         )
     ):
         return False
+    if not first and old.get(prefix):
+        key = f"{prefix}_observed_at"
+        if current.get(key) != old.get(key):
+            # 两份未渲染名单不能互借观察时间。
+            return False
     left_ids = {
         kind: normalize_target_ids(_pending_ids(current, prefix, kind))
         for kind in ("group", "user")

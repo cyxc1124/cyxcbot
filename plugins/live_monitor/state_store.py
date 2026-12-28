@@ -10,7 +10,7 @@ from nonebot_plugin_orm import get_session
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shared.adapter.ids import normalize_target_id
+from shared.adapter.ids import normalize_target_id, normalize_target_ids
 from shared.db.models import LiveMonitorState, PushSubscriptionState
 from shared.notify.delivery import (
     PendingDelivery,
@@ -66,7 +66,7 @@ def _session_ledger(row: LiveMonitorState, state: LiveRoomState) -> dict:
             data.setdefault(f"{status}_stopped", {})[previous["in_flight"]] = (
                 "uncertain"
             )
-        for suffix in ("", "_groups", "_users", "_delivery"):
+        for suffix in ("", "_groups", "_users", "_delivery", "_observed_at"):
             data.pop(f"pending_{status}{suffix}", None)
     if data.keys() <= {"last_live_room_info", "last_live_user_info"}:
         return {}
@@ -99,7 +99,11 @@ def _restore_pending(
     delivery = PendingDelivery.from_data(raw) if raw else None
     if delivery is not None:
         if groups or users:
-            retain_recipients(delivery, groups, users)
+            delivery.groups = normalize_target_ids(delivery.groups)
+            delivery.users = normalize_target_ids(delivery.users)
+            retain_recipients(
+                delivery, normalize_target_ids(groups), normalize_target_ids(users)
+            )
         groups, users = delivery.groups, delivery.users
     elif active and not (groups or users) and subscription is not None:
         # 只有标记、没有快照的旧版本曾重试全名单。仅原库连续订阅的空身份可恢复。
@@ -124,6 +128,14 @@ def _restore_pending(
     setattr(state, f"{prefix}_groups", groups)
     setattr(state, f"{prefix}_users", users)
     setattr(state, f"{prefix}_delivery", delivery)
+    setattr(state, f"{prefix}_observed_at", _observed_at(data, status))
+
+
+def _observed_at(data: dict, status: str) -> float | None:
+    delivery = data.get(f"pending_{status}_delivery")
+    if delivery:
+        return pending_observed_at(delivery)
+    return valid_snapshot_time(data.get(f"pending_{status}_observed_at"))
 
 
 def _eligible_members(
@@ -142,7 +154,7 @@ def _eligible_members(
         subscription,
         [g for g in groups if f"group:{normalize_target_id(g)}" not in stopped],
         [u for u in users if f"user:{normalize_target_id(u)}" not in stopped],
-        observed_at=pending_observed_at(data.get(f"pending_{status}_delivery") or {}),
+        observed_at=_observed_at(data, status),
         event_time=valid_snapshot_time(start)
         if status == "start" and start == start_time
         else None,
@@ -325,6 +337,13 @@ class LiveMonitorStateStore:
                                 name = f"pending_{status}{suffix}"
                                 data[name] = getattr(state, name)
                             delivery = getattr(state, f"pending_{status}_delivery")
+                            observed = getattr(state, f"pending_{status}_observed_at")
+                            if (
+                                observed is not None
+                                and not delivery
+                                and data[f"pending_{status}"]
+                            ):
+                                data[f"pending_{status}_observed_at"] = observed
                             if delivery:
                                 _record_outcomes(data, status, delivery)
                             data[f"pending_{status}_delivery"] = (

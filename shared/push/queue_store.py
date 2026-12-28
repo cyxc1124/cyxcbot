@@ -27,6 +27,7 @@ from sqlalchemy import (
     tuple_,
     update,
 )
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, joinedload, selectinload, with_expression
 
@@ -129,6 +130,19 @@ from shared.push.types import (
 
 DEFAULT_TERMINAL_RETENTION_DAYS = 30
 _MAINTENANCE_PAGE = 400
+
+
+@event.listens_for(Engine, "savepoint")
+def _ensure_sqlite_outer_transaction(connection: Connection, name: str | None) -> None:
+    # In legacy transaction mode a SELECT may be the only prior statement.
+    # Without BEGIN, RELEASE would permanently commit the first savepoint
+    # before the caller can atomically commit its monitor cursor and queue.
+    if (
+        connection.dialect.name == "sqlite"
+        and connection.dialect.driver == "aiosqlite"
+        and not connection.connection.driver_connection.in_transaction
+    ):
+        connection.exec_driver_sql("BEGIN")
 
 
 @asynccontextmanager

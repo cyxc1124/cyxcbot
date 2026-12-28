@@ -150,6 +150,14 @@ async def _lock_target(
                 raise StaleReceiptError("执行权已失效")
         filters.extend([t.owner_batch_id == batch_id, claim_is_current(batch_id)])
     else:
+        # Lock in the same order as approval (item before target). SQLite
+        # serializes writers with the UPDATE below.
+        if db.get_bind().dialect.name != "sqlite":
+            await db.scalar(
+                select(PushQueueItem.id)
+                .where(PushQueueItem.id == item_id)
+                .with_for_update()
+            )
         # Local legacy imports may only touch rows outside the durable dispatcher.
         filters.append(
             ~exists(
@@ -216,6 +224,15 @@ async def _lock_target(
                 ),
             )
     return target
+
+
+async def _invalidate_stale_confirmation(db, target):
+    if target.owner_batch_id is None and db.is_modified(target):
+        await db.execute(
+            update(PushQueueItem)
+            .where(PushQueueItem.id == target.item_id)
+            .values(version=PushQueueItem.version + 1, updated_at=utcnow())
+        )
 
 
 def _body_key(t):
@@ -541,6 +558,8 @@ async def checkpoint(
         t.status = TARGET_STATUS_SENT
         t.sent_at = utcnow()
         t.last_error = None
+    if batch_id is None:
+        await _invalidate_stale_confirmation(db, t)
     return missing_id
 
 
@@ -647,3 +666,5 @@ async def outcome(
     t.status, t.last_error = status, error
     if status == TARGET_STATUS_SENT:
         t.sent_at, t.last_error = ensure_utc(sent_at) or utcnow(), None
+    if batch_id is None:
+        await _invalidate_stale_confirmation(db, t)

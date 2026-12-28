@@ -10,7 +10,11 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shared.adapter.ids import live_room_number, normalize_target_id
+from shared.adapter.ids import (
+    live_room_number,
+    normalize_target_id,
+    normalize_target_ids,
+)
 from shared.db.defaults import utcnow
 from shared.db.models import PushSubscriptionState
 from shared.push.permit import invalidate
@@ -208,6 +212,7 @@ def pending_members(
     event_time: float | None = None,
 ) -> tuple[list[str], list[str]]:
     """Keep the saved addresses and order, never rebuilding an emptied pending list."""
+    groups, users = normalize_target_ids(groups), normalize_target_ids(users)
     if row is None or row.members is None or not (groups or users):
         return groups, users
     times = [at for at in (observed_at, event_time) if at is not None]
