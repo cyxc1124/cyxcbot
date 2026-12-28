@@ -1,0 +1,62 @@
+---
+sidebar_position: 4
+---
+
+# 推送管理接口
+
+所有路径以 `/api/v1/push` 开头。需已初始化并用管理员身份登录。浏览器在请求头 `X-Cyxcbot-Expected-Admin` 携带当前用户名的 `encodeURIComponent` 结果。此值只检查页面与当前会话是否一致。身份变化时返回 409 和 `X-Cyxcbot-Admin-Changed: 1`，须重新核对操作。未登录返回 401，普通账号返回 403。
+
+管理范围仅包括统一推送队列中的数据。没有注册处理器的来源可查看或忽略，不能通过此接口绕过监控插件直接发送。历史补发只能使用采集时的原接收范围，后续退订和不可用通道会进一步缩小本次投递范围。
+
+## 读取
+
+| 请求 | 用途 |
+| --- | --- |
+| `GET /summary` | 待管理员处理的消息总数、按平台和事件分类的数量、运行中人工批次数与通道状态。无消息正文 |
+| `GET /queue` | 默认查询待发送。返回当前筛选的 `total`、全局 `pending_total`、只读目标、进度、来源和媒体可用性 |
+| `GET /queue/{id}` | 消息详情、最近 50 次分段尝试和关联记录。分段进度可独立于操作版本变化 |
+| `GET /batches` | 人工批次。支持 `status` 和 `limit`，用 `next_before_id` 续查下一页的 `before_id` |
+| `GET /batches/{id}` | 人工批次当前状态、执行阶段及处理计数。自动任务不开放人工中止 |
+| `GET /records` | 自动和人工记录，可增加 `trigger_mode` 与 `outcome` 筛选。再次放行前重新读取消息详情 |
+
+队列与记录支持 `category`、`platform`、逗号分隔的 `event_type`、`source_key`、关键词 `q`、`start_time`、`end_time`。使用带时区的 ISO 时间。队列按消息时间筛选，记录按记录生成时间筛选。页码 `page` 从 1 开始，`page_size` 默认 20，最大 100。
+
+一条消息只要有未被认领的待决目标，就仍可能计入待处理数量。仅有待执行、发送中或终态目标的消息不计入。批次统计按本次批准的成员和真实回执结算，不能把失效、单独的群提醒或已提交但无回执当作正文送达。
+
+## 处理
+
+`POST /queue/release` 示例。先读取列表版本和 `GET /settings` 的 `release_interval_seconds`，用实际值替换示例。
+
+```json
+{
+  "items": [{"id": 12, "version": 3}],
+  "command_id": "a8ca3b187a5c45f993da345536545601",
+  "expected_interval_seconds": 15,
+  "allow_uncertain": false,
+  "at_all": false
+}
+```
+
+- 只提交明确选择的 1 到 200 条消息。不得传入群或好友。检查每个 `results` 和 `accepted_ids`，受理并不保证送达。间隔已变时返回 409 和 `push_interval_conflict`，需要重新确认。
+- 默认跳过送达待核实目标。只有管理员核实后明确允许承担重复风险时才提交 `allow_uncertain: true`。中止或失败后先检查记录和剩余目标。
+- `POST /queue/ignore` 同样提交 `items`、`command_id`，可附 `reason`。只忽略仍待决定的部分，不撤回先前放行。保留无需发请求。
+- `POST /batches/{id}/abort` 请求停止新提交。正在等待在途回执时返回 202。随后读取批次和记录。中止请求与最终成功回执可同时存在。
+- 每个新操作生成独立的 `command_id`，可用字母、数字、下划线和短横线，最长 96 个字符。同一管理员重试同一操作须使用原标识和原参数。变更参数请重新核实后发起新操作。
+
+## 保存与生效
+
+用 `GET /settings` 读回配置，`PATCH /settings` 仅提交修改字段及这些字段的原值。例如将 15 秒改为 30 秒。
+
+```json
+{
+  "push_target_interval_seconds": 30,
+  "expected": {"push_target_interval_seconds": 15},
+  "command_id": "474168994cde45708c53f79df30c583c"
+}
+```
+
+可用 `expected_version` 核对整体配置版本。自动限速字段为 `push_auto_rate_limit_enabled`，在线时限为 `dynamic_online_push_timeout_minutes`。同目标间隔 1 至 3600 秒，时限 0 至 10080 分钟。0 只关闭在线时限。保存不放行历史消息。通用 `/api/v1/settings` 也返回同一份推送配置，推送字段与其他设置应分开保存，混合写入返回 422。
+
+对照 `push_version`、`push_effective_version`、`push_effective` 和 `push_synced`。热重载未成功时，新放行按 `release_interval_seconds` 执行，新自动计划仍遵守 `auto_interval_seconds` 与 `online_timeout_minutes` 表示的更严限制。已有计划可保留更严的间隔或更早的截止时间。
+
+保存结果未知时，原样重试可核实是否已写入。若决定改用新输入，先向 `POST /settings/commands/cancel` 提交完整原请求和标识。撤销先到会阻止迟到写入，已写入的修改不会回滚。版本或原值冲突返回 409，已持久拒绝的命令会附 `X-Cyxcbot-Error-Code: push_settings_rejected`。
