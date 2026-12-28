@@ -13,24 +13,76 @@ from nonebot.adapters.onebot.v11.message import Message, MessageSegment
 from nonebot.log import logger
 
 from shared.adapter.bots import messaging_bots
+from shared.adapter.ids import normalize_target_id
 from shared.adapter.outbound import send_group, send_user
-from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.message_templates import LiveMessageTemplates
 from shared.notify.at_all import LIVE_AT_ALL_FALLBACK
 from shared.notify.delivery import (
     DeliveryCancelledError,
+    DeliveryJournal,
     DeliveryProgressCallback,
     DeliveryResult,
     PendingDelivery,
     TargetDelivery,
     empty_delivery_result,
+    pending_start,
+    send_pending_target,
 )
 from shared.notify.message_template import build_message_from_template, safe_text
 from utils.bilibili_api import RoomInfo, UserInfo
 
 from .card_generator import PrefetchImages
+from .models import HandoffFactory
 
 SegmentPart = Union[MessageSegment, str]
+
+
+async def _submit_live(
+    send,
+    target,
+    message,
+    *,
+    kind,
+    pending,
+    handoff_factory,
+    status,
+    can_send,
+    on_part_sent,
+    **kwargs,
+):
+    starts = pending.group_starts if kind == "group" else pending.user_starts
+    check = (
+        handoff_factory(status, kind, target, can_send)
+        if handoff_factory is not None and can_send is not None
+        else None
+    )
+
+    async def checkpoint(next_part):
+        await on_part_sent(next_part)
+        # 每段回写也会令旧许可失效，下一段须重新读库。
+        if check is not None and pending.in_flight:
+            await check.refresh()
+
+    for _ in range(2):
+        if check is not None:
+            await check.refresh()
+        permitted = check or can_send
+        if permitted is not None and not permitted():
+            raise DeliveryCancelledError("直播提醒已停止")
+        try:
+            return await send(
+                target,
+                message,
+                start=pending_start(starts, target),
+                can_send=permitted,
+                on_part_sent=checkpoint,
+                **kwargs,
+            )
+        except DeliveryCancelledError:
+            if check is None or check.guard.unchanged():
+                raise
+            # 前置钩子可能提交或回滚了同号变动。只有明确未交接的分段能重试。
+    raise RuntimeError("直播订阅持续变化，稍后重试")
 
 
 class LiveNotificationSender:
@@ -231,29 +283,29 @@ class LiveNotificationSender:
         *,
         pending: PendingDelivery,
         on_part_sent: DeliveryProgressCallback,
+        journal: DeliveryJournal | None,
+        handoff_factory: HandoffFactory | None = None,
         can_send: Callable[[], bool] | None = None,
     ) -> TargetDelivery | None:
-        try:
-            await send_group(
+        return await send_pending_target(
+            "group",
+            group_id,
+            partial(
+                _submit_live,
+                send_group,
                 group_id,
                 message,
                 at_all=pending.at_all,
                 at_all_fallback=LIVE_AT_ALL_FALLBACK,
-                start=pending.group_starts.get(group_id, 0),
-                on_part_sent=partial(on_part_sent, "group", group_id),
+                kind="group",
+                pending=pending,
+                handoff_factory=handoff_factory,
+                status=status,
                 can_send=can_send,
-            )
-            logger.success("直播{}通知已发送到群组 {}", status, group_id)
-            return TargetDelivery("group", group_id, True)
-        except DeliveryCancelledError:
-            return None
-        except LoggedQQApiError as exc:
-            return TargetDelivery("group", group_id, False, str(exc))
-        except Exception as exc:
-            logger.opt(exception=True).error(
-                "发送通知到群组 {} 失败: {}", group_id, exc
-            )
-            return TargetDelivery("group", group_id, False, str(exc))
+            ),
+            journal=journal,
+            on_part_sent=on_part_sent,
+        )
 
     async def _send_private_message(
         self,
@@ -263,25 +315,27 @@ class LiveNotificationSender:
         *,
         pending: PendingDelivery,
         on_part_sent: DeliveryProgressCallback,
+        journal: DeliveryJournal | None,
+        handoff_factory: HandoffFactory | None = None,
         can_send: Callable[[], bool] | None = None,
     ) -> TargetDelivery | None:
-        try:
-            await send_user(
+        return await send_pending_target(
+            "user",
+            user_id,
+            partial(
+                _submit_live,
+                send_user,
                 user_id,
                 message,
-                start=pending.user_starts.get(user_id, 0),
-                on_part_sent=partial(on_part_sent, "user", user_id),
+                kind="user",
+                pending=pending,
+                handoff_factory=handoff_factory,
+                status=status,
                 can_send=can_send,
-            )
-            logger.success("直播{}通知已发送到好友 {}", status, user_id)
-            return TargetDelivery("user", user_id, True)
-        except DeliveryCancelledError:
-            return None
-        except LoggedQQApiError as exc:
-            return TargetDelivery("user", user_id, False, str(exc))
-        except Exception as exc:
-            logger.opt(exception=True).error("发送通知到好友 {} 失败: {}", user_id, exc)
-            return TargetDelivery("user", user_id, False, str(exc))
+            ),
+            journal=journal,
+            on_part_sent=on_part_sent,
+        )
 
     async def send_notification(
         self,
@@ -297,7 +351,9 @@ class LiveNotificationSender:
         pending: PendingDelivery | None = None,
         on_prepared: Callable[[PendingDelivery], Awaitable[None]] | None = None,
         on_part_sent: DeliveryProgressCallback | None = None,
+        persist: Callable[[], Awaitable[None]] | None = None,
         is_target_active: Callable[[str, str], bool] | None = None,
+        handoff_factory: HandoffFactory | None = None,
     ) -> DeliveryResult:
         """沿目标协议发送开播/下播通知，续传复用已准备的消息。"""
         target_users = target_users or []
@@ -348,10 +404,11 @@ class LiveNotificationSender:
 
         async def checkpoint(kind: str, target: str, next_part: int) -> None:
             starts = pending.group_starts if kind == "group" else pending.user_starts
-            starts[target] = next_part
+            starts[normalize_target_id(target)] = next_part
             if on_part_sent is not None:
                 await on_part_sent(kind, target, next_part)
 
+        journal = DeliveryJournal(pending, persist) if persist else None
         targets = []
         for group in pending.groups:
             if is_target_active is not None and not is_target_active("group", group):
@@ -362,8 +419,10 @@ class LiveNotificationSender:
                 status,
                 pending=pending,
                 on_part_sent=checkpoint,
-                can_send=(lambda target=group: is_target_active("group", target))
-                if is_target_active is not None
+                journal=journal,
+                handoff_factory=handoff_factory,
+                can_send=partial(is_target_active, "group", group)
+                if is_target_active
                 else None,
             )
             if result is not None:
@@ -377,8 +436,10 @@ class LiveNotificationSender:
                 status,
                 pending=pending,
                 on_part_sent=checkpoint,
-                can_send=(lambda target=user: is_target_active("user", target))
-                if is_target_active is not None
+                journal=journal,
+                handoff_factory=handoff_factory,
+                can_send=partial(is_target_active, "user", user)
+                if is_target_active
                 else None,
             )
             if result is not None:

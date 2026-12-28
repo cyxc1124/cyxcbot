@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from push_test_database import initialize_push_database
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_config_service_load_perf import _ensure_real_db_modules
 
@@ -213,11 +214,12 @@ class _FakeHandler:
 
 
 @pytest.fixture
-async def dispatcher_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def dispatcher_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pytestconfig: pytest.Config
+):
     db_file = tmp_path / "dispatcher_test.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
-    async with engine.begin() as conn:
-        await conn.run_sync(Model.metadata.create_all)
+    await initialize_push_database(engine, db_file, Model.metadata, pytestconfig)
 
     session_factory = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False
@@ -1228,7 +1230,10 @@ async def test_failed_at_all_false_resume_preserves_had_at_all_prefix_on_zero_pr
         assert mid.targets[0].status == TARGET_STATUS_UNCERTAIN
         assert not (await dispatcher.release_items([o.item_id])).accepted_ids
     else:
-        assert mid.targets[0].status == TARGET_STATUS_FAILED
+        # The reservation was explicitly released without a submission.
+        assert mid.targets[0].status == "pending"
+        assert mid.targets[0].in_flight_part is None
+        assert mid.targets[0].last_error is None
 
     await vclock.drive_until(
         dispatcher.release_items(

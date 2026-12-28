@@ -98,6 +98,11 @@ async def test_pin_receipts_survive_ignore_and_cleanup(
     async with session() as db:
         state = await db.get(DynamicMonitorState, "100")
         assert origin(state, await store.get_item(item, session=db)) == expected
+    assert await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31)) == (
+        0,
+        0,
+    )
+    await store.recover_interrupted_items()
     deleted, _ = await store.cleanup_terminal_items(now=utcnow() + timedelta(days=31))
     assert deleted == 1
     async with session() as db:

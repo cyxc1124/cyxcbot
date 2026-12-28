@@ -315,10 +315,9 @@ class DynamicFetcher:
 
             author_type = author_info.get("type", "AUTHOR_TYPE_NORMAL")
 
-            # 提取时间戳
-            timestamp = author_module.get("pub_ts") or item.get(
-                "pub_ts", int(time.time())
-            )
+            # 缺少发布时间时仍需为排序和展示提供时间，不能将回退值用于订阅判断。
+            published_at = author_module.get("pub_ts") or item.get("pub_ts")
+            timestamp = published_at if published_at is not None else int(time.time())
 
             # 提取动态类型 - 只需基本类型信息用于描述
             bili_dynamic_type = item.get("type", "DYNAMIC_TYPE_WORD")
@@ -402,6 +401,7 @@ class DynamicFetcher:
                 uid=int(author_uid),
                 name=name,
                 timestamp=timestamp,
+                timestamp_from_api=published_at is not None,
                 dynamic_type=dynamic_type,
                 title=title,
                 content=content,

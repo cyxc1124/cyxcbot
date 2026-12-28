@@ -2,23 +2,40 @@
 
 一次性过渡代码：旧版 alembic_startup_check=False（sync 模式）会建表但把
 alembic_version 清空，切到 upgrade 模式后首次启动会因 CREATE TABLE 冲突失败。
-本模块仅在「表已存在但 alembic_version 空/缺」时回填推断出的 revision，让 Alembic
-upgrade 只补差异。alembic_version 非空的健康库一律不动。
+本模块回填空缺的 revision，并续做 SQLite 非事务 DDL 中断的 6cf 迁移。
+alembic_version 非空的健康库一律不动。
 待所有历史部署都迁移完毕（alembic_version 均已正常）后，可整体删除本模块。
 """
 
 from __future__ import annotations
 
 import asyncio
+from importlib import import_module
 from pathlib import Path
 from typing import Protocol
 
 from nonebot.log import logger
-from sqlalchemy import Connection, Inspector, create_engine, inspect, text
+from sqlalchemy import Connection, Inspector, Table, create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from shared.db.command_schema import has_push_command
+from shared.db.dispatch_schema import (
+    ATTEMPT,
+    DECISION,
+    DECISIONS,
+    JOB,
+    pending_dispatch_ddl,
+)
+from shared.db.plan_evidence_schema import (
+    EVIDENCE_COLUMNS,
+    EXECUTION_INDEX,
+    PLAN,
+    RECORD,
+    evidence_schema,
+)
+from shared.db.plan_failure_schema import has_plan_failure
 from shared.security.database_url import mask_database_url
 
 _SYNC_URL_PREFIXES = (
@@ -118,12 +135,21 @@ def infer_alembic_revision(probe: SchemaProbe) -> str:
     （例如 h8 的 dynamic_enabled 列）。因此新增会改表结构的 migration 时，仍需
     在此登记其可唯一识别的表/列特征，否则 upgrade 会因重复建表/加列而启动失败。
     """
-    if (
-        probe.table_exists("shared_db_pushdispatchjob")
-        and probe.table_exists("shared_db_pushattempt")
-        and probe.table_exists("shared_db_pushdecision")
-    ):
-        return "6cf18ad7e0f9"
+    if all(probe.table_exists(table) for table in (JOB, ATTEMPT, DECISION)):
+        if not probe.column_exists(JOB, "auto_deadline_at"):
+            return "6cf18ad7e0f9"
+        if not all(
+            probe.column_exists("shared_db_pushcommand", col)
+            for col in ("command_key", "request_signature", "result", "created_at")
+        ):
+            return "73f05d0a29e4"
+        if not probe.column_exists(PLAN, "failure_recorded"):
+            return "7a941ec40f63"
+        if all(
+            probe.column_exists(table, col) for table, col in EVIDENCE_COLUMNS
+        ) and probe.index_exists(RECORD, EXECUTION_INDEX):
+            return "4bcf829e01d7"
+        return "3e7d01b5ac92"
     if probe.column_exists("shared_db_pushdeliveryrecord", "counted_as_aborted"):
         return "c8b41d3a070e"
     if probe.table_exists("shared_db_pushtargetclock"):
@@ -199,28 +225,77 @@ def infer_alembic_revision(probe: SchemaProbe) -> str:
     return "a1b2c3d4e5f6"
 
 
+def _resume_dispatch(conn: Connection, probe: SchemaProbe, *, stamped: bool) -> None:
+    # 旧版 6cf 会无条件建表。SQLite 的 DDL 可早于回填决定及版本更新提交。
+    if (
+        not probe.column_exists(RECORD, "counted_as_aborted")
+        or not probe.table_exists(PLAN)
+        or not probe.table_exists(JOB)
+        or (probe.table_exists(DECISION) and not probe.table_exists(ATTEMPT))
+    ):
+        raise RuntimeError("迁移 6cf18ad7e0f9 缺少前置结构，请核对数据库")
+    pending = pending_dispatch_ddl(inspect(conn))
+    later = probe.column_exists(JOB, "auto_deadline_at")
+    if later and (stamped or any(isinstance(obj, Table) for obj in pending)):
+        raise RuntimeError("迁移 6cf18ad7e0f9 与后续迁移结构不一致，请核对数据库")
+    for obj in pending:
+        obj.create(conn)
+    if not later:
+        migration = import_module("shared.db.migrations.6cf18ad7e0f9_push_dispatch")
+        migration._restore_decisions(conn, DECISIONS)
+
+
 def _run_repair_on_connection(conn: Connection) -> None:
-    probe = _InspectorProbe(inspect(conn))
+    inspector = inspect(conn)
+    probe = _InspectorProbe(inspector)
     if not probe.table_exists("shared_db_user"):
         # 全新库（或非本项目库）：交给 Alembic upgrade 正常建表 + stamp head。
         return
 
-    if probe.table_exists("alembic_version"):
-        current = conn.execute(
-            text("SELECT version_num FROM alembic_version LIMIT 1")
-        ).first()
-        if current is not None:
-            # 非空即为新代码正常 upgrade 出来的健康库，交给 Alembic，勿覆盖（否则可能降级）。
-            return
-    else:
+    has_version = probe.table_exists("alembic_version")
+    versions = (
+        conn.scalars(text("SELECT version_num FROM alembic_version")).all()
+        if has_version
+        else []
+    )
+    if versions and not (
+        versions == ["c8b41d3a070e"]
+        and conn.dialect.name == "sqlite"
+        and probe.table_exists(JOB)
+    ):
+        return
+
+    commands = has_push_command(inspector)
+    failure = has_plan_failure(inspector)
+    evidence, _ = evidence_schema(inspector)
+    if (commands or failure or evidence) and not probe.column_exists(
+        JOB, "auto_deadline_at"
+    ):
+        raise RuntimeError("无法确认迁移 6cf18ad7e0f9 是否完成，后续迁移结构不一致")
+    if any(probe.table_exists(table) for table in (JOB, ATTEMPT, DECISION)):
+        _resume_dispatch(conn, probe, stamped=bool(versions))
+        probe = _InspectorProbe(inspect(conn))
+
+    if versions:
+        conn.execute(
+            text(
+                "UPDATE alembic_version SET version_num='6cf18ad7e0f9' "
+                "WHERE version_num='c8b41d3a070e'"
+            )
+        )
+        logger.warning(
+            "已补齐 SQLite 中断的推送调度迁移 6cf18ad7e0f9，后续由 Alembic upgrade 继续"
+        )
+        return
+
+    inferred = infer_alembic_revision(probe)
+    if not has_version:
         conn.execute(
             text(
                 "CREATE TABLE alembic_version ("
                 "version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
             )
         )
-
-    inferred = infer_alembic_revision(probe)
     conn.execute(
         text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
         {"revision": inferred},
@@ -255,7 +330,7 @@ async def _repair_async(url: str) -> None:
 
 
 def repair_alembic_version_if_needed(url: str) -> None:
-    """sync 模式可能留下表但清空 alembic_version；补齐版本号以便 upgrade 不重复建表。"""
+    """修复空版本标记或中断的 SQLite 调度迁移，避免升级时重复建表。"""
     sync_url = sync_database_url(url)
     if _sqlite_file_missing(sync_url):
         return

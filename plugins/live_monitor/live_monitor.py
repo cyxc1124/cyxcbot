@@ -208,6 +208,7 @@ class LiveMonitor(PollingMonitorMixin):
         old_room_ids = set(self.room_states.keys())
         old_cookie = self.config.bilibili_cookie
         self.config = Config.from_service()
+        self._delivery.retain_configured_targets(self.room_states)
 
         await api_manager.init(self.config.bilibili_cookie)
 
@@ -551,6 +552,7 @@ class LiveMonitor(PollingMonitorMixin):
             return
 
         observation_epoch = state.observation_epoch
+        capture = self._delivery.capture(room_id)
         # 获取最新房间信息（卡片素材与 API 并行预取）
         room_info, user_info, prefetched = await self._fetch_room_info_with_prefetch(
             room_id, "start", state
@@ -584,6 +586,7 @@ class LiveMonitor(PollingMonitorMixin):
             await self._delivery.deliver_observed_live_start(
                 room_id,
                 state,
+                capture=capture,
                 room_info=room_info,
                 user_info=user_info,
                 prefetched=prefetched,
@@ -597,6 +600,7 @@ class LiveMonitor(PollingMonitorMixin):
             await self._delivery.deliver_observed_live_end(
                 room_id,
                 state,
+                capture=capture,
                 room_info=room_info,
                 user_info=user_info,
                 prefetched=prefetched,
@@ -627,6 +631,7 @@ class LiveMonitor(PollingMonitorMixin):
             return
 
         observation_epoch = state.observation_epoch
+        capture = self._delivery.capture(room_id)
         # 获取最新房间信息（卡片素材与 API 并行预取）
         room_info, user_info, prefetched = await self._fetch_room_info_with_prefetch(
             room_id, "end", state
@@ -652,6 +657,7 @@ class LiveMonitor(PollingMonitorMixin):
             await self._delivery.deliver_observed_live_end(
                 room_id,
                 state,
+                capture=capture,
                 room_info=room_info,
                 user_info=user_info,
                 prefetched=prefetched,
@@ -688,6 +694,10 @@ class LiveMonitor(PollingMonitorMixin):
                 if not self._is_current_room_state(room_id, state):
                     return False
 
+                # 启动时两次观测均在直播，接口缺失开播时间不能证明换场。
+                prior_start = (
+                    state.start_time if state.previous_status == LiveStatus.LIVE else 0
+                )
                 state.room_info = room_info
                 state.user_info = user_info
                 state.previous_status = room_info.live_status
@@ -695,8 +705,10 @@ class LiveMonitor(PollingMonitorMixin):
                 state.clear_pending_end()
 
                 if room_info.is_living():
-                    state.start_time = room_info.live_start_time or int(
-                        datetime.now().timestamp()
+                    state.start_time = (
+                        room_info.live_start_time
+                        or prior_start
+                        or int(datetime.now().timestamp())
                     )
                     streamer_name = user_info.name if user_info else f"房间{room_id}"
                     logger.info(
@@ -740,6 +752,7 @@ class LiveMonitor(PollingMonitorMixin):
             return True
 
         observation_epoch = state.observation_epoch
+        capture = self._delivery.capture(room_id)
         need_start_card = self._sender.template_uses_card("start")
         need_end_card = self._sender.template_uses_card("end")
         prefetch_task = None
@@ -783,6 +796,7 @@ class LiveMonitor(PollingMonitorMixin):
                 await self._delivery.deliver_observed_live_start(
                     room_id,
                     state,
+                    capture=capture,
                     room_info=room_info,
                     user_info=user_info,
                     prefetched=prefetched,
@@ -816,6 +830,7 @@ class LiveMonitor(PollingMonitorMixin):
             await self._delivery.deliver_observed_live_start(
                 room_id,
                 state,
+                capture=capture,
                 room_info=room_info,
                 user_info=user_info,
                 prefetched=prefetched,
@@ -833,6 +848,7 @@ class LiveMonitor(PollingMonitorMixin):
             await self._delivery.deliver_observed_live_end(
                 room_id,
                 state,
+                capture=capture,
                 room_info=room_info,
                 user_info=user_info,
                 prefetched=prefetched,

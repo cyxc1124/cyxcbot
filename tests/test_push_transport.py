@@ -570,3 +570,50 @@ async def test_partial_fresh(dispatcher_env, monkeypatch):
         item = await store.get_item(out.item_id)
         assert item is not None
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("transport", ["http", "ws", "qq"])
+@pytest.mark.parametrize("change", ["expire", "unsubscribe", "rollback"])
+async def test_revocation_at_last_hook(dispatcher_env, monkeypatch, transport, change):
+    from test_push_legacy_hook_results import _onebot, _qq
+
+    store, dispatcher, _, _, clock = dispatcher_env
+    calls, events = [], []
+    bot = (
+        _qq(monkeypatch, calls, "sent")
+        if transport == "qq"
+        else _onebot(monkeypatch, calls, "sent", transport)
+    )
+    address = "OPENID_B" if transport == "qq" else "10001"
+
+    async def revoke(owner, api, data):
+        if events:
+            return
+        if change == "expire":
+            assert await store.expire_item(item, reason="closed by hook")
+        else:
+            async with dispatcher.session() as db, db.begin() as tx:
+                await store.revoke_removed(db, "dynamic_monitor", "100", set())
+                if change == "rollback":
+                    await tx.rollback()
+        events.append(len(calls))
+
+    monkeypatch.setattr(bot, "_calling_api_hook", {revoke})
+
+    async def send(item, prepared, target, *, can_send, on_part_sent, **kwargs):
+        await outbound.send_group(
+            address, Message("hello"), can_send=can_send, on_part_sent=on_part_sent
+        )
+        return TargetSendResult(True, part_progress=1)
+
+    dispatcher.register_handler(
+        "dynamic_monitor", _FakeHandler(active_groups={"100": {address}}, on_send=send)
+    )
+    request = req()
+    request.targets = [PlannedTarget("group", address)]
+    item = (await store.enqueue(request)).item_id
+    await clock.drive_until(dispatcher.release_items([item], wait_for_completion=True))
+    assert events == [0]
+    assert len(calls) == int(change == "rollback")
+    (target,) = (await store.get_item(item)).targets
+    assert (target.status == "sent") == bool(calls)

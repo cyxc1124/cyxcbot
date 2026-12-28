@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from push_test_database import initialize_push_database
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_config_service_load_perf import _ensure_real_db_modules
 
@@ -23,6 +24,7 @@ from shared.db.models import (  # noqa: E402
 )
 from shared.notify import pending_media  # noqa: E402
 from shared.notify.delivery import PendingDelivery  # noqa: E402
+from shared.notify.x_delivery import CONFIRMED_TARGET  # noqa: E402
 from shared.push import (  # noqa: E402
     CHANNEL_OFFICIAL_QQ,
     CHANNEL_ONEBOT,
@@ -68,12 +70,13 @@ class _MutableClock:
 
 
 @pytest.fixture
-async def isolated_push_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def isolated_push_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pytestconfig: pytest.Config
+):
     """Real isolated SQLite file DB wired into PushQueueStore and ChannelAvailabilityService."""
     db_file = tmp_path / "push_queue_test.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
-    async with engine.begin() as conn:
-        await conn.run_sync(Model.metadata.create_all)
+    await initialize_push_database(engine, db_file, Model.metadata, pytestconfig)
 
     session_factory = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False
@@ -448,7 +451,7 @@ async def test_legacy_pending_migration_media_protection_and_terminal_cleanup(
         "elon",
         tweet_id="7777",
         fingerprint="roster:v2:abc",
-        group_entries=[("10001", -1), ("OPENID_X", 2)],
+        group_entries=[("10001", CONFIRMED_TARGET), ("OPENID_X", 2)],
         user_entries=[("20001", 1)],
     )
     assert x_req.event_time_reliable is False
@@ -1135,7 +1138,7 @@ def test_legacy_compat_had_at_all_prefix_channel_gating_and_queued_skip() -> Non
     assert "OPENID_U_Q" not in x_by_gid
     assert x_by_gid["10001"].had_at_all_prefix is True
     assert x_by_gid["OPENID_GRP"].had_at_all_prefix is False
-    assert x_by_gid["10002"].status == TARGET_STATUS_SENT
+    assert x_by_gid["10002"].status == "uncertain"
 
 
 @pytest.mark.asyncio
@@ -1162,13 +1165,14 @@ async def test_batch_ownership_guards_expire_cas_and_merge_invariants(
                     target_type="group",
                     target_id="10001",
                     part_progress=2,
+                    plan_fingerprint="a|t|i",
                     had_at_all_prefix=True,
                 )
             ],
         )
     )
-    # plan_fingerprint backfill with part_progress=0 must NOT clobber had_at_all_prefix=True,
-    # and duplicate new targets must keep the first entry cleanly.
+    # A matching zero-progress observation must not erase a confirmed prefix,
+    # and an explicit receipt wins over a duplicate pending entry in either order.
     await store.enqueue(
         PushEnqueueRequest(
             platform="bilibili",
@@ -1204,7 +1208,7 @@ async def test_batch_ownership_guards_expire_cas_and_merge_invariants(
     by_tid = {tg.target_id: tg for tg in merged.targets}
     assert by_tid["10001"].had_at_all_prefix is True
     assert by_tid["10001"].plan_fingerprint == "a|t|i"
-    assert by_tid["10002"].status == TARGET_STATUS_PENDING
+    assert by_tid["10002"].status == TARGET_STATUS_SENT
 
     async with get_session_fn() as db:
         async with db.begin():

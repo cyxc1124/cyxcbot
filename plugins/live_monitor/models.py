@@ -5,10 +5,15 @@ B站直播监控数据模型
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 from shared.notify.delivery import PendingDelivery
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo
+
+if TYPE_CHECKING:
+    from .state_store import LiveHandoff
+
+type HandoffFactory = Callable[[str, str, str, Callable[[], bool]], "LiveHandoff"]
 
 
 @dataclass
@@ -28,23 +33,32 @@ class LiveRoomState:
     pending_end_users: List[str] = field(default_factory=list)
     pending_start_delivery: Optional[PendingDelivery] = None
     pending_end_delivery: Optional[PendingDelivery] = None
+    pending_start_observed_at: float | None = None
+    pending_end_observed_at: float | None = None
     # 观测代数：状态变迁 confirm 时递增，用于丢弃并发路径上的过期 API 快照
     observation_epoch: int = 0
     # 最近一次开播快照，供离线后补发 pending start 使用
     last_live_room_info: Optional[RoomInfo] = None
     last_live_user_info: Optional[UserInfo] = None
 
+    # 交接复核使用保存本场快照的状态库和场次编号。
+    handoff_factory: HandoffFactory | None = field(
+        default=None, repr=False, compare=False
+    )
+
     def clear_pending_start(self) -> None:
         self.pending_start = False
         self.pending_start_groups = []
         self.pending_start_users = []
         self.pending_start_delivery = None
+        self.pending_start_observed_at = None
 
     def clear_pending_end(self) -> None:
         self.pending_end = False
         self.pending_end_groups = []
         self.pending_end_users = []
         self.pending_end_delivery = None
+        self.pending_end_observed_at = None
 
     def is_newer_live_stream(self, room_info: RoomInfo) -> bool:
         """判断 room_info 是否为比最近结束场次更新的一场开播。"""

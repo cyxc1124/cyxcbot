@@ -12,8 +12,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from nonebot.adapters.onebot.v11.message import Message
+from test_config_service_load_perf import _ensure_real_db_modules
 
 from shared.notify.delivery import DeliveryResult, TargetDelivery, aggregate_by_target
+from shared.notify.x_delivery import CONFIRMED_TARGET
+
+# 只替换各监控的写入方法。导入推送模块时要绑定真实 ORM 模型，后续重载也会复用它们。
+_ensure_real_db_modules()
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -99,10 +104,6 @@ def dynamic_monitor_module(monkeypatch):
         MagicMock(scheduler=MagicMock()),
     )
     sys.modules.setdefault(
-        "nonebot_plugin_orm",
-        MagicMock(get_session=MagicMock()),
-    )
-    sys.modules.setdefault(
         "utils.screenshot",
         MagicMock(
             init_screenshot_service=AsyncMock(),
@@ -136,10 +137,6 @@ def live_monitor_module(monkeypatch):
     sys.modules.setdefault(
         "nonebot_plugin_apscheduler",
         MagicMock(scheduler=MagicMock()),
-    )
-    sys.modules.setdefault(
-        "nonebot_plugin_orm",
-        MagicMock(get_session=MagicMock()),
     )
     _load_module(
         "plugins.live_monitor.config",
@@ -335,7 +332,10 @@ def x_reload_delivery(x_monitor_module, monkeypatch):
         )
     )
     monitor._persist_state = AsyncMock()
-    bot = SimpleNamespace(send_to_group=AsyncMock(), send_to_c2c=AsyncMock())
+    bot = SimpleNamespace(
+        send_to_group=AsyncMock(return_value={"id": "ok"}),
+        send_to_c2c=AsyncMock(return_value={"id": "ok"}),
+    )
     monkeypatch.setattr(outbound, "iter_official_bots", lambda: [bot])
     monkeypatch.setattr(outbound, "_OFFICIAL_MIN_INTERVAL", 0)
     monkeypatch.setattr(outbound, "_official_last_sent", {})
@@ -387,6 +387,7 @@ async def test_x_mapping_reload_after_ack_stops_removed_and_resumes_kept(
         ):
             failed_once = True
             raise RuntimeError("temporary failure")
+        return {"id": "ok"}
 
     bot.send_to_group.side_effect = send_group
     delivered = await monitor._send_tweet_notification(
@@ -398,8 +399,11 @@ async def test_x_mapping_reload_after_ack_stops_removed_and_resumes_kept(
         assert monitor.last_tweet_ids["author"] == "100"
         groups, users = monitor._pending_tweet_delivery["author"][2:]
         assert ("kept-group", 1) in groups
-        assert all(target == "kept-group" or offset == -1 for target, offset in groups)
-        assert users == [("kept-user", -1)]
+        assert all(
+            target == "kept-group" or offset == CONFIRMED_TARGET
+            for target, offset in groups
+        )
+        assert users == [("kept-user", CONFIRMED_TARGET)]
         assert await monitor._send_tweet_notification(
             "author", tweet, check_generation=0
         )
@@ -464,6 +468,7 @@ async def test_x_mapping_reload_during_official_wait_stops_api(
             async def reject(*, group_openid, message, msg_seq):
                 if group_openid == "current-group":
                     raise RuntimeError("40034100")
+                return {"id": "ok"}
 
             bot.send_to_group.side_effect = reject
 
@@ -493,10 +498,9 @@ async def test_x_mapping_reload_during_onebot_prefix_wait_stops_api(
     monitor.config.x_monitor_user_mapping["author"] = []
     monitor.config.x_at_all = {"author": True}
     monitor.sender.build_tweet_message.return_value = Message("caption")
-    bot = SimpleNamespace(send_group_msg=AsyncMock())
+    bot = SimpleNamespace(send_group_msg=AsyncMock(return_value={"message_id": 99}))
     sender_globals = monitor.sender.send_message.__func__.__globals__
     monkeypatch.setitem(sender_globals, "messaging_bots", lambda: [bot])
-    monkeypatch.setitem(sender_globals, "iter_onebot_bots", lambda: [bot])
     monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: [bot])
 
     async def prefix(*args, **kwargs):
@@ -504,7 +508,7 @@ async def test_x_mapping_reload_during_onebot_prefix_wait_stops_api(
         await asyncio.sleep(0)
         return Message("prefix")
 
-    monkeypatch.setitem(sender_globals, "resolve_at_all_prefix", prefix)
+    monkeypatch.setattr(outbound, "resolve_at_all_prefix", prefix)
     assert await monitor._send_tweet_notification("author", tweet, check_generation=0)
     assert [call.kwargs["group_id"] for call in bot.send_group_msg.await_args_list] == [
         1002,

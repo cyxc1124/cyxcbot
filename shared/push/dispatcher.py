@@ -24,6 +24,7 @@ from shared.push.channel_state import (
     ChannelAvailabilityService,
     get_channel_availability_service,
 )
+from shared.push.permit import invalidate
 from shared.push.queue_store import PushQueueStore, get_push_queue_store
 from shared.push.rate_limiter import (
     TargetRateLimiter,
@@ -33,6 +34,7 @@ from shared.push.settings import (
     DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
     validate_push_target_interval,
 )
+from shared.push.settlement import record_stop
 from shared.push.types import (
     BATCH_STATUS_RUNNING,
     KNOWN_CHANNELS,
@@ -438,6 +440,7 @@ class PushDispatcher:
         async def request():
             async with self._lock:
                 async with self.session() as db, db.begin():
+                    invalidate(db, batch_id=batch_id)
                     changed = await db.execute(
                         update(PushBatch)
                         .where(
@@ -452,6 +455,8 @@ class PushDispatcher:
                     )
                     if not changed.rowcount:
                         return False
+
+                    await record_stop(db, batch_id, "aborted")
                     if await db.get(PushDispatchJob, batch_id) is None:
                         # Legacy empty plans have no worker or receipts to drain.
                         await db.execute(

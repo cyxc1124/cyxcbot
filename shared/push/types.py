@@ -195,12 +195,16 @@ class PlannedTarget:
     had_at_all_prefix: bool = False
     last_error: Optional[str] = None
     sent_at: Optional[datetime] = None
+    # Legacy confirmed recipient lists describe a whole delivery, not cursor 0.
+    evidence_kind: Literal["cursor", "whole", "conflict"] = "cursor"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "target_id", normalize_target_id(self.target_id))
+        if self.channel and self.channel != channel_for_target_id(self.target_id):
+            raise ValueError("推送通道与接收人 ID 不符")
 
     def resolved_channel(self) -> str:
-        return self.channel or channel_for_target_id(self.target_id)
+        return channel_for_target_id(self.target_id)
 
 
 @dataclass
@@ -226,6 +230,10 @@ class PushEnqueueRequest:
     at_all_configured: bool = False
     dedupe_key: Optional[str] = None
     subscription_scope: dict[str, str] | None = None
+    # Monotone source cursor, captured before fetching this pin's content.
+    pin_round: int | None = None
+    # Classification survives display-reason changes and dataclass copies.
+    imported_pending: bool = False
 
     def resolved_dedupe_key(self) -> str:
         if self.dedupe_key:

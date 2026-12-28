@@ -798,8 +798,14 @@ class ConfigService:
             LiveMonitorState.room_id.not_in(active),
             LiveMonitorState.room_id.not_in(polling),
         )
-        result = await session.execute(stmt)
-        deleted = result.rowcount or 0
+        from shared.push.live_sources import preserve_live_stops
+        from shared.push.permit import invalidate
+
+        removed = list(await session.scalars(stmt.returning(LiveMonitorState)))
+        for row in removed:
+            invalidate(session, live_room=row.room_id)
+            await preserve_live_stops(session, row)
+        deleted = len(removed)
         if deleted:
             logger.info("已清除 {} 条直播监控持久化状态", deleted)
 
