@@ -28,7 +28,7 @@ from shared.push import (
     PushDispatcher,
     TargetRateLimiter,
     ensure_utc,
-    execution,
+    tasks,
 )
 from shared.push.execution import BatchExecution
 
@@ -344,7 +344,7 @@ async def test_shutdown_during_unknown_receipt_preserves_clock(
         with monkeypatch.context() as patch:
             local_asyncio = SimpleNamespace(**vars(asyncio))
             local_asyncio.sleep = backoff
-            patch.setattr(execution, "asyncio", local_asyncio)
+            patch.setattr(tasks, "asyncio", local_asyncio)
             patch.setattr(store, "mark_target_outcome", save)
             batch = await dispatcher.release_items([first], interval_seconds=15)
             await asyncio.wait_for(reached.wait(), 2)

@@ -18,7 +18,7 @@ from test_push_receipts import GROUP, start
 from test_push_transport_gateway import qq as qq
 
 from shared.db.models import PushAttempt, PushDeliveryRecord, PushTargetClock
-from shared.push import PushQueueStore, TargetSendResult, execution
+from shared.push import PushQueueStore, TargetSendResult, execution, tasks
 from shared.push.outbox import executing
 from shared.push.receipts import recorded_receipt
 
@@ -186,7 +186,7 @@ async def test_shutdown_while_recording_unknown(
     with monkeypatch.context() as patch:
         timers = SimpleNamespace(**vars(asyncio))
         timers.sleep = backoff
-        patch.setattr(execution, "asyncio", timers)
+        patch.setattr(tasks, "asyncio", timers)
         patch.setattr(store, "mark_target_outcome", save)
         batch = await dispatcher.release_items([item], interval_seconds=15)
         await asyncio.wait_for(reached.wait(), 3)
