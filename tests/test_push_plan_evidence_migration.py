@@ -4,6 +4,7 @@ from io import StringIO
 
 import pytest
 from alembic import command
+from alembic.script import ScriptDirectory
 from sqlalchemy import event, inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
@@ -30,6 +31,7 @@ def test_evidence_keeps_data_from_develop_and_draft_and_repairs_missing_stamp(
     upgraded_dispatch_db, draft
 ):
     cfg, engine = upgraded_dispatch_db
+    head = ScriptDirectory.from_config(cfg).get_current_head()
     if draft:
         command.upgrade(cfg, _PREVIOUS)
     with engine.begin() as db:
@@ -75,15 +77,15 @@ def test_evidence_keeps_data_from_develop_and_draft_and_repairs_missing_stamp(
     for _ in range(2):
         command.upgrade(cfg, "head")
         with engine.begin() as db:
-            assert _version(db) == _REVISION
+            assert _version(db) == head
             for table, (fields, rows) in original.items():
                 assert (
                     db.exec_driver_sql(f"SELECT {fields} FROM {table} ORDER BY 1").all()
                     == rows
                 )
             assert db.exec_driver_sql(
-                f"SELECT stop_reason, stopped_at, failure_reason FROM {_PLAN}"
-            ).one() == (None, None, None)
+                f"SELECT stop_reason, stopped_at, failure_reason, terminal_rejected FROM {_PLAN}"
+            ).one() == (None, None, None, None)
             assert db.exec_driver_sql(f"SELECT execution_key FROM {_RECORD}").all() == [
                 (None,),
                 (None,),
@@ -93,7 +95,7 @@ def test_evidence_keeps_data_from_develop_and_draft_and_repairs_missing_stamp(
             db.exec_driver_sql("DROP TABLE alembic_version")
         repair_alembic_version_if_needed(str(engine.url))
         with engine.connect() as db:
-            assert _version(db) == _REVISION
+            assert _version(db) == head
 
     with engine.begin() as db:
         db.exec_driver_sql(f"UPDATE {_RECORD} SET execution_key='5:3' WHERE id=1")

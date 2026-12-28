@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from push_collection import stage_collected
 from push_test_database import initialize_push_database
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_config_service_load_perf import _ensure_real_db_modules
@@ -62,6 +63,7 @@ class _VirtualClock:
         self.now = start
         self._waiters: list[tuple[float, int, asyncio.Future[None]]] = []
         self._seq = 0
+        self._changed = asyncio.Event()
 
     def __call__(self) -> float:
         return self.now
@@ -74,6 +76,7 @@ class _VirtualClock:
         self._seq += 1
         self._waiters.append((self.now + delay, self._seq, fut))
         self._waiters.sort(key=lambda entry: (entry[0], entry[1]))
+        self._changed.set()
         try:
             await fut
         finally:
@@ -95,24 +98,35 @@ class _VirtualClock:
         return self.now
 
     async def wait_for_sleepers(self, count: int = 1, *, timeout: float = 5.0) -> None:
-        deadline = asyncio.get_running_loop().time() + timeout
-        while len([w for w in self._waiters if not w[2].done()]) < count:
-            if asyncio.get_running_loop().time() > deadline:
-                raise TimeoutError(f"Timed out waiting for {count} virtual sleepers")
-            await asyncio.sleep(0.005)
+        try:
+            async with asyncio.timeout(timeout):
+                while sum(not w[2].done() for w in self._waiters) < count:
+                    self._changed.clear()
+                    await self._changed.wait()
+        except TimeoutError:
+            raise TimeoutError(
+                f"Timed out waiting for {count} virtual sleepers"
+            ) from None
 
     async def drive_until(self, awaitable, *, timeout: float = 5.0):
         """Run *awaitable* while advancing virtual time whenever tasks are sleeping."""
         task = asyncio.ensure_future(awaitable)
-        deadline = asyncio.get_running_loop().time() + timeout
-        while not task.done():
-            if asyncio.get_running_loop().time() > deadline:
-                task.cancel()
-                raise TimeoutError("Timed out driving virtual clock")
-            await asyncio.sleep(0.005)
-            advanced = await self.advance_to_next()
-            if advanced is None:
-                await asyncio.sleep(0.005)
+
+        def wake(_):
+            self._changed.set()
+
+        task.add_done_callback(wake)
+        try:
+            async with asyncio.timeout(timeout):
+                while not task.done():
+                    self._changed.clear()
+                    if await self.advance_to_next() is None:
+                        await self._changed.wait()
+        except TimeoutError:
+            task.cancel()
+            raise TimeoutError("Timed out driving virtual clock") from None
+        finally:
+            task.remove_done_callback(wake)
         return await task
 
 
@@ -191,7 +205,7 @@ class _FakeHandler:
                 at_all and target.channel in prepared.at_all_prefix_channels
             )
             for index in range(effective_start, total):
-                if not await can_send.before_part():
+                if not await can_send.before_part() or not can_send.take_permit():
                     return TargetSendResult(
                         success=False,
                         part_progress=index,
@@ -217,6 +231,9 @@ class _FakeHandler:
 async def dispatcher_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pytestconfig: pytest.Config
 ):
+    from shared.config.service import ConfigService
+
+    monkeypatch.setattr(ConfigService, "_instance", ConfigService())
     db_file = tmp_path / "dispatcher_test.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
     await initialize_push_database(engine, db_file, Model.metadata, pytestconfig)
@@ -567,6 +584,7 @@ async def test_at_all_prefix_drop_preserves_part_resume_and_terminal_rejection(
     ):
         seen_starts[target.target_id] = effective_start
         assert await can_send.before_part()
+        assert can_send.take_permit()
         if target.target_id == "OPENID_REJECTED":
             await can_send.not_sent(attempted=True)
             return TargetSendResult(
@@ -576,6 +594,7 @@ async def test_at_all_prefix_drop_preserves_part_resume_and_terminal_rejection(
             )
         await on_part_sent(1)
         assert await can_send.before_part()
+        assert can_send.take_permit()
         await on_part_sent(2)
         return TargetSendResult(success=True, part_progress=2, total_parts=2)
 
@@ -956,6 +975,7 @@ async def test_externally_expired_queued_item_is_skipped_when_mark_sending_fails
         item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
     ):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         if item.event_id == "q_first":
             first_sending.set()
             await resume_first.wait()
@@ -1019,9 +1039,11 @@ async def test_at_all_prefix_transitions_never_duplicate_or_skip_parts(
     ):
         attempts_a.append((effective_start, at_all))
         assert await can_send.before_part()
+        assert can_send.take_permit()
         if len(attempts_a) == 1:
             await on_part_sent(1)
             assert await can_send.before_part()
+            assert can_send.take_permit()
             await can_send.not_sent(attempted=True)
             return TargetSendResult(success=False, part_progress=1, error="part 1 fail")
         await on_part_sent(2)
@@ -1085,8 +1107,10 @@ async def test_at_all_prefix_transitions_never_duplicate_or_skip_parts(
     ):
         attempts_c.append((effective_start, at_all))
         assert await can_send.before_part()
+        assert can_send.take_permit()
         await on_part_sent(1)
         assert await can_send.before_part()
+        assert can_send.take_permit()
         if len(attempts_c) == 1:
             await can_send.not_sent(attempted=True)
             return TargetSendResult(success=False, part_progress=1, error="part 1 fail")
@@ -1198,6 +1222,8 @@ async def test_failed_at_all_false_resume_preserves_had_at_all_prefix_on_zero_pr
     ):
         attempts.append(effective_start)
         assert await can_send.before_part()
+        if len(attempts) != 1 or timeout:
+            assert can_send.take_permit()
         if len(attempts) == 1:
             if timeout:
                 raise TimeoutError("等待回执超时")
@@ -1367,6 +1393,7 @@ async def test_batch_abort_skips_externally_expired_item_and_cancel_updates_coun
         item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
     ):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         await store.expire_item(o2.item_id, reason="外部失效")
         await channels.record_channel_disconnected(CHANNEL_ONEBOT)
         await dispatcher.on_channel_disconnected(CHANNEL_ONEBOT)
@@ -1437,6 +1464,7 @@ async def test_batch_abort_skips_externally_expired_item_and_cancel_updates_coun
 
     async def hung_send(*_args, can_send, **_kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         entered.set()
         await asyncio.Future()
 
@@ -1488,6 +1516,7 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
 
     async def stale_send(*args, can_send, on_part_sent, **kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         entered_stale.set()
         await proceed_stale.wait()
         await on_part_sent(1)
@@ -1565,7 +1594,7 @@ async def test_round5_stale_part_progress_and_lost_ownership_cancel_accounting(
     async def send_block_o0(
         item, prepared, target, *, can_send, on_part_sent, **kwargs
     ):
-        if not await can_send.before_part():
+        if not await can_send.before_part() or not can_send.take_permit():
             return TargetSendResult(success=False, actually_attempted=False)
         if item.id == o0.item_id:
             await store.expire_item(o1.item_id, reason="external")
@@ -1617,7 +1646,11 @@ async def test_recheck_at_send(dispatcher_env, change):
     sent = []
 
     async def send(item, prepared, target, *, can_send, on_part_sent, **kwargs):
-        if not can_send() or not await can_send.before_part():
+        if (
+            not can_send()
+            or not await can_send.before_part()
+            or not can_send.take_permit()
+        ):
             return TargetSendResult(success=False, actually_attempted=False)
         sent.append((item.event_id, target.target_id))
         await on_part_sent(1)
@@ -1791,17 +1824,20 @@ async def test_auto_plan_in_cursor_transaction(dispatcher_env):
         event_type="dynamic",
         source_key="100",
         event_id="401",
-        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        event_time=datetime.now(timezone.utc),
+        enqueue_reason="",
         targets=[PlannedTarget("group", "10001"), PlannedTarget("group", "OPENID_B")],
     )
     with pytest.raises(RuntimeError):
         async with dispatcher_mod.get_session() as session, session.begin():
-            await d.stage_event(req, session=session, auto_targets={("group", "10001")})
+            await stage_collected(
+                d, req, session=session, auto_targets={("group", "10001")}
+            )
             raise RuntimeError("cursor rollback")
     assert await store.count_pending() == 0
     async with dispatcher_mod.get_session() as session, session.begin():
-        staged = await d.stage_event(
-            req, session=session, auto_targets={("group", "10001")}
+        staged = await stage_collected(
+            d, req, session=session, auto_targets={("group", "10001")}
         )
     assert await store.count_pending() == 1
     assert not h.sent_log
@@ -1869,7 +1905,8 @@ def _part_request(event_id, group="10001"):
         event_type=EVENT_TYPE_DYNAMIC,
         source_key="100",
         event_id=event_id,
-        enqueue_reason=REASON_OFFLINE_BACKLOG,
+        event_time=datetime.now(timezone.utc),
+        enqueue_reason="",
         targets=[PlannedTarget("group", group)],
     )
 
@@ -1890,9 +1927,11 @@ async def test_aggregate_success_cannot_replace_final_receipt(
     async def send(*args, can_send, on_part_sent, **kwargs):
         if receipts != "none":
             assert await can_send.before_part()
+            assert can_send.take_permit()
             await on_part_sent(1)
         if receipts == "last_in_flight":
             assert await can_send.before_part()
+            assert can_send.take_permit()
         # A buggy handler reports success even though the final receipt is absent.
         return TargetSendResult(success=True, part_progress=2, total_parts=2)
 
@@ -1922,8 +1961,9 @@ async def test_part_intervals_include_explicit_rejections(dispatcher_env, mode, 
     async def send(*args, can_send, on_part_sent, **kwargs):
         for index in range(3):
             assert await can_send.before_part()
+            assert can_send.take_permit()
             starts.append(clock.now)
-            clock.now += 2  # The next interval starts after the request completes.
+            clock.now += 2  # Receipt latency overlaps the interval between submissions.
             if index == 0:
                 await can_send.not_sent(attempted=True)
             else:
@@ -1951,7 +1991,8 @@ async def test_part_intervals_include_explicit_rejections(dispatcher_env, mode, 
         )
     else:
         async with d.session() as db, db.begin():
-            out = await d.stage_event(
+            out = await stage_collected(
+                d,
                 request,
                 session=db,
                 auto_targets={("group", "10001")},
@@ -1959,8 +2000,9 @@ async def test_part_intervals_include_explicit_rejections(dispatcher_env, mode, 
                 auto_rate_limit_enabled=mode == "limited",
             )
         await clock.drive_until(d.start_auto(out))
-    assert starts == [100, 102 + gap, 104 + gap * 2]
-    assert limiter.last_sent_at(CHANNEL_ONEBOT, "group", "010001") == starts[-1] + 2
+    span = max(2, gap)
+    assert starts == [100, 100 + span, 100 + span * 2]
+    assert limiter.last_sent_at(CHANNEL_ONEBOT, "group", "010001") == starts[-1]
     assert (await store.get_item(out.item_id)).status == QUEUE_STATUS_COMPLETED
 
 
@@ -2011,7 +2053,7 @@ async def test_abort_between_parts_keeps_other_groups_independent(dispatcher_env
 
     async def send(item, *args, can_send, on_part_sent, **kwargs):
         for part in range(1, 3 if item.event_id == "401" else 2):
-            if not await can_send.before_part():
+            if not await can_send.before_part() or not can_send.take_permit():
                 return TargetSendResult(success=False, part_progress=part - 1)
             calls.append((item.event_id, clock.now))
             await on_part_sent(part)
@@ -2033,8 +2075,8 @@ async def test_abort_between_parts_keeps_other_groups_independent(dispatcher_env
         EVENT_TYPE_TWEET,
     )
     async with d.session() as db, db.begin():
-        staged = await d.stage_event(
-            second, session=db, auto_targets={("group", "10001")}
+        staged = await stage_collected(
+            d, second, session=db, auto_targets={("group", "10001")}
         )
     auto = d.start_auto(staged)
     other = await store.enqueue(_part_request("403", "10002"))
@@ -2058,6 +2100,7 @@ async def test_cancelled_expired_request_keeps_unknown_receipt(dispatcher_env):
 
     async def send(item, *args, can_send, **kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         await store.expire_item(item.id, reason="superseded")
         raise asyncio.CancelledError()
 

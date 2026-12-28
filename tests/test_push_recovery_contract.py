@@ -15,6 +15,7 @@ from shared.db.models import (
     PushBatch,
     PushDeliveryRecord,
     PushDispatchJob,
+    PushPlanTarget,
     PushTargetClock,
 )
 from shared.push import PushQueueStore
@@ -25,6 +26,7 @@ from shared.push.outbox import (
     take_for_recovery,
     take_job,
 )
+from shared.push.stops import record_stop
 
 isolated_push_db = _isolated_push_db
 
@@ -249,8 +251,12 @@ async def test_expired_audit_only_counts_confirmed_body(isolated_push_db, first_
         assert outcomes.one() == ("partial" if first_part == "confirmed" else "aborted")
 
 
-@pytest.mark.parametrize("unknown", [False, True])
-async def test_expired_reaper_uses_only_this_batch_attempts(isolated_push_db, unknown):
+@pytest.mark.parametrize(
+    "unknown, recorded_abort", [(False, False), (True, False), (False, True)]
+)
+async def test_expired_reaper_uses_only_this_batch_attempts(
+    isolated_push_db, unknown, recorded_abort
+):
     session, _ = isolated_push_db
     store = PushQueueStore()
     item = (
@@ -299,6 +305,8 @@ async def test_expired_reaper_uses_only_this_batch_attempts(isolated_push_db, un
         assert late is not None
     async with session() as db, db.begin():
         (await db.get(PushBatch, current)).abort_requested = True
+        if recorded_abort:
+            await record_stop(db, current, "aborted")
         assert await store.expire_item(item, reason="置顶失效", session=db)
         await retire_claim(db, worker)
         reaper = await take_for_recovery(db, current, "sweeper")
@@ -310,7 +318,19 @@ async def test_expired_reaper_uses_only_this_batch_attempts(isolated_push_db, un
     assert (row.targets[2].owner_batch_id, row.targets[2].in_flight_part) == (other, 0)
     async with session() as db:
         batch = await db.get(PushBatch, current)
-        assert (batch.aborted_items, batch.failed_items) == (1, 0)
+        # A bare legacy batch flag cannot override a member's recorded
+        # expiration when this batch has no attempt or delivery audit.
+        reasons = list(
+            await db.scalars(
+                select(PushPlanTarget.stop_reason).where(
+                    PushPlanTarget.batch_id == current
+                )
+            )
+        )
+        assert reasons == ["aborted" if recorded_abort else "source_expired"] * 2
+        assert (batch.aborted_items, batch.failed_items) == (
+            (1, 0) if recorded_abort or unknown else (0, 1)
+        )
         audits = (
             await db.scalars(
                 select(PushDeliveryRecord).where(PushDeliveryRecord.batch_id == current)

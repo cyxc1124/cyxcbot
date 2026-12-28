@@ -956,6 +956,7 @@ class PushPlanTarget(Model):
     start_part: Mapped[int] = mapped_column(Integer, nullable=False)
     failure_recorded: Mapped[Optional[bool]] = mapped_column(Boolean, default=False)
     failure_reason: Mapped[Optional[str]] = mapped_column(Text)
+    terminal_rejected: Mapped[Optional[bool]] = mapped_column(Boolean)
     stop_reason: Mapped[Optional[str]] = mapped_column(String(64))
     stopped_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     approved_version: Mapped[int] = mapped_column(Integer, nullable=False)

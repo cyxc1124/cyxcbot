@@ -79,6 +79,10 @@ def classify_member(
     completed = target.status == TARGET_STATUS_SENT and (
         final_key in body or (legacy_result and not submitted)
     )
+    # Earlier approvals have no independent refusal classification.
+    terminal_rejected = plan.terminal_rejected
+    if terminal_rejected is None:
+        terminal_rejected = target.status == TARGET_STATUS_REJECTED
     status, error = TARGET_STATUS_PENDING, None
     if completed:
         status = TARGET_STATUS_SENT
@@ -90,7 +94,7 @@ def classify_member(
             or target.status in (TARGET_STATUS_UNSUBSCRIBED, TARGET_STATUS_SKIPPED)
             else "送达待核实，重发可能重复"
         )
-    elif target.status == TARGET_STATUS_REJECTED and (
+    elif terminal_rejected and (
         last == "rejected" or plan.failure_recorded or legacy_result
     ):
         status = TARGET_STATUS_REJECTED
@@ -164,7 +168,12 @@ def classify_plan(
         outcome = OUTCOME_ABORTED
     else:
         outcome = OUTCOME_FAILED
-    counted = interrupted or (requested and (pending or outcome == OUTCOME_PARTIAL))
+    # A no-attempt expiration has only an operation record. Recovery must
+    # not convert it to an abort requested later for a different sibling.
+    audit = not expired or any(m.attempted for m in members)
+    counted = interrupted or (
+        requested and audit and (pending or outcome == OUTCOME_PARTIAL)
+    )
     reasons = [STOP_REASONS[s] for s in stops if s in STOP_REASONS]
     reasons.extend(t.error for t in snapshots if t.error)
     # Prefer stable plan facts over transient worker diagnostics. A later
@@ -179,5 +188,5 @@ def classify_plan(
         stops=frozenset(stops),
         # An unsubmitted expiration already has an operation record. Its
         # immutable stop still contributes to the batch exactly once.
-        audit=not expired or any(m.attempted for m in members),
+        audit=audit,
     )

@@ -20,12 +20,22 @@ sidebar_position: 2
 
 `isolated_push_db` 和 `dispatcher_env` 在同一次 pytest 运行中复用空 SQLite 库的表结构。每个用例使用独立的临时文件和连接，仍可验证锁竞争、事务回滚和重启恢复。需要验证建表或迁移本身时，请单独创建测试库。PostgreSQL 继续按原有方式初始化。
 
+用 `./.venv/bin/pytest tests/test_push_{policy_activation,revocation_results,qq_account_policy,receipt_commit}.py` 检查提交与断连顺序、退订后的拒收结算、账号重排和回执慢写。数据库联测需包含真实写锁、事务回滚、提交后延迟或丢失应答、连续恢复两次及再次普通放行。模拟对端的请求数和审计结果都要核实。
+
 用 `./.venv/bin/pytest tests/test_push_cursor_proof.py tests/test_push_legacy_time.py tests/test_push_monitor_capture.py tests/test_push_core_rejection.py tests/test_push_x_legacy_evidence.py` 核对分段凭据、历史时间、旧 X 停止原因与拒收回执。在采集、制卡和进程重启前后退订再加入，确认持续订阅者仍从原进度续发。分段用例应同时覆盖顺序交换、审批后补录、恢复、前缀移除和正文段数变化。提交应答丢失时应在重复恢复后仍然拒绝普通放行。
 
 
 接收人证据、运行批次清理及动态和直播创建事务的专项测试使用 `./.venv/bin/pytest tests/test_push_recipient_evidence.py tests/test_push_retention_expiry.py tests/test_push_target_transactions.py`。验证旧记录重导、别名顺序、退订后轮换、确认后外部失效和恢复两次。
 
 在独立临时库运行 `./.venv/bin/pytest tests/test_push_roster.py tests/test_push_asset_*.py tests/test_push_execution_counts.py tests/test_push_recovery_contract.py`。重点核对同事件两份正文、实际订阅、清理前后与中断重启的结果。按实际升级版本验证空库、旧计划、有历史记录的草稿库和重复升级，检查原始成员、媒体、目标时钟及批次审计。禁止将真实账号作为投递测试目标。
+
+### 持续投递与隔离
+
+用 `./.venv/bin/pytest tests/test_push_waits.py` 验证 16 个官方 QQ 目标的来源复核。测试在各目标完成限速时钟读取后同步放行，同批目标共享一次复核。分批场景按 15+1、12+4、8+8 到达，后组等前组开始复核后再进入，必须发起新的复核。两种场景都在原有 5 秒内检查网络名额、OneBot 投递和断线清理。
+
+用 `./.venv/bin/pytest tests/test_push_collection.py tests/test_push_gateway.py tests/test_push_transport_gateway.py tests/test_push_effective_policy.py` 验证采集边界、配置收紧和放宽、数据库等待、协议入口与回执。所有对端均使用本地测试替身。
+
+先运行 `./.venv/bin/pytest -q -s tests/push_pressure.py -k "not continuous"`，再对同一候选连续运行三次 `./.venv/bin/pytest -q -s tests/push_pressure.py::test_continuous_mixed_five_minutes`。每轮 300 秒，保留 `PUSH_MINUTE` 的完整 JSON。每 10 秒两种协议均须有实际提交。小批等待、协议或批次有竞争时的无进展时间均须小于 10 秒，后到目标超越次数小于 192，未完成目标不超过 192。最后名额专项要求等待小于 2 秒且被超越不超过 4 次。中止计时覆盖平台受理和持久化，不含未来管理端的 HTTP 开销。单独记录吞吐、目标检查次数、写锁等待和持有时间、排空时间。禁止向真实群发送负载。
 
 ## 代码检查
 
@@ -62,12 +72,22 @@ node ../scripts/secure_npm.cjs start       # 本地预览（http://localhost:300
 - 命令测试应使用 `monkeypatch` 显式设置 NoneBot 的 `command_start` 及配置快照中的额外前缀，测试结束后恢复；不要依赖开发机 `.env` 中的 `COMMAND_START`。自定义前缀与未配置前缀均应按影响覆盖。
 - 测试配置见 `tests/conftest.py`
 
+推送平台的跨模块回归包括 `tests/test_push_boundary_races.py`、`test_push_retention_join.py`、`test_push_deadline_join.py`、`test_push_protocol_capacity.py` 和 `test_push_legacy_compat.py`。分别覆盖配置变更和接收范围、运行批次的清理、截止后的回执归属、双通道竞争及旧插件重试。外部协议使用本地模拟传输。
+
+用 `./.venv/bin/pytest tests/test_push_approved_evidence.py tests/test_push_receipt_commit.py tests/test_push_stop_order.py tests/test_push_qq_handoff.py` 复验批准后补录、提交应答丢失、停机回滚、首次停止原因、官方回执和分段交接。SQLite 写锁测试使用 `PRAGMA` 和第二条本地连接，须留在 SQLite 套件中。两种数据库共用回滚和重试等待期间的停机测试。
+
 ## 旧监控恢复与推送交接
 
 在隔离数据库运行以下回归。协议测试使用本地模拟对端。覆盖动态、置顶、开播、下播和 X 的中断恢复，分批补录、同号房间与后置钩子取消。复核时要同时检查实际提交次数、目标剩余名单、正文进度和再次放行结果。
 
 ```bash
 ./.venv/bin/pytest tests/test_push_{import_stops,legacy_delivery_journal,legacy_qq_receipts,legacy_sdk_hooks,live_permit,x_body_receipts}.py
+```
+
+统一投递另行运行以下用例。用 `tests/test_push_settlement_order.py` 核对命令或同轮失效落库前回执已保存、正式审计尚未发布，随后再核对结果和重复恢复。自动截止用可控时钟分别检查截止前一微秒、截止时刻和截止后一微秒。压力测试继续使用真实计时。模拟发送器在 `before_part()` 成功后，还需在交接点调用 `take_permit()`。未消费许可的预留不能证明已经发出。登录和刷新要检查原实例在线，上传还要逐片复查来源和资格，正文另核对交接次数和时钟。
+
+```bash
+./.venv/bin/pytest tests/test_push_{source_observation,auth_throttle,segment_receipts,command_observation,plan_failure_migration}.py
 ```
 
 使用 `tests/test_push_legacy_hook_results.py` 检查前置钩子拦截、后置钩子替换结果和真实消息回执之间的区别。`tests/test_push_legacy_routes.py` 覆盖钩子更改接收人和上传参数、OneBot 角色查询超时、重复回显及同号重连。断线或改投时核对实际请求数，确认没有向错误目标提交消息。官方 QQ 拒绝纯链接时，分别核对主动推送的停止决定和被动回复的提示文字。

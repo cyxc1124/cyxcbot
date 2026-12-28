@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -15,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from shared.db.defaults import utcnow
 from shared.db.models import PushBatch, PushDispatchJob
 from shared.push import outbox
+from shared.push.policy import read_policy
 from shared.push.queue_store import PushQueueStore
 from shared.push.roster import legacy_request
 from shared.push.types import (
@@ -24,6 +27,10 @@ from shared.push.types import (
     ItemActionResult,
     PushEnqueueRequest,
 )
+
+
+class IntervalConflict(ValueError):
+    """The confirmed interval no longer matches the approval policy."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +53,9 @@ class StagedEvent:
     auto_rate_limit_enabled: bool
     action: str
     ticket: str | None = field(default=None, compare=False, repr=False)
+    committed: asyncio.Event = field(
+        default_factory=asyncio.Event, compare=False, repr=False
+    )
 
 
 async def stage_event(
@@ -57,6 +67,7 @@ async def stage_event(
     auto_targets: set[tuple[str, str]],
     interval_seconds: int,
     auto_rate_limit_enabled: bool = False,
+    auto_deadline_at: datetime | None = None,
     reopen_terminal: bool = False,
     epochs: dict[str, int],
     closing: Callable[[], bool],
@@ -98,9 +109,20 @@ async def stage_event(
             await plan.rollback()
             return event
         ticket = outbox.stage_job(
-            session, batch.id, run_id, auto_rate_limit_enabled=auto_rate_limit_enabled
+            session,
+            batch.id,
+            run_id,
+            auto_rate_limit_enabled=auto_rate_limit_enabled,
+            auto_deadline_at=auto_deadline_at,
         )
         return replace(event, batch_id=batch.id, ticket=ticket)
+
+
+def _closed_items(ids: list[int]) -> list[ItemActionResult]:
+    return [
+        ItemActionResult(i, "conflict", "系统正在关闭，本次未放行，请重启后重新确认")
+        for i in ids
+    ]
 
 
 def closed_result(ids: list[int], interval: int, at_all: bool) -> ReleaseBatchResult:
@@ -108,7 +130,7 @@ def closed_result(ids: list[int], interval: int, at_all: bool) -> ReleaseBatchRe
         None,
         None,
         [],
-        [ItemActionResult(i, "conflict", "系统正在关闭，暂停放行") for i in ids],
+        _closed_items(ids),
         interval,
         bool(at_all),
     )
@@ -126,6 +148,8 @@ async def _read_command(
     if batch.request_signature != signature:
         raise ValueError("同一操作标识不能用于不同的放行请求")
     data = json.loads(batch.result_json)
+    if "interval_conflict" in data:
+        raise IntervalConflict(data["interval_conflict"])
     accepted = data["accepted_ids"]
     ticket = None
     # Only the creator can recover its own handoff after an ambiguous COMMIT.
@@ -158,6 +182,7 @@ async def approve_release(
     expected_interval_seconds: int | None = None,
     command_id: str | None = None,
     allow_uncertain: bool = False,
+    handler_available: Callable[[str], bool] | None = None,
     epochs: dict[str, int],
     closing: Callable[[], bool],
 ) -> ReleaseBatchResult:
@@ -191,15 +216,24 @@ async def approve_release(
             if prior is not None:
                 return prior
 
-    interval = resolve_interval(interval_seconds)
-    if closing():
-        return closed_result(ids, interval, at_all)
-    if expected_interval_seconds is not None and expected_interval_seconds != interval:
-        raise ValueError(f"同一目标发送间隔已变更为 {interval} 秒，请重新确认放行")
-
     attempted = None
+    interval_conflict = None
     try:
-        async with session_factory() as session:
+        async with session_factory() as session, store.write_turn(session):
+            if interval_seconds is None:
+                from shared.config.service import get_config_service
+
+                saved = await read_policy(session, lock=True)
+                config = get_config_service()
+                # This read can precede the settings writer's COMMIT reply,
+                # even when the command itself is rejected or rolls back.
+                config.observe_push_policy(saved)
+                interval = max(
+                    saved.release_interval(config.push_effective),
+                    config.pending_release_interval,
+                )
+            else:
+                interval = resolve_interval(interval_seconds)
             batch = PushBatch(
                 command_key=key,
                 request_signature=signature,
@@ -208,35 +242,55 @@ async def approve_release(
                 at_all=bool(at_all),
             )
             session.add(batch)
+            # Resolve a racing retry by its unique key before comparing the new policy.
             await session.flush()
-            accepted, results = await store.claim_for_release(
-                ids,
-                batch_id=batch.id,
-                session=session,
-                expected_versions=expected_versions,
-                epochs=epochs,
-                allow_uncertain=allow_uncertain,
-            )
+            ticket = None
+            if (
+                expected_interval_seconds is not None
+                and expected_interval_seconds != interval
+            ):
+                interval_conflict = (
+                    f"同一目标发送间隔已变更为 {interval} 秒，请重新确认放行"
+                )
+                if not key:
+                    raise IntervalConflict(interval_conflict)
+                accepted, results = [], []
+            elif closing():
+                accepted, results = [], _closed_items(ids)
+            else:
+                # The outer transaction keeps the unique command key even when
+                # shutdown rolls back the recipients, their versions and the job.
+                async with session.begin_nested() as plan:
+                    accepted, results = await store.claim_for_release(
+                        ids,
+                        batch_id=batch.id,
+                        session=session,
+                        expected_versions=expected_versions,
+                        epochs=epochs,
+                        allow_uncertain=allow_uncertain,
+                        handler_available=handler_available,
+                    )
+                    if accepted:
+                        ticket = outbox.stage_job(session, batch.id, run_id)
+                    await session.flush()
+                    if closing():
+                        await plan.rollback()
+                        ticket = None
+                        accepted, results = [], _closed_items(ids)
             batch.total_items = len(accepted)
             if key:
-                batch.result_json = json.dumps(
-                    dict(accepted_ids=accepted, results=[asdict(r) for r in results]),
-                    ensure_ascii=False,
+                decision = dict(
+                    accepted_ids=accepted, results=[asdict(r) for r in results]
                 )
-            ticket = None
-            if accepted:
-                ticket = outbox.stage_job(session, batch.id, run_id)
-            elif key:
-                # Reconnection cannot turn a rejected command into an approval.
-                batch.trigger_mode = "command"
-                batch.status = BATCH_STATUS_COMPLETED
-                batch.finished_at = utcnow()
-            else:
+                if interval_conflict:
+                    decision["interval_conflict"] = interval_conflict
+                batch.result_json = json.dumps(decision, ensure_ascii=False)
+                if not accepted:
+                    batch.trigger_mode = "command"
+                    batch.status = BATCH_STATUS_COMPLETED
+                    batch.finished_at = utcnow()
+            elif not accepted:
                 await session.delete(batch)
-            await session.flush()
-            if closing():
-                await session.rollback()
-                return closed_result(ids, interval, at_all)
             attempted = ReleaseBatchResult(
                 batch.id if accepted else None,
                 BATCH_STATUS_RUNNING if accepted else None,
@@ -247,7 +301,6 @@ async def approve_release(
                 ticket,
             )
             await session.commit()
-            return attempted
     except Exception as error:
         # The key may belong to a concurrent writer, or our COMMIT reply was lost.
         # Never issue another approval while resolving an ambiguous outcome.
@@ -258,3 +311,8 @@ async def approve_release(
             if prior is not None:
                 return prior
         raise
+    # An interval change ends this command even if the administrator later
+    # restores the old setting. Report the conflict only after it is durable.
+    if interval_conflict:
+        raise IntervalConflict(interval_conflict)
+    return attempted

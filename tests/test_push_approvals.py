@@ -11,7 +11,7 @@ from test_push_queue import isolated_push_db as _isolated_push_db
 
 from shared.db.models import PushBatch, PushDispatchJob, PushPlanTarget, PushQueueItem
 from shared.push import PushQueueStore, outbox
-from shared.push.approvals import approve_release, stage_event
+from shared.push.approvals import IntervalConflict, approve_release, stage_event
 
 isolated_push_db = _isolated_push_db
 
@@ -74,9 +74,9 @@ async def test_auto_cursor_rollback_and_replay(isolated_push_db):
     }
 
 
-@pytest.mark.parametrize("automatic", [True, False])
+@pytest.mark.parametrize("mode", ["automatic", "manual", "unkeyed"])
 async def test_close_after_selection_rolls_back_only_approval(
-    isolated_push_db, monkeypatch, automatic
+    isolated_push_db, monkeypatch, mode
 ):
     factory, _ = isolated_push_db
     store = PushQueueStore()
@@ -90,18 +90,30 @@ async def test_close_after_selection_rolls_back_only_approval(
         return result
 
     monkeypatch.setattr(store, "claim_for_release", closing_claim)
-    if automatic:
+    if mode == "automatic":
         async with factory() as db, db.begin():
             result = await _stage(store, db, "100", closing=stop.is_set)
             item_id = result.item_id
     else:
         item_id = (await store.enqueue(request("manual", "100"))).item_id
-        result = await _approve(store, factory, item_id, closing=stop.is_set)
+        result = await _approve(
+            store,
+            factory,
+            item_id,
+            closing=stop.is_set,
+            command_id="release" if mode == "manual" else None,
+        )
         assert result.results[0].status == "conflict"
     assert result.batch_id is result.ticket is None
     async with factory() as db:
-        for model in (PushBatch, PushPlanTarget, PushDispatchJob):
+        for model in (PushPlanTarget, PushDispatchJob):
             assert await db.scalar(select(model)) is None
+        if mode == "manual":
+            decision = (await db.scalars(select(PushBatch))).one()
+            assert decision.trigger_mode == "command" and decision.finished_at
+            assert await _approve(store, factory, item_id, run_id="restart") == result
+        else:
+            assert await db.scalar(select(PushBatch)) is None
     item = await store.get_item(item_id)
     assert item.status == "pending" and item.version == 1
     assert all(t.owner_batch_id is None for t in item.targets)
@@ -194,8 +206,10 @@ async def test_no_members_no_job_and_rejected_command_stays_rejected(isolated_pu
     async with factory() as db, db.begin():
         event = await _stage(store, db, "300")
         assert event.ticket is event.batch_id is None
-    with pytest.raises(ValueError, match="间隔已变更"):
-        await _approve(store, factory, event.item_id, expected_interval_seconds=20)
+    with pytest.raises(IntervalConflict, match="间隔已变更"):
+        await _approve(
+            store, factory, event.item_id, expected_interval_seconds=20, command_id=None
+        )
     stale = await _approve(
         store,
         factory,
@@ -210,3 +224,37 @@ async def test_no_members_no_job_and_rejected_command_stays_rejected(isolated_pu
     async with factory() as db:
         assert await db.scalar(select(PushDispatchJob)) is None
         assert (await db.scalars(select(PushBatch))).one().trigger_mode == "command"
+
+
+@pytest.mark.parametrize("committed", [True, False])
+async def test_interval_conflict_requires_durable_rejection(
+    isolated_push_db, monkeypatch, committed
+):
+    factory, _ = isolated_push_db
+    store = PushQueueStore()
+    iid = (await store.enqueue(request("interval", "100"))).item_id
+    commit = AsyncSession.commit
+
+    async def broken(db):
+        if committed:
+            await commit(db)
+        raise ConnectionError("commit failed or lost acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "commit", broken)
+        with pytest.raises(IntervalConflict if committed else ConnectionError) as error:
+            await _approve(store, factory, iid, expected_interval_seconds=20)
+    if committed:
+        assert "15 秒" in str(error.value)
+        with pytest.raises(IntervalConflict, match="15 秒"):
+            await _approve(
+                store, factory, iid, expected_interval_seconds=20, closing=lambda: True
+            )
+    async with factory() as db:
+        batch = await db.scalar(select(PushBatch))
+        if committed:
+            assert batch.trigger_mode == "command" and batch.finished_at
+        else:
+            assert batch is None
+        assert await db.scalar(select(PushDispatchJob)) is None
+        assert await db.scalar(select(PushPlanTarget)) is None

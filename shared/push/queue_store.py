@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections import defaultdict
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
 from itertools import batched
 from typing import Any, AsyncIterator, Optional
@@ -37,6 +37,7 @@ from shared.db.models import (
     PushAttempt,
     PushBatch,
     PushChannelState,
+    PushDecision,
     PushDeliveryRecord,
     PushDispatchJob,
     PushPlanTarget,
@@ -44,7 +45,9 @@ from shared.db.models import (
     PushQueueTarget,
     PushSubscriptionState,
 )
+from shared.push.channel_state import ChannelAvailabilityService
 from shared.push.decisions import (
+    _PIN_ROUND,
     _event_key,
     close_events,
     orphaned_event_ids,
@@ -61,7 +64,8 @@ from shared.push.live_sources import (
     removable_live_items,
 )
 from shared.push.media import collect_referenced_media_names, prune_unreferenced_media
-from shared.push.permit import invalidate
+from shared.push.outbox import lock_claim
+from shared.push.permit import invalidate, retry_policy_miss
 from shared.push.pin_origins import (
     load_pin_facts,
     preserve_pin_origins,
@@ -76,7 +80,9 @@ from shared.push.plan_store import (
     pending_for_admin,
     reserve_part,
 )
-from shared.push.receipts import checkpoint, outcome, reservation
+from shared.push.policy import observe_job_deadline
+from shared.push.receipts import StaleReceiptError, checkpoint, outcome, reservation
+from shared.push.stops import record_stop
 from shared.push.subscriptions import _locked_state, canonical_scope
 from shared.push.tasks import finish_handoff, sqlite_contention
 from shared.push.types import (
@@ -220,6 +226,17 @@ class PushQueueStore:
 
     def __init__(self):
         self._sqlite_writer = asyncio.Lock()
+        self._pending_unsubscriptions: set[tuple[int, int]] = set()
+
+    @contextmanager
+    def pending_unsubscription(self, batch_id: int, target_pk: int):
+        """Keep the original owner while its source decision waits for a writer."""
+        key = batch_id, target_pk
+        self._pending_unsubscriptions.add(key)
+        try:
+            yield
+        finally:
+            self._pending_unsubscriptions.discard(key)
 
     @asynccontextmanager
     async def write_turn(self, db: AsyncSession):
@@ -378,6 +395,24 @@ class PushQueueStore:
             )
             if row is not None:
                 await load_pin_facts(db, [row])
+                if row.event_type == EVENT_TYPE_PINNED:
+                    # The rotation marker survives cleanup of individual bodies.
+                    # A newer pin of the same post gets a different marker.
+                    key = _event_key(
+                        row.platform, row.event_type, row.source_key, row.event_id
+                    )
+                    row._pin_round_id = await db.scalar(
+                        select(PushDecision.id).where(
+                            PushDecision.event_key == key,
+                            PushDecision.decision == _PIN_ROUND,
+                            select(PushQueueItem.id)
+                            .where(
+                                PushQueueItem.id == row.id,
+                                ~PushQueueItem.dedupe_key.startswith("archived:"),
+                            )
+                            .exists(),
+                        )
+                    )
                 if session is None:
                     db.expunge_all()
             return row
@@ -681,6 +716,7 @@ class PushQueueStore:
             )
             return bool(res.rowcount == 1)
 
+    @retry_policy_miss
     async def freeze_render(
         self,
         target_pk: int,
@@ -743,6 +779,7 @@ class PushQueueStore:
             )
             return True
 
+    @retry_policy_miss
     async def get_claimed_target(
         self,
         item_id: int,
@@ -753,9 +790,16 @@ class PushQueueStore:
         """Read current ownership and progress without holding a transaction during send."""
         # A cancelled SQLite cursor can retain a read lock and block the
         # disconnect that cancelled it. Drain this local lookup before exit.
-        return await finish_handoff(
-            self._read_claimed_target(item_id, batch_id, target_id, attempt_id)
-        )
+        for delay in (0.05, 0.15, None):
+            try:
+                return await finish_handoff(
+                    self._read_claimed_target(item_id, batch_id, target_id, attempt_id)
+                )
+            except Exception as exc:
+                # Each read closes its own session. Never retry a handoff.
+                if delay is None or not sqlite_contention(exc):
+                    raise
+                await asyncio.sleep(delay)
 
     async def _read_claimed_target(
         self, item_id: int, batch_id: int, target_id: int, attempt_id: int | None
@@ -795,6 +839,10 @@ class PushQueueStore:
                     .where(*filters)
                 )
             ).one_or_none()
+            if match is not None:
+                observe_job_deadline(
+                    db.sync_session, batch_id, match[0].submission_deadline
+                )
             if match is None or not _same_subscription(
                 match[0], _original_members(match[1])
             ):
@@ -824,6 +872,7 @@ class PushQueueStore:
                 ).all()
             )
 
+    @retry_policy_miss
     async def reserve_part(
         self,
         batch_id: int,
@@ -901,6 +950,8 @@ class PushQueueStore:
         session: Optional[AsyncSession] = None,
         attempt_id: int | None = None,
         standalone: bool = False,
+        observed_at: datetime | None = None,
+        channel_service: ChannelAvailabilityService | None = None,
     ) -> None:
         """Settle an unknown post or project the handler result without rewriting receipts."""
         async with self._writer(session) as db:
@@ -913,12 +964,86 @@ class PushQueueStore:
                 batch_id=batch_id,
                 attempt_id=attempt_id,
                 standalone=standalone,
+                observed_at=observed_at,
+                channel_service=channel_service,
                 part_progress=part_progress,
                 total_parts=total_parts,
                 plan_fingerprint=plan_fingerprint,
                 had_at_all_prefix=had_at_all_prefix,
                 error=error,
                 sent_at=sent_at,
+            )
+
+    async def unsubscribe_members(
+        self,
+        db: AsyncSession,
+        batch_id: int,
+        targets: list[PushQueueTarget],
+        observed_at: datetime,
+        channel_service: ChannelAvailabilityService,
+    ) -> None:
+        """Apply one complete roster observation, retaining each sender's reservation."""
+        reason = "目标已取消订阅或停用"
+        for target in targets:
+            invalidate(db, target_pk=target.id)
+        if len(targets) == 1:
+            target = targets[0]
+            await self.mark_target_outcome(
+                target.item_id,
+                target.target_type,
+                target.target_id,
+                batch_id=batch_id,
+                status=TARGET_STATUS_UNSUBSCRIBED,
+                error=reason,
+                observed_at=observed_at,
+                channel_service=channel_service,
+                session=db,
+            )
+            return
+
+        if not await lock_claim(db, batch_id, allow_legacy=False):
+            raise StaleReceiptError("执行权已失效")
+        t = PushQueueTarget
+        statuses = (*SENDABLE_TARGET_STATUSES, TARGET_STATUS_UNSUBSCRIBED)
+        for page in batched(sorted(target.id for target in targets), _MAINTENANCE_PAGE):
+            owned = list(
+                await db.scalars(
+                    select(t.id)
+                    .where(
+                        t.id.in_(page),
+                        t.owner_batch_id == batch_id,
+                        or_(
+                            t.status.in_(statuses),
+                            t.sent_at >= observed_at,
+                            and_(
+                                t.status == TARGET_STATUS_REJECTED,
+                                t.updated_at >= observed_at,
+                            ),
+                        ),
+                    )
+                    .order_by(t.id)
+                    .with_for_update()
+                )
+            )
+            if not owned:
+                continue
+            await record_stop(
+                db,
+                batch_id,
+                "unsubscribed",
+                target_pks=owned,
+                now=observed_at,
+                channel_service=channel_service,
+            )
+            await db.execute(
+                update(t)
+                .where(t.id.in_(owned), t.status.in_(SENDABLE_TARGET_STATUSES))
+                .values(
+                    status=TARGET_STATUS_UNSUBSCRIBED,
+                    last_error=reason,
+                    updated_at=utcnow(),
+                )
+                .execution_options(synchronize_session=False)
             )
 
     async def update_item_media(
@@ -1177,6 +1302,7 @@ class PushQueueStore:
         exclude_event_id: str | None = None,
         actor: str = "system",
         batch_id: int | None = None,
+        observed_at: datetime | None = None,
     ) -> int:
         """Close the same event namespace as ingestion under its source lock."""
         if not kinds:
@@ -1220,6 +1346,7 @@ class PushQueueStore:
                     for key in sources
                     for kind in kinds
                 }
+        observed_at = observed_at or utcnow()
         # Close existing permits before waiting for a database writer. A second
         # read under the source lock also captures concurrent admissions.
         for pk in await db.scalars(
@@ -1254,7 +1381,12 @@ class PushQueueStore:
         if anchor is not None and anchor.id in active:
             active.remove(anchor.id)
             if not await self._expire_snapshot(
-                anchor.id, reason=reason, actor=actor, batch_id=batch_id, session=db
+                anchor.id,
+                reason=reason,
+                actor=actor,
+                batch_id=batch_id,
+                session=db,
+                observed_at=observed_at,
             ):
                 return 0
         for pk in sorted(active):
@@ -1262,6 +1394,7 @@ class PushQueueStore:
                 pk,
                 reason=reason,
                 session=db,
+                observed_at=observed_at,
                 actor=actor if pk in approved else "system",
                 batch_id=batch_id if pk in approved else None,
             ):
@@ -1283,8 +1416,10 @@ class PushQueueStore:
         actor: str = "system",
         batch_id: Optional[int] = None,
         session: Optional[AsyncSession] = None,
+        observed_at: datetime | None = None,
     ) -> bool:
         """Source expiry closes an event. A retirement only affects its snapshot."""
+        observed_at = ensure_utc(observed_at) or utcnow()
         async with _use_session(session) as db:
             if not recipients_retired:
                 anchor = await db.scalar(
@@ -1294,6 +1429,8 @@ class PushQueueStore:
                     .execution_options(populate_existing=True)
                 )
                 if anchor is not None:
+                    if anchor.dedupe_key.startswith("archived:"):
+                        return False
                     return bool(
                         await self._expire_events(
                             db,
@@ -1302,6 +1439,7 @@ class PushQueueStore:
                             {anchor.event_type},
                             reason,
                             anchor=anchor,
+                            observed_at=observed_at,
                             actor=actor,
                             batch_id=batch_id,
                         )
@@ -1310,6 +1448,7 @@ class PushQueueStore:
                 item_id,
                 reason=reason,
                 recipients_retired=recipients_retired,
+                observed_at=observed_at,
                 actor=actor,
                 batch_id=batch_id,
                 session=db,
@@ -1324,6 +1463,7 @@ class PushQueueStore:
         recipients_retired: bool = False,
         actor: str = "system",
         batch_id: int | None = None,
+        observed_at: datetime | None = None,
     ) -> bool:
         now = utcnow()
         _retry = object()
@@ -1382,7 +1522,7 @@ class PushQueueStore:
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
-            snapshots = await expire_members(db, row, batch_id, now)
+            snapshots = await expire_members(db, row, batch_id, observed_at or now)
             entry = self._item_record(
                 row,
                 [],
@@ -1400,14 +1540,20 @@ class PushQueueStore:
                 batch_id=batch_id,
                 reason=reason,
             )
-            await db.execute(
-                update(PushQueueTarget)
-                .where(
-                    PushQueueTarget.item_id == item_id,
-                    PushQueueTarget.in_flight_part.is_(None),
-                )
-                .values(owner_batch_id=None)
+            release = update(PushQueueTarget).where(
+                PushQueueTarget.item_id == item_id,
+                PushQueueTarget.in_flight_part.is_(None),
             )
+            # Expiry already prevents submission. Let a still-owned earlier
+            # unsubscribe compete by event time, subject to its normal claim check.
+            pending = [
+                t.id
+                for t in row.targets
+                if (t.owner_batch_id, t.id) in self._pending_unsubscriptions
+            ]
+            if pending:
+                release = release.where(PushQueueTarget.id.not_in(pending))
+            await db.execute(release.values(owner_batch_id=None))
             db.expire(row)
 
             await self.record_delivery(entry, session=db)
@@ -1429,6 +1575,7 @@ class PushQueueStore:
         previous: set[tuple[str, str]] | None = None,
     ) -> None:
         """Retire a removed subscription in the same transaction as the mapping edit."""
+        observed_at = utcnow()
         if keep is not None:
             from shared.push.subscriptions import update_subscriptions
 
@@ -1479,18 +1626,8 @@ class PushQueueStore:
             for chunk in batched(removed, _MAINTENANCE_PAGE):
                 # A late receipt may legitimately replace the target status
                 # with sent. Preserve the independent first stop before that.
-                await session.execute(
-                    update(PushPlanTarget)
-                    .where(
-                        PushPlanTarget.target_pk.in_(chunk),
-                        PushPlanTarget.stop_reason.is_(None),
-                        exists().where(
-                            PushQueueTarget.id == PushPlanTarget.target_pk,
-                            PushQueueTarget.owner_batch_id == PushPlanTarget.batch_id,
-                        ),
-                    )
-                    .values(stop_reason="unsubscribed", stopped_at=now)
-                    .execution_options(synchronize_session=False)
+                await record_stop(
+                    session, None, "unsubscribed", target_pks=chunk, now=observed_at
                 )
                 res = await session.execute(
                     update(PushQueueTarget)

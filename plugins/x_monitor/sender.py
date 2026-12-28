@@ -52,6 +52,18 @@ from .delivery_retry import (
 SegmentPart = Union[MessageSegment, str]
 
 
+def _matches_batch_plan(guard, start: int, bodies: int, prefix: bool) -> bool:
+    # An X reminder occupies its own packet. It must never consume body:0.
+    if not hasattr(guard, "next_part"):
+        return True
+    return (
+        guard.next_part == start
+        and guard.at_all == guard.prefix == prefix
+        and guard.total == bodies + int(prefix)
+        and bodies > 0
+    )
+
+
 async def _resume_fingerprint(
     batches: list[Message], at_all_enabled: bool, expected: str
 ) -> str:
@@ -184,13 +196,21 @@ class XSender:
         on_progress: DeliveryProgressCallback | None = None,
         can_send: Callable[[], bool] | None = None,
     ) -> TargetDelivery:
-        prefix = f"{X_AT_ALL_FALLBACK} " if at_all_enabled else ""
+        if is_numeric_qq_id(group_id) and not _matches_batch_plan(
+            can_send, start, len(batches), at_all_enabled
+        ):
+            return TargetDelivery(
+                "group", group_id, False, "分段或群提醒与批准计划不符"
+            )
+        managed_qq = not is_numeric_qq_id(group_id) and hasattr(can_send, "next_part")
+        prefix = f"{X_AT_ALL_FALLBACK} " if at_all_enabled and not managed_qq else ""
         prepared = [Message(prefix), *batches] if prefix else batches
         if not is_numeric_qq_id(group_id):
             return await self._send_official_batches(
                 group_id,
                 "group",
                 prepared,
+                gateway_prefix=managed_qq and at_all_enabled,
                 text_prefix=prefix,
                 start=start,
                 expected_fingerprint=expected_fingerprint,
@@ -343,6 +363,8 @@ class XSender:
                 on_progress=on_progress,
                 can_send=can_send,
             )
+        if not _matches_batch_plan(can_send, start, len(batches), False):
+            return TargetDelivery("user", user_id, False, "分段与批准计划不符")
         ok, start, stale_error = normalize_batch_start(
             start,
             len(batches),
@@ -397,6 +419,7 @@ class XSender:
         batches: List[Message],
         *,
         start: int,
+        gateway_prefix: bool = False,
         expected_fingerprint: str,
         actual_fingerprint: str,
         on_progress: DeliveryProgressCallback | None,
@@ -407,6 +430,11 @@ class XSender:
         part_count = len(convert_onebot_message(message))
         if not part_count:
             return TargetDelivery(target_type, target_id, False, "没有可发送的推文正文")
+        if not _matches_batch_plan(can_send, start, part_count, gateway_prefix):
+            return TargetDelivery(
+                target_type, target_id, False, "分段或群提醒与批准计划不符"
+            )
+        part_count += int(gateway_prefix)
         ok, start, error = normalize_batch_start(
             start,
             part_count,
@@ -434,6 +462,9 @@ class XSender:
                     target_id,
                     message,
                     start=start,
+                    **(
+                        {"at_all_fallback": X_AT_ALL_FALLBACK} if gateway_prefix else {}
+                    ),
                     text_prefix=text_prefix,
                     on_part_sent=checkpoint,
                     can_send=can_send,

@@ -34,6 +34,7 @@ from shared.push.lifecycle import (
     recovery_deadline,
 )
 from shared.push.permit import retire_reservations
+from shared.push.policy import observe_job_deadline
 from shared.push.types import (
     BATCH_STATUS_RUNNING,
     SENDABLE_TARGET_STATUSES,
@@ -133,7 +134,7 @@ async def _lock_job(db: AsyncSession, batch_id: int) -> datetime | None:
             .where(Job.batch_id == batch_id)
             .with_for_update()
         )
-    return ensure_utc(deadline)
+    return observe_job_deadline(db.sync_session, batch_id, deadline)
 
 
 async def lock_claim(
@@ -403,6 +404,7 @@ async def take_for_recovery(
     owner_id: str,
     *,
     cancel_ready: bool = False,
+    live_token: str | None = None,
     run_id: str | None = None,
 ) -> Claim | None:
     """Atomically fence the old worker. An unexpired running job cannot be taken."""
@@ -413,7 +415,19 @@ async def take_for_recovery(
         db, batch_id, now, run_id=run_id
     ):
         return None
-    allowed = [recovery_deadline() <= now]
+    # A local handler may already have written the part receipt but still
+    # owe its final disposition. Only expiry of its lease allows a takeover.
+    due = recovery_deadline() <= now
+    if live_token is not None:
+        due = and_(
+            due,
+            or_(
+                Job.phase != CLAIMED,
+                Job.claim_token != live_token,
+                Job.expires_at <= now,
+            ),
+        )
+    allowed = [due]
     if cancel_ready:
         ready = Job.phase == READY
         if run_id is not None:

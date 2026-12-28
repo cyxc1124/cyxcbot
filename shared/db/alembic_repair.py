@@ -35,7 +35,7 @@ from shared.db.plan_evidence_schema import (
     RECORD,
     evidence_schema,
 )
-from shared.db.plan_failure_schema import has_plan_failure
+from shared.db.plan_failure_schema import has_plan_failure, has_terminal_rejection
 from shared.security.database_url import mask_database_url
 
 _SYNC_URL_PREFIXES = (
@@ -148,6 +148,8 @@ def infer_alembic_revision(probe: SchemaProbe) -> str:
         if all(
             probe.column_exists(table, col) for table, col in EVIDENCE_COLUMNS
         ) and probe.index_exists(RECORD, EXECUTION_INDEX):
+            if probe.column_exists(PLAN, "terminal_rejected"):
+                return "16211a17a54e"
             return "4bcf829e01d7"
         return "3e7d01b5ac92"
     if probe.column_exists("shared_db_pushdeliveryrecord", "counted_as_aborted"):
@@ -267,8 +269,9 @@ def _run_repair_on_connection(conn: Connection) -> None:
 
     commands = has_push_command(inspector)
     failure = has_plan_failure(inspector)
+    rejection = has_terminal_rejection(inspector)
     evidence, _ = evidence_schema(inspector)
-    if (commands or failure or evidence) and not probe.column_exists(
+    if (commands or failure or rejection or evidence) and not probe.column_exists(
         JOB, "auto_deadline_at"
     ):
         raise RuntimeError("无法确认迁移 6cf18ad7e0f9 是否完成，后续迁移结构不一致")

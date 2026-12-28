@@ -112,10 +112,18 @@ _TERMINAL = {
 class LoggedQQApiError(Exception):
     """文档中的官方接口错误。日志已经记过，调用方不要再打堆栈。"""
 
-    def __init__(self, code: int, message: str):
+    def __init__(
+        self, code: int | None, message: str, *, status_code: int | None = None
+    ):
         self.code = code
+        self.status_code = status_code
         self.api_message = message
-        super().__init__(f"{code} {message}")
+        # 旧监控根据首个数字决定是否停止重试。频控不能误报为正文中的终止码。
+        super().__init__(f"{status_code or code} {message}")
+
+
+class QQPreparationThrottledError(LoggedQQApiError):
+    """鉴权或上传受限。这些接口的混合业务码不能证明正文被去重或拒收。"""
 
 
 class QQDeliveryUncertainError(RuntimeError):
@@ -150,7 +158,7 @@ def is_terminal_qq_code(code: int | None) -> bool:
 
 def can_switch_qq_account(code: int | None) -> bool:
     """权限或关系仅对当前账号失效时允许切换，拒收、去重和内容限制不能靠换号处理。"""
-    return not is_terminal_qq_code(code) or code in {
+    return code in {
         304004,
         304036,
         40034101,
@@ -162,6 +170,16 @@ def can_switch_qq_account(code: int | None) -> bool:
     }
 
 
+def is_qq_throttled(exc: BaseException) -> bool:
+    if isinstance(exc, QQPreparationThrottledError):
+        return True
+    code = qq_api_code(exc)
+    # 即使 HTTP 同时报告频控，明确的去重和拒收也不再重发。
+    return code == 40034100 or (
+        getattr(exc, "status_code", None) == 429 and code not in {40054005, 40054013}
+    )
+
+
 def has_qq_message_id(receipt: object) -> bool:
     mid = (
         receipt.get("id") if isinstance(receipt, dict) else getattr(receipt, "id", None)
@@ -171,7 +189,7 @@ def has_qq_message_id(receipt: object) -> bool:
 
 def is_qq_send_rejection(exc: BaseException) -> bool:
     """仅明确拒绝消息的回执允许解除在途登记。网关错误即使带业务码也待核实。"""
-    if isinstance(exc, QQDeliveryUncertainError):
+    if isinstance(exc, (QQDeliveryUncertainError, QQPreparationThrottledError)):
         return False
     if has_qq_message_id(getattr(exc, "body", None)) or has_qq_message_id(exc):
         return False
@@ -199,6 +217,10 @@ def is_terminal_qq_error_text(error: str | None) -> bool:
 
 def note_qq_api_error(exc: BaseException, *, target: str) -> LoggedQQApiError | None:
     code = qq_api_code(exc)
+    if getattr(exc, "status_code", None) == 429 and is_qq_throttled(exc):
+        text = "官方 QQ 频控" + (f"（业务码 {code}）" if code is not None else "")
+        logger.warning("官方消息未发出 {}：{}", target, text)
+        return LoggedQQApiError(code, text, status_code=429)
     if code is None:
         return None
     text = _INFO.get(code)

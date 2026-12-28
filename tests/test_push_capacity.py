@@ -6,6 +6,7 @@ import json
 import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from nonebot.drivers import Response
+from push_collection import stage_collected
 from test_push_dispatcher import (
     CHANNEL_OFFICIAL_QQ,
     PlannedTarget,
@@ -127,8 +128,8 @@ async def test_full_upload_pool_does_not_block_other_targets(
                     CHANNEL_OFFICIAL_QQ, still_connected=False
                 )
             async with dispatcher.session() as db, db.begin():
-                staged = await dispatcher.stage_event(
-                    fast, session=db, auto_targets={("group", address)}
+                staged = await stage_collected(
+                    dispatcher, fast, session=db, auto_targets={("group", address)}
                 )
             await dispatcher.start_auto(staged)
             assert (await store.get_item(staged.item_id)).status == "completed"

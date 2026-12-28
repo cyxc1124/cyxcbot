@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from push_collection import stage_collected
 from sqlalchemy import event, select
 from test_push_dispatcher import (
     CHANNEL_ONEBOT,
@@ -27,7 +28,7 @@ from shared.push import (
     PushDispatcher,
     TargetRateLimiter,
     ensure_utc,
-    execution,
+    tasks,
 )
 from shared.push.execution import BatchExecution
 
@@ -42,17 +43,22 @@ async def test_confirmed_retry_can_skip_a_different_missing_part(dispatcher_env)
     async def send(*args, can_send, on_part_sent, **kwargs):
         assert await can_send.before_part()
         if not sent:
+            assert can_send.take_permit()
+        if not sent:
             sent.append(0)
             return TargetSendResult(False, error="timeout")
         await can_send.not_sent()
         assert await can_send.before_part()
+        assert can_send.take_permit()
         sent.append(0)
         await can_send.not_sent(attempted=True)
         assert await can_send.before_part()
+        assert can_send.take_permit()
         sent.append(0)
         await on_part_sent(1)
         await on_part_sent(2)
         assert await can_send.before_part()
+        assert can_send.take_permit()
         sent.append(2)
         await on_part_sent(3)
         return TargetSendResult(True, part_progress=3)
@@ -338,7 +344,7 @@ async def test_shutdown_during_unknown_receipt_preserves_clock(
         with monkeypatch.context() as patch:
             local_asyncio = SimpleNamespace(**vars(asyncio))
             local_asyncio.sleep = backoff
-            patch.setattr(execution, "asyncio", local_asyncio)
+            patch.setattr(tasks, "asyncio", local_asyncio)
             patch.setattr(store, "mark_target_outcome", save)
             batch = await dispatcher.release_items([first], interval_seconds=15)
             await asyncio.wait_for(reached.wait(), 2)
@@ -388,6 +394,7 @@ async def test_persistent_clock_error_keeps_receipt_and_reservation(
     async def send(*args, can_send, on_part_sent, effective_start, **kwargs):
         for offset in range(effective_start, parts):
             assert await can_send.before_part()
+            assert can_send.take_permit()
             calls.append(offset)
             try:
                 await on_part_sent(offset + 1)
@@ -516,6 +523,7 @@ async def test_abort_orphan_preserves_prior_failed_audit(dispatcher_env, monkeyp
 
     async def deliver(item, *args, can_send, on_part_sent, **kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         if item.event_id == "405":
             await on_part_sent(1)
             return TargetSendResult(True)
@@ -565,15 +573,18 @@ async def test_auto_never_replays_a_new_unknown_receipt(
     async def send(*args, can_send, **kwargs):
         if when == "before_part":
             await unknown()
-        if await can_send.before_part():
+        if await can_send.before_part() and can_send.take_permit():
             attempts.append(clock.now)
         return TargetSendResult(False, actually_attempted=False)
 
     handler = _FakeHandler(active_groups={"100": {"10001"}}, on_send=send)
     dispatcher.register_handler("dynamic_monitor", handler)
     async with dispatcher.session() as db, db.begin():
-        staged = await dispatcher.stage_event(
-            _part_request("413"), session=db, auto_targets={("group", "10001")}
+        staged = await stage_collected(
+            dispatcher,
+            _part_request("413"),
+            session=db,
+            auto_targets={("group", "10001")},
         )
     if when == "before_start":
         # A managed outcome is accepted only in the worker's claim context.
@@ -601,6 +612,7 @@ async def test_partial_audit_preserves_original_batch_counts(
     async def send(item, prepared, target, *, can_send, on_part_sent, **kwargs):
         if target.target_id == "10001":
             assert await can_send.before_part()
+            assert can_send.take_permit()
             await on_part_sent(1)
             confirmed.set()
             return TargetSendResult(True, part_progress=1)
@@ -641,6 +653,7 @@ async def test_auto_retry_backoff_stops_before_another_request(dispatcher_env):
 
     async def reject(*args, can_send, **kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         attempts.append(clock.now)
         await can_send.not_sent(attempted=True)
         return TargetSendResult(False, error="rate limited")
@@ -650,8 +663,11 @@ async def test_auto_retry_backoff_stops_before_another_request(dispatcher_env):
         _FakeHandler(active_groups={"100": {"10001"}}, on_send=reject),
     )
     async with dispatcher.session() as db, db.begin():
-        queued = await dispatcher.stage_event(
-            _part_request("406"), session=db, auto_targets={("group", "10001")}
+        queued = await stage_collected(
+            dispatcher,
+            _part_request("406"),
+            session=db,
+            auto_targets={("group", "10001")},
         )
     dispatcher.start_auto(queued)
     await clock.wait_for_sleepers(timeout=2)
@@ -672,6 +688,7 @@ async def test_recovery_preserves_unknown_body_until_its_own_receipt(
 
     async def send(*args, can_send, at_all, on_part_sent, **kwargs):
         assert await can_send.before_part()
+        assert can_send.take_permit()
         calls.append("prefix" if at_all else "body")
         if len(calls) > 1:
             await on_part_sent(1)
@@ -767,6 +784,7 @@ async def test_single_channel_loss_counts_as_aborted_in_mixed_item(
             await d.on_channel_disconnected(CHANNEL_ONEBOT)
             return TargetSendResult(False, actually_attempted=False)
         assert await can_send.before_part()
+        assert can_send.take_permit()
         await on_part_sent(1)
         confirmed.set()
         return TargetSendResult(True, part_progress=1)

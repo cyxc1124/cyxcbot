@@ -30,7 +30,7 @@ class PreparedPushMessage:
     payload: Any
     media_status: Optional[str] = None
     media_note: Optional[str] = None
-    # Body only. Prefix presence depends on recipient, not just on the channel.
+    # Positive body count per routed channel, excluding recipient-specific prefixes.
     total_parts_by_channel: dict[str, int] = field(default_factory=dict)
     # Only fingerprints the renderer can map to this exact ordering may resume.
     fingerprint: str = ""
