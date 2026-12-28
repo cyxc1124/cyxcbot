@@ -228,3 +228,64 @@ async def test_retry_only_initial_reads_before_submission(
         action, "pending"
     )
     assert item.targets[0].owner_batch_id is None
+
+
+def _locked():
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    return OperationalError("clock or recovery", {}, error)
+
+
+@pytest.mark.parametrize("target", ["10001", "OPENID_20188"])
+@pytest.mark.parametrize("failures", [1, 2, 3])
+async def test_clock_contention_before_transport(
+    dispatcher_env, monkeypatch, target, failures
+):
+    from test_push_maintenance import request
+
+    from shared.push.rate_limiter import SlotLease
+
+    store, dispatcher, *_ = dispatcher_env
+    handler = _FakeHandler(active_groups={"100": {target}})
+    dispatcher.register_handler("dynamic_monitor", handler)
+    item = await store.enqueue(request("808", target))
+    original = SlotLease._read_clocks
+    reads = 0
+
+    async def contend(lease, session):
+        nonlocal reads
+        reads += 1
+        if reads <= failures:
+            raise _locked()
+        await original(lease, session)
+
+    monkeypatch.setattr(SlotLease, "_read_clocks", contend)
+    await dispatcher.release_items([item.item_id], wait_for_completion=True)
+    assert reads == min(failures + 1, 3)
+    assert len(handler.sent_log) == int(failures < 3)
+    assert (await store.get_item(item.item_id)).status == (
+        "completed" if failures < 3 else "pending"
+    )
+
+
+async def test_abort_retries_only_orphan_recovery(dispatcher_env, monkeypatch):
+    store, dispatcher, *_ = dispatcher_env
+    plan = await _stage(dispatcher)
+    original = dispatcher._finalize_orphaned_aborted_batch
+    calls = []
+
+    async def contend(batch_id, **kwargs):
+        calls.append(batch_id)
+        if len(calls) == 1:
+            raise _locked()
+        await original(batch_id, **kwargs)
+
+    monkeypatch.setattr(dispatcher, "_finalize_orphaned_aborted_batch", contend)
+    result = await dispatcher.abort_batch(plan.batch_id)
+    assert calls == [plan.batch_id] * 2
+    assert result.status == "aborted" and result.aborted_items == 1
+    assert (await store.get_item(plan.item_id)).status == "pending"

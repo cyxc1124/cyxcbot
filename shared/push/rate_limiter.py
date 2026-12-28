@@ -34,7 +34,7 @@ from shared.adapter.ids import normalize_target_id
 from shared.db.defaults import utcnow
 from shared.db.models import PushQueueTarget, PushTargetClock
 from shared.push.settings import DEFAULT_PUSH_TARGET_INTERVAL_SECONDS
-from shared.push.tasks import finish_handoff
+from shared.push.tasks import finish_handoff, retry_transaction, sqlite_contention
 from shared.push.types import CHANNEL_OFFICIAL_QQ, ensure_utc
 
 TargetKey = tuple[str, str, str]  # (channel, target_type, target_id)
@@ -151,7 +151,14 @@ class SlotLease:
         # Only wall time survives restart. Use monotonic elapsed time within a process.
         if self.session is None or self.state.last_sent_at is not None:
             return
-        await finish_handoff(self._read_clocks(self.session))
+        session = self.session
+
+        async def read():
+            if any(signal.is_set() for signal in self.abort_events):
+                raise DispatchAbortedError("恢复发送间隔时已中止")
+            await finish_handoff(self._read_clocks(session))
+
+        await retry_transaction(read, retryable=sqlite_contention)
 
     async def _read_clocks(self, session: SessionFactory) -> None:
         async with session() as db:

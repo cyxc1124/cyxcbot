@@ -32,6 +32,7 @@ from shared.push.permit import (
     pending_expiry,
     read_current_policy,
     settlement_guard,
+    wait_pending_abort,
 )
 from shared.push.policy import read_job_deadline
 from shared.push.rate_limiter import DispatchAbortedError, wait_with_abort
@@ -60,7 +61,7 @@ from .contracts import (
     TargetSendResult,
     resolve_effective_start,
 )
-from .tasks import finish_handoff, sqlite_contention
+from .tasks import finish_handoff, retry_transaction, sqlite_contention
 
 if TYPE_CHECKING:
     from shared.db.models import PushQueueTarget
@@ -77,25 +78,6 @@ def can_prepare_push() -> bool:
     """Recheck the plan after a plugin has waited for a renderer."""
     check = _prepare_check.get()
     return check is None or check()
-
-
-async def _retry_transaction[T](
-    operation: Callable[[], Awaitable[T]],
-    *,
-    on_retry: Callable[[], Awaitable[None]] | None = None,
-    retryable: Callable[[Exception], bool] | None = None,
-) -> T:
-    """Retry a local transaction only. The transport must never be inside this callback."""
-    for delay in (0.05, 0.15):
-        try:
-            return await operation()
-        except Exception as exc:
-            if retryable is not None and not retryable(exc):
-                raise
-            if on_retry is not None:
-                await on_retry()
-            await asyncio.sleep(delay)
-    return await operation()
 
 
 class _HandlerChanged(DeliveryCancelledError):
@@ -205,7 +187,7 @@ class BatchExecution:
                 raise DispatchAbortedError("批次已中止或执行权已过期")
             return await read()
 
-        return await _retry_transaction(attempt, retryable=sqlite_contention)
+        return await retry_transaction(attempt, retryable=sqlite_contention)
 
     async def _initialize(self):
         # Every lookup of a source in this batch belongs to one registration.
@@ -260,9 +242,14 @@ class BatchExecution:
             channels[key[0]].append(key)
         for keys in channels.values():
             if len(keys) > _PIPELINES_PER_CHANNEL:
-                await self.dispatcher.rate_limiter.prioritize_ready(
-                    keys, self.dispatcher.session, **self.rate_options
+                await self._read_initial(
+                    lambda keys=keys: self.dispatcher.rate_limiter.prioritize_ready(
+                        keys, self.dispatcher.session, **self.rate_options
+                    )
                 )
+        # Initialization may have outlasted a blocked abort writer. No reader
+        # is open here. Let its commit or rollback decide whether work starts.
+        await wait_pending_abort(self.batch_id)
         return [[pipelines[key] for key in keys] for keys in channels.values()]
 
     async def run(self):
@@ -326,7 +313,7 @@ class BatchExecution:
         if self.deferred:
             # Keep the plan and owner together until startup can reconcile them.
             return
-        await _retry_transaction(lambda: self._progress(status=True))
+        await retry_transaction(lambda: self._progress(status=True))
 
     async def _progress(self, status=None):
         async with (
@@ -363,12 +350,12 @@ class BatchExecution:
             # Persist a witnessed stop separately. Failure of the audit
             # transaction must not erase the reason for the interruption.
             if self.stops.get(item_id):
-                await _retry_transaction(lambda: self._persist_stops(item_id))
+                await retry_transaction(lambda: self._persist_stops(item_id))
             if self.deadline_reached.is_set():
-                await _retry_transaction(lambda: self._stop(item_id, "deadline"))
+                await retry_transaction(lambda: self._stop(item_id, "deadline"))
             elif self.active.abort_event.is_set():
-                await _retry_transaction(lambda: self._stop(item_id, "interrupted"))
-            outcome = await _retry_transaction(
+                await retry_transaction(lambda: self._stop(item_id, "interrupted"))
+            outcome = await retry_transaction(
                 lambda: self._settle_item(item_id, aborted)
             )
         except Exception as exc:
@@ -393,7 +380,7 @@ class BatchExecution:
                 self.aborted_count += 1
             else:
                 self.failed_count += 1
-            await _retry_transaction(self._progress)
+            await retry_transaction(self._progress)
 
     async def _persist_stops(self, item_id: int):
         async with self.dispatcher.session() as db, self.store.worker_transaction(db):
@@ -561,7 +548,7 @@ class BatchExecution:
 
         async def persist(turn):
             async with turn:
-                await _retry_transaction(expire, retryable=sqlite_contention)
+                await retry_transaction(expire, retryable=sqlite_contention)
 
         with pending_expiry(item) as turn:
             await finish_handoff(persist(turn))
@@ -1074,7 +1061,7 @@ class BatchExecution:
 
         # Each attempt starts a new transaction and checks the original owner,
         # offset and fingerprint. Neither rendering nor delivery is replayed.
-        if not await _retry_transaction(
+        if not await retry_transaction(
             bind_render, retryable=sqlite_contention, on_retry=guard.release_network
         ):
             self.reasons[item.id].append("无法核实原分段计划或投递回执，已停止发送")
@@ -1488,7 +1475,7 @@ class _PartGuard:
             # A cancelled COMMIT may already be durable. No permit exists yet.
             if candidate is not None:
                 await self.release_network()
-                await finish_handoff(_retry_transaction(discard))
+                await finish_handoff(retry_transaction(discard))
                 self.reservation.forget()
             raise
 
@@ -1629,7 +1616,7 @@ class _PartGuard:
                 written = self.attempt_id if self.attempt_id is not None else missing_id
 
         try:
-            await _retry_transaction(persist, on_retry=self.release_network)
+            await retry_transaction(persist, on_retry=self.release_network)
         except Exception:
             if not await committed():
                 raise

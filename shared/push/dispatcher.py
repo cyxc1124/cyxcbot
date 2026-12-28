@@ -82,7 +82,7 @@ from .contracts import TargetSendResult as TargetSendResult
 from .contracts import resolve_effective_start as resolve_effective_start
 from .execution import BatchExecution, check_deadline
 from .subscriptions import capture_subscriptions
-from .tasks import finish_handoff
+from .tasks import finish_handoff, retry_transaction, sqlite_contention
 
 _STAGED_AUTO = "push.staged_auto"
 
@@ -941,8 +941,13 @@ class PushDispatcher:
             accepted = await finish_handoff(request())
         if accepted and wait_for_completion:
             await self.wait_for_batch(batch_id)
-            await self._finalize_orphaned_aborted_batch(
-                batch_id, staged_only=True, local_only=False
+            # The abort is durable. Retry only the idempotent recovery of an
+            # orphan, which rechecks job ownership in a fresh transaction.
+            await retry_transaction(
+                lambda: self._finalize_orphaned_aborted_batch(
+                    batch_id, staged_only=True, local_only=False
+                ),
+                retryable=sqlite_contention,
             )
         return await self.get_batch(batch_id)
 
