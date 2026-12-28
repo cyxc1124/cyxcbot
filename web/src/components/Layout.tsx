@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
+import { useAuth } from '../contexts/AuthContext'
 import { useSidebar } from '../contexts/SidebarContext'
 import { getAbout } from '../api/client'
 import type { AboutInfo } from '../api/types'
@@ -47,6 +48,7 @@ function expandActiveSection(collapsed: Set<string>, pathname: string): Set<stri
 
 export function Layout() {
   const { navCollapsed, setNavCollapsed } = useSidebar()
+  const { user } = useAuth()
   const location = useLocation()
   const current = findNavigation(location.pathname)
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -87,6 +89,7 @@ export function Layout() {
 
   if (location.pathname !== prevPathname) {
     setPrevPathname(location.pathname)
+    setSidebarOpen(false)
     setNavHoverExpanded(false)
     setNavCollapsed(false)
     // 当前路由所在分组保持展开，避免折叠后找不到当前位置
@@ -212,6 +215,7 @@ export function Layout() {
           <>
             <nav aria-label="功能导航" className="flex-1 space-y-1 overflow-y-auto px-4 py-4">
               {navSections.map((group, sectionIndex) => {
+                if (group.adminOnly && !user?.is_admin) return null
                 const expanded = !collapsedSections.has(group.section)
                 const panelId = `nav-section-${sectionIndex}`
                 const items = group.groups.map((subgroup, index) => {

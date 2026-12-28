@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 
 type ConfirmDialogProps = {
   open: boolean
@@ -6,7 +6,10 @@ type ConfirmDialogProps = {
   message: ReactNode
   confirmLabel?: string
   cancelLabel?: string
+  error?: string
   loading?: boolean
+  allowCloseWhileLoading?: boolean
+  confirmDisabled?: boolean
   onConfirm: () => void
   onCancel: () => void
 }
@@ -17,60 +20,62 @@ export function ConfirmDialog({
   message,
   confirmLabel = '确认',
   cancelLabel = '取消',
+  error,
   loading = false,
+  allowCloseWhileLoading = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
-  useEffect(() => {
-    if (!open) return
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current
+    if (!open || !dialog) return
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !loading) {
-        onCancel()
-      }
-    }
-
-    document.addEventListener('keydown', onKeyDown)
+    // showModal 让浏览器隔离背景控件，关闭时恢复触发按钮的焦点。
     const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
-
+    dialog.showModal()
     return () => {
-      document.removeEventListener('keydown', onKeyDown)
+      dialog.close()
       document.body.style.overflow = previousOverflow
     }
-  }, [loading, onCancel, open])
+  }, [open])
 
   if (!open) return null
+  const canClose = !loading || allowCloseWhileLoading
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="presentation"
-      onClick={loading ? undefined : onCancel}
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-md overflow-visible bg-transparent backdrop:bg-background/80 backdrop:backdrop-blur-xs"
+      onCancel={(event) => {
+        event.preventDefault()
+        if (canClose) onCancel()
+      }}
+      onClick={(event) => {
+        if (canClose && event.target === event.currentTarget) onCancel()
+      }}
     >
-      <div className="absolute inset-0 bg-background/80 backdrop-blur-xs" />
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="confirm-dialog-title"
-        className="card relative z-10 w-full max-w-md space-y-5 shadow-xl"
-        onClick={(event) => event.stopPropagation()}
-      >
+      <div className="card max-h-[90dvh] space-y-5 overflow-y-auto shadow-xl">
         <div className="space-y-2">
-          <h3 id="confirm-dialog-title" className="text-lg font-semibold text-foreground">
+          <h3 id={titleId} className="text-lg font-semibold text-foreground">
             {title}
           </h3>
           <div className="text-sm text-muted-foreground">{message}</div>
         </div>
+        {error && <p role="alert" className="break-words text-sm text-red-600 dark:text-red-400">{error}</p>}
         <div className="flex justify-end gap-3">
-          <button type="button" className="btn-secondary" disabled={loading} onClick={onCancel}>
+          <button type="button" className="btn-secondary" disabled={!canClose} onClick={onCancel}>
             {cancelLabel}
           </button>
-          <button type="button" className="btn-danger" disabled={loading} onClick={onConfirm}>
+          <button type="button" className="btn-danger" disabled={loading || confirmDisabled} onClick={onConfirm}>
             {loading ? '处理中…' : confirmLabel}
           </button>
         </div>
       </div>
-    </div>
+    </dialog>
   )
 }
