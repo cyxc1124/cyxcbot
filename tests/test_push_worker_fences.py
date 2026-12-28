@@ -4,7 +4,7 @@ import asyncio
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import event, update
 from test_push_dispatcher import TargetSendResult, _FakeHandler
 from test_push_dispatcher import dispatcher_env as _fixture
 from test_push_shutdown import _stage
@@ -86,23 +86,36 @@ async def test_failed_recovery_does_not_block_subsequent_pages(
 
 async def test_abort_retains_lease_for_outstanding_receipt(dispatcher_env, monkeypatch):
     store, d, *_ = dispatcher_env
-    renewed = asyncio.Event()
+    renewed = asyncio.Queue()
     submitted = asyncio.Event()
     actual = outbox.renew
+    now = utcnow()
+    monkeypatch.setattr(outbox, "utcnow", lambda: now)
     monkeypatch.setattr(outbox, "LEASE", timedelta(seconds=1.5))
 
     async def renew(db, claim):
+        nonlocal now
+        stopped = d._active_batches[claim.batch_id].abort_event.is_set()
+        # Cross the original lease independently of how fast the host schedules us.
+        if stopped:
+            now += timedelta(milliseconds=800)
         updated = await actual(db, claim)
-        if updated and d._active_batches[claim.batch_id].abort_event.is_set():
-            renewed.set()
+        if updated and stopped:
+            event.listen(
+                db.sync_session,
+                "after_commit",
+                lambda _: renewed.put_nowait(updated.expires_at),
+                once=True,
+            )
         return updated
 
     async def send(*args, can_send, on_part_sent, **kwargs):
         assert await can_send.before_part()
+        original = now + outbox.LEASE
         submitted.set()
-        await asyncio.wait_for(renewed.wait(), 3)
-        renewed.clear()
-        await asyncio.wait_for(renewed.wait(), 3)
+        first = await asyncio.wait_for(renewed.get(), 3)
+        second = await asyncio.wait_for(renewed.get(), 3)
+        assert original < now < first < second
         await on_part_sent(1)
         return TargetSendResult(True, part_progress=1)
 

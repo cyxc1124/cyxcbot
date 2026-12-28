@@ -111,7 +111,7 @@ class LiveNotificationDelivery:
     async def _finish(self, room_id: str, state: LiveRoomState, status: str) -> None:
         attributes = [
             f"pending_{status}{suffix}"
-            for suffix in ("", "_groups", "_users", "_delivery")
+            for suffix in ("", "_groups", "_users", "_delivery", "_observed_at")
         ]
         saved = {name: getattr(state, name) for name in attributes}
         getattr(state, f"clear_pending_{status}")()
@@ -142,6 +142,8 @@ class LiveNotificationDelivery:
     def _mark_pending_start_retry(
         state: LiveRoomState, capture: DeliveryCapture | None = None
     ) -> None:
+        if not state.pending_start and capture is not None:
+            state.pending_start_observed_at = capture.observed_at
         state.pending_start = True
         pending = state.pending_start_delivery or capture
         if pending:
@@ -155,6 +157,8 @@ class LiveNotificationDelivery:
     def _mark_pending_end_retry(
         state: LiveRoomState, capture: DeliveryCapture | None = None
     ) -> None:
+        if not state.pending_end and capture is not None:
+            state.pending_end_observed_at = capture.observed_at
         state.pending_end = True
         pending = state.pending_end_delivery or capture
         if pending:
@@ -631,6 +635,8 @@ class LiveNotificationDelivery:
 
         duration_seconds = state.get_duration_seconds() if status == "end" else 0
 
+        if not restoring and getattr(state, f"pending_{status}_observed_at") is None:
+            setattr(state, f"pending_{status}_observed_at", capture.observed_at)
         setattr(state, f"pending_{status}", True)
         setattr(state, f"pending_{status}_groups", groups)
         setattr(state, f"pending_{status}_users", users)
@@ -650,11 +656,10 @@ class LiveNotificationDelivery:
             return target_id in original and target_id in mapping.get(room_id, [])
 
         async def prepared(pending: PendingDelivery) -> None:
-            if saved is None and restoring:
-                # 旧记录只保留了待发标记，重建正文的时间不能证明原订阅。
-                pending.created_at_verified = False
-            elif saved is None:
-                pending.observed_at = capture.observed_at
+            if saved is None:
+                # 重建正文的时间不能证明原订阅，沿用首次落盘的采集时间。
+                pending.observed_at = getattr(state, f"pending_{status}_observed_at")
+                pending.created_at_verified = pending.observed_at is not None
             pending.groups = [
                 gid for gid in pending.groups if is_target_active("group", gid)
             ]

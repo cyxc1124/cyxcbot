@@ -14,7 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from shared.db.defaults import utcnow
-from shared.db.models import PushAttempt, PushPlanTarget, PushQueueItem, PushQueueTarget
+from shared.db.models import (
+    PushAttempt,
+    PushPlanTarget,
+    PushQueueItem,
+    PushQueueTarget,
+    PushSubscriptionState,
+)
 from shared.push.decisions import (
     pin_transition,
     preserve_imported_decisions,
@@ -39,7 +45,7 @@ from shared.push.roster import (
     resolve_roster,
 )
 from shared.push.settlement import record_stop
-from shared.push.subscriptions import canonical_scope, capture_subscriptions
+from shared.push.subscriptions import canonical_scope, capture_subscriptions, members_at
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
     EVENT_TYPE_DYNAMIC,
@@ -359,6 +365,60 @@ async def _merge(
     return EnqueueOutcome(action, item.id, item.dedupe_key, len(additions))
 
 
+async def _apply_publication_time(
+    db: AsyncSession,
+    request: PushEnqueueRequest,
+    rows: list[PushQueueItem],
+    published: datetime,
+    now: datetime,
+) -> None:
+    earlier = [
+        row
+        for row in rows
+        if row.status in ACTIVE_QUEUE_STATUSES
+        and published < _cutoff(row, ensure_utc(row.observed_at))
+    ]
+    if not earlier:
+        return
+    # Room aliases share the publication time and the source lock, but each
+    # alias owns its own subscription identities.
+    states = await db.scalars(
+        select(PushSubscriptionState)
+        .where(
+            PushSubscriptionState.source_plugin == request.source_plugin,
+            PushSubscriptionState.source_key.in_({row.source_key for row in earlier}),
+        )
+        .execution_options(populate_existing=True)
+    )
+    by_source = {state.source_key: state for state in states}
+    for row in earlier:
+        eligible = members_at(
+            by_source.get(row.source_key),
+            (member_name(t) for t in row.targets),
+            published,
+        )
+        stops = {
+            member_name(t): PlannedTarget(
+                t.target_type,
+                t.target_id,
+                status=TARGET_STATUS_UNSUBSCRIBED,
+                last_error="发布时间早于订阅生效时间或原订阅已失效",
+            )
+            for t in row.targets
+            if eligible.get(member_name(t)) != t.subscription_id
+        }
+        if not stops:
+            continue
+        # Use the ordinary stop path so outstanding reservations can still settle.
+        await _merge(db, row, request, Roster(observations=stops), eligible, now)
+        if row.status == QUEUE_STATUS_COMPLETED and all(
+            t.status == TARGET_STATUS_UNSUBSCRIBED for t in row.targets
+        ):
+            row.status = QUEUE_STATUS_EXPIRED
+            row.recipients_retired = True
+    await preserve_observation(db, request, published, {})
+
+
 def _full_x_roster(payload: dict | None) -> bool:
     return str((payload or {}).get("legacy_fingerprint") or "").startswith(
         X_ROSTER_PREFIX
@@ -384,7 +444,7 @@ async def _hold_legacy_x_replays(
         if row is match or row.status not in ACTIVE_QUEUE_STATUSES:
             continue
         payload = _payload(row.payload_json) or {}
-        if "legacy_fingerprint" not in payload:
+        if "legacy_fingerprint" not in payload and not _full_x_roster(request.payload):
             continue
         # The old full roster owns the event even if preparing the tweet
         # changed its fingerprint. Explicitly scoped, separate snapshots
@@ -507,7 +567,17 @@ async def ingest(
     }
     # A pin transition belongs to the event, even if the first channel lost
     # all its recipients. Rotate the old decisions before recording the cutoff.
-    if plans or pinned or (freeze_scope and captured is not None):
+    published = (
+        ensure_utc(request.event_time)
+        if freeze_scope and not pinned and request.event_time_reliable
+        else None
+    )
+    if (
+        plans
+        or pinned
+        or published is not None
+        or (freeze_scope and captured is not None)
+    ):
         event_rows = await _event_rows(db, request)
         # Old pre-pin callers explicitly rotated an unscoped dynamic while
         # the original item was still present. No room session can be rotated.
@@ -555,6 +625,9 @@ async def ingest(
 
         # Aliases share a room but each subscription source owns its original body.
         rows = [row for row in event_rows if row.source_key == str(request.source_key)]
+        if published is not None:
+            # This channel may bring evidence without adding any new recipients.
+            await _apply_publication_time(db, request, event_rows, published, now)
         if freeze_scope:
             original_scope = await resolve_original_scope(
                 db,
