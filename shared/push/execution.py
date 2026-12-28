@@ -79,8 +79,8 @@ def can_prepare_push() -> bool:
     return check is None or check()
 
 
-async def _retry_write[T](
-    write: Callable[[], Awaitable[T]],
+async def _retry_transaction[T](
+    operation: Callable[[], Awaitable[T]],
     *,
     on_retry: Callable[[], Awaitable[None]] | None = None,
     retryable: Callable[[Exception], bool] | None = None,
@@ -88,14 +88,14 @@ async def _retry_write[T](
     """Retry a local transaction only. The transport must never be inside this callback."""
     for delay in (0.05, 0.15):
         try:
-            return await write()
+            return await operation()
         except Exception as exc:
             if retryable is not None and not retryable(exc):
                 raise
             if on_retry is not None:
                 await on_retry()
             await asyncio.sleep(delay)
-    return await write()
+    return await operation()
 
 
 class _HandlerChanged(DeliveryCancelledError):
@@ -191,18 +191,42 @@ class BatchExecution:
         self._batch_validated_turn = asyncio.Lock()
         self.completed_count = self.failed_count = self.aborted_count = 0
 
+    async def _read_initial[T](self, read: Callable[[], Awaitable[T]]) -> T:
+        # Each attempt opens a fresh reader. Never replay pipeline construction,
+        # handler calls, or a submission after a transient SQLite lock.
+        async def attempt():
+            check_deadline(self.active)
+            claim = self.active.claim
+            if (
+                self.active.abort_event.is_set()
+                or self.deadline_reached.is_set()
+                or (claim is not None and not claim.permits_send())
+            ):
+                raise DispatchAbortedError("批次已中止或执行权已过期")
+            return await read()
+
+        return await _retry_transaction(attempt, retryable=sqlite_contention)
+
     async def _initialize(self):
         # Every lookup of a source in this batch belongs to one registration.
         self._registrations = self.dispatcher._handlers.copy()
-        self.epochs = await self.store.plan_epochs(self.batch_id)
+        self.epochs = await self._read_initial(
+            lambda: self.store.plan_epochs(self.batch_id)
+        )
         if self.active.automatic:
-            async with self.dispatcher.session() as db:
-                deadline = await read_job_deadline(db, self.batch_id)
+
+            async def read_deadline():
+                async with self.dispatcher.session() as db:
+                    return await read_job_deadline(db, self.batch_id)
+
+            deadline = await self._read_initial(read_deadline)
             if deadline is not None:
                 self.dispatcher.tighten_deadlines({self.batch_id: deadline})
         pipelines = defaultdict(list)
         for item_id in self.ids:
-            item = await self.store.get_item(item_id)
+            item = await self._read_initial(
+                lambda item_id=item_id: self.store.get_item(item_id)
+            )
             self._decisions[item_id] = settlement_guard(self.batch_id, item)
             if item is None:
                 continue
@@ -302,7 +326,7 @@ class BatchExecution:
         if self.deferred:
             # Keep the plan and owner together until startup can reconcile them.
             return
-        await _retry_write(lambda: self._progress(status=True))
+        await _retry_transaction(lambda: self._progress(status=True))
 
     async def _progress(self, status=None):
         async with (
@@ -339,12 +363,14 @@ class BatchExecution:
             # Persist a witnessed stop separately. Failure of the audit
             # transaction must not erase the reason for the interruption.
             if self.stops.get(item_id):
-                await _retry_write(lambda: self._persist_stops(item_id))
+                await _retry_transaction(lambda: self._persist_stops(item_id))
             if self.deadline_reached.is_set():
-                await _retry_write(lambda: self._stop(item_id, "deadline"))
+                await _retry_transaction(lambda: self._stop(item_id, "deadline"))
             elif self.active.abort_event.is_set():
-                await _retry_write(lambda: self._stop(item_id, "interrupted"))
-            outcome = await _retry_write(lambda: self._settle_item(item_id, aborted))
+                await _retry_transaction(lambda: self._stop(item_id, "interrupted"))
+            outcome = await _retry_transaction(
+                lambda: self._settle_item(item_id, aborted)
+            )
         except Exception as exc:
             self.deferred.add(item_id)
             logger.error(
@@ -367,7 +393,7 @@ class BatchExecution:
                 self.aborted_count += 1
             else:
                 self.failed_count += 1
-            await _retry_write(self._progress)
+            await _retry_transaction(self._progress)
 
     async def _persist_stops(self, item_id: int):
         async with self.dispatcher.session() as db, self.store.worker_transaction(db):
@@ -535,7 +561,7 @@ class BatchExecution:
 
         async def persist(turn):
             async with turn:
-                await _retry_write(expire, retryable=sqlite_contention)
+                await _retry_transaction(expire, retryable=sqlite_contention)
 
         with pending_expiry(item) as turn:
             await finish_handoff(persist(turn))
@@ -1048,7 +1074,7 @@ class BatchExecution:
 
         # Each attempt starts a new transaction and checks the original owner,
         # offset and fingerprint. Neither rendering nor delivery is replayed.
-        if not await _retry_write(
+        if not await _retry_transaction(
             bind_render, retryable=sqlite_contention, on_retry=guard.release_network
         ):
             self.reasons[item.id].append("无法核实原分段计划或投递回执，已停止发送")
@@ -1462,7 +1488,7 @@ class _PartGuard:
             # A cancelled COMMIT may already be durable. No permit exists yet.
             if candidate is not None:
                 await self.release_network()
-                await finish_handoff(_retry_write(discard))
+                await finish_handoff(_retry_transaction(discard))
                 self.reservation.forget()
             raise
 
@@ -1603,7 +1629,7 @@ class _PartGuard:
                 written = self.attempt_id if self.attempt_id is not None else missing_id
 
         try:
-            await _retry_write(persist, on_retry=self.release_network)
+            await _retry_transaction(persist, on_retry=self.release_network)
         except Exception:
             if not await committed():
                 raise

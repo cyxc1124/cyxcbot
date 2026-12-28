@@ -149,3 +149,82 @@ async def test_stop_retains_lease_for_outstanding_receipt(
     assert batch.status == "completed"
     assert batch.abort_requested is not disconnect
     assert (await store.get_item(plan.item_id)).targets[0].status == "sent"
+
+
+@pytest.mark.parametrize(
+    "action, reads",
+    [
+        ("ready", 2),
+        ("locked", 3),
+        ("unrelated_error", 1),
+        ("abort", 1),
+        ("disconnect", 1),
+        ("lease", 1),
+        ("deadline", 1),
+        ("expired", 2),
+    ],
+)
+async def test_retry_only_initial_reads_before_submission(
+    dispatcher_env, monkeypatch, action, reads
+):
+    import sqlite3
+    from dataclasses import replace
+
+    from sqlalchemy.exc import OperationalError
+
+    from shared.push.contracts import ReleaseValidationResult
+
+    store, dispatcher, _, channels, _ = dispatcher_env
+    lookup = store.plan_epochs
+    calls = 0
+    first_read = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def validate(item):
+        return ReleaseValidationResult(
+            status="expired" if action == "expired" else "valid"
+        )
+
+    handler = _FakeHandler(active_groups={"100": {"10001"}}, validation_fn=validate)
+    dispatcher.register_handler("dynamic_monitor", handler)
+    staged = await _stage(dispatcher)
+
+    async def contend(batch_id):
+        nonlocal calls
+        calls += 1
+        if calls > 1 and action != "locked":
+            return await lookup(batch_id)
+        first_read.set()
+        await resume.wait()
+        error = sqlite3.OperationalError("fixture")
+        error.sqlite_errorcode = (
+            sqlite3.SQLITE_ERROR if action == "unrelated_error" else sqlite3.SQLITE_BUSY
+        )
+        raise OperationalError("SELECT", {}, error)
+
+    monkeypatch.setattr(store, "plan_epochs", contend)
+    task = dispatcher.start_auto(staged)
+    await asyncio.wait_for(first_read.wait(), 3)
+    active = dispatcher._active_batches[staged.batch_id]
+    try:
+        if action == "lease":
+            active.claim = replace(
+                active.claim, expires_at=utcnow() - timedelta(seconds=1)
+            )
+        elif action == "deadline":
+            active.auto_deadline_at = utcnow() - timedelta(seconds=1)
+        elif action == "abort":
+            await dispatcher.abort_batch(staged.batch_id, wait_for_completion=False)
+        elif action == "disconnect":
+            await channels.record_channel_disconnected("onebot", still_connected=False)
+    finally:
+        resume.set()
+    await task
+    await dispatcher.reconcile()
+    assert len(handler.sent_log) == int(action == "ready")
+    assert calls == reads
+    item = await store.get_item(staged.item_id)
+    assert item.status == {"ready": "completed", "expired": "expired"}.get(
+        action, "pending"
+    )
+    assert item.targets[0].owner_batch_id is None
