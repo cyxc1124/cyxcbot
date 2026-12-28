@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from push_collection import stage_collected
+from push_test_database import initialize_push_database
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_config_service_load_perf import _ensure_real_db_modules
 
@@ -227,14 +228,15 @@ class _FakeHandler:
 
 
 @pytest.fixture
-async def dispatcher_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def dispatcher_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pytestconfig: pytest.Config
+):
     from shared.config.service import ConfigService
 
     monkeypatch.setattr(ConfigService, "_instance", ConfigService())
     db_file = tmp_path / "dispatcher_test.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
-    async with engine.begin() as conn:
-        await conn.run_sync(Model.metadata.create_all)
+    await initialize_push_database(engine, db_file, Model.metadata, pytestconfig)
 
     session_factory = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False

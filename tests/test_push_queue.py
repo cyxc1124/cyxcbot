@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from push_test_database import initialize_push_database
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_config_service_load_perf import _ensure_real_db_modules
 
@@ -69,12 +70,13 @@ class _MutableClock:
 
 
 @pytest.fixture
-async def isolated_push_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def isolated_push_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pytestconfig: pytest.Config
+):
     """Real isolated SQLite file DB wired into PushQueueStore and ChannelAvailabilityService."""
     db_file = tmp_path / "push_queue_test.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
-    async with engine.begin() as conn:
-        await conn.run_sync(Model.metadata.create_all)
+    await initialize_push_database(engine, db_file, Model.metadata, pytestconfig)
 
     session_factory = async_sessionmaker(
         engine, class_=AsyncSession, expire_on_commit=False
