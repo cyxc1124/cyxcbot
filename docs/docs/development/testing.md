@@ -31,6 +31,8 @@ sidebar_position: 2
 
 ### 持续投递与隔离
 
+用 `./.venv/bin/pytest tests/test_push_waits.py` 验证 16 个官方 QQ 目标的来源复核。测试在各目标完成限速时钟读取后同步放行，同批目标共享一次复核。分批场景按 15+1、12+4、8+8 到达，后组等前组开始复核后再进入，必须发起新的复核。两种场景都在原有 5 秒内检查网络名额、OneBot 投递和断线清理。
+
 用 `./.venv/bin/pytest tests/test_push_collection.py tests/test_push_gateway.py tests/test_push_transport_gateway.py tests/test_push_effective_policy.py` 验证采集边界、配置收紧和放宽、数据库等待、协议入口与回执。所有对端均使用本地测试替身。
 
 先运行 `./.venv/bin/pytest -q -s tests/push_pressure.py -k "not continuous"`，再对同一候选连续运行三次 `./.venv/bin/pytest -q -s tests/push_pressure.py::test_continuous_mixed_five_minutes`。每轮 300 秒，保留 `PUSH_MINUTE` 的完整 JSON。每 10 秒两种协议均须有实际提交。小批等待、协议或批次有竞争时的无进展时间均须小于 10 秒，后到目标超越次数小于 192，未完成目标不超过 192。最后名额专项要求等待小于 2 秒且被超越不超过 4 次。中止计时覆盖平台受理和持久化，不含未来管理端的 HTTP 开销。单独记录吞吐、目标检查次数、写锁等待和持有时间、排空时间。禁止向真实群发送负载。

@@ -1,6 +1,7 @@
 """Cancellation at the boundaries between recipient turns and network slots."""
 
 import asyncio
+from contextlib import asynccontextmanager
 
 import pytest
 from push_collection import stage_collected
@@ -186,27 +187,58 @@ async def test_cancel_during_turn_handoff_releases_recipient():
 
 @pytest.mark.parametrize("disconnect", [False, True])
 async def test_sixteen_waiters_share_one_check_without_holding_network(
-    dispatcher_env, disconnect
+    dispatcher_env, monkeypatch, disconnect
 ):
-    store, dispatcher, _, channels, _ = dispatcher_env
+    await _check_waiters(dispatcher_env, monkeypatch, disconnect=disconnect, late=0)
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+@pytest.mark.parametrize("late", [1, 4, 8])
+async def test_late_waiters_share_a_new_check(
+    dispatcher_env, monkeypatch, disconnect, late
+):
+    await _check_waiters(dispatcher_env, monkeypatch, disconnect=disconnect, late=late)
+
+
+async def _check_waiters(dispatcher_env, monkeypatch, *, disconnect, late):
+    store, dispatcher, limiter, channels, _ = dispatcher_env
     groups = [f"OPENID_{i}" for i in range(16)]
     slow = _part_request("460", groups[0])
     slow.targets.extend(PlannedTarget("group", group) for group in groups[1:])
     slow_id = (await store.enqueue(slow)).item_id
     fast_id = (await store.enqueue(_part_request("461"))).item_id
-    blocked, resume, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    checks = 0
+    expected_waiters = sorted([late, len(groups) - late]) if late else [len(groups)]
+    ready = asyncio.Barrier(len(groups))
+    started = [asyncio.Event() for _ in expected_waiters]
+    resume = asyncio.Event()
+    checks = exited = 0
+    acquire = limiter.acquire_slot
+
+    @asynccontextmanager
+    async def synchronized_slot(channel, *args, **kwargs):
+        async with acquire(channel, *args, **kwargs) as lease:
+            if channel == CHANNEL_OFFICIAL_QQ:
+                # Clock reads can span the coalescing window. Synchronize only
+                # after real acquisition, before eligibility is timestamped.
+                position = await ready.wait()
+                if position < late:
+                    await started[0].wait()
+            yield lease
+
+    monkeypatch.setattr(limiter, "acquire_slot", synchronized_slot)
 
     async def validate(item):
-        nonlocal checks
+        nonlocal checks, exited
         if item.id == slow_id:
             checks += 1
-            if checks == 2:
-                blocked.set()
+            # The first call prepares the message. Hold each subsequent wave
+            # until the test releases it or the channel disconnects.
+            if 2 <= checks <= 1 + len(started):
+                started[checks - 2].set()
                 try:
                     await resume.wait()
                 finally:
-                    exited.set()
+                    exited += 1
         return ReleaseValidationResult("valid")
 
     handler = _FakeHandler(
@@ -216,17 +248,18 @@ async def test_sixteen_waiters_share_one_check_without_holding_network(
     batch = await dispatcher.release_items([slow_id])
     try:
         async with asyncio.timeout(5):
-            await blocked.wait()
-            while 16 not in dispatcher._check_waiters.values():
+            await started[-1].wait()
+            while sum(dispatcher._check_waiters.values()) < len(groups):
                 await asyncio.sleep(0.005)
-            assert checks == 2 and len(dispatcher._checks) == 1
+            assert sorted(dispatcher._check_waiters.values()) == expected_waiters
+            assert checks == 1 + len(expected_waiters) and len(dispatcher._checks) == 1
             assert dispatcher._network._value == 16
             if disconnect:
                 await channels.record_channel_disconnected(
                     CHANNEL_OFFICIAL_QQ, still_connected=False
                 )
                 await dispatcher.wait_for_batch(batch.batch_id)
-                assert exited.is_set()
+                assert exited == len(expected_waiters)
                 assert not dispatcher._check_waiters and not dispatcher._checks
                 await channels.record_channel_connected(CHANNEL_OFFICIAL_QQ)
             fast = await dispatcher.release_items([fast_id], wait_for_completion=True)
@@ -234,7 +267,12 @@ async def test_sixteen_waiters_share_one_check_without_holding_network(
             assert [s["target_id"] for s in handler.sent_log] == ["10001"]
     finally:
         resume.set()
+        started[0].set()
+        await ready.abort()
         await asyncio.wait_for(dispatcher.wait_for_batch(batch.batch_id), 10)
+    assert exited == len(expected_waiters) and dispatcher._network._value == 16
+    sent = sorted(s["target_id"] for s in handler.sent_log)
+    assert sent == (["10001"] if disconnect else sorted(["10001", *groups]))
     item = await store.get_item(slow_id)
     assert item.status == ("pending" if disconnect else "completed")
     assert (await dispatcher.get_batch(batch.batch_id)).aborted_items == int(disconnect)
