@@ -849,3 +849,100 @@ async def test_failed_correction_survives_until_commit_before_release(
     await release(feed, current)
     assert [p[1] for p in feed.posts] == ["10001"]
     assert not feed.d.publications.pending("100")
+
+
+@pytest.mark.parametrize("fault", ["rollback", "cancel", "lost_reply"])
+@pytest.mark.parametrize("video", [False, True])
+async def test_capture_correction_survives_interruption_and_monitor_reload(
+    feed, monkeypatch, fault, video
+):
+    m = await _dated_feed(feed)
+    now = utcnow()
+    await feed.channels.record_channel_disconnected(
+        "onebot", still_connected=False, at=now - timedelta(hours=1)
+    )
+    await feed.channels.record_channel_connected(
+        "onebot", at=now - timedelta(seconds=20)
+    )
+    first = post(103, age=1, video=video)
+
+    async def partial(*args, on_page, **kwargs):
+        await on_page([first])
+        return None
+
+    m.fetcher.fetch_user_dynamics.side_effect = partial
+    assert not await m._check_user_dynamic("100")
+    m.fetcher.fetch_user_dynamics.side_effect = None
+    original = m._timeline.transaction
+    interrupted = []
+
+    async def fail(uid, generation, apply):
+        async def intercept(db):
+            result = await apply(db)
+            if any(isinstance(row, DynamicTimelineCapture) for row in db.dirty):
+                await db.flush()
+                interrupted.append(True)
+                if fault == "cancel":
+                    raise asyncio.CancelledError
+                if fault == "rollback":
+                    raise OSError("temporary write failure")
+
+                def lost(_):
+                    raise ConnectionError("acknowledgement lost")
+
+                event.listen(db.sync_session, "after_commit", lost, once=True)
+            return result
+
+        return await original(uid, generation, intercept)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(m._timeline, "transaction", fail)
+        m.fetcher.fetch_user_dynamics.return_value = (
+            [post(103, age=120, video=video)],
+            None,
+        )
+        if fault == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await m._check_user_dynamic("100")
+        else:
+            assert not await m._check_user_dynamic("100")
+    assert interrupted == [True] and m.last_dynamic_ids["100"] == 100
+    m = await feed.start(groups=["10001", "10002", "10003"])
+    # The missing post may no longer appear on the first page.
+    await poll(m, [post(100, age=600)])
+    assert not feed.posts and m.last_dynamic_ids["100"] == 103
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert row["event_type"] == ("video" if video else "dynamic")
+    await release(feed, row)
+    assert [p[1] for p in feed.posts] == ["10001"]
+    assert not feed.d.publications.pending("100")
+    assert not feed.d.publications.uncommitted_pages
+
+
+async def test_first_capture_rollback_cannot_promote_unknown_snapshot(
+    feed, monkeypatch
+):
+    m = await feed.start()
+    original = feed.d.store.worker_transaction
+
+    @asynccontextmanager
+    async def rollback(db):
+        async with original(db):
+            yield
+            await db.flush()
+            raise OSError("abort first insert")
+
+    first = post(103, reliable=False)
+    first.title = first.body_text = "首次正文"
+    with monkeypatch.context() as patch:
+        patch.setattr(feed.d.store, "worker_transaction", rollback)
+        m.fetcher.fetch_user_dynamics.return_value = [first], None
+        assert not await m._check_user_dynamic("100")
+    m = await feed.start(groups=["10001", "10002"])
+    await poll(m, [post(103)])
+    assert not feed.posts
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    await release(feed, row)
+    assert len(feed.posts) == 1 and feed.posts[0][1] == "10001"
+    assert "首次正文" in feed.posts[0][2]
+    assert not feed.d.publications.uncommitted_pages

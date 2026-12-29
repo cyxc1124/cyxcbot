@@ -163,6 +163,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self._bump_check_generation(uid)
         if self._timeline:
             self._timeline.pins.forget(uid)
+            self._timeline.dispatcher.publications.uncommitted_pages.pop(uid, None)
         self.last_dynamic_ids.pop(uid, None)
         self.initialized_uids.pop(uid, None)
         self.pinned_dynamic_ids.pop(uid, None)

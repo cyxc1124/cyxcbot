@@ -78,9 +78,19 @@ class PinTracker:
             config.dynamic_monitor_user_mapping.get(uid, []),
         )
         order = self.begin()
+        evidence = []
+
+        async def collect_page(rows):
+            # The fetcher's result is unique by ID. A second copy on the
+            # same page can carry an earlier timestamp for the ordinary post.
+            evidence.extend(rows)
+
         try:
             result = await m.fetcher.fetch_user_dynamics(
-                uid, cookie=config.bilibili_cookie or None, after_id=None
+                uid,
+                cookie=config.bilibili_cookie or None,
+                after_id=None,
+                on_page=collect_page,
             )
         except Exception:
             result = None
@@ -93,7 +103,7 @@ class PinTracker:
                 "unverifiable", "无法核实当前置顶，等待重新确认"
             )
         items, pin = result
-        async with self.timeline.publications(uid, generation, items):
+        async with self.timeline.publications(uid, generation, evidence or items):
             return await self._validate_round(item, ctx, order, generation, items, pin)
 
     async def _validate_round(self, item, ctx, order, generation, items, pin):

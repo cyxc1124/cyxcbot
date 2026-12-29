@@ -8,10 +8,10 @@ from unittest.mock import AsyncMock
 import pytest
 from nonebot.adapters.onebot.v11.exception import ActionFailed
 from sqlalchemy import event, select
+from test_dynamic_push_queue import _dated_feed, poll, post, release
 from test_dynamic_push_queue import api_env as api_env
 from test_dynamic_push_queue import feed as feed
 from test_dynamic_push_queue import plugin as plugin
-from test_dynamic_push_queue import poll, post, release
 from test_dynamic_push_queue import qq as qq
 from test_push_admin_contract import _api, _selection
 from test_push_policy import TIMEOUT, _patch
@@ -780,8 +780,6 @@ async def test_in_progress_release_rechecks_observed_break_after_rollback(
 
 @pytest.mark.parametrize("video", [False, True])
 async def test_pin_validation_narrows_post_even_before_next_poll(feed, video):
-    from test_dynamic_push_queue import _dated_feed
-
     m = await _dated_feed(feed)
     await poll(m, *page(40, last=100))
     await reconnect(feed)
@@ -798,3 +796,103 @@ async def test_pin_validation_narrows_post_even_before_next_poll(feed, video):
     (corrected,) = (await _api(feed.env, "queue"))["items"]
     await release(feed, corrected)
     assert [t[1] for t in feed.posts[2:]] == ["10001"]
+
+
+@pytest.mark.parametrize("phase", ["before_insert", "while_paging", "after_read"])
+@pytest.mark.parametrize("video", [False, True])
+async def test_pin_time_rechecked_across_capture_handoff(
+    feed, monkeypatch, phase, video
+):
+    m = await _dated_feed(feed)
+    await poll(m, *page(40, last=100))
+    await reconnect(feed)
+    first = post(103, video=video)
+    first.is_pinned = True
+    first.title = first.body_text = "首次正文"
+    entered, resume, observed = (asyncio.Event() for _ in range(3))
+    name = {
+        "before_insert": "_capture_page",
+        "while_paging": "_stage",
+        "after_read": "_admit",
+    }[phase]
+    original = getattr(m._timeline, name)
+
+    async def block(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(m._timeline, name, block)
+    m.fetcher.fetch_user_dynamics.return_value = [first, post(100, age=600)], 103
+    polling = asyncio.create_task(m._check_user_dynamic("100"))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        (pin,) = await pins(feed)
+        item = await feed.d.store.get_item(pin["id"])
+
+        async def read_pin(*args, **kwargs):
+            observed.set()
+            return page(103, last=100, old=120)
+
+        m.fetcher.fetch_user_dynamics.side_effect = read_pin
+        validating = asyncio.create_task(m._handler.validate_before_release(item))
+        await asyncio.wait_for(observed.wait(), 5)
+        if phase != "after_read":
+            assert (await asyncio.wait_for(validating, 5)).status == "valid"
+    finally:
+        resume.set()
+    assert await asyncio.wait_for(polling, 5)
+    assert (await asyncio.wait_for(validating, 5)).status == "valid"
+    await asyncio.wait_for(m._drain_pending_deliveries(), 5)
+    assert not feed.posts
+    (regular,) = [
+        r
+        for r in (await _api(feed.env, "queue"))["items"]
+        if r["event_type"] != "pinned"
+    ]
+    assert regular["event_type"] == ("video" if video else "dynamic")
+    assert "首次正文" in regular["summary"]
+    await release(feed, regular)
+    assert [p[1] for p in feed.posts] == ["10001"]
+    assert not feed.d.publications.pending("100")
+
+
+@pytest.mark.parametrize("pinned_first", [True, False])
+async def test_pin_recheck_uses_earliest_time_before_page_deduplication(
+    feed, pinned_first
+):
+    from utils.bilibili_api import DynamicFetcher
+
+    m = await _dated_feed(feed)
+    await poll(m, *page(40, last=100))
+    await reconnect(feed)
+    untrusted = post(103, reliable=False)
+    untrusted.is_pinned = True
+    await poll(m, [untrusted, post(100, age=600)], 103)
+    (pin,) = await pins(feed)
+
+    def entry(age, pinned):
+        modules = {
+            "module_author": {
+                "mid": 100,
+                "name": "作者",
+                "pub_ts": int(utcnow().timestamp()) - age,
+            },
+            "module_dynamic": {"desc": {"text": "复核正文"}},
+        }
+        if pinned:
+            modules["module_tag"] = {"text": "置顶"}
+        return {"id_str": "103", "type": "DYNAMIC_TYPE_WORD", "modules": modules}
+
+    m.fetcher = DynamicFetcher(object())
+    m.fetcher._fetch_user_dynamic_page = AsyncMock(
+        return_value={
+            "items": [entry(1, pinned_first), entry(120, not pinned_first)],
+            "has_more": False,
+        }
+    )
+    await release(feed, pin)
+    assert sorted(p[1] for p in feed.posts) == ["10001", "10002"]
+    (ordinary,) = (await _api(feed.env, "queue"))["items"]
+    await release(feed, ordinary)
+    assert [p[1] for p in feed.posts[2:]] == ["10001"]
