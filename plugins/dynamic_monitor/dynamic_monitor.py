@@ -27,6 +27,9 @@ from shared.notify.delivery import (
     retain_recipients,
     valid_snapshot_time,
 )
+from shared.push.dispatcher import PushDispatcher, get_push_dispatcher
+from shared.push.execution import can_prepare_push
+from shared.push.types import PLUGIN_DYNAMIC_MONITOR
 from utils.bilibili_api import DynamicFetcher
 from utils.screenshot import (
     close_screenshot_service,
@@ -42,8 +45,10 @@ from .check_logic import (
 )
 from .config import Config
 from .poll_scheduler import register_poll_job, remove_poll_job
+from .push_handler import DynamicPushHandler
 from .sender import DynamicSender
 from .state_store import DynamicMonitorStateStore
+from .timeline import DynamicTimeline, StalePoll
 
 # 全局截图并发与排队上限；超出并发时排队等待，不降级跳过
 _SCREENSHOT_CONCURRENCY = 2
@@ -90,9 +95,14 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     _monitor_label = "动态监控"
     _delivery_task_name = "动态投递"
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, dispatcher: PushDispatcher | None = None):
         super().__init__()
         self.config = config
+        self.dispatcher = dispatcher
+        self._timeline: DynamicTimeline | None = None
+        self._handler: DynamicPushHandler | None = None
+        self._stopped = False
+        self._poll_tasks: set[asyncio.Task] = set()
         self.last_dynamic_ids: Dict[str, int] = {}  # UID -> 最后动态ID
         self.initialized_uids: Dict[str, bool] = {}  # UID -> 是否已完成首次基准记录
         self.pinned_dynamic_ids: Dict[str, Optional[int]] = {}  # UID -> 当前置顶动态ID
@@ -144,6 +154,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return self._uid_list()
 
     async def _check_target(self, target_id: str) -> bool:
+        if self._timeline is None or self._stopped:
+            return False
         return await self._check_user_dynamic(target_id)
 
     def _remove_uid(self, uid: str) -> None:
@@ -220,6 +232,20 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             logger.warning("动态监控: 未登录 B 站，动态可能无法获取")
 
         await self._load_persisted_states()
+        await self._connect_queue()
+
+    async def _connect_queue(self):
+        self.dispatcher = self.dispatcher or get_push_dispatcher()
+        self._timeline = DynamicTimeline(self)
+        for uid in self._uid_list():
+            try:
+                await self._timeline.migrate(uid, self._check_generation.get(uid, 0))
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "UP 主 {} 快照迁移未完成，保留原记录等待重试", uid
+                )
+        self._handler = DynamicPushHandler(self)
+        self.dispatcher.register_handler(PLUGIN_DYNAMIC_MONITOR, self._handler)
 
     async def _load_persisted_states(self):
         """从 DB 恢复监控状态"""
@@ -365,10 +391,9 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
     async def start_monitoring(self):
         """启动监控 - 使用APScheduler定时任务"""
-        self.is_running = True
-
-        # 初始化资源
+        self._stopped = False
         await self.init_resources()
+        self.is_running = True
 
         logger.info(
             "UP主动态监控已启动，{}模式，目标周期: {}秒",
@@ -396,6 +421,15 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         """停止监控"""
         logger.info("正在停止UP主动态监控...")
         self.is_running = False
+        self._stopped = True
+        if (
+            self._handler is not None
+            and self.dispatcher.get_handler(PLUGIN_DYNAMIC_MONITOR) is self._handler
+        ):
+            self.dispatcher.unregister_handler(PLUGIN_DYNAMIC_MONITOR)
+        for task in list(self._poll_tasks):
+            task.cancel()
+        await asyncio.gather(*list(self._poll_tasks), return_exceptions=True)
 
         remove_poll_job()
         await self._cancel_reload_tasks()
@@ -408,7 +442,48 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         logger.info("UP主动态监控已完全停止")
 
     async def _check_user_dynamic(self, uid: str) -> bool:
-        return await self._coalesce_delivery_check(uid, self._check_user_dynamic_once)
+        if self._stopped:
+            return False
+        # Standalone callers without initialized resources still own legacy snapshots.
+        check = self._collect if self._timeline else self._check_user_dynamic_once
+        return await self._coalesce_delivery_check(uid, check)
+
+    async def _collect(self, uid):
+        if not self._is_active_uid(uid):
+            return True
+        self.checks_total += 1
+        generation = self._check_generation.get(uid, 0)
+        task = asyncio.create_task(self._timeline.collect(uid, generation))
+        self._poll_tasks.add(task)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if self._stopped:
+                return False
+            raise
+        except StalePoll:
+            return False
+        except Exception:
+            logger.opt(exception=True).warning(
+                "UP 主 {} 采集未完成，保留未提交的进度", uid
+            )
+            return False
+        finally:
+            self._poll_tasks.discard(task)
+
+    async def _poll_pin(self, uid, generation, items, pinned):
+        current = self.pinned_dynamic_ids.get(uid)
+        if current == pinned:
+            return
+        dynamic = find_pinned_dynamic(items, pinned) if pinned else None
+        if dynamic and should_notify_pinned_change(pinned, current):
+            self._spawn_delivery_task(
+                self._deliver_pinned_change(uid, dynamic, pinned, current, generation),
+                target=(uid, generation),
+            )
+        else:
+            self.pinned_dynamic_ids[uid] = pinned
+            await self._persist_state(uid, check_generation=generation)
 
     async def _check_user_dynamic_once(self, uid: str) -> bool:
         """检查单个UP主的动态，成功返回 True，拉取失败返回 False。"""
@@ -659,6 +734,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
         async with self._screenshot_queue_semaphore:
             async with self._screenshot_semaphore:
+                if not can_prepare_push():
+                    return None
                 if not self.config.enable_screenshot:
                     logger.debug(
                         "动态 {} 截图已关闭（排队期间配置变更），跳过截图",
@@ -1031,7 +1108,9 @@ async def start_dynamic_monitor():
 
         except Exception:
             logger.opt(exception=True).error("启动动态监控失败")
-            dynamic_monitor_instance = None
+            failed, dynamic_monitor_instance = dynamic_monitor_instance, None
+            if failed is not None:
+                await failed.stop_monitoring()
 
 
 async def stop_dynamic_monitor():

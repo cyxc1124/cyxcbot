@@ -1,0 +1,485 @@
+"""Bilibili polling through the platform, HTTP admin and the real outbound adapter."""
+
+import asyncio
+import json
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+from test_push_admin_api import api_env as api_env
+from test_push_admin_contract import _api, _selection
+from test_push_legacy_time import plugin as plugin
+from test_push_policy import INTERVAL, TIMEOUT, _patch
+from test_push_transport_gateway import qq as qq
+
+from shared.adapter import outbound
+from shared.db.defaults import utcnow
+from shared.db.models import DynamicMonitorState, DynamicTimelineCapture
+from shared.push import CHANNEL_ONEBOT, media
+from utils.bilibili_api import DynamicFetcher, DynamicItem
+
+
+def post(number=201, *, age=0, video=False, reliable=True):
+    item = DynamicItem(
+        number,
+        100,
+        "测试作者",
+        (utcnow() - timedelta(seconds=age)).timestamp(),
+        8 if video else 4,
+        title=f"作品 {number}",
+        body_text=f"内容 {number}",
+        timestamp_from_api=reliable,
+    )
+    if video:
+        item.url = f"https://www.bilibili.com/video/BV{number}"
+    return item
+
+
+@pytest.fixture
+async def feed(api_env, plugin, tmp_path, monkeypatch):
+    module = plugin("dynamic_monitor", "dynamic_monitor")
+    d = api_env["dispatcher"]
+    monkeypatch.setattr(plugin("dynamic_monitor"), "get_session", d.session)
+    monkeypatch.setattr(media, "PUSH_MEDIA_DIR", tmp_path / "media")
+    await _patch(api_env, {INTERVAL: 1})
+    posts = []
+
+    async def group(*, group_id, message, **kw):
+        posts.append(("group", str(group_id), str(message)))
+        return {"message_id": len(posts)}
+
+    async def user(*, user_id, message, **kw):
+        posts.append(("user", str(user_id), str(message)))
+        return {"message_id": len(posts)}
+
+    bot = SimpleNamespace(send_group_msg=group, send_private_msg=user)
+    monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: [bot])
+    monitors = []
+
+    async def start(
+        *, groups=("10001",), users=(), baseline=True, pin=None, screenshots=False
+    ):
+        config = module.Config(
+            dynamic_monitor_mapping={"100": list(groups)},
+            dynamic_monitor_user_mapping={"100": list(users)},
+            enable_screenshot=screenshots,
+        )
+        monitor = module.DynamicMonitor(config, dispatcher=d)
+        monitor.fetcher = DynamicFetcher(object())
+        monitor.fetcher.fetch_user_dynamics = AsyncMock(return_value=([], pin))
+        monitor.sender = module.DynamicSender(config.message_templates)
+        await monitor._load_persisted_states()
+        await monitor._connect_queue()
+        monitor.is_running = True
+        monitors.append(monitor)
+        if baseline and not monitor.initialized_uids["100"]:
+            assert await monitor._check_user_dynamic("100")
+        return monitor
+
+    yield SimpleNamespace(
+        start=start,
+        posts=posts,
+        bot=bot,
+        d=d,
+        env=api_env,
+        channels=api_env["ch_svc"],
+        module=module,
+    )
+    for m in monitors:
+        await m._drain_pending_deliveries()
+
+
+async def poll(m, items, pin=None):
+    m.fetcher.fetch_user_dynamics.return_value = items, pin
+    result = await m.run_manual_check(["100"])
+    assert result == {"checked": ["100"], "failed": []}
+    await m._drain_pending_deliveries()
+
+
+async def release(feed, *items, **options):
+    result = await _api(
+        feed.env,
+        "queue/release",
+        {"items": [_selection(item) for item in items], **options},
+    )
+    if result["batch"]:
+        await feed.d.wait_for_batch(result["batch"]["id"])
+    return result
+
+
+@pytest.mark.parametrize("timeout", [0, 240])
+async def test_restart_holds_old_post_and_recent_video_but_not_online_news(
+    feed, timeout
+):
+    await _patch(feed.env, {TIMEOUT: timeout})
+    m = await feed.start(screenshots=True)
+    m._fetch_dynamic_screenshot = AsyncMock(return_value=b"post")
+    await poll(m, [post(203), post(202, video=True, age=600), post(201, age=14400)])
+    assert m.last_dynamic_ids["100"] == 203
+    assert len(feed.posts) == m._fetch_dynamic_screenshot.await_count == 1
+    assert "203" in feed.posts[0][2]
+    assert (await _api(feed.env, "summary"))["pending_count"] == 2
+    queue = await _api(feed.env, "queue?category=bilibili_dynamic")
+    rows = {row["event_type"]: row for row in queue["items"]}
+    assert queue["total"] == queue["pending_total"] == 2
+    assert rows["video"]["source_url"].endswith("/BV202")
+    assert all(
+        row["handler_available"] and row["enqueue_reason"] == "offline_backlog"
+        for row in rows.values()
+    )
+    m2 = await feed.start(screenshots=True)
+    m2._fetch_dynamic_screenshot = m._fetch_dynamic_screenshot
+    await poll(m2, [post(203), post(202), post(201)])
+    assert len(feed.posts) == 1
+    await release(
+        feed, rows["dynamic"], command_id="first", expected_interval_seconds=1
+    )
+    await release(
+        feed, rows["dynamic"], command_id="first", expected_interval_seconds=1
+    )
+    assert len(feed.posts) == 2 and "201" in feed.posts[-1][2]
+    await _api(feed.env, "queue/ignore", {"items": [_selection(rows["video"])]})
+    assert (await _api(feed.env, "summary"))["pending_count"] == 0
+    assert (await _api(feed.env, "records?trigger_mode=manual"))["total"] == 2
+
+
+@pytest.mark.parametrize("reliable,age", [(False, 0), (True, -3600)])
+async def test_untrusted_time_becomes_pending(feed, reliable, age):
+    m = await feed.start()
+    await poll(m, [post(age=age, reliable=reliable)])
+    (item,) = (await _api(feed.env, "queue"))["items"]
+    assert item["event_time"] is None and not item["event_time_reliable"]
+    assert not feed.posts
+    await release(feed, item)
+    assert len(feed.posts) == 1 and "发布时间未知" in feed.posts[0][2]
+
+
+async def test_online_cutoff_before_render_and_manual_release(feed):
+    c = feed.channels
+    await c.record_channel_disconnected(
+        CHANNEL_ONEBOT, still_connected=False, at=utcnow() - timedelta(hours=6)
+    )
+    await c.record_channel_connected(CHANNEL_ONEBOT, at=utcnow() - timedelta(hours=5))
+    await _patch(feed.env, {TIMEOUT: 240})
+    m = await feed.start(screenshots=True)
+    m._fetch_dynamic_screenshot = AsyncMock(return_value=b"pic")
+    await poll(m, [post(age=14400)])
+    (item,) = (await _api(feed.env, "queue"))["items"]
+    assert item["enqueue_reason"] == "online_timeout"
+    assert not feed.posts and not m._fetch_dynamic_screenshot.await_count
+    await release(feed, item)
+    assert len(feed.posts) == m._fetch_dynamic_screenshot.await_count == 1
+
+
+async def test_rollback_keeps_page_but_does_not_publish_or_advance(feed, monkeypatch):
+    m = await feed.start()
+    m.fetcher.fetch_user_dynamics.return_value = [post()], None
+    original = feed.d.stage_event
+
+    async def fail(*a, **kw):
+        await original(*a, **kw)
+        raise RuntimeError("rollback before cursor")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(feed.d, "stage_event", fail)
+        assert not await m._check_user_dynamic("100")
+    async with feed.d.session() as db:
+        assert (await db.get(DynamicMonitorState, "100")).last_dynamic_id == 0
+        assert await db.get(DynamicTimelineCapture, ("100", "201"))
+    assert not feed.posts and m.last_dynamic_ids["100"] == 0
+    assert (await _api(feed.env, "queue?status=all"))["total"] == 0
+    await poll(m, [])
+    assert len(feed.posts) == 1 and m.last_dynamic_ids["100"] == 201
+
+
+async def test_first_subscription_then_paginated_retry_preserves_scope(feed):
+    m = await feed.start(baseline=False)
+    await poll(m, [post(100)])
+    assert not feed.posts and m.last_dynamic_ids["100"] == 100
+    m.fetcher = DynamicFetcher(object())
+
+    def make(number):
+        return {
+            "id_str": str(number),
+            "modules": {
+                "module_author": {
+                    "mid": 100,
+                    "name": "测试作者",
+                    "pub_ts": int(utcnow().timestamp()),
+                }
+            },
+        }
+
+    pages = AsyncMock(
+        side_effect=[
+            {"items": [make(203)], "has_more": True, "offset": "2"},
+            None,
+            {"items": [make(202), make(100)]},
+        ]
+    )
+    m.fetcher._fetch_user_dynamic_page = pages
+    assert not await m._check_user_dynamic("100")
+    assert m.last_dynamic_ids["100"] == 100 and not feed.posts
+    m.config.dynamic_monitor_mapping["100"].append("10002")
+    await feed.channels.record_channel_disconnected("onebot", still_connected=False)
+    await feed.channels.record_channel_connected("onebot")
+    assert await m._check_user_dynamic("100")
+    await m._drain_pending_deliveries()
+    assert m.last_dynamic_ids["100"] == 203 and not feed.posts
+    recent = next(
+        r for r in (await _api(feed.env, "queue"))["items"] if r["event_id"] == "203"
+    )
+    assert [t["target_id"] for t in recent["targets"]] == ["10001"]
+    async with feed.d.session() as db:
+        assert not list(await db.scalars(select(DynamicTimelineCapture)))
+
+
+async def test_legacy_snapshot_consumed_once_without_replay(feed):
+    data = dict(
+        dynamic_id=201,
+        is_pinned=False,
+        event_type="video",
+        message=[{"type": "text", "data": {"text": "历史正文"}}],
+        groups=["10001"],
+        users=[],
+        at_all=False,
+    )
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            DynamicMonitorState(
+                uid="100",
+                initialized=True,
+                last_dynamic_id=100,
+                pending_deliveries=json.dumps([data]),
+            )
+        )
+    m = await feed.start()
+    assert not m._pending_targets and m.last_dynamic_ids["100"] == 201
+    await feed.start()
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert not feed.posts and row["event_type"] == "video" and row["event_time"] is None
+    await release(feed, row)
+    assert feed.posts == [("group", "10001", "历史正文")]
+
+
+async def test_late_disconnect_between_pages_and_new_targets_cannot_gain_approval(feed):
+    m = await feed.start(users=["20001"])
+
+    async def page(*a, **kw):
+        await feed.channels.record_channel_disconnected("onebot", still_connected=False)
+        await feed.channels.record_channel_connected("onebot")
+        m.config.dynamic_monitor_mapping["100"].append("10002")
+        return [post()], None
+
+    m.fetcher.fetch_user_dynamics = page
+    assert await m._check_user_dynamic("100")
+    await m._drain_pending_deliveries()
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert not feed.posts and row["target_counts"]["pending"] == 2
+    await release(feed, row)
+    assert {(k, v) for k, v, _ in feed.posts} == {("group", "10001"), ("user", "20001")}
+
+
+async def test_pending_members_are_never_replaced_during_page_fetch(feed):
+    from shared.push.subscriptions import update_subscriptions
+
+    m = await feed.start(groups=["10001", "10002"])
+
+    async def feed_changed(*args, **kwargs):
+        for names in (["10002"], ["10001", "10002", "10003"]):
+            async with feed.d.session() as db, db.begin():
+                await update_subscriptions(
+                    db,
+                    "dynamic_monitor",
+                    "100",
+                    {("group", n) for n in names},
+                    previous={("group", "10001"), ("group", "10002")},
+                )
+        return [post()], None
+
+    m.fetcher.fetch_user_dynamics = feed_changed
+    assert await m._check_user_dynamic("100")
+    await m._drain_pending_deliveries()
+    assert [sent[1] for sent in feed.posts] == ["10002"]
+
+
+async def test_lost_post_commit_handoff_does_not_create_a_second_plan(
+    feed, monkeypatch
+):
+    m = await feed.start()
+    with monkeypatch.context() as patch:
+        patch.setattr(feed.d, "start_auto", lambda event: None)
+        await poll(m, [post()])
+    assert not feed.posts
+    await feed.d.store.recover_interrupted_items()
+    await poll(m, [post()])
+    assert not feed.posts
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    await release(feed, row)
+    assert len(feed.posts) == 1
+
+
+async def test_cancel_poll_during_fetch_does_not_advance_or_send(feed, monkeypatch):
+    m = await feed.start()
+    block = asyncio.Event()
+
+    async def hold(*args, **kwargs):
+        block.set()
+        await asyncio.Future()
+
+    m.fetcher.fetch_user_dynamics = hold
+    monkeypatch.setattr(feed.module, "remove_poll_job", lambda: None)
+    task = asyncio.create_task(m._check_user_dynamic("100"))
+    await asyncio.wait_for(block.wait(), 3)
+    await asyncio.wait_for(m.stop_monitoring(), 3)
+    assert not await task
+    assert m.last_dynamic_ids["100"] == 0 and not feed.posts
+    assert feed.d.get_handler("dynamic_monitor") is None
+
+
+async def test_source_order_survives_slow_render(feed):
+    m = await feed.start(screenshots=True)
+    started, done = asyncio.Event(), asyncio.Event()
+
+    async def render(item):
+        if item.id == 201:
+            started.set()
+            await done.wait()
+        return b"card"
+
+    m._fetch_dynamic_screenshot = render
+    m.fetcher.fetch_user_dynamics.return_value = [post(201)], None
+    try:
+        assert await m._check_user_dynamic("100")
+        await asyncio.wait_for(started.wait(), 3)
+        m.fetcher.fetch_user_dynamics.return_value = [post(202)], None
+        assert await asyncio.wait_for(m._check_user_dynamic("100"), 3)
+        assert m.last_dynamic_ids["100"] == 202 and not feed.posts
+    finally:
+        done.set()
+        await m._drain_pending_deliveries()
+    assert (
+        len(feed.posts) == 2 and "201" in feed.posts[0][2] and "202" in feed.posts[1][2]
+    )
+
+
+async def test_queued_screenshot_observes_shorter_live_deadline(feed, monkeypatch):
+    m = await feed.start(screenshots=True)
+    c = feed.channels
+    await c.record_channel_disconnected(
+        "onebot", still_connected=False, at=utcnow() - timedelta(minutes=10)
+    )
+    await c.record_channel_connected("onebot", at=utcnow() - timedelta(minutes=9))
+    m._screenshot_semaphore = asyncio.Semaphore(0)
+    queued = asyncio.Event()
+    capture = AsyncMock(return_value=(b"card", None, None))
+    monkeypatch.setattr(feed.module, "get_dynamic_screenshot", capture)
+    original = m._fetch_dynamic_screenshot
+
+    async def observe(*a, **kw):
+        queued.set()
+        return await original(*a, **kw)
+
+    m._fetch_dynamic_screenshot = observe
+    m.fetcher.fetch_user_dynamics.return_value = [post(age=120)], None
+    try:
+        assert await m._check_user_dynamic("100")
+        await asyncio.wait_for(queued.wait(), 3)
+        await _patch(feed.env, {TIMEOUT: 1})
+    finally:
+        m._screenshot_semaphore.release()
+        await asyncio.wait_for(m._drain_pending_deliveries(), 5)
+    assert not feed.posts and not capture.await_count
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert row["enqueue_reason"] == "online_timeout"
+
+
+@pytest.mark.parametrize("kind", ["group", "user"])
+async def test_qq_recovers_after_onebot_success_without_repeat(feed, qq, kind):
+    _, _, _, official, _ = qq
+    c = feed.channels
+    await c.record_channel_disconnected("official_qq", still_connected=False)
+    m = await feed.start(
+        groups=["10001", "OPENID_B"] if kind == "group" else ["10001"],
+        users=["OPENID_B"] if kind == "user" else [],
+    )
+    await poll(m, [post()])
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert row["target_counts"]["sent"] == row["target_counts"]["pending"] == 1
+    assert len(feed.posts) == 1 and not official
+    await c.record_channel_connected("official_qq")
+    await poll(m, [post()])
+    assert not official
+    await release(feed, row)
+    detail = await _api(feed.env, f"queue/{row['id']}")
+    assert detail["status"] == "completed" and detail["target_counts"]["sent"] == 2
+    assert len(feed.posts) == len(official) == 1
+    assert "OPENID_B" in official[0][1]
+
+
+async def test_legacy_qq_resumes_only_the_unconfirmed_body(feed, qq):
+    from nonebot.adapters.onebot.v11 import Message
+
+    from shared.notify.delivery import PendingDelivery
+
+    _, _, _, official, _ = qq
+    message = Message("原始正文")
+    old = PendingDelivery(message, ["OPENID_B"], [], True)
+    data = dict(
+        old.to_data(), dynamic_id=202, is_pinned=False, group_starts={"OPENID_B": 1}
+    )
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            DynamicMonitorState(
+                uid="100",
+                initialized=True,
+                last_dynamic_id=199,
+                pending_deliveries=json.dumps([data]),
+            )
+        )
+    await feed.start(groups=["OPENID_B"])
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert row["targets"][0]["part_progress"] == 1
+    assert not official
+    await release(feed, row)
+    assert len(official) == 1 and official[0][1].endswith("/messages")
+    assert [
+        a["part_key"]
+        for a in (await _api(feed.env, f"queue/{row['id']}"))["delivery_attempts"]
+        if a["status"] == "confirmed"
+    ][-1] == "body:0"
+
+
+async def test_pending_after_failed_legacy_import_cannot_bypass_queue(
+    feed, monkeypatch
+):
+    data = dict(
+        dynamic_id=201,
+        is_pinned=False,
+        groups=["10001"],
+        users=[],
+        at_all=False,
+        message=[{"type": "text", "data": {"text": "历史"}}],
+    )
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            DynamicMonitorState(
+                uid="100",
+                initialized=True,
+                last_dynamic_id=100,
+                pending_deliveries=json.dumps([data]),
+            )
+        )
+    with monkeypatch.context() as patch:
+        patch.setattr(feed.d.store, "enqueue", AsyncMock(side_effect=OSError("busy")))
+        m = await feed.start()
+        assert not await m._check_user_dynamic("100")
+        m.fetcher.fetch_user_dynamics.assert_not_awaited()
+        async with feed.d.session() as db:
+            assert json.loads(
+                (await db.get(DynamicMonitorState, "100")).pending_deliveries
+            ) == [data]
+    await poll(m, [post()])
+    assert not feed.posts and (await _api(feed.env, "summary"))["pending_count"] == 1
