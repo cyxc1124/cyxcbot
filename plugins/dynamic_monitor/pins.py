@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from contextlib import nullcontext
 from itertools import count
 from typing import TYPE_CHECKING
 
@@ -11,7 +12,7 @@ from shared.db.models import DynamicMonitorState
 from shared.push.collection import CollectionContext
 from shared.push.contracts import ReleaseValidationResult
 from shared.push.decisions import next_pin_round
-from shared.push.permit import pending_expiry
+from shared.push.permit import pending_expiry, pending_pin_change
 from shared.push.pin_origins import pin_origins_with_receipts
 from shared.push.subscriptions import capture_subscriptions
 from shared.push.types import (
@@ -46,6 +47,20 @@ class PinTracker:
     def baseline(self, ctx, order):
         self._baselines[ctx.source_key] = ctx
         self._applied[ctx.source_key] = order
+
+    async def reconcile(self, uid, generation):
+        async with self._locks[uid]:
+            await self.timeline.reconcile(uid, generation)
+
+    def poll_fence(self, uid, order, pin):
+        previous = self.monitor.pinned_dynamic_ids.get(uid)
+        if (
+            previous is not None
+            and previous != pin
+            and order > self._applied.get(uid, 0)
+        ):
+            return pending_pin_change(uid, previous)
+        return nullcontext()
 
     async def validate(self, item):
         """Never reuse a finished lookup for a later release or network attempt."""
@@ -115,6 +130,7 @@ class PinTracker:
         uid = ctx.source_key
         async with self._locks[uid]:
             self.timeline.check(uid, generation)
+            await self.timeline.reconcile(uid, generation)
             if order <= self._applied.get(uid, 0):
                 return False
             current = self.monitor.pinned_dynamic_ids.get(uid)
@@ -133,6 +149,9 @@ class PinTracker:
             if current != pin:
                 # An admission failure must not promote a retry to an online change.
                 self._baselines.pop(uid, None)
+            # An older lookup must not supersede this observation if COMMIT
+            # succeeded but the calling task never received its result.
+            self._applied[uid] = order
             plan = await self.timeline.transaction(uid, generation, save)
             self.timeline.check(uid, generation)
             self.monitor.pinned_dynamic_ids[uid] = pin

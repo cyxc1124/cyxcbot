@@ -6,6 +6,7 @@ from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import event, select
 from test_dynamic_push_queue import api_env as api_env
 from test_dynamic_push_queue import feed as feed
 from test_dynamic_push_queue import plugin as plugin
@@ -15,7 +16,8 @@ from test_push_admin_contract import _api, _selection
 from test_push_policy import TIMEOUT, _patch
 
 from shared.db.defaults import utcnow
-from shared.db.models import DynamicMonitorState
+from shared.db.models import DynamicMonitorState, DynamicTimelineCapture, PushAttempt
+from shared.push.permit import SubmissionPermit
 from shared.push.types import CHANNEL_OFFICIAL_QQ, CHANNEL_ONEBOT
 
 
@@ -442,3 +444,172 @@ async def test_real_resource_lifetime_uses_only_platform_sender(feed, monkeypatc
     assert m.session.closed and not m._poll_tasks
     assert feed.d.get_handler("dynamic_monitor") is None
     assert not await m._check_user_dynamic("100")
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_pin_commit_without_ack_recovers_without_restart(
+    feed, monkeypatch, cancel
+):
+    m = await start(feed)
+    await reconnect(feed)
+    stage = feed.d.stage_event
+
+    async def lose_reply(request, **kw):
+        plan = await stage(request, **kw)
+        task = asyncio.current_task()
+
+        def lost(_):
+            if cancel:
+                task.cancel()
+            else:
+                raise ConnectionError("commit reply lost")
+
+        event.listen(kw["session"].sync_session, "after_commit", lost, once=True)
+        return plan
+
+    with monkeypatch.context() as patch:
+        patch.setattr(feed.d, "stage_event", lose_reply)
+        m.fetcher.fetch_user_dynamics.return_value = page(200)
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await m._check_user_dynamic("100")
+        else:
+            assert not await m._check_user_dynamic("100")
+    (old,) = await pins(feed)
+    assert old["event_id"] == "200"
+    async with feed.d.session() as db:
+        assert (await db.get(DynamicMonitorState, "100")).pinned_queue_item_id == old[
+            "id"
+        ]
+    items, pin = page(300)
+    items.append(post(1001))
+    for _ in range(2):
+        await poll(m, items, pin)
+    assert len(feed.posts) == 1 and "1001" in feed.posts[0][2]
+    (current,) = await pins(feed)
+    assert current["event_id"] == "300"
+    assert not (await release(feed, old))["accepted_ids"]
+    async with feed.d.session() as db:
+        state = await db.get(DynamicMonitorState, "100")
+        assert (
+            state.last_dynamic_id,
+            state.pinned_dynamic_id,
+            state.pinned_queue_item_id,
+        ) == (1001, 300, current["id"])
+        assert not (await db.scalars(select(DynamicTimelineCapture))).all()
+
+
+@pytest.mark.parametrize("group", ["10001", "OPENID_B"])
+@pytest.mark.parametrize("change", [100, 300])
+async def test_reserved_body_cannot_change_recipient_baseline(feed, qq, group, change):
+    m = await start(feed, groups=[group])
+    await reconnect(feed, CHANNEL_ONEBOT if group.isdigit() else CHANNEL_OFFICIAL_QQ)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+
+    async def lookup(*args, **kwargs):
+        async with feed.d.session() as db:
+            reserved = await db.scalar(
+                select(PushAttempt.id).filter_by(status="reserved", part_key="body:0")
+            )
+        return page(change if reserved else 200)
+
+    m.fetcher.fetch_user_dynamics.side_effect = lookup
+    await release(feed, old)
+    m.fetcher.fetch_user_dynamics.side_effect = None
+    expired = await _api(feed.env, f"queue/{old['id']}")
+    assert [(a["part_key"], a["status"]) for a in expired["delivery_attempts"]] == [
+        ("body:0", "not_sent")
+    ]
+    assert [r["event_id"] for r in await pins(feed)] == (
+        ["300"] if change == 300 else []
+    )
+    assert not qq[3] and not feed.posts
+    await poll(m, *page(200))
+    assert len(qq[3]) + len(feed.posts) == 1 and not await pins(feed)
+
+
+async def test_poll_fences_pin_before_first_write_without_stopping_post(
+    feed, monkeypatch
+):
+    m = await start(feed)
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+    validate = m._handler.validate_before_release
+    transaction = m._timeline.transaction
+    valid = SubmissionPermit.valid
+    checked, resume, writing, finish, retried = (asyncio.Event() for _ in range(5))
+    approvals = []
+
+    async def after_check(*args, **kw):
+        result = await validate(*args, **kw)
+        async with feed.d.session() as db:
+            reserved = await db.scalar(
+                select(PushAttempt.id).filter_by(status="reserved")
+            )
+        if reserved and result.status == "valid":
+            checked.set()
+            await resume.wait()
+        return result
+
+    async def wait_for_writer(*args, **kw):
+        writing.set()
+        await finish.wait()
+        return await transaction(*args, **kw)
+
+    def observe_permit(permit, attempt_id):
+        allowed = valid(permit, attempt_id)
+        if resume.is_set() and not finish.is_set():
+            approvals.append(allowed)
+            retried.set()
+        return allowed
+
+    monkeypatch.setattr(m._handler, "validate_before_release", after_check)
+    monkeypatch.setattr(SubmissionPermit, "valid", observe_permit)
+    batch = await _api(feed.env, "queue/release", {"items": [_selection(old)]})
+    try:
+        await asyncio.wait_for(checked.wait(), 4)
+        monkeypatch.setattr(m._timeline, "transaction", wait_for_writer)
+        m.fetcher.fetch_user_dynamics.return_value = [post(1001)], None
+        checking = asyncio.create_task(m._check_user_dynamic("100"))
+        await asyncio.wait_for(writing.wait(), 4)
+        resume.set()
+        await asyncio.wait_for(retried.wait(), 4)
+    finally:
+        resume.set()
+        finish.set()
+    assert await checking
+    await asyncio.wait_for(feed.d.wait_for_batch(batch["batch"]["id"]), 4)
+    await m._drain_pending_deliveries()
+    assert approvals and not any(approvals)
+    assert len(feed.posts) == 1 and "1001" in feed.posts[0][2]
+    detail = await _api(feed.env, f"queue/{old['id']}")
+    assert detail["status"] == "expired"
+    assert [a["status"] for a in detail["delivery_attempts"]] == ["not_sent"]
+
+
+async def test_unpin_during_transport_keeps_confirmed_receipt(feed, monkeypatch):
+    m = await start(feed)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    send = feed.bot.send_group_msg
+
+    async def delayed(**kwargs):
+        entered.set()
+        await resume.wait()
+        return await send(**kwargs)
+
+    monkeypatch.setattr(feed.bot, "send_group_msg", delayed)
+    m.fetcher.fetch_user_dynamics.return_value = page(200)
+    assert await m._check_user_dynamic("100")
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        m.fetcher.fetch_user_dynamics.return_value = page(None)
+        assert await asyncio.wait_for(m._check_user_dynamic("100"), 4)
+    finally:
+        resume.set()
+    await m._drain_pending_deliveries()
+    (row,) = (await _api(feed.env, "queue?status=expired"))["items"]
+    detail = await _api(feed.env, f"queue/{row['id']}")
+    assert [a["status"] for a in detail["delivery_attempts"]] == ["confirmed"]
+    assert len(feed.posts) == 1

@@ -19,7 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from shared.adapter.ids import live_room_number
-from shared.push.types import PLUGIN_LIVE_MONITOR, dedupe_kind_for_event_type
+from shared.push.types import (
+    EVENT_TYPE_PINNED,
+    PLUGIN_DYNAMIC_MONITOR,
+    PLUGIN_LIVE_MONITOR,
+    dedupe_kind_for_event_type,
+)
 
 type _Scope = tuple[object, ...]
 _PENDING = "push.pending_invalidations"
@@ -114,6 +119,17 @@ async def wait_pending_abort(batch_id: int) -> None:
     gate = _fence(("batch", batch_id))
     while gate.writers:
         await gate.open.wait()
+
+
+@contextmanager
+def pending_pin_change(uid: str, previous: int):
+    """Retire the observed pin before the poll can wait for a writer or a round ID."""
+    gate = _fence(("pin", uid, str(previous)))
+    gate.close()
+    try:
+        yield
+    finally:
+        gate.release()
 
 
 @contextmanager
@@ -306,6 +322,11 @@ class SubmissionPermit(SubmissionGuard):
             ("target", target.id),
             ("batch", batch_id),
         ]
+        if (
+            item.source_plugin == PLUGIN_DYNAMIC_MONITOR
+            and item.event_type == EVENT_TYPE_PINNED
+        ):
+            scopes.append(("pin", item.source_key, item.event_id))
         if item.source_plugin == PLUGIN_LIVE_MONITOR:
             recipient = live_recipient(
                 item.source_key, item.event_type, item.event_id, member[-1]

@@ -7,7 +7,7 @@ from itertools import batched
 
 from sqlalchemy import case, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import with_expression
+from sqlalchemy.orm import aliased, with_expression
 
 from shared.adapter.ids import normalize_target_id
 from shared.db.models import (
@@ -16,6 +16,7 @@ from shared.db.models import (
     PushQueueItem,
     PushQueueTarget,
 )
+from shared.push.permit import LocalReservation
 from shared.push.types import (
     EVENT_TYPE_PINNED,
     PLATFORM_BILIBILI,
@@ -29,7 +30,9 @@ from shared.push.types import (
 class _PinRound:
     # Legacy baselines belonged to the individual payload, not its siblings.
     previous: dict[int, tuple[int | None, dict]] = field(default_factory=dict)
-    targets: list[tuple[int, PushQueueTarget]] = field(default_factory=list)
+    targets: list[tuple[int, PushQueueTarget, LocalReservation | None]] = field(
+        default_factory=list
+    )
 
 
 def _legacy_origins(raw: str | None) -> tuple[int | None, dict]:
@@ -90,6 +93,7 @@ async def _load_rounds(
     ) & ~attempt.where(PushAttempt.part_key == "body:0").exists()
     # An unknown body can require a later revert even without a confirmed
     # receipt. A live reservation is considered only by readers of the pin.
+    reserved = aliased(PushAttempt)
     fact = case(
         (
             body.where(
@@ -98,19 +102,28 @@ async def _load_rounds(
             "possible",
         ),
         (legacy_body, "possible"),
-        (body.where(PushAttempt.status == "reserved").exists(), "reserved"),
+        (reserved.id.is_not(None), "reserved"),
         (attempt.exists(), "none"),
     )
     for ids in batched(owners, 400):
-        targets = await db.scalars(
-            select(t)
+        targets = await db.execute(
+            select(t, reserved.batch_id, reserved.claim_token, reserved.id)
+            .outerjoin(
+                reserved,
+                (reserved.target_pk == t.id)
+                & (reserved.status == "reserved")
+                & reserved.part_key.startswith("body:"),
+            )
             .where(t.item_id.in_(ids))
             .order_by(t.item_id, t.id)
             .options(with_expression(t.pin_body_fact, fact))
             .execution_options(populate_existing=True)
         )
-        for target in targets:
-            owners[target.item_id].targets.append((target.item_id, target))
+        for target, batch, token, attempt_id in targets:
+            reservation = (
+                LocalReservation(batch, target.id, token, attempt_id) if token else None
+            )
+            owners[target.item_id].targets.append((target.item_id, target, reservation))
     return rounds
 
 
@@ -128,7 +141,11 @@ async def load_pin_facts(db: AsyncSession, items: Iterable[PushQueueItem]) -> No
         item._pin_round = rounds.get((item.source_key, item.event_id), _PinRound())
 
 
-def _has_pin_body(target: PushQueueTarget, include_in_flight: bool) -> bool:
+def _has_pin_body(
+    target: PushQueueTarget,
+    include_in_flight: bool,
+    reservation: LocalReservation | None,
+) -> bool:
     if target.status == TARGET_STATUS_SENT:
         return True
     if target.pin_body_fact is not None:
@@ -136,6 +153,9 @@ def _has_pin_body(target: PushQueueTarget, include_in_flight: bool) -> bool:
             include_in_flight
             and target.in_flight_part is not None
             and target.pin_body_fact == "reserved"
+            # take_permit drops this proof synchronously at transport entry.
+            # Missing proof (including after restart) remains ambiguous.
+            and not (reservation and reservation.pending())
         )
     # Legacy receipts without per-part attempts.
     return (
@@ -149,13 +169,13 @@ def _merge_origins(
     state: DynamicMonitorState, current: _PinRound, *, include_in_flight: bool
 ) -> dict[str, list]:
     origins = dict(state.pin_origins or {})
-    for item_id, target in current.targets:
+    for item_id, target, reservation in current.targets:
         key = f"{target.target_type}:{normalize_target_id(target.target_id)}"
         saved = origins.get(key)
         if saved and saved[0] != target.subscription_id:
             # A previous incarnation's receipt cannot replace a new baseline.
             continue
-        if _has_pin_body(target, include_in_flight):
+        if _has_pin_body(target, include_in_flight, reservation):
             origins[key] = [target.subscription_id, state.pinned_dynamic_id]
         elif key not in origins and state.pin_origins is None:
             default, overrides = current.previous[item_id]
@@ -191,7 +211,7 @@ def pin_origins_with_receipts(
         raw = item.payload_json if state.pin_origins is None else None
         current = _PinRound(
             {item.id: _legacy_origins(raw)},
-            [(item.id, target) for target in item.targets],
+            [(item.id, target, None) for target in item.targets],
         )
     if item.id not in current.previous or (
         state.pinned_queue_item_id is not None

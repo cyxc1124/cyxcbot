@@ -25,7 +25,7 @@
 
 ## 功能
 
-机器草或某个 QQ 通道恢复后，B 站普通动态和新视频投稿的历史消息只进入待发送队列。持续在线时可以单独配置发送时限。离线置顶变更只保留最新有效提醒，放行前重新核实。首次订阅只建立基准，主动查询仍直接回复发起人。升级请同时保留数据库、`data/pending_media/` 和 `data/push_media/`。
+机器草或某个 QQ 通道恢复后，B 站普通动态和新视频投稿的历史消息只进入待发送队列。持续在线时可以单独配置发送时限。离线置顶变更只保留最新有效提醒，放行前重新核实。轮询确认取消或更换置顶后，等待写入数据库期间也会停止旧提醒的新投递。首次订阅只建立基准，主动查询仍直接回复发起人。升级请同时保留数据库、`data/pending_media/` 和 `data/push_media/`。
 
 - **B 站动态与直播推送**：新动态、置顶变化、新投稿和开播 / 下播通知，可推送到群聊或私聊；支持多账号扫码登录，查询请求轮换使用。轮询会翻页补齐自上次游标以来的动态。动态网页截图出现明显的重复平铺时，机器人会自动重截一次，仍异常则改发文案和可用原图。直播弹幕连接自动补齐缺失的 buvid3，兼容扫码登录 Cookie 并保留账号身份。见 [动态监控](docs/docs/plugins/dynamic-monitor.md)、[直播监控](docs/docs/plugins/live-monitor.md)、[账号配置](docs/docs/configuration/web-admin-setup.md#4-配置-b-站账号)。
 - **X 推文监控**：订阅博主，推送正文和媒体。重试时按目标核对正文和群提醒，旧回执不会算作新内容已送达。同一推文仍在重试时，退订再加入也会保留该地址的止发记录。需要 X API Bearer Token，可选用「系统 → 网络代理」中的代理。见 [X 推文监控](docs/docs/plugins/x-monitor.md)。
@@ -112,6 +112,8 @@ Windows 包在 [Releases](https://github.com/cyxc1124/cyxcbot/releases) 下载 `
 | `LOG_LEVEL` | 日志级别（默认 `INFO`） |
 
 完整列表见 [`env.example`](env.example) 和 [环境变量](docs/docs/configuration/env-vars.md)。升级前备份数据库和 `.env`，并保留原有 `WEB_SECRET_KEY`。从 1.x 升级见 [2.0 迁移说明](docs/docs/configuration/migration-2.0.md)。
+
+本分支启动时自动升级 B 站动态游标和置顶编号的存储。PostgreSQL 将两列扩展到 64 位，SQLite 沿用原表。升级和回退前请阅读[数据库迁移说明](shared/db/README.md#调度库和草稿库升级)。
 
 从 v3.3.4 升级到 v3.3.5 时无需新增数据库迁移。此版修复 B 站动态截图重复平铺问题，抖音图集最多尝试下载前 3 段实况视频并逐段发送。源码部署请按下方步骤更新依赖并安装 Chromium 160。bcrypt 5.1.0 已停止支持 Intel Mac。
 
