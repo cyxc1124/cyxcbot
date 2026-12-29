@@ -16,6 +16,10 @@ sidebar_position: 2
 
 使用隔离数据库和测试目标。不要把启动 `bot.py` 当作无副作用的检查：启动会连接配置的数据库、执行迁移并加载监控任务。
 
+### 推送管理接口
+
+在隔离环境运行 `./.venv/bin/pytest tests/test_push_admin*.py tests/test_push_policy.py`，核对[管理接口](./push-admin)的权限、版本冲突、离线保留、并发放行与忽略、中止后的迟到回执、设置撤销及热重载。协议交接由本地模拟对端接收。
+
 ### 推送队列与恢复
 
 `isolated_push_db` 和 `dispatcher_env` 在同一次 pytest 运行中复用空 SQLite 库的表结构。每个用例使用独立的临时文件和连接，仍可验证锁竞争、事务回滚和重启恢复。需要验证建表或迁移本身时，请单独创建测试库。PostgreSQL 继续按原有方式初始化。

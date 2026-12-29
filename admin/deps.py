@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from typing import Annotated, Optional
+from urllib.parse import quote
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -61,11 +62,21 @@ async def get_current_user(
 
 
 async def get_admin_user(
+    request: Request,
     user: Annotated[User, Depends(get_current_user)],
 ) -> User:
     if not user.is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Admin required"
+        )
+    # Cookies are shared by tabs. This precondition binds a stale page to
+    # its original operator without ever using that hint as authentication.
+    expected = request.headers.getlist("X-Cyxcbot-Expected-Admin")
+    if expected and expected != [quote(user.username, safe="~()*!.'-_")]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="管理员身份已变更，请重新登录后核实原操作",
+            headers={"X-Cyxcbot-Admin-Changed": "1"},
         )
     return user
 

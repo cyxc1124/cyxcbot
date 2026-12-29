@@ -6,6 +6,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from admin.schemas.push import PushSettingsResponse, PushSettingsUpdateRequest
 from shared.config.ai_image import CACHE_MAX_ENTRIES_DEFAULT, CACHE_MAX_ENTRIES_LIMIT
 from shared.config.message_templates import (
     DOUYIN_LINK_TEMPLATE_KEYS,
@@ -58,7 +59,7 @@ class AiImageVisionProviderResponse(BaseModel):
     api_key_configured: bool = False
 
 
-class SettingsResponse(BaseModel):
+class SettingsResponse(PushSettingsResponse):
     log_level: LogLevel = "INFO"
     log_file_level: LogLevel = "INFO"
     dynamic_monitor_interval: int
@@ -145,7 +146,8 @@ class CookieTestResultResponse(BaseModel):
     uid: Optional[str] = None
 
 
-class SettingsUpdateRequest(BaseModel):
+class SettingsUpdateRequest(PushSettingsUpdateRequest):
+    model_config = {"extra": "ignore"}
     log_level: Optional[LogLevel] = None
     log_file_level: Optional[LogLevel] = None
     dynamic_monitor_interval: Optional[int] = Field(default=None, ge=10, le=3600)

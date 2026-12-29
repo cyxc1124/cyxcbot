@@ -108,6 +108,7 @@ from shared.db.models import (
 from shared.logging.levels import default_log_levels, normalize_log_level
 from shared.push import policy
 from shared.push.after_commit import on_commit
+from shared.push.command_store import PolicyCommand
 from shared.security.crypto import decrypt_value, encrypt_value
 
 ReloadCallback = Callable[[AppConfigSnapshot], Awaitable[None]]
@@ -633,7 +634,16 @@ class ConfigService:
                 row = await session.get(SystemSetting, key)
                 return row.value if row else None
 
-    async def set_settings(self, values: dict[str, str]) -> None:
+    async def read_push_policy(self) -> policy.Policy:
+        async with get_session() as session:
+            return await policy.read_policy(session)
+
+    async def set_settings(
+        self, values: dict[str, str], *, push_command: PolicyCommand | None = None
+    ) -> tuple[dict, bool] | None:
+        decision = None
+        if push_command and (not values or values.keys() - set(policy.FIELDS)):
+            raise ValueError("推送设置需独立保存")
         if policy.VERSION_KEY in values:
             raise ValueError("推送设置版本由系统维护")
         async with get_session() as session:
@@ -641,6 +651,11 @@ class ConfigService:
                 if values.keys() & policy.FIELDS:
                     current = await policy.read_policy(session, lock=True)
                     self.observe_push_policy(current)
+                    if push_command:
+                        decision = await push_command.decide(session, current, values)
+                        result, replayed = decision
+                        if replayed or "version" not in result:
+                            return decision
                     saved = await policy.apply_policy_update(session, values, current)
                     values = {**values, policy.VERSION_KEY: str(saved.version)}
                     on_commit(session, lambda: self.observe_push_policy(saved))
@@ -650,6 +665,8 @@ class ConfigService:
                         row.value = value
                     else:
                         session.add(SystemSetting(key=key, value=value))
+
+        return decision
 
     async def _read_bilibili_accounts(self) -> tuple[BilibiliAccount, ...]:
         return load_accounts(
