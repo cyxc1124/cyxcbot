@@ -211,6 +211,36 @@ class DynamicTimeline:
         for key in keys:
             m._pending_targets.pop(key, None)
 
+    def _page_times(self, uid, items, cursor):
+        known, staged = {}, {}
+        observed = utcnow()
+        for item in items:
+            published = from_unix_timestamp(item.timestamp)
+            if not item.timestamp_from_api or not published or published > observed:
+                item.timestamp_from_api = False
+                item.timestamp = 0
+                continue
+            key = str(item.id)
+            times = staged if item.id > cursor else known
+            times[key] = min(times.get(key, published), published)
+        self.dispatcher.publications.remember(uid, staged)
+        return known
+
+    def _remember_page(self, uid, items, cursor, ctx, at_all):
+        # Freeze the full page before any cancellable work. A live DynamicItem
+        # or a later read of the config is not a snapshot of first observation.
+        pages = self.dispatcher.publications.uncommitted_pages
+        originals = {}
+        for item in items:
+            if item.id <= cursor:
+                continue
+            key = str(item.id)
+            pending = pages.setdefault(uid, {})
+            if key not in pending:
+                pending[key] = Capture(item, ctx, at_all).dump()
+            originals[key] = pending[key]
+        return originals
+
     async def _narrow_pending(self, uid, generation, known):
         await self.dispatcher.publications.narrow(
             uid, known, lambda apply: self.transaction(uid, generation, apply)
@@ -224,7 +254,7 @@ class DynamicTimeline:
         if event_id is None:
             for key, raw in publications.uncommitted_pages.get(uid, {}).items():
                 if int(key) > cursor:
-                    originals[key] = Capture.load(uid, raw)
+                    originals[key] = raw
         if not failed and not originals:
             return
         await self._narrow_pending(
@@ -234,27 +264,13 @@ class DynamicTimeline:
         )
         staged = {key for key in failed if int(key) > cursor}
         if staged or originals:
-            await self._capture_page(uid, generation, originals.values(), keys=staged)
+            await self._capture_page(uid, generation, originals, keys=staged)
 
-    async def _capture_page(self, uid, generation, posts, *, keys=()):
-        originals = {}
-        for post in posts:
-            originals.setdefault(str(post.dynamic.id), post)
+    async def _capture_page(self, uid, generation, originals, *, keys=()):
         keys = originals.keys() | set(keys)
-        if not keys:
-            return
-        publications = self.dispatcher.publications
-        try:
-            async with publications.lock(uid):
+        if keys:
+            async with self.dispatcher.publications.lock(uid):
                 await self._persist_page(uid, generation, originals, keys)
-        except Exception, asyncio.CancelledError:
-            # Do not let a failed first insert replace an unknown-time
-            # original with a later automatic candidate after restart.
-            if originals and self.monitor._check_still_valid(uid, generation):
-                failed = publications.uncommitted_pages.setdefault(uid, {})
-                for key, first in originals.items():
-                    failed.setdefault(key, first.dump())
-            raise
 
     async def _persist_page(self, uid, generation, originals, keys):
         publications = self.dispatcher.publications
@@ -273,10 +289,11 @@ class DynamicTimeline:
             for key in keys:
                 row = existing.get(key)
                 if row is None:
-                    if key in originals:
-                        post = originals[key].narrow(pending.get(key))
-                        db.add(table(uid=uid, dynamic_id=key, payload_json=post.dump()))
-                elif key in pending:
+                    if key not in originals:
+                        continue
+                    row = table(uid=uid, dynamic_id=key, payload_json=originals[key])
+                    db.add(row)
+                if key in pending:
                     first = Capture.load(uid, row.payload_json)
                     corrected = first.narrow(pending[key])
                     if corrected is not first:
@@ -284,10 +301,12 @@ class DynamicTimeline:
             return originals.keys() | existing.keys()
 
         saved = await self.transaction(uid, generation, persist)
-        if failed := publications.uncommitted_pages.get(uid):
-            for key in saved:
-                failed.pop(key, None)
-            if not failed:
+        if buffered := publications.uncommitted_pages.get(uid):
+            # A UID may have been removed and re-added while awaiting COMMIT.
+            for key, raw in originals.items():
+                if buffered.get(key) is raw:
+                    del buffered[key]
+            if not buffered:
                 del publications.uncommitted_pages[uid]
         publications.committed(
             uid, {key: pending[key] for key in saved if key in pending}
@@ -331,24 +350,12 @@ class DynamicTimeline:
             nonlocal paged
             paged = True
             self.check(uid, generation)
-            posts = []
-            staged = {}
-            known = {}
-            observed = utcnow()
-            for item in items:
-                published = from_unix_timestamp(item.timestamp)
-                if not item.timestamp_from_api or not published or published > observed:
-                    item.timestamp_from_api = False
-                    item.timestamp = 0
-                if item.id > cursor:
-                    posts.append(Capture(item, ctx, cfg.dynamic_at_all.get(uid, False)))
-                if item.timestamp_from_api:
-                    key = str(item.id)
-                    times = staged if item.id > cursor else known
-                    times[key] = min(times.get(key, published), published)
-            self.dispatcher.publications.remember(uid, staged)
+            known = self._page_times(uid, items, cursor)
+            originals = self._remember_page(
+                uid, items, cursor, ctx, cfg.dynamic_at_all.get(uid, False)
+            )
             await self._narrow_pending(uid, generation, known)
-            await self._capture_page(uid, generation, posts)
+            await self._capture_page(uid, generation, originals)
 
         result = await m.fetcher.fetch_user_dynamics(
             uid,
