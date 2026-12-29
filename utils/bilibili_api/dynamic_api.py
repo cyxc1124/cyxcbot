@@ -124,9 +124,10 @@ class DynamicFetcher:
                         if pinned_id is not None and pinned_id != item_id:
                             return None
                         pinned_id = item_id
-                    if dynamic.id not in dynamics:
-                        dynamics[dynamic.id] = dynamic
-                        parsed_page.append(dynamic)
+                    # Keep one result per post, but a repeated row can supply
+                    # earlier publication evidence for the original recipients.
+                    dynamics.setdefault(dynamic.id, dynamic)
+                    parsed_page.append(dynamic)
 
                 if on_page is not None:
                     await on_page(parsed_page)

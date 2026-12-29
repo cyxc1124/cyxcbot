@@ -6,6 +6,7 @@ from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
+from nonebot.adapters.onebot.v11.exception import ActionFailed
 from sqlalchemy import event, select
 from test_dynamic_push_queue import api_env as api_env
 from test_dynamic_push_queue import feed as feed
@@ -613,3 +614,92 @@ async def test_unpin_during_transport_keeps_confirmed_receipt(feed, monkeypatch)
     detail = await _api(feed.env, f"queue/{row['id']}")
     assert [a["status"] for a in detail["delivery_attempts"]] == ["confirmed"]
     assert len(feed.posts) == 1
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "confirmed", "unknown"])
+async def test_first_poll_after_restart_cannot_promote_an_unsettled_body(
+    feed, monkeypatch, outcome
+):
+    m = await start(feed)
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+    m = await feed.start()
+    m.fetcher.fetch_user_dynamics.return_value = page(200)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def delayed(**kwargs):
+        entered.set()
+        await resume.wait()
+        if outcome == "rejected":
+            raise ActionFailed(status="failed", retcode=100, message="拒绝")
+        if outcome == "unknown":
+            raise TimeoutError
+        return {"message_id": 1}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(feed.bot, "send_group_msg", delayed)
+        batch = await _api(feed.env, "queue/release", {"items": [_selection(old)]})
+        try:
+            await asyncio.wait_for(entered.wait(), 4)
+            assert await m._check_user_dynamic("100")
+            async with feed.d.session() as db:
+                state = await db.get(DynamicMonitorState, "100")
+                assert state.pin_origins["group:10001"][1] == 100
+        finally:
+            resume.set()
+            await asyncio.wait_for(feed.d.wait_for_batch(batch["batch"]["id"]), 5)
+    detail = await _api(feed.env, f"queue/{old['id']}")
+    assert [a["status"] for a in detail["delivery_attempts"]] == [outcome]
+    await poll(m, *page(100))
+    assert len(feed.posts) == int(outcome != "rejected")
+    assert not await pins(feed)
+
+
+@pytest.mark.parametrize("change", [None, 300])
+@pytest.mark.parametrize("group", ["10001", "OPEN_A"])
+async def test_old_pin_closed_before_ordinary_capture_even_if_same_id_returns(
+    feed, qq, monkeypatch, group, change
+):
+    m = await start(feed, groups=[group])
+    channel = CHANNEL_ONEBOT if group.isdigit() else CHANNEL_OFFICIAL_QQ
+    await reconnect(feed, channel)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    capture = m._timeline._capture_page
+
+    async def hold(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        await capture(*args, **kwargs)
+
+    monkeypatch.setattr(m._timeline, "_capture_page", hold)
+    await reconnect(feed, channel)
+    items, pin = page(change)
+    items.append(post(1001))
+    m.fetcher.fetch_user_dynamics.return_value = items, pin
+    checking = asyncio.create_task(m._check_user_dynamic("100"))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        m.fetcher.fetch_user_dynamics.return_value = page(200)
+        result = await _api(feed.env, "queue/release", {"items": [_selection(old)]})
+        assert not result["accepted_ids"] and result["batch"] is None
+        assert (await _api(feed.env, f"queue/{old['id']}"))["status"] == "expired"
+    finally:
+        resume.set()
+        assert await asyncio.wait_for(checking, 4)
+    await m._drain_pending_deliveries()
+    detail = await _api(feed.env, f"queue/{old['id']}")
+    assert not detail["delivery_attempts"]
+    assert len(feed.posts) + len(qq[3]) == 1
+    await reconnect(feed, channel)
+    await poll(m, *page(200))
+    assert not (await release(feed, old))["accepted_ids"]
+    if change is None:
+        assert not await pins(feed)
+    else:
+        (current,) = await pins(feed)
+        assert current["id"] != old["id"] and current["event_id"] == "200"
+        await release(feed, current)
+        assert len(feed.posts) + len(qq[3]) == 2

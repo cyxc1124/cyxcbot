@@ -20,9 +20,11 @@ from shared.db.defaults import utcnow
 from shared.db.models import (
     DynamicMonitorState,
     DynamicTimelineCapture,
+    PushAttempt,
     PushSubscriptionState,
 )
 from shared.push import CHANNEL_ONEBOT, media
+from shared.push.permit import SubmissionPermit
 from utils.bilibili_api import DynamicFetcher, DynamicItem
 
 
@@ -579,3 +581,176 @@ async def test_late_timestamp_only_narrows_original_scope(feed, committed, video
     await release(feed, row)
     assert [target for _, target, _ in feed.posts] == ["10001"]
     assert (await _api(feed.env, "summary"))["pending_count"] == 0
+
+
+async def _dated_feed(feed, *, screenshots=False):
+    now = utcnow()
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            PushSubscriptionState(
+                source_plugin="dynamic_monitor",
+                source_key="100",
+                members={"group:10001": "a" * 32, "group:10002": "b" * 32},
+                joined_at={
+                    "group:10001": (now - timedelta(hours=1)).isoformat(),
+                    "group:10002": (now - timedelta(seconds=30)).isoformat(),
+                },
+            )
+        )
+    m = await feed.start(
+        baseline=False, groups=["10001", "10002"], screenshots=screenshots
+    )
+    await poll(m, [post(100)])
+    return m
+
+
+@pytest.mark.parametrize("first_age", [None, 1])
+async def test_duplicate_rows_keep_earliest_time_and_first_body(feed, first_age):
+    m = await _dated_feed(feed)
+    m.fetcher = DynamicFetcher(object())
+
+    def entry(pk, age, body):
+        author = {"mid": 100, "name": "作者"}
+        if age is not None:
+            author["pub_ts"] = int(utcnow().timestamp()) - age
+        return {
+            "id_str": str(pk),
+            "type": "DYNAMIC_TYPE_WORD",
+            "modules": {
+                "module_author": author,
+                "module_dynamic": {"desc": {"text": body}},
+            },
+        }
+
+    m.fetcher._fetch_user_dynamic_page = AsyncMock(
+        side_effect=[
+            {
+                "items": [entry(103, first_age, "首份正文")],
+                "has_more": True,
+                "offset": "p2",
+            },
+            {
+                "items": [
+                    entry(103, 120, "后续正文"),
+                    entry(103, 2, "第三份"),
+                    entry(100, 600, "旧帖"),
+                ],
+                "has_more": False,
+            },
+        ]
+    )
+    assert await m._check_user_dynamic("100")
+    await m._drain_pending_deliveries()
+    assert not feed.posts
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    await release(feed, row)
+    assert [p[1] for p in feed.posts] == ["10001"]
+    assert "首份正文" in feed.posts[0][2] and "后续正文" not in feed.posts[0][2]
+
+
+@pytest.mark.parametrize("manual", [False, True])
+async def test_correction_while_rendering_withdraws_only_late_recipient(feed, manual):
+    m = await _dated_feed(feed, screenshots=True)
+    if not manual:
+        now = utcnow()
+        await feed.channels.record_channel_disconnected(
+            "onebot", still_connected=False, at=now - timedelta(hours=2)
+        )
+        await feed.channels.record_channel_connected(
+            "onebot", at=now - timedelta(hours=1)
+        )
+    rendering, resume = asyncio.Event(), asyncio.Event()
+
+    async def screenshot(item):
+        rendering.set()
+        await resume.wait()
+        return b"image"
+
+    m._fetch_dynamic_screenshot = screenshot
+    m.fetcher.fetch_user_dynamics.return_value = [post(103, video=True, age=2)], None
+    assert await m._check_user_dynamic("100")
+    if manual:
+        (row,) = (await _api(feed.env, "queue"))["items"]
+        releasing = asyncio.create_task(release(feed, row))
+    try:
+        await asyncio.wait_for(rendering.wait(), 4)
+        m.fetcher.fetch_user_dynamics.return_value = [post(103, age=120)], None
+        assert await m._check_user_dynamic("100")
+    finally:
+        resume.set()
+        if manual:
+            await asyncio.wait_for(releasing, 5)
+        await m._drain_pending_deliveries()
+    assert [p[1] for p in feed.posts] == ["10001"]
+
+
+async def test_correction_fences_existing_permit_before_writer(feed, monkeypatch):
+    m = await _dated_feed(feed)
+    await poll(m, [post(103, reliable=False)])
+    (old,) = (await _api(feed.env, "queue"))["items"]
+    validate = m._handler.validate_before_release
+    transaction = m._timeline.transaction
+    checked, resume, writing, finish, retried = (asyncio.Event() for _ in range(5))
+    valid = SubmissionPermit.valid
+    allowed = []
+
+    async def pause(*args, **kw):
+        result = await validate(*args, **kw)
+        async with feed.d.session() as db:
+            reserved = await db.scalar(
+                select(PushAttempt.id).filter_by(status="reserved")
+            )
+        if reserved and result.status == "valid":
+            checked.set()
+            await resume.wait()
+        return result
+
+    async def writer(*args, **kw):
+        writing.set()
+        await finish.wait()
+        return await transaction(*args, **kw)
+
+    def probe(permit, attempt):
+        ok = valid(permit, attempt)
+        if resume.is_set() and not finish.is_set():
+            allowed.append(ok)
+            retried.set()
+        return ok
+
+    monkeypatch.setattr(m._handler, "validate_before_release", pause)
+    monkeypatch.setattr(SubmissionPermit, "valid", probe)
+    batch = await _api(feed.env, "queue/release", {"items": [_selection(old)]})
+    try:
+        await asyncio.wait_for(checked.wait(), 4)
+        monkeypatch.setattr(m._timeline, "transaction", writer)
+        m.fetcher.fetch_user_dynamics.return_value = [post(103, age=120)], None
+        checking = asyncio.create_task(m._check_user_dynamic("100"))
+        await asyncio.wait_for(writing.wait(), 4)
+        resume.set()
+        await asyncio.wait_for(retried.wait(), 4)
+    finally:
+        resume.set()
+        finish.set()
+    assert await checking
+    await asyncio.wait_for(feed.d.wait_for_batch(batch["batch"]["id"]), 5)
+    assert allowed and not any(allowed)
+    assert [p[1] for p in feed.posts] == ["10001"]
+
+
+async def test_unchanged_repeat_keeps_permit_and_skips_writer(feed, monkeypatch):
+    m = await _dated_feed(feed)
+    await poll(m, [post(103, reliable=False)])
+    earlier = post(103, age=120)
+    await poll(m, [earlier])
+    (queued,) = (await _api(feed.env, "queue"))["items"]
+    item = await feed.d.store.get_item(queued["id"])
+    eligible = next(t for t in item.targets if t.target_id == "10001")
+    permit = SubmissionPermit(1, item, eligible, 1, watch_policy=False)
+    await permit.begin()
+    writes = AsyncMock(wraps=m._timeline.transaction)
+    monkeypatch.setattr(m._timeline, "transaction", writes)
+    await poll(m, [earlier, post(103, age=80)])
+    writes.assert_not_awaited()
+    assert permit.take(1)
+    await release(feed, queued)
+    assert [p[1] for p in feed.posts] == ["10001"]

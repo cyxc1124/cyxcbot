@@ -197,7 +197,11 @@ class PinTracker:
             if state.pinned_queue_item_id
             else None
         )
-        saved = pin_origins_with_receipts(state, previous)
+        # While the same pin is current, an in-flight body can still be
+        # explicitly rejected. Only a transition needs a provisional baseline.
+        saved = pin_origins_with_receipts(
+            state, previous, include_in_flight=current != pin
+        )
         origins = {}
         for name, sub in scope.items():
             old = saved.get(name)
