@@ -36,6 +36,9 @@ class _Fence:
 
     def close(self):
         self.generation += 1
+        self.hold()
+
+    def hold(self):
         self.writers += 1
         self.open.clear()
 
@@ -114,6 +117,31 @@ async def wait_pending_abort(batch_id: int) -> None:
     gate = _fence(("batch", batch_id))
     while gate.writers:
         await gate.open.wait()
+
+
+@contextmanager
+def pending_publications(proofs):
+    """Pause protocol entry while comparing dates, retiring only changed events."""
+    gates = {key: _fence(_event_scope(proof)) for key, proof in proofs.items()}
+    for gate in gates.values():
+        gate.hold()
+
+    def retain_only(changed):
+        for key in gates.keys() - changed:
+            gates.pop(key).release()
+        for gate in gates.values():
+            gate.generation += 1
+
+    try:
+        yield retain_only
+    except Exception, asyncio.CancelledError:
+        # Even failure of the initial comparison requires a fresh check.
+        for gate in gates.values():
+            gate.generation += 1
+        raise
+    finally:
+        for gate in gates.values():
+            gate.release()
 
 
 @contextmanager
@@ -281,7 +309,9 @@ class SubmissionGuard:
             await blocked.open.wait()
 
     def unchanged(self) -> bool:
-        return self._generation == tuple(gate.generation for gate in self._gates)
+        return not self.waiting and self._generation == tuple(
+            gate.generation for gate in self._gates
+        )
 
 
 def settlement_guard(batch_id: int, item) -> SubmissionGuard:

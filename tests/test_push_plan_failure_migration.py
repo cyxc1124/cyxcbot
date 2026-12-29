@@ -21,6 +21,11 @@ pytestmark = pytest.mark.parametrize(
 )
 
 
+def _inferred_sqlite_version(revision):
+    # SQLite INTEGER already satisfies the 64-bit cursor revision.
+    return "bf23e378ab04" if revision == "16211a17a54e" else revision
+
+
 def _version(db):
     return db.exec_driver_sql(
         "SELECT version_num FROM alembic_version"
@@ -77,7 +82,9 @@ def test_plan_failure_migration_resumes_and_repairs(
             db.exec_driver_sql("DELETE FROM alembic_version")
         repair_alembic_version_if_needed(str(engine.url))
         with engine.connect() as db:
-            assert _version(db) == after
+            assert _version(db) == _inferred_sqlite_version(after)
+        if _inferred_sqlite_version(after) != after:
+            command.downgrade(cfg, after)
 
 
 @pytest.mark.parametrize(
@@ -158,7 +165,7 @@ def test_plan_failure_migration_accepts_compatible_constraints(
         db.exec_driver_sql("DELETE FROM alembic_version")
     repair_alembic_version_if_needed(str(engine.url))
     with engine.begin() as db:
-        assert _version(db) == revision
+        assert _version(db) == _inferred_sqlite_version(revision)
         assert db.exec_driver_sql(
             f"SELECT {column} FROM {_TABLE} ORDER BY target_pk"
         ).all() == [(1,), (None,)]

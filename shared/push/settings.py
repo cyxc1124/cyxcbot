@@ -59,11 +59,15 @@ def is_dynamic_post(event) -> bool:
     )
 
 
-def online_deadline(event, minutes: int) -> datetime | None:
+def online_deadline(
+    event, minutes: int, *, corrected: datetime | None = None
+) -> datetime | None:
     """Return the last automatic-delivery boundary in UTC, independent of job leases."""
     if not minutes or not is_dynamic_post(event):
         return None
     published = ensure_utc(event.event_time)
     if published is None or not event.event_time_reliable:
         raise ValueError("无法确认原始发布时间")
+    if corrected is not None:
+        published = min(published, ensure_utc(corrected))
     return published + timedelta(minutes=minutes)

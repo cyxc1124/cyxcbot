@@ -6,6 +6,8 @@
 import asyncio
 import json
 import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from typing import List, Optional
 
 import aiohttp
@@ -59,6 +61,7 @@ class DynamicFetcher:
         cookie: Optional[str] = None,
         *,
         after_id: int | None = None,
+        on_page: Callable[[list[DynamicItem]], Awaitable[None]] | None = None,
     ) -> Optional[tuple[List[DynamicItem], Optional[int]]]:
         """Fetch the first page, or all pages back to the monitor's cursor."""
         if not self.session:
@@ -71,34 +74,76 @@ class DynamicFetcher:
         try:
             while True:
                 page = await self._fetch_user_dynamic_page(uid, cookie, offset)
-                if page is None:
+                if not isinstance(page, dict) or not isinstance(
+                    page.get("items"), list
+                ):
+                    return None
+                has_more = page.get("has_more", False)
+                if has_more not in (True, False) or (has_more and not page["items"]):
                     return None
 
                 reached_cursor = False
-                for item in page.get("items") or []:
-                    try:
-                        tag = item.get("modules", {}).get("module_tag")
-                        is_pinned = isinstance(tag, dict) and tag.get("text") == "置顶"
-                        raw_id = item.get("id_str")
-                        item_id = int(raw_id) if raw_id else None
-                        if not offset and is_pinned and item_id is not None:
-                            pinned_id = item_id
-                        if (
-                            after_id is not None
-                            and not is_pinned
-                            and item_id is not None
-                        ):
-                            reached_cursor |= item_id <= after_id
-                        dynamic = await self._parse_dynamic_item(item, uid, is_pinned)
-                        if dynamic:
-                            dynamics.setdefault(dynamic.id, dynamic)
-                    except Exception as exc:
-                        logger.warning("解析动态项失败 {}: {}", uid, exc)
+                parsed_page = []
+                for item in page["items"]:
+                    if not isinstance(item, dict) or not isinstance(
+                        item.get("modules"), dict
+                    ):
+                        return None
+                    tag = item["modules"].get("module_tag")
+                    if tag is not None and (
+                        not isinstance(tag, dict)
+                        or not isinstance(tag.get("text"), str)
+                    ):
+                        return None
+                    is_pinned = bool(tag and tag["text"] == "置顶")
+                    raw_id = item.get("id_str")
+                    if (
+                        not isinstance(raw_id, (int, str))
+                        or not str(raw_id).isascii()
+                        or not str(raw_id).isdigit()
+                    ):
+                        return None
+                    item_id = int(raw_id)
+                    if not 0 < item_id < 2**63:
+                        return None
+                    if after_id is not None and not is_pinned and item_id <= after_id:
+                        reached_cursor = True
+                    # 只有明确归直播监控处理的条目允许跳过。其余解析失败保留整轮游标。
+                    if item.get("type") in (
+                        "DYNAMIC_TYPE_LIVE_RCMD",
+                        "DYNAMIC_TYPE_LIVE",
+                    ):
+                        continue
+                    dynamic = await self._parse_dynamic_item(item, uid, is_pinned)
+                    if dynamic is None:
+                        logger.warning(
+                            "UP 主 {} 的动态 {} 解析失败，保留监控进度", uid, item_id
+                        )
+                        return None
+                    if not offset and is_pinned:
+                        if pinned_id is not None and pinned_id != item_id:
+                            return None
+                        pinned_id = item_id
+                    # Keep one result per post, but a repeated row can supply
+                    # earlier publication evidence for the original recipients.
+                    dynamics.setdefault(dynamic.id, dynamic)
+                    parsed_page.append(dynamic)
 
-                if after_id is None or reached_cursor or not page.get("has_more"):
+                if on_page is not None:
+                    await on_page(parsed_page)
+                if after_id is None or reached_cursor:
                     break
-                offset = str(page.get("offset") or "")
-                if offset in seen_offsets:
+                if "has_more" not in page and page.get("offset"):
+                    # A continuation without an end marker cannot seal the scan.
+                    return None
+                if not has_more:
+                    break
+                offset = page.get("offset")
+                if (
+                    not isinstance(offset, str)
+                    or not offset.strip()
+                    or offset in seen_offsets
+                ):
                     logger.warning("B 站动态翻页游标缺失或重复，保留监控进度: {}", uid)
                     return None
                 seen_offsets.add(offset)
@@ -315,9 +360,19 @@ class DynamicFetcher:
 
             author_type = author_info.get("type", "AUTHOR_TYPE_NORMAL")
 
-            # 缺少发布时间时仍需为排序和展示提供时间，不能将回退值用于订阅判断。
-            published_at = author_module.get("pub_ts") or item.get("pub_ts")
-            timestamp = published_at if published_at is not None else int(time.time())
+            # 单条时间字段异常不能让整条动态被跳过，仍需交给管理员决定。
+            timestamp = 0
+            for value in (author_module.get("pub_ts"), item.get("pub_ts")):
+                try:
+                    if isinstance(value, str):
+                        value = int(value)
+                    if type(value) in (int, float) and value > 0:
+                        datetime.fromtimestamp(value, tz=timezone.utc)
+                        timestamp = value
+                        break
+                except ValueError, OSError, OverflowError:
+                    continue
+            timestamp_from_api = timestamp > 0
 
             # 提取动态类型 - 只需基本类型信息用于描述
             bili_dynamic_type = item.get("type", "DYNAMIC_TYPE_WORD")
@@ -401,7 +456,6 @@ class DynamicFetcher:
                 uid=int(author_uid),
                 name=name,
                 timestamp=timestamp,
-                timestamp_from_api=published_at is not None,
                 dynamic_type=dynamic_type,
                 title=title,
                 content=content,
@@ -420,6 +474,7 @@ class DynamicFetcher:
                     key: (modules.get("module_stat", {}).get(key) or {}).get("count", 0)
                     for key in ("like", "comment", "forward")
                 },
+                timestamp_from_api=timestamp_from_api,
             )
 
             if live_room_id:

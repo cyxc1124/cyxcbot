@@ -4,9 +4,13 @@ import json
 from typing import Callable, Dict, Optional
 
 from nonebot_plugin_orm import get_session
-from sqlalchemy import literal, select
+from sqlalchemy import delete, literal, select
 
-from shared.db.models import DynamicMonitorState, PushSubscriptionState
+from shared.db.models import (
+    DynamicMonitorState,
+    DynamicTimelineCapture,
+    PushSubscriptionState,
+)
 from shared.notify.delivery import (
     PendingDelivery,
     pending_event_time,
@@ -136,6 +140,7 @@ class DynamicMonitorStateStore:
     async def delete(self, uid: str) -> None:
         async with get_session() as session:
             async with session.begin():
+                await session.execute(delete(DynamicTimelineCapture).filter_by(uid=uid))
                 row = await session.get(DynamicMonitorState, uid)
                 if row:
                     await session.delete(row)

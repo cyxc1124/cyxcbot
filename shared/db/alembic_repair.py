@@ -28,6 +28,8 @@ from shared.db.dispatch_schema import (
     JOB,
     pending_dispatch_ddl,
 )
+from shared.db.dynamic_id_schema import COLUMNS as DYNAMIC_IDS
+from shared.db.dynamic_id_schema import wide_dynamic_ids
 from shared.db.plan_evidence_schema import (
     EVIDENCE_COLUMNS,
     EXECUTION_INDEX,
@@ -53,6 +55,8 @@ _ASYNC_URL_PREFIXES = (
 
 
 class SchemaProbe(Protocol):
+    def has_wide_dynamic_ids(self) -> bool: ...
+
     def table_exists(self, table: str) -> bool: ...
 
     def column_exists(self, table: str, column: str) -> bool: ...
@@ -65,6 +69,9 @@ class SchemaProbe(Protocol):
 class _InspectorProbe:
     def __init__(self, inspector: Inspector) -> None:
         self._inspector = inspector
+
+    def has_wide_dynamic_ids(self) -> bool:
+        return wide_dynamic_ids(self._inspector) == DYNAMIC_IDS.keys()
 
     def table_exists(self, table: str) -> bool:
         return table in self._inspector.get_table_names()
@@ -149,7 +156,9 @@ def infer_alembic_revision(probe: SchemaProbe) -> str:
             probe.column_exists(table, col) for table, col in EVIDENCE_COLUMNS
         ) and probe.index_exists(RECORD, EXECUTION_INDEX):
             if probe.column_exists(PLAN, "terminal_rejected"):
-                return "16211a17a54e"
+                return (
+                    "bf23e378ab04" if probe.has_wide_dynamic_ids() else "16211a17a54e"
+                )
             return "4bcf829e01d7"
         return "3e7d01b5ac92"
     if probe.column_exists("shared_db_pushdeliveryrecord", "counted_as_aborted"):

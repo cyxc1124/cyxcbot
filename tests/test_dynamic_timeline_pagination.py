@@ -72,3 +72,35 @@ async def test_incomplete_history_is_not_returned(monkeypatch, second_page):
         AsyncMock(return_value=SimpleNamespace(id=15, timestamp=15)),
     )
     assert await fetcher.fetch_user_dynamics("123", after_id=11) is None
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        {},
+        {"items": "error"},
+        {"items": [row("broken", pinned=True)]},
+        {"items": [row(-1)]},
+        {"items": [{"id_str": "505"}]},
+        {"items": [{"id_str": "505", "modules": {"module_tag": "置顶"}}]},
+        {"items": [row(5)], "has_more": "false"},
+    ],
+)
+async def test_incomplete_feed_cannot_confirm_cancellation(page):
+    fetcher = DynamicFetcher(object())
+    fetcher._fetch_user_dynamic_page = AsyncMock(return_value=page)
+    assert await fetcher.fetch_user_dynamics("123") is None
+
+
+async def test_explicitly_empty_feed_or_live_item_can_complete():
+    fetcher = DynamicFetcher(object())
+    fetcher._fetch_user_dynamic_page = AsyncMock(
+        side_effect=[
+            {"items": []},
+            {"items": [{**row(6), "type": "DYNAMIC_TYPE_LIVE_RCMD"}, row(5)]},
+        ]
+    )
+    assert await fetcher.fetch_user_dynamics("123") == ([], None)
+    result, pin = await fetcher.fetch_user_dynamics("123", after_id=4)
+    assert [item.id for item in result] == [5]
+    assert pin is None
