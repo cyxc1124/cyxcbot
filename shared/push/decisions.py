@@ -380,6 +380,29 @@ async def orphaned_event_ids(db: AsyncSession) -> list[int]:
     return sorted(orphaned)
 
 
+async def dynamic_publication_cutoffs(
+    db: AsyncSession, events
+) -> dict[tuple[str, str], datetime]:
+    """Read the earliest committed date without changing an original message snapshot."""
+    names = {
+        _event_key(PLATFORM_BILIBILI, EVENT_TYPE_DYNAMIC, uid, key): (uid, key)
+        for uid, key in events
+    }
+    cutoffs = {}
+    for page in batched(names, 400):
+        rows = await db.execute(
+            select(PushDecision.event_key, PushDecision.created_at).where(
+                PushDecision.event_key.in_(page),
+                PushDecision.target_key == "*",
+                PushDecision.subscription_id == "",
+                PushDecision.decision == _OBSERVED,
+            )
+        )
+        for event, at in rows:
+            cutoffs[names[event]] = ensure_utc(at)
+    return cutoffs
+
+
 async def earlier_dynamic_publications(
     db: AsyncSession, uid: str, published: dict[str, datetime]
 ) -> set[str]:
@@ -395,28 +418,18 @@ async def earlier_dynamic_publications(
             q.status.in_(ACTIVE_QUEUE_STATUSES),
         )
     )
-    # The original body and its timestamp stay immutable. Later corrections
-    # are stored by preserve_observation under the shared dynamic/video key.
     candidates = {
-        _event_key(PLATFORM_BILIBILI, EVENT_TYPE_DYNAMIC, uid, key): key
+        key
         for key, observed, original, reliable in rows
         if published[key] < ensure_utc(observed)
         and (not reliable or original is None or published[key] < ensure_utc(original))
     }
-    if not candidates:
-        return set()
-    previous = await db.execute(
-        select(PushDecision.event_key, PushDecision.created_at).where(
-            PushDecision.event_key.in_(candidates),
-            PushDecision.target_key == "*",
-            PushDecision.subscription_id == "",
-            PushDecision.decision == _OBSERVED,
-        )
-    )
-    for event, cutoff in previous:
-        if published[candidates[event]] >= ensure_utc(cutoff):
-            del candidates[event]
-    return set(candidates.values())
+    previous = await dynamic_publication_cutoffs(db, ((uid, key) for key in candidates))
+    return {
+        key
+        for key in candidates
+        if (uid, key) not in previous or published[key] < previous[uid, key]
+    }
 
 
 async def preserve_observation(

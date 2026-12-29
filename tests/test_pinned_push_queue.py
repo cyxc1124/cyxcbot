@@ -703,3 +703,98 @@ async def test_old_pin_closed_before_ordinary_capture_even_if_same_id_returns(
         assert current["id"] != old["id"] and current["event_id"] == "200"
         await release(feed, current)
         assert len(feed.posts) + len(qq[3]) == 2
+
+
+@pytest.mark.parametrize("replacement", [None, 300])
+@pytest.mark.parametrize("reload_monitor", [True, False])
+async def test_failed_rotation_cannot_restore_old_selection(
+    feed, monkeypatch, replacement, reload_monitor
+):
+    m = await start(feed)
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+    original = m._timeline.pins._write
+
+    async def rollback(db, *args):
+        await original(db, *args)
+        await db.flush()
+        raise RuntimeError("rollback after rotation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(m._timeline.pins, "_write", rollback)
+        m.fetcher.fetch_user_dynamics.return_value = page(replacement)
+        assert not await m._check_user_dynamic("100")
+    if reload_monitor:
+        m = await feed.start()
+    await poll(m, *page(200))
+    assert not (await release(feed, old))["accepted_ids"]
+    detail = await _api(feed.env, f"queue/{old['id']}")
+    assert detail["status"] == "expired" and not detail["delivery_attempts"]
+    assert not feed.posts
+    if replacement is None:
+        assert not await pins(feed)
+    else:
+        (new,) = await pins(feed)
+        assert new["id"] != old["id"] and new["event_id"] == "200"
+        await release(feed, new)
+        assert len(feed.posts) == 1
+
+
+@pytest.mark.parametrize(
+    "channel,group", [("onebot", "10001"), ("official_qq", "OPEN_A")]
+)
+async def test_in_progress_release_rechecks_observed_break_after_rollback(
+    feed, qq, monkeypatch, channel, group
+):
+    m = await start(feed, groups=[group], screenshots=True)
+    await reconnect(feed, channel)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def render(item):
+        entered.set()
+        await resume.wait()
+        return None
+
+    m._fetch_dynamic_screenshot = render
+    task = asyncio.create_task(release(feed, old))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                feed.d.store,
+                "expire_by_source",
+                AsyncMock(side_effect=OSError("write failed")),
+            )
+            m.fetcher.fetch_user_dynamics.return_value = page(None)
+            assert not await m._check_user_dynamic("100")
+        m.fetcher.fetch_user_dynamics.return_value = page(200)
+    finally:
+        resume.set()
+        await asyncio.wait_for(task, 5)
+    assert not feed.posts and not qq[3]
+    assert (await _api(feed.env, f"queue/{old['id']}"))["status"] == "expired"
+
+
+@pytest.mark.parametrize("video", [False, True])
+async def test_pin_validation_narrows_post_even_before_next_poll(feed, video):
+    from test_dynamic_push_queue import _dated_feed
+
+    m = await _dated_feed(feed)
+    await poll(m, *page(40, last=100))
+    await reconnect(feed)
+    post_and_pin = post(103, video=video, reliable=False)
+    post_and_pin.is_pinned = True
+    await poll(m, [post_and_pin, post(100, age=600)], 103)
+    queued = (await _api(feed.env, "queue"))["items"]
+    pin = next(r for r in queued if r["event_type"] == "pinned")
+    ordinary = next(r for r in queued if r["event_type"] != "pinned")
+    m.fetcher.fetch_user_dynamics.return_value = page(103, last=100, old=120)
+    await release(feed, pin)
+    assert sorted(t[1] for t in feed.posts) == ["10001", "10002"]
+    assert not (await release(feed, ordinary))["accepted_ids"]
+    (corrected,) = (await _api(feed.env, "queue"))["items"]
+    await release(feed, corrected)
+    assert [t[1] for t in feed.posts[2:]] == ["10001"]

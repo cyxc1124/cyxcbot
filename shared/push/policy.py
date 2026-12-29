@@ -23,6 +23,7 @@ from shared.db.models import (
 )
 from shared.db.setting_lock import lock_setting
 from shared.push.after_commit import on_commit
+from shared.push.decisions import dynamic_publication_cutoffs
 from shared.push.lifecycle import CLAIMED, READY
 from shared.push.settings import (
     DEFAULT_DYNAMIC_ONLINE_PUSH_TIMEOUT_MINUTES,
@@ -237,6 +238,8 @@ async def _tighten_jobs(session: AsyncSession, minutes: int, version: int) -> No
             Job.auto_deadline_at,
             PushQueueItem.platform,
             PushQueueItem.event_type,
+            PushQueueItem.source_key,
+            PushQueueItem.event_id,
             PushQueueItem.event_time,
             PushQueueItem.event_time_reliable,
         )
@@ -252,6 +255,10 @@ async def _tighten_jobs(session: AsyncSession, minutes: int, version: int) -> No
         )
         .order_by(Job.batch_id)
     )
+    rows = rows.all()
+    corrected = await dynamic_publication_cutoffs(
+        session, ((row.source_key, row.event_id) for row in rows)
+    )
     # The stored cutoff fences submissions atomically with the policy version.
     # A stop is observable only once that transaction has actually committed.
     activation = PolicyActivation(version, writer=session.sync_session)
@@ -261,7 +268,14 @@ async def _tighten_jobs(session: AsyncSession, minutes: int, version: int) -> No
     for row in rows:
         active.add(row.batch_id)
         try:
-            deadline = max(prepared_at, online_deadline(row, minutes))
+            deadline = max(
+                prepared_at,
+                online_deadline(
+                    row,
+                    minutes,
+                    corrected=corrected.get((row.source_key, row.event_id)),
+                ),
+            )
         except ValueError, OverflowError:
             deadline = prepared_at
         previous = ensure_utc(row.auto_deadline_at)

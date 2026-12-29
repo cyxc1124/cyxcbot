@@ -15,10 +15,8 @@ from shared.adapter.ids import normalize_target_ids
 from shared.db.defaults import utcnow
 from shared.db.models import DynamicMonitorState, DynamicTimelineCapture
 from shared.push.collection import CollectionContext
-from shared.push.decisions import earlier_dynamic_publications
 from shared.push.legacy_compat import build_request_from_legacy_dynamic_entry
-from shared.push.permit import pending_publications
-from shared.push.tasks import finish_handoff, retry_transaction, sqlite_contention
+from shared.push.tasks import retry_transaction, sqlite_contention
 from shared.push.types import (
     EVENT_TYPE_DYNAMIC,
     EVENT_TYPE_VIDEO,
@@ -221,35 +219,29 @@ class DynamicTimeline:
         for key in keys:
             m._pending_targets.pop(key, None)
 
-    @staticmethod
-    def _publication_proofs(uid, known):
-        return {
-            key: PushEnqueueRequest(
-                platform=PLATFORM_BILIBILI,
-                source_plugin=PLUGIN_DYNAMIC_MONITOR,
-                source_key=uid,
-                event_type=EVENT_TYPE_DYNAMIC,
-                event_id=key,
-                event_time=at,
-                enqueue_reason="",
-                targets=[],
-                subscription_scope={},
-            )
-            for key, at in known.items()
-        }
+    def publications(self, uid, generation, items, *, cursor=None):
+        known = {}
+        observed = utcnow()
+        for item in items:
+            published = from_unix_timestamp(item.timestamp)
+            if not item.timestamp_from_api or not published or published > observed:
+                item.timestamp_from_api = False
+                item.timestamp = 0
+            elif cursor is None or item.id <= cursor:
+                key = str(item.id)
+                known[key] = min(known.get(key, published), published)
+        return self._observe_times(uid, generation, known)
 
-    async def _narrow_pending(self, uid, generation, known, proofs, retain_only):
-        async with self.dispatcher.session() as db:
-            changed = await earlier_dynamic_publications(db, uid, known)
-        retain_only(changed)
-        if not changed:
-            return
+    def _observe_times(self, uid, generation, known):
+        return self.dispatcher.publications.observe(
+            uid, known, lambda apply: self.transaction(uid, generation, apply)
+        )
 
-        async def narrow(db):
-            for key in sorted(changed):
-                await self.dispatcher.store.enqueue(proofs[key], session=db)
-
-        await self.transaction(uid, generation, narrow)
+    async def retry_publications(self, uid, generation, event_id=None):
+        failed = self.dispatcher.publications.pending(uid, event_id)
+        if failed:
+            async with self._observe_times(uid, generation, failed):
+                pass
 
     async def _capture_page(self, uid, generation, posts):
         if not posts:
@@ -315,6 +307,7 @@ class DynamicTimeline:
         m = self.monitor
         await self.pins.reconcile(uid, generation)
         await self.migrate(uid, generation)
+        await self.retry_publications(uid, generation)
         cfg = m.config
         original = m._capture(uid)
         cursor = m.last_dynamic_ids.get(uid, 0) if m.initialized_uids.get(uid) else None
@@ -330,20 +323,6 @@ class DynamicTimeline:
             nonlocal paged, pin_ok
             first = not paged
             paged = True
-            posts = []
-            known = {}
-            observed = utcnow()
-            for item in items:
-                published = from_unix_timestamp(item.timestamp)
-                if not item.timestamp_from_api or not published or published > observed:
-                    item.timestamp_from_api = False
-                    item.timestamp = 0
-                if item.id > cursor:
-                    posts.append(Capture(item, ctx, cfg.dynamic_at_all.get(uid, False)))
-                elif item.timestamp_from_api:
-                    key = str(item.id)
-                    known[key] = min(known.get(key, published), published)
-
             self.check(uid, generation)
             check_pin = first and cfg.bilibili_cookie == m.config.bilibili_cookie
             new_pin = (
@@ -354,8 +333,7 @@ class DynamicTimeline:
             # Both guards must precede the first database await. Linearize
             # pin rotation under the same UID lock as release validation,
             # before an unrelated capture can wait for a writer.
-            proofs = self._publication_proofs(uid, known)
-            with pending_publications(proofs) as retain_only:
+            async with self.publications(uid, generation, items, cursor=cursor):
                 try:
                     if check_pin:
                         with self.pins.poll_fence(uid, order, new_pin):
@@ -372,15 +350,13 @@ class DynamicTimeline:
                 except Exception:
                     pin_ok = False
                     logger.opt(exception=True).warning(
-                        "UP 主 {} 置顶状态保存失败，保留原轮次", uid
+                        "UP 主 {} 置顶变更未确认，重试前暂停旧轮次", uid
                     )
-                finally:
-                    if known:
-                        await finish_handoff(
-                            self._narrow_pending(
-                                uid, generation, known, proofs, retain_only
-                            )
-                        )
+            posts = [
+                Capture(item, ctx, cfg.dynamic_at_all.get(uid, False))
+                for item in items
+                if item.id > cursor
+            ]
             await self._capture_page(uid, generation, posts)
 
         result = await m.fetcher.fetch_user_dynamics(

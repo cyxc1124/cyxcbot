@@ -13,7 +13,7 @@ from shared.push.collection import CollectionContext
 from shared.push.contracts import ReleaseValidationResult
 from shared.push.decisions import next_pin_round
 from shared.push.permit import pending_expiry, pending_pin_change
-from shared.push.pin_origins import pin_origins_with_receipts
+from shared.push.pin_origins import PendingPinChange, pin_origins_with_receipts
 from shared.push.subscriptions import capture_subscriptions
 from shared.push.types import (
     EVENT_TYPE_PINNED,
@@ -32,6 +32,7 @@ class PinTracker:
         self.timeline = timeline
         self.monitor = timeline.monitor
         self.dispatcher = timeline.dispatcher
+        self._interrupted = self.dispatcher.pending_pin_changes
         self._locks = defaultdict(asyncio.Lock)
         self._observations = count(1)
         self._applied: dict[str, int] = {}
@@ -92,6 +93,11 @@ class PinTracker:
                 "unverifiable", "无法核实当前置顶，等待重新确认"
             )
         items, pin = result
+        async with self.timeline.publications(uid, generation, items):
+            return await self._validate_round(item, ctx, order, generation, items, pin)
+
+    async def _validate_round(self, item, ctx, order, generation, items, pin):
+        uid = item.source_key
         if str(pin) != item.event_id:
             # A release is not an automatic poll. Record the new observation
             # without granting delivery to an unselected replacement.
@@ -108,14 +114,17 @@ class PinTracker:
             return ReleaseValidationResult("expired", "原置顶已取消或被替换")
         async with self._locks[uid]:
             self.timeline.check(uid, generation)
+            await self.timeline.reconcile(uid, generation)
             async with self.dispatcher.session() as db:
                 state = await db.get(DynamicMonitorState, uid)
                 if state is None:
                     return ReleaseValidationResult(
                         "unverifiable", "无法核实当前置顶轮次"
                     )
+                interrupted = self._interrupted.get(uid)
                 if (
-                    state.pinned_dynamic_id != pin
+                    (interrupted and interrupted.matches(state))
+                    or state.pinned_dynamic_id != pin
                     or state.pinned_queue_item_id != item.id
                 ):
                     return ReleaseValidationResult(
@@ -134,19 +143,35 @@ class PinTracker:
             if order <= self._applied.get(uid, 0):
                 return False
             current = self.monitor.pinned_dynamic_ids.get(uid)
+            interrupted = self._interrupted.get(uid)
+            if interrupted and interrupted.previous != current:
+                self._interrupted.pop(uid, None)
+                interrupted = None
             before = self._baselines.get(uid)
-            if current == pin and before and before.members == ctx.members:
+            if (
+                current == pin
+                and not interrupted
+                and before
+                and before.members == ctx.members
+            ):
                 self.baseline(ctx, order)
                 return True
             dynamic = find_pinned_dynamic(items, pin) if pin else None
             if pin and not dynamic:
                 raise ValueError("未取得当前置顶正文")
-            epochs = {} if checking or not before else dict(before.epochs)
+            epochs = (
+                {} if checking or interrupted or not before else dict(before.epochs)
+            )
 
             async def save(db):
                 return await self._write(db, ctx, dynamic, epochs, current, at_all)
 
-            if current != pin:
+            if current != pin and current is not None:
+                # A rollback restores the old DB pointer, not the continuity
+                # of its approval. Keep this evidence across monitor reloads.
+                change = self._interrupted.setdefault(uid, PendingPinChange(current))
+                change.cleared |= pin is None
+            if current != pin or interrupted:
                 # An admission failure must not promote a retry to an online change.
                 self._baselines.pop(uid, None)
             # An older lookup must not supersede this observation if COMMIT
@@ -155,6 +180,7 @@ class PinTracker:
             plan = await self.timeline.transaction(uid, generation, save)
             self.timeline.check(uid, generation)
             self.monitor.pinned_dynamic_ids[uid] = pin
+            self._interrupted.pop(uid, None)
             self.baseline(ctx, order)
             if plan and plan.ticket:
                 self.monitor._spawn_delivery_task(
@@ -184,7 +210,15 @@ class PinTracker:
         state = await db.get(DynamicMonitorState, uid, with_for_update=True)
         if state is None or state.pinned_dynamic_id != current:
             raise StalePoll()
-        if current != pin:
+        change = self._interrupted.get(uid)
+        if change and not change.matches(state):
+            # A different committed item proves the interrupted rotation
+            # succeeded despite the lost acknowledgement.
+            change = None
+        if change:
+            change.anchor = state.pinned_queue_item_id
+        rotate = current != pin or change is not None
+        if rotate:
             await store.expire_by_source(
                 PLUGIN_DYNAMIC_MONITOR,
                 uid,
@@ -199,9 +233,7 @@ class PinTracker:
         )
         # While the same pin is current, an in-flight body can still be
         # explicitly rejected. Only a transition needs a provisional baseline.
-        saved = pin_origins_with_receipts(
-            state, previous, include_in_flight=current != pin
-        )
+        saved = pin_origins_with_receipts(state, previous, include_in_flight=rotate)
         origins = {}
         for name, sub in scope.items():
             old = saved.get(name)
@@ -209,7 +241,7 @@ class PinTracker:
                 origins[name] = old[1]
             elif state.pin_origins is None and not sub:
                 origins[name] = current
-        if current == pin:
+        if not rotate:
             state.pin_origins = {
                 name: [sub, origins.get(name, pin)] for name, sub in scope.items()
             }
@@ -217,7 +249,7 @@ class PinTracker:
 
         state.pinned_dynamic_id = pin
         state.pinned_queue_item_id = None
-        if not should_notify_pinned_change(pin, current):
+        if (change and change.cleared) or not should_notify_pinned_change(pin, current):
             state.pin_origins = (
                 {name: [sub, pin] for name, sub in scope.items()} if pin else {}
             )

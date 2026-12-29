@@ -30,10 +30,16 @@ from shared.push.channel_state import (
     ChannelAvailabilityService,
     get_channel_availability_service,
 )
-from shared.push.decisions import DYNAMIC_SCOPE, _event_key, _sources
+from shared.push.decisions import (
+    DYNAMIC_SCOPE,
+    _event_key,
+    _sources,
+)
 from shared.push.ingestion import same_event
 from shared.push.permit import pending_abort, wait_pending_abort
+from shared.push.pin_origins import PendingPinChange
 from shared.push.policy import effective_deadline
+from shared.push.publications import PublicationCorrections
 from shared.push.queue_store import (
     PushQueueStore,
     get_push_queue_store,
@@ -226,6 +232,8 @@ class PushDispatcher:
         self._rate_limiter = rate_limiter
         self._channel_service = channel_service
         self._handlers: dict[str, _HandlerRegistration] = {}
+        self.publications = PublicationCorrections(self)
+        self.pending_pin_changes: dict[str, PendingPinChange] = {}
         self._active_batches: dict[int, _ActiveBatchState] = {}
         self._run_id = uuid4().hex
         self._sweeper: asyncio.Task | None = None

@@ -90,6 +90,12 @@ class DynamicPushHandler:
             return await self.monitor._timeline.pins.validate(item)
         if item.event_type not in (EVENT_TYPE_DYNAMIC, EVENT_TYPE_VIDEO):
             return ReleaseValidationResult("unverifiable", "当前来源无法核实该提醒")
+        timeline = self.monitor._timeline
+        if timeline is not None:
+            uid = item.source_key
+            await timeline.retry_publications(
+                uid, self.monitor._check_generation.get(uid, 0), item.event_id
+            )
         return ReleaseValidationResult("valid")
 
     async def prepare_message(

@@ -27,6 +27,20 @@ from shared.push.types import (
 
 
 @dataclass
+class PendingPinChange:
+    """A witnessed break remains binding until its replacement is committed."""
+
+    previous: int
+    cleared: bool = False
+    anchor: int | None = None
+
+    def matches(self, state: DynamicMonitorState) -> bool:
+        return self.previous == state.pinned_dynamic_id and (
+            self.anchor is None or self.anchor == state.pinned_queue_item_id
+        )
+
+
+@dataclass
 class _PinRound:
     # Legacy baselines belonged to the individual payload, not its siblings.
     previous: dict[int, tuple[int | None, dict]] = field(default_factory=dict)

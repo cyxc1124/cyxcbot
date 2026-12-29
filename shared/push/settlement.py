@@ -56,6 +56,7 @@ from shared.push.types import (
     QUEUE_STATUS_QUEUED,
     QUEUE_STATUS_SENDING,
     REASON_CHANNEL_OFFLINE,
+    REASON_OFFLINE_BACKLOG,
     REASON_ONLINE_TIMEOUT,
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_FAILED,
@@ -371,7 +372,9 @@ def _project_item(row: PushQueueItem, results: list[PlanResult], now: datetime) 
         )
         stops = set().union(*(r.stops for r in results))
         if row.status == QUEUE_STATUS_PENDING and not row.enqueue_reason:
-            if "deadline" in stops:
+            if REASON_OFFLINE_BACKLOG in stops:
+                row.enqueue_reason = REASON_OFFLINE_BACKLOG
+            elif "deadline" in stops:
                 row.enqueue_reason = REASON_ONLINE_TIMEOUT
             elif "channel_lost" in stops:
                 row.enqueue_reason = REASON_CHANNEL_OFFLINE
