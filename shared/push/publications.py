@@ -67,6 +67,27 @@ class PublicationCorrections:
         self.dispatcher = dispatcher
         self._locks = defaultdict(asyncio.Lock)
         self._pending: dict[str, dict[str, datetime]] = {}
+        self.uncommitted_pages: dict[str, dict[str, str]] = {}
+
+    def lock(self, uid):
+        """Serialize the capture-to-queue handoff with timestamp corrections."""
+        return self._locks[uid]
+
+    def remember(self, uid, known):
+        if not known:
+            return
+        pending = self._pending.setdefault(uid, {})
+        for key, at in known.items():
+            pending[key] = min(at, pending.get(key, at))
+
+    def committed(self, uid, times):
+        # A new observation may have arrived while COMMIT was in progress.
+        pending = self._pending.get(uid, {})
+        for key, at in times.items():
+            if pending.get(key) == at:
+                pending.pop(key, None)
+        if not pending:
+            self._pending.pop(uid, None)
 
     def pending(self, uid, event_id=None):
         failed = self._pending.get(uid, {})
@@ -95,29 +116,18 @@ class PublicationCorrections:
             await finish_handoff(self._apply(uid, proofs, retain_only, write))
 
     async def _apply(self, uid, proofs, retain_only, write):
-        async with self._locks[uid]:
-            pending = self._pending.setdefault(uid, {})
-            for key, proof in proofs.items():
-                proof.event_time = min(
-                    proof.event_time, pending.get(key, proof.event_time)
-                )
-                pending[key] = proof.event_time
-            # Clear a witnessed restriction only after reading committed
-            # evidence or writing it successfully. Rollback keeps it for retry.
+        async with self.lock(uid):
+            self.remember(uid, {key: proof.event_time for key, proof in proofs.items()})
+            known = {key: self._pending[uid][key] for key in proofs}
+            for key, at in known.items():
+                proofs[key].event_time = at
             async with self.dispatcher.session() as db:
-                changed = await earlier_dynamic_publications(
-                    db, uid, {key: proof.event_time for key, proof in proofs.items()}
-                )
+                changed = await earlier_dynamic_publications(db, uid, known)
             retain_only(changed)
-            for key in proofs.keys() - changed:
-                pending.pop(key, None)
             if changed:
                 ordered = [proofs[key] for key in sorted(changed)]
                 await write(lambda db: self._write(db, ordered))
-                for key in changed:
-                    pending.pop(key, None)
-            if not pending:
-                self._pending.pop(uid, None)
+            self.committed(uid, known)
 
     async def _write(self, session, proofs):
         """Narrow subscriptions and existing auto plans in one source transaction."""

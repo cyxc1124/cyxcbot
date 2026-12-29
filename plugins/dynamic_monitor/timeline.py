@@ -52,6 +52,13 @@ class Capture:
             return first or self.later_timestamp
         return min(first, self.later_timestamp)
 
+    def narrow(self, published: datetime | None) -> Capture:
+        if published is not None:
+            stamp = published.timestamp()
+            if self.timestamp is None or stamp < self.timestamp:
+                return replace(self, later_timestamp=stamp)
+        return self
+
     def dump(self) -> str:
         ctx = asdict(self.context)
         ctx["started_at"] = self.context.started_at.isoformat()
@@ -210,43 +217,81 @@ class DynamicTimeline:
         )
 
     async def retry_publications(self, uid, generation, event_id=None):
-        failed = self.dispatcher.publications.pending(uid, event_id)
-        if failed:
-            await self._narrow_pending(uid, generation, failed)
-
-    async def _capture_page(self, uid, generation, posts):
-        if not posts:
+        publications = self.dispatcher.publications
+        failed = publications.pending(uid, event_id)
+        cursor = self.monitor.last_dynamic_ids.get(uid, 0)
+        originals = {}
+        if event_id is None:
+            for key, raw in publications.uncommitted_pages.get(uid, {}).items():
+                if int(key) > cursor:
+                    originals[key] = Capture.load(uid, raw)
+        if not failed and not originals:
             return
+        await self._narrow_pending(
+            uid,
+            generation,
+            {key: at for key, at in failed.items() if int(key) <= cursor},
+        )
+        staged = {key for key in failed if int(key) > cursor}
+        if staged or originals:
+            await self._capture_page(uid, generation, originals.values(), keys=staged)
+
+    async def _capture_page(self, uid, generation, posts, *, keys=()):
+        originals = {}
+        for post in posts:
+            originals.setdefault(str(post.dynamic.id), post)
+        keys = originals.keys() | set(keys)
+        if not keys:
+            return
+        publications = self.dispatcher.publications
+        try:
+            async with publications.lock(uid):
+                await self._persist_page(uid, generation, originals, keys)
+        except Exception, asyncio.CancelledError:
+            # Do not let a failed first insert replace an unknown-time
+            # original with a later automatic candidate after restart.
+            if originals and self.monitor._check_still_valid(uid, generation):
+                failed = publications.uncommitted_pages.setdefault(uid, {})
+                for key, first in originals.items():
+                    failed.setdefault(key, first.dump())
+            raise
+
+    async def _persist_page(self, uid, generation, originals, keys):
+        publications = self.dispatcher.publications
+        pending = publications.pending(uid)
+        table = DynamicTimelineCapture
 
         async def persist(db):
-            table = DynamicTimelineCapture
             existing = {
                 row.dynamic_id: row
                 for row in await db.scalars(
                     select(table)
-                    .where(
-                        table.uid == uid,
-                        table.dynamic_id.in_([str(p.dynamic.id) for p in posts]),
-                    )
+                    .where(table.uid == uid, table.dynamic_id.in_(keys))
                     .with_for_update()
                 )
             }
-            for post in posts:
-                key = str(post.dynamic.id)
+            for key in keys:
                 row = existing.get(key)
                 if row is None:
-                    row = table(uid=uid, dynamic_id=key, payload_json=post.dump())
-                    db.add(row)
-                    existing[key] = row
-                elif post.dynamic.timestamp_from_api:
+                    if key in originals:
+                        post = originals[key].narrow(pending.get(key))
+                        db.add(table(uid=uid, dynamic_id=key, payload_json=post.dump()))
+                elif key in pending:
                     first = Capture.load(uid, row.payload_json)
-                    timestamp = post.dynamic.timestamp
-                    if first.timestamp is None or timestamp < first.timestamp:
-                        row.payload_json = replace(
-                            first, later_timestamp=timestamp
-                        ).dump()
+                    corrected = first.narrow(pending[key])
+                    if corrected is not first:
+                        row.payload_json = corrected.dump()
+            return originals.keys() | existing.keys()
 
-        await self.transaction(uid, generation, persist)
+        saved = await self.transaction(uid, generation, persist)
+        if failed := publications.uncommitted_pages.get(uid):
+            for key in saved:
+                failed.pop(key, None)
+            if not failed:
+                del publications.uncommitted_pages[uid]
+        publications.committed(
+            uid, {key: pending[key] for key in saved if key in pending}
+        )
 
     async def _baseline(self, uid, generation, items, pinned):
         last = compute_first_baseline_last_id(items) or 0
@@ -285,7 +330,9 @@ class DynamicTimeline:
         async def on_page(items):
             nonlocal paged
             paged = True
+            self.check(uid, generation)
             posts = []
+            staged = {}
             known = {}
             observed = utcnow()
             for item in items:
@@ -295,9 +342,11 @@ class DynamicTimeline:
                     item.timestamp = 0
                 if item.id > cursor:
                     posts.append(Capture(item, ctx, cfg.dynamic_at_all.get(uid, False)))
-                elif item.timestamp_from_api:
+                if item.timestamp_from_api:
                     key = str(item.id)
-                    known[key] = min(known.get(key, published), published)
+                    times = staged if item.id > cursor else known
+                    times[key] = min(times.get(key, published), published)
+            self.dispatcher.publications.remember(uid, staged)
             await self._narrow_pending(uid, generation, known)
             await self._capture_page(uid, generation, posts)
 
@@ -317,25 +366,44 @@ class DynamicTimeline:
         if not paged:
             await on_page(items)
         async with self.dispatcher.session() as db:
-            rows = (
-                await db.execute(
-                    select(
-                        DynamicTimelineCapture.dynamic_id,
-                        DynamicTimelineCapture.payload_json,
-                    ).where(DynamicTimelineCapture.uid == uid)
+            keys = await db.scalars(
+                select(DynamicTimelineCapture.dynamic_id).where(
+                    DynamicTimelineCapture.uid == uid
                 )
-            ).all()
-        for key, raw in sorted(rows, key=lambda r: int(r[0])):
+            )
+        for key in sorted(keys, key=int):
             if int(key) > cursor:
-                post = Capture.load(uid, raw)
-                if post.dynamic.id != int(key):
-                    raise ValueError("动态快照与游标不符")
-                await self._stage(uid, generation, post, ctx, original)
+                await self._stage(uid, generation, key, ctx, original)
         await m._poll_pin(uid, generation, items, pinned)
         return True
 
-    async def _stage(self, uid, generation, post, current, original):
+    async def _stage(self, uid, generation, key, current, original):
         m = self.monitor
+        publications = self.dispatcher.publications
+        async with publications.lock(uid):
+            pending = publications.pending(uid, key)
+
+            async def save(db):
+                row = await db.get(
+                    DynamicTimelineCapture, (uid, key), with_for_update=True
+                )
+                if row is None:
+                    raise StalePoll()
+                post = Capture.load(uid, row.payload_json).narrow(pending.get(key))
+                if post.dynamic.id != int(key):
+                    raise ValueError("动态快照与游标不符")
+                return await self._admit(db, post, current, original)
+
+            plan, kind = await self.transaction(uid, generation, save)
+            publications.committed(uid, pending)
+            self.check(uid, generation)
+            m.last_dynamic_ids[uid] = int(key)
+        if plan.ticket:
+            m._spawn_delivery_task(self._deliver(uid, plan, kind))
+
+    async def _admit(self, db, post, current, original):
+        m = self.monitor
+        uid = post.context.source_key
         request = post.request(m.config)
         # Captures from an interrupted scan keep their original identities.
         # The running poll and any intervening reload can only narrow them.
@@ -357,31 +425,24 @@ class DynamicTimeline:
         if post.context.run_id != current.run_id:
             request.enqueue_reason = REASON_OFFLINE_BACKLOG
 
-        async def save(db):
-            plan = await self.dispatcher.stage_event(
-                request, session=db, collection=post.context, auto_targets=candidates
+        plan = await self.dispatcher.stage_event(
+            request, session=db, collection=post.context, auto_targets=candidates
+        )
+        state = await db.get(DynamicMonitorState, uid, with_for_update=True)
+        if state is None:
+            state = DynamicMonitorState(
+                uid=uid,
+                initialized=True,
+                pinned_dynamic_id=m.pinned_dynamic_ids.get(uid),
             )
-            state = await db.get(DynamicMonitorState, uid, with_for_update=True)
-            if state is None:
-                state = DynamicMonitorState(
-                    uid=uid,
-                    initialized=True,
-                    pinned_dynamic_id=m.pinned_dynamic_ids.get(uid),
-                )
-                db.add(state)
-            state.last_dynamic_id = max(state.last_dynamic_id or 0, post.dynamic.id)
-            await db.execute(
-                delete(DynamicTimelineCapture).filter_by(
-                    uid=uid, dynamic_id=request.event_id
-                )
+            db.add(state)
+        state.last_dynamic_id = max(state.last_dynamic_id or 0, post.dynamic.id)
+        await db.execute(
+            delete(DynamicTimelineCapture).filter_by(
+                uid=uid, dynamic_id=request.event_id
             )
-            return plan
-
-        plan = await self.transaction(uid, generation, save)
-        self.check(uid, generation)
-        m.last_dynamic_ids[uid] = post.dynamic.id
-        if plan.ticket:
-            m._spawn_delivery_task(self._deliver(uid, plan, request.event_type))
+        )
+        return plan, request.event_type
 
     async def _deliver(self, uid, plan, kind):
         async with self.monitor._delivery_locks[uid]:

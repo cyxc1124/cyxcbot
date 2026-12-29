@@ -27,7 +27,7 @@
 
 机器草或某个 QQ 通道恢复后，B 站普通动态和新视频投稿的历史消息只进入待发送队列。持续在线时可以单独配置发送时限。首次订阅只建立基准，主动查询仍直接回复发起人。升级请同时保留数据库、`data/pending_media/` 和 `data/push_media/`。
 
-- **B 站动态与直播推送**：新动态、置顶变化、新投稿和开播 / 下播通知，可推送到群聊或私聊；支持多账号扫码登录，查询请求轮换使用。轮询会翻页补齐自上次游标以来的动态。同一动态或投稿补到更早的可信发布时间时，尚未提交的消息会排除发布后才订阅的目标。自动任务也会按通道重新判断离线区间和在线时限，超出范围的消息留待人工放行。动态网页截图出现明显的重复平铺时，机器人会自动重截一次，仍异常则改发文案和可用原图。直播弹幕连接自动补齐缺失的 buvid3，兼容扫码登录 Cookie 并保留账号身份。见 [动态监控](docs/docs/plugins/dynamic-monitor.md)、[直播监控](docs/docs/plugins/live-monitor.md)、[账号配置](docs/docs/configuration/web-admin-setup.md#4-配置-b-站账号)。
+- **B 站动态与直播推送**：新动态、置顶变化、新投稿和开播 / 下播通知，可推送到群聊或私聊；支持多账号扫码登录，查询请求轮换使用。轮询会翻页补齐自上次游标以来的动态。翻页中断后会保留首份快照，暂存写入回滚时，当前推送平台会在重试时重新核对已取得的更早时间。同一动态或投稿补到更早的可信发布时间时，尚未提交的消息会排除发布后才订阅的目标。自动任务也会按通道重新判断离线区间和在线时限，超出范围的消息留待人工放行。动态网页截图出现明显的重复平铺时，机器人会自动重截一次，仍异常则改发文案和可用原图。直播弹幕连接自动补齐缺失的 buvid3，兼容扫码登录 Cookie 并保留账号身份。见 [动态监控](docs/docs/plugins/dynamic-monitor.md)、[直播监控](docs/docs/plugins/live-monitor.md)、[账号配置](docs/docs/configuration/web-admin-setup.md#4-配置-b-站账号)。
 - **X 推文监控**：订阅博主，推送正文和媒体。重试时按目标核对正文和群提醒，旧回执不会算作新内容已送达。同一推文仍在重试时，退订再加入也会保留该地址的止发记录。需要 X API Bearer Token，可选用「系统 → 网络代理」中的代理。见 [X 推文监控](docs/docs/plugins/x-monitor.md)。
 - **链接解析**：[B 站](docs/docs/plugins/link-parser.md)（支持 QQ 小程序、`b23.tv` / `bili2233.cn` 短链，视频可直接发送，多 P 视频回复数字选择分 P）、[抖音](docs/docs/plugins/douyin-link-parser.md)（视频、图集，每部作品最多回传 3 段 Live 图）、[X](docs/docs/plugins/x-link-parser.md) 推文，按会话设置策略。
 - **AI 图片检测**：引用一张图片发送触发词（默认 `ai吗？`，可自定义），本地校验 C2PA 凭证、按开关检查 OpenAI 支持的 C2PA 与 SynthID 信号，还可接入多个 OpenAI / Anthropic 兼容视觉模型共同判断；同一图片再次询问时复用保存的结果，可在 Web Admin 查看、修改或删除。见 [AI 图片检测](docs/docs/plugins/ai-image-detector.md)。

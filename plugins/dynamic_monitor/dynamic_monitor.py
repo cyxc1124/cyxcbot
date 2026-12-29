@@ -161,6 +161,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     def _remove_uid(self, uid: str) -> None:
         """从运行时状态中移除不再配置的 UP 主。"""
         self._bump_check_generation(uid)
+        if self._timeline:
+            self._timeline.dispatcher.publications.uncommitted_pages.pop(uid, None)
         self.last_dynamic_ids.pop(uid, None)
         self.initialized_uids.pop(uid, None)
         self.pinned_dynamic_ids.pop(uid, None)
