@@ -20,6 +20,10 @@ sidebar_position: 2
 
 在隔离环境运行 `./.venv/bin/pytest tests/test_push_admin*.py tests/test_push_policy.py`，核对[管理接口](./push-admin)的权限、版本冲突、离线保留、并发放行与忽略、中止后的迟到回执、设置撤销及热重载。协议交接由本地模拟对端接收。
 
+### B 站动态和置顶
+
+用 `./.venv/bin/pytest tests/test_dynamic_push_queue.py tests/test_pinned_push_queue.py` 复验离线积压、跨页重试、分段回执和置顶变更。构建前端并安装 Chromium 后，执行 `./.venv/bin/pytest tests/push_bilibili_browser.py`，从概览弹框进入待发送，分别保留普通动态、忽略投稿、放行置顶。使用模拟来源和本地协议端。
+
 ### 推送队列与恢复
 
 `isolated_push_db` 和 `dispatcher_env` 在同一次 pytest 运行中复用空 SQLite 库的表结构。每个用例使用独立的临时文件和连接，仍可验证锁竞争、事务回滚和重启恢复。需要验证建表或迁移本身时，请单独创建测试库。PostgreSQL 继续按原有方式初始化。

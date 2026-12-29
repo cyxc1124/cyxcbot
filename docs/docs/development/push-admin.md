@@ -19,7 +19,7 @@ sidebar_position: 4
 | `GET /batches/{id}` | 人工批次当前状态、执行阶段及处理计数。自动任务不开放人工中止 |
 | `GET /records` | 自动和人工记录，可增加 `trigger_mode` 与 `outcome` 筛选。再次放行前重新读取消息详情 |
 
-队列与记录支持 `category`、`platform`、逗号分隔的 `event_type`、`source_key`、关键词 `q`、`start_time`、`end_time`。使用带时区的 ISO 时间。队列按消息时间筛选，记录按记录生成时间筛选。页码 `page` 从 1 开始，`page_size` 默认 20，最大 100。
+队列与记录支持 `category`、`platform`、逗号分隔的 `event_type`、`source_key`、关键词 `q`、`start_time`、`end_time`。使用带时区的 ISO 时间。队列中的置顶变更按 `observed_at` 筛选和排列，`event_time` 保留原帖发布时间。其他消息按发布时间筛选，缺失时回退到观察时间。记录按记录生成时间筛选。页码 `page` 从 1 开始，`page_size` 默认 20，最大 100。
 
 一条消息只要有未被认领的待决目标，就仍可能计入待处理数量。仅有待执行、发送中或终态目标的消息不计入。批次统计按本次批准的成员和真实回执结算，不能把失效、单独的群提醒或已提交但无回执当作正文送达。
 

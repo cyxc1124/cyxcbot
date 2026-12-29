@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import and_, case, exists, false, or_, select, update
+from sqlalchemy import and_, case, exists, false, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -37,6 +37,7 @@ from shared.push.permit import retire_reservations
 from shared.push.policy import observe_job_deadline
 from shared.push.types import (
     BATCH_STATUS_RUNNING,
+    EVENT_TYPE_PINNED,
     SENDABLE_TARGET_STATUSES,
     TRIGGER_MODE_AUTO,
     ensure_utc,
@@ -497,9 +498,18 @@ async def due_jobs(
     )
 
 
+def queue_clock():
+    """The source clock for filtering, approval and execution of a queue item."""
+    item = PushQueueItem
+    return case(
+        (item.event_type == EVENT_TYPE_PINNED, item.observed_at),
+        else_=item.event_time,
+    )
+
+
 async def plan_items(db: AsyncSession, batch_id: int) -> list[int]:
     """Only members explicitly approved in the persisted plan, never a caller's list."""
-    from shared.db.models import PushQueueItem as Item
+    clock = queue_clock()
 
     ids = (
         select(PushQueueTarget.item_id)
@@ -508,14 +518,12 @@ async def plan_items(db: AsyncSession, batch_id: int) -> list[int]:
     )
     return list(
         await db.scalars(
-            select(Item.id)
-            .where(Item.id.in_(ids))
+            select(PushQueueItem.id)
+            .where(PushQueueItem.id.in_(ids))
             .order_by(
-                Item.event_time.is_not(None),
-                case(
-                    (Item.event_time.is_(None), Item.observed_at), else_=Item.event_time
-                ),
-                Item.id,
+                clock.is_not(None),
+                func.coalesce(clock, PushQueueItem.observed_at),
+                PushQueueItem.id,
             )
         )
     )

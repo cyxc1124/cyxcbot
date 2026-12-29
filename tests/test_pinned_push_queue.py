@@ -1,0 +1,444 @@
+"""Pin lifetimes across the real poller, admin API, worker and local protocol peers."""
+
+import asyncio
+import json
+from datetime import timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+from test_dynamic_push_queue import api_env as api_env
+from test_dynamic_push_queue import feed as feed
+from test_dynamic_push_queue import plugin as plugin
+from test_dynamic_push_queue import poll, post, release
+from test_dynamic_push_queue import qq as qq
+from test_push_admin_contract import _api, _selection
+from test_push_policy import TIMEOUT, _patch
+
+from shared.db.defaults import utcnow
+from shared.db.models import DynamicMonitorState
+from shared.push.types import CHANNEL_OFFICIAL_QQ, CHANNEL_ONEBOT
+
+
+def page(pin, *, last=1000, old=86400):
+    items = [post(last, age=old)]
+    if pin:
+        top = post(pin, age=old)
+        top.is_pinned = True
+        items.insert(0, top)
+    return items, pin
+
+
+async def start(feed, **options):
+    m = await feed.start(baseline=False, **options)
+    await poll(m, *page(100))
+    assert not feed.posts
+    return m
+
+
+async def pins(feed):
+    rows = await _api(feed.env, "queue?event_type=pinned")
+    return rows["items"]
+
+
+async def reconnect(feed, channel=CHANNEL_ONEBOT):
+    await feed.channels.record_channel_disconnected(channel, still_connected=False)
+    await feed.channels.record_channel_connected(channel)
+
+
+async def test_online_old_post_pin_ignores_dynamic_age(feed):
+    await _patch(feed.env, {TIMEOUT: 1})
+    m = await start(feed)
+    await poll(m, *page(200))
+    assert len(feed.posts) == 1 and "置顶" in feed.posts[0][2]
+    assert not await pins(feed)
+    (data,) = (await _api(feed.env, "queue?status=all"))["items"]
+    assert data["event_type"] == "pinned" and data["event_time"] < data["observed_at"]
+    await poll(m, *page(200))
+    assert len(feed.posts) == 1
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_recovery_keeps_only_latest_pin_without_replaying(feed, restart):
+    m = await start(feed)
+    if restart:
+        m = await feed.start()
+    else:
+        await reconnect(feed)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+    assert old["enqueue_reason"] == "pinned_change_backlog"
+    await reconnect(feed)
+    await poll(m, *page(300))
+    (current,) = await pins(feed)
+    assert current["event_id"] == "300" and current["id"] != old["id"]
+    assert (await _api(feed.env, f"queue/{old['id']}"))["status"] == "expired"
+    assert not (await release(feed, old))["accepted_ids"]
+    await poll(m, *page(300))
+    assert not feed.posts
+    await release(feed, current)
+    assert len(feed.posts) == 1 and "300" in feed.posts[0][2]
+
+
+@pytest.mark.parametrize("change", ["unavailable", "cancel", "replace", "same"])
+async def test_check_at_release(feed, change):
+    m = await start(feed)
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+    m.fetcher.fetch_user_dynamics.return_value = {
+        "cancel": page(None),
+        "replace": page(300),
+        "same": page(200),
+        "unavailable": None,
+    }[change]
+    await release(feed, old)
+    row = await _api(feed.env, f"queue/{old['id']}")
+    assert row["status"] == {"same": "completed", "unavailable": "pending"}.get(
+        change, "expired"
+    )
+    assert len(feed.posts) == int(change == "same")
+    if change == "unavailable":
+        assert "核实" in row["status_reason"]
+    if change == "replace":
+        assert [r["event_id"] for r in await pins(feed)] == ["300"]
+
+
+async def test_revert_without_body_delivery_is_silent(feed):
+    m = await start(feed)
+    for value in (200, 300, 100):
+        await reconnect(feed)
+        await poll(m, *page(value))
+    assert not feed.posts and not await pins(feed)
+    assert all(
+        r["status"] == "expired"
+        for r in (await _api(feed.env, "queue?status=all"))["items"]
+    )
+
+
+async def test_repin_is_new_round_and_old_approval_stays_closed(feed):
+    m = await start(feed)
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (first,) = await pins(feed)
+    await _api(feed.env, "queue/ignore", {"items": [_selection(first)]})
+    await poll(m, *page(200))
+    assert not await pins(feed)
+    for value in (300, 200):
+        await reconnect(feed)
+        await poll(m, *page(value))
+    (current,) = await pins(feed)
+    assert current["event_id"] == "200" and current["id"] != first["id"]
+    assert not (await release(feed, first))["accepted_ids"]
+    await release(feed, current)
+    assert len(feed.posts) == 1
+
+
+async def test_publication_and_pin_advance_separately(feed):
+    m = await start(feed)
+    await reconnect(feed)
+    await poll(m, *page(1001))
+    rows = (await _api(feed.env, "queue"))["items"]
+    assert {r["event_type"] for r in rows} == {"dynamic", "pinned"}
+    (pin,) = await pins(feed)
+    await _api(feed.env, "queue/ignore", {"items": [_selection(pin)]})
+    (ordinary,) = (await _api(feed.env, "queue"))["items"]
+    assert ordinary["event_id"] == pin["event_id"]
+    await release(feed, ordinary)
+    assert len(feed.posts) == 1 and "置顶" not in feed.posts[0][2]
+
+
+async def test_revert_after_mixed_channel_success_only_notifies_reached_target(
+    feed, qq
+):
+    _, _, _, official, _ = qq
+    m = await start(feed, groups=["10001", "OPEN_A"])
+    await reconnect(feed, CHANNEL_OFFICIAL_QQ)
+    await poll(m, *page(200))
+    assert len(feed.posts) == 1 and not official
+    (mixed,) = await pins(feed)
+    assert mixed["target_counts"]["sent"] == 1
+    await reconnect(feed)
+    await poll(m, *page(100))
+    (reverted,) = await pins(feed)
+    assert [t["target_id"] for t in reverted["targets"]] == ["10001"]
+    await release(feed, reverted)
+    assert len(feed.posts) == 2 and not official
+
+
+async def test_legacy_change_retains_original_pin_on_return(feed):
+    data = dict(
+        dynamic_id=200,
+        is_pinned=True,
+        at_all=False,
+        message=[{"type": "text", "data": {"text": "置顶内容"}}],
+        groups=["10001"],
+        users=[],
+    )
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            DynamicMonitorState(
+                uid="100",
+                last_dynamic_id=1000,
+                pinned_dynamic_id=100,
+                initialized=True,
+                pending_deliveries=json.dumps([data]),
+            )
+        )
+    m = await feed.start()
+    (old,) = await pins(feed)
+    assert not feed.posts
+    await poll(m, *page(100))
+    assert not feed.posts and not await pins(feed)
+    assert (await _api(feed.env, f"queue/{old['id']}"))["status"] == "expired"
+
+
+async def test_late_validation_cannot_clobber_a_newer_page(feed):
+    m = await start(feed)
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (row,) = await pins(feed)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def race(*a, after_id=None, **kw):
+        if after_id is None:
+            entered.set()
+            await resume.wait()
+            return page(200)
+        return page(300)
+
+    m.fetcher.fetch_user_dynamics = race
+    result = await _api(feed.env, "queue/release", {"items": [_selection(row)]})
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        await reconnect(feed)
+        assert await asyncio.wait_for(m._check_user_dynamic("100"), 4)
+    finally:
+        resume.set()
+        await asyncio.wait_for(feed.d.wait_for_batch(result["batch"]["id"]), 4)
+    assert not feed.posts
+    (latest,) = await pins(feed)
+    assert latest["event_id"] == "300"
+    assert (await _api(feed.env, f"queue/{row['id']}"))["status"] == "expired"
+
+
+async def test_replacement_while_rendering_is_not_delivered(feed):
+    m = await start(feed, screenshots=True)
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (row,) = await pins(feed)
+
+    async def render(dynamic):
+        m.fetcher.fetch_user_dynamics.return_value = page(300)
+        return b"image"
+
+    m._fetch_dynamic_screenshot = render
+    await release(feed, row)
+    (latest,) = await pins(feed)
+    assert latest["event_id"] == "300" and not feed.posts
+
+
+async def test_change_on_first_page_survives_incomplete_scan_and_restart(feed):
+    m = await start(feed)
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (first,) = await pins(feed)
+    await reconnect(feed)
+
+    async def interrupt(*args, on_page, **kwargs):
+        await on_page(page(300)[0])
+        return None
+
+    m.fetcher.fetch_user_dynamics = interrupt
+    assert not await m._check_user_dynamic("100")
+    assert not feed.posts
+    assert (await _api(feed.env, f"queue/{first['id']}"))["status"] == "expired"
+    restored = await feed.start()
+    await poll(restored, *page(200))
+    (current,) = await pins(feed)
+    assert current["id"] != first["id"] and current["event_id"] == "200"
+    assert not feed.posts
+
+
+async def test_expired_approval_does_not_pass_a_repin_after_cleanup(feed):
+    m = await start(feed)
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+    await _api(feed.env, "queue/ignore", {"items": [_selection(old)]})
+    await feed.d.store.cleanup_terminal_items(
+        retention_days=1, now=utcnow() + timedelta(days=2)
+    )
+    await reconnect(feed)
+    await poll(m, *page(300))
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (new,) = await pins(feed)
+    assert new["id"] != old["id"]
+    assert not (await release(feed, old))["accepted_ids"]
+    assert not feed.posts
+
+
+async def test_ignored_unknown_pin_body_can_require_a_revert(feed):
+    m = await start(feed)
+
+    async def unknown(**kw):
+        raise TimeoutError
+
+    feed.bot.send_group_msg = unknown
+    await poll(m, *page(200))
+    (prior,) = await pins(feed)
+    assert prior["target_counts"]["uncertain"] == 1
+    await _api(feed.env, "queue/ignore", {"items": [_selection(prior)]})
+    await reconnect(feed)
+    await poll(m, *page(100))
+    (new,) = await pins(feed)
+    assert new["event_id"] == "100"
+
+
+async def test_first_online_observation_is_per_channel_and_restart_safe(feed, qq):
+    _, _, _, official, _ = qq
+    m = await start(feed, groups=["10001", "OPEN_A"])
+    await reconnect(feed, CHANNEL_ONEBOT)
+    await poll(m, *page(200))
+    assert len(official) == 1 and not feed.posts
+    (old,) = await pins(feed)
+    restarted = await feed.start(groups=["10001", "OPEN_A"])
+    await poll(restarted, *page(200))
+    assert (await pins(feed))[0]["id"] == old["id"]
+    await release(feed, old)
+    assert len(official) == len(feed.posts) == 1
+
+
+async def test_pin_change_rolls_back_together_with_approval(feed, monkeypatch):
+    m = await start(feed)
+    original = feed.d.stage_event
+
+    async def fail(*args, **kwargs):
+        await original(*args, **kwargs)
+        raise RuntimeError("no commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(feed.d, "stage_event", fail)
+        m.fetcher.fetch_user_dynamics.return_value = page(200)
+        assert not await m._check_user_dynamic("100")
+    assert (
+        not feed.posts and not await pins(feed) and m.pinned_dynamic_ids["100"] == 100
+    )
+    await poll(m, *page(200))
+    assert not feed.posts and len(await pins(feed)) == 1
+
+
+async def test_filter_and_manual_batch_order_use_pin_observation_time(feed):
+    from urllib.parse import urlencode
+
+    m = await start(feed)
+    await reconnect(feed)
+    items, current = page(200)
+    items.append(post(1001, age=600))
+    await poll(m, items, current)
+    query = urlencode({"start_time": (utcnow() - timedelta(minutes=1)).isoformat()})
+    (row,) = (await _api(feed.env, "queue?" + query))["items"]
+    assert row["event_type"] == "pinned" and row["event_time"] < row["observed_at"]
+    regular, pin = (await _api(feed.env, "queue"))["items"]
+    assert pin["id"] == row["id"]
+    result = await release(feed, pin, regular)
+    assert result["accepted_ids"] == [regular["id"], pin["id"]]
+    assert "1001" in feed.posts[0][2] and "200" in feed.posts[1][2]
+
+
+async def test_pin_failure_does_not_hide_ordinary_post(feed, monkeypatch):
+    m = await start(feed)
+    original = feed.d.stage_event
+
+    async def fail_pin(request, **kw):
+        if request.event_type == "pinned":
+            raise RuntimeError("fail this observation")
+        return await original(request, **kw)
+
+    monkeypatch.setattr(feed.d, "stage_event", fail_pin)
+    items, pin = page(200)
+    items.append(post(1001))
+    m.fetcher.fetch_user_dynamics.return_value = items, pin
+    assert not await m._check_user_dynamic("100")
+    await m._drain_pending_deliveries()
+    assert m.pinned_dynamic_ids["100"] == 100 and m.last_dynamic_ids["100"] == 1001
+    assert len(feed.posts) == 1 and "1001" in feed.posts[0][2]
+
+
+async def test_rejoin_does_not_inherit_original_pin_eligibility(feed):
+    from shared.push.subscriptions import update_subscriptions
+
+    m = await start(feed, groups=["10001", "10002"])
+    await reconnect(feed)
+    await poll(m, *page(200))
+    (old,) = await pins(feed)
+    for names in (["10002"], ["10001", "10002", "10003"]):
+        async with feed.d.session() as db, db.begin():
+            await update_subscriptions(
+                db,
+                "dynamic_monitor",
+                "100",
+                {("group", name) for name in names},
+                previous={("group", "10001"), ("group", "10002")},
+            )
+    m.config.dynamic_monitor_mapping["100"].append("10003")
+    await release(feed, old)
+    assert [p[1] for p in feed.posts] == ["10002"]
+
+
+async def test_changed_pin_after_qq_prefix_cannot_send_old_body(feed, qq, monkeypatch):
+    _, bots, _, posts, _ = qq
+    m = await start(feed, groups=["OPENID_B"])
+    m.config.dynamic_at_all["100"] = True
+    peer = bots[0].adapter
+    send = peer.request
+
+    async def change(request):
+        reply = await send(request)
+        if request.url.path.endswith("/messages"):
+            m.fetcher.fetch_user_dynamics.return_value = page(300)
+        return reply
+
+    monkeypatch.setattr(peer, "request", change)
+    await poll(m, *page(200))
+    assert len(posts) == 1
+    (new,) = await pins(feed)
+    assert new["event_id"] == "300"
+    (old,) = (await _api(feed.env, "queue?status=expired"))["items"]
+    assert old["event_id"] == "200"
+    detail = await _api(feed.env, f"queue/{old['id']}")
+    assert [
+        a["part_key"] for a in detail["delivery_attempts"] if a["status"] == "confirmed"
+    ] == ["prefix"]
+    await reconnect(feed, CHANNEL_OFFICIAL_QQ)
+    await poll(m, *page(100))
+    assert not await pins(feed) and len(posts) == 1
+
+
+async def test_real_resource_lifetime_uses_only_platform_sender(feed, monkeypatch):
+    module = feed.module
+    m = module.DynamicMonitor(
+        module.Config(
+            dynamic_monitor_mapping={"100": ["10001"]}, enable_screenshot=False
+        ),
+        dispatcher=feed.d,
+    )
+    monkeypatch.setattr(module, "register_poll_job", lambda **kw: None)
+    monkeypatch.setattr(module, "remove_poll_job", lambda: None)
+    await m.start_monitoring()
+    try:
+        assert feed.d.get_handler("dynamic_monitor") is m._handler
+        m.sender.send_message = AsyncMock(side_effect=AssertionError("direct sender"))
+        m.fetcher.fetch_user_dynamics = AsyncMock()
+        await poll(m, *page(100))
+        await reconnect(feed)
+        items, pin = page(200)
+        items.append(post(1001, age=60))
+        await poll(m, items, pin)
+        assert (await _api(feed.env, "summary"))["pending_count"] == 2
+        assert not m.sender.send_message.await_count and not feed.posts
+    finally:
+        await m.stop_monitoring()
+    assert m.session.closed and not m._poll_tasks
+    assert feed.d.get_handler("dynamic_monitor") is None
+    assert not await m._check_user_dynamic("100")
