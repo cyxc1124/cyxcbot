@@ -1,6 +1,7 @@
 """Admin actions and projections over the real SQL outbox and OneBot adapter."""
 
 import asyncio
+import secrets
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -12,7 +13,6 @@ from test_push_admin_api import _claim_request, _SimpleHandler
 from test_push_admin_api import api_env as _api_env
 
 from admin.auth.jwt import create_access_token
-from admin.auth.password import hash_password
 from shared.adapter import outbound
 from shared.db.defaults import utcnow
 from shared.db.models import User
@@ -334,7 +334,7 @@ async def test_two_admins_releasing_and_ignoring_one_version_change_it_once(api_
     dispatcher = api_env["dispatcher"]
     handler = _SimpleHandler({"100": {"10001"}})
     dispatcher.register_handler("dynamic_monitor", handler)
-    password_hash = hash_password("OperatorPass123!")
+    password_hash = secrets.token_hex(32)
     async with dispatcher.session() as db, db.begin():
         db.add(User(username="operator", password_hash=password_hash, is_admin=True))
     token = create_access_token("operator", password_hash=password_hash)
