@@ -510,7 +510,9 @@ async def test_committed_baseline_recovers_in_same_monitor(feed, monkeypatch):
             yield
 
     base = 718371505648435205
-    m.fetcher.fetch_user_dynamics.return_value = [post(base)], base - 1
+    pinned = post(base - 1)
+    pinned.is_pinned = True
+    m.fetcher.fetch_user_dynamics.return_value = [pinned, post(base)], base - 1
     with monkeypatch.context() as patch:
         patch.setattr(feed.d.store, "worker_transaction", interrupt)
         with pytest.raises(asyncio.CancelledError):
@@ -522,12 +524,12 @@ async def test_committed_baseline_recovers_in_same_monitor(feed, monkeypatch):
             base,
             base - 1,
         )
-    await poll(m, [post(base + 1)], base - 1)
+    await poll(m, [pinned, post(base + 1)], base - 1)
     assert m.fetcher.fetch_user_dynamics.await_args.kwargs["after_id"] == base
     assert m.last_dynamic_ids["100"] == base + 1
     assert len(feed.posts) == 1
     assert str(base + 1) in feed.posts[0][2]
-    await poll(m, [post(base + 1)], base - 1)
+    await poll(m, [pinned, post(base + 1)], base - 1)
     assert len(feed.posts) == 1
 
 

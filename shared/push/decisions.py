@@ -167,6 +167,17 @@ async def read_decisions(
     return decisions, cutoff
 
 
+async def next_pin_round(db: AsyncSession, source: str, event: str) -> int:
+    """Allocate under the existing source lock, even after snapshot cleanup."""
+    key = _event_key(PLATFORM_BILIBILI, EVENT_TYPE_PINNED, source, event)
+    previous = await db.scalar(
+        select(PushDecision.target_key).where(
+            PushDecision.event_key == key, PushDecision.decision == _PIN_ROUND
+        )
+    )
+    return int(previous or 0) + 1
+
+
 async def pin_transition(
     db: AsyncSession, request: PushEnqueueRequest, observed: datetime, *, may_open: bool
 ) -> bool | None:

@@ -26,6 +26,7 @@ from shared.push.types import (
     CHANNEL_OFFICIAL_QQ,
     CHANNEL_ONEBOT,
     EVENT_TYPE_DYNAMIC,
+    EVENT_TYPE_PINNED,
     EVENT_TYPE_VIDEO,
     MEDIA_STATUS_AVAILABLE,
     MEDIA_STATUS_DEGRADED,
@@ -85,6 +86,8 @@ class DynamicPushHandler:
     async def validate_before_release(
         self, item: PushQueueItem
     ) -> ReleaseValidationResult:
+        if item.event_type == EVENT_TYPE_PINNED:
+            return await self.monitor._timeline.pins.validate(item)
         if item.event_type not in (EVENT_TYPE_DYNAMIC, EVENT_TYPE_VIDEO):
             return ReleaseValidationResult("unverifiable", "当前来源无法核实该提醒")
         timeline = self.monitor._timeline

@@ -64,7 +64,7 @@ from shared.push.live_sources import (
     removable_live_items,
 )
 from shared.push.media import collect_referenced_media_names, prune_unreferenced_media
-from shared.push.outbox import lock_claim
+from shared.push.outbox import lock_claim, queue_clock
 from shared.push.permit import invalidate, retry_policy_miss
 from shared.push.pin_origins import (
     load_pin_facts,
@@ -473,34 +473,15 @@ class PushQueueStore:
                     PushQueueItem.summary.icontains(keyword, autoescape=True),
                 )
             )
+        # Pin notifications describe a newly observed change on a possibly
+        # very old post. Use the same timeline for filtering and batch order.
+        event_clock = queue_clock()
+        effective_time = func.coalesce(event_clock, PushQueueItem.observed_at)
         if start_time is not None:
-            st = ensure_utc(start_time)
-            conditions.append(
-                or_(
-                    PushQueueItem.event_time >= st,
-                    and_(
-                        PushQueueItem.event_time.is_(None),
-                        PushQueueItem.observed_at >= st,
-                    ),
-                )
-            )
+            conditions.append(effective_time >= ensure_utc(start_time))
         if end_time is not None:
-            et = ensure_utc(end_time)
-            conditions.append(
-                or_(
-                    PushQueueItem.event_time <= et,
-                    and_(
-                        PushQueueItem.event_time.is_(None),
-                        PushQueueItem.observed_at <= et,
-                    ),
-                )
-            )
-
-        effective_time = func.coalesce(
-            PushQueueItem.event_time, PushQueueItem.observed_at
-        )
-        # Put unknown-time items before reliable items when ascending so nothing hides.
-        null_order = case((PushQueueItem.event_time.is_(None), 0), else_=1)
+            conditions.append(effective_time <= ensure_utc(end_time))
+        null_order = case((event_clock.is_(None), 0), else_=1)
         order_clauses = (
             [null_order.asc(), effective_time.asc(), PushQueueItem.id.asc()]
             if order_asc
@@ -630,9 +611,14 @@ class PushQueueStore:
                     continue
                 # Snapshot sort keys BEFORE bulk UPDATE / session commit so
                 # expire_on_commit=True never triggers DetachedInstanceError.
+                event_clock = (
+                    row.observed_at
+                    if row.event_type == EVENT_TYPE_PINNED
+                    else row.event_time
+                )
                 sort_key = (
-                    0 if row.event_time is None else 1,
-                    ensure_utc(row.event_time) or ensure_utc(row.observed_at) or now,
+                    0 if event_clock is None else 1,
+                    ensure_utc(event_clock) or ensure_utc(row.observed_at) or now,
                     row.id,
                 )
                 res = await db.execute(
@@ -679,7 +665,7 @@ class PushQueueStore:
                     current_status=row.status,
                 )
 
-        # Order accepted items by original event_time ascending (oldest first).
+        # Match the source clock used by plan_items, including pin observations.
         accepted_entries.sort()
         accepted_ids = [entry[2] for entry in accepted_entries]
         ordered_results = [results_by_id[item_id] for item_id in unique_ids]

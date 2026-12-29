@@ -162,6 +162,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         """从运行时状态中移除不再配置的 UP 主。"""
         self._bump_check_generation(uid)
         if self._timeline:
+            self._timeline.pins.forget(uid)
             self._timeline.dispatcher.publications.uncommitted_pages.pop(uid, None)
         self.last_dynamic_ids.pop(uid, None)
         self.initialized_uids.pop(uid, None)
@@ -446,7 +447,10 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     async def _check_user_dynamic(self, uid: str) -> bool:
         if self._stopped:
             return False
-        # Standalone callers without initialized resources still own legacy snapshots.
+        # The plugin binds its dispatcher before initialization. Only standalone
+        # legacy callers without a dispatcher can use the original snapshot API.
+        if self.dispatcher is not None and self._timeline is None:
+            return False
         check = self._collect if self._timeline else self._check_user_dynamic_once
         return await self._coalesce_delivery_check(uid, check)
 
@@ -472,20 +476,6 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             return False
         finally:
             self._poll_tasks.discard(task)
-
-    async def _poll_pin(self, uid, generation, items, pinned):
-        current = self.pinned_dynamic_ids.get(uid)
-        if current == pinned:
-            return
-        dynamic = find_pinned_dynamic(items, pinned) if pinned else None
-        if dynamic and should_notify_pinned_change(pinned, current):
-            self._spawn_delivery_task(
-                self._deliver_pinned_change(uid, dynamic, pinned, current, generation),
-                target=(uid, generation),
-            )
-        else:
-            self.pinned_dynamic_ids[uid] = pinned
-            await self._persist_state(uid, check_generation=generation)
 
     async def _check_user_dynamic_once(self, uid: str) -> bool:
         """检查单个UP主的动态，成功返回 True，拉取失败返回 False。"""
@@ -1101,7 +1091,9 @@ async def start_dynamic_monitor():
 
         try:
             # 创建监控实例
-            dynamic_monitor_instance = DynamicMonitor(config)
+            dynamic_monitor_instance = DynamicMonitor(
+                config, dispatcher=get_push_dispatcher()
+            )
 
             # 启动监控（会添加APScheduler定时任务）
             await dynamic_monitor_instance.start_monitoring()

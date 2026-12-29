@@ -37,6 +37,7 @@ from shared.push.decisions import (
 )
 from shared.push.ingestion import same_event
 from shared.push.permit import pending_abort, wait_pending_abort
+from shared.push.pin_origins import PendingPinChange
 from shared.push.policy import effective_deadline
 from shared.push.publications import PublicationCorrections
 from shared.push.queue_store import (
@@ -232,6 +233,7 @@ class PushDispatcher:
         self._channel_service = channel_service
         self._handlers: dict[str, _HandlerRegistration] = {}
         self.publications = PublicationCorrections(self)
+        self.pending_pin_changes: dict[str, PendingPinChange] = {}
         self._active_batches: dict[int, _ActiveBatchState] = {}
         self._run_id = uuid4().hex
         self._sweeper: asyncio.Task | None = None
@@ -554,6 +556,14 @@ class PushDispatcher:
         if auto_targets:
             approved = set()
             reason = request.enqueue_reason
+            # A pin can refer to a years-old post. Only a collected, current
+            # observation can supply its clock, never a stored publication time.
+            pin_observation = (
+                request.event_type == EVENT_TYPE_PINNED
+                and collection is not None
+                and request.pin_round is not None
+                and request.observed_at == collection.started_at
+            )
             for target in request.targets:
                 key = (target.target_type, target.target_id)
                 if key not in auto_targets:
@@ -561,8 +571,8 @@ class PushDispatcher:
                 channel = target.resolved_channel()
                 decision = self.channel_service.decide_for_channel(
                     channel,
-                    request.event_time,
-                    event_time_reliable=request.event_time_reliable,
+                    collection.started_at if pin_observation else request.event_time,
+                    event_time_reliable=pin_observation or request.event_time_reliable,
                 )
                 if (
                     decision.action == "auto"

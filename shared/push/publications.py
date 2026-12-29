@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -95,8 +96,11 @@ class PublicationCorrections:
             return failed.copy()
         return {event_id: failed[event_id]} if event_id in failed else {}
 
-    async def narrow(self, uid, known, write):
+    @asynccontextmanager
+    async def observe(self, uid, known, write, capture):
+        """Protect ordinary posts from observation through a concurrent pin decision."""
         if not known:
+            yield
             return
         proofs = {
             key: PushEnqueueRequest(
@@ -112,10 +116,18 @@ class PublicationCorrections:
             )
             for key, at in known.items()
         }
+        # Publish before the first await even if the page has not yet been
+        # inserted. A racing admission can then use this evidence directly.
+        self.remember(uid, known)
         with pending_publications(proofs) as retain_only:
-            await finish_handoff(self._apply(uid, proofs, retain_only, write))
+            try:
+                yield
+            finally:
+                await finish_handoff(
+                    self._apply(uid, proofs, retain_only, write, capture)
+                )
 
-    async def _apply(self, uid, proofs, retain_only, write):
+    async def _apply(self, uid, proofs, retain_only, write, capture):
         async with self.lock(uid):
             self.remember(uid, {key: proof.event_time for key, proof in proofs.items()})
             known = {key: self._pending[uid][key] for key in proofs}
@@ -127,7 +139,12 @@ class PublicationCorrections:
             if changed:
                 ordered = [proofs[key] for key in sorted(changed)]
                 await write(lambda db: self._write(db, ordered))
-            self.committed(uid, known)
+            # The capture writer acknowledges only rows actually saved.
+            # An unseen post has no audience yet; keep its time until capture.
+            staged = await capture(known.keys() - changed)
+            self.committed(
+                uid, {key: at for key, at in known.items() if key not in staged}
+            )
 
     async def _write(self, session, proofs):
         """Narrow subscriptions and existing auto plans in one source transaction."""
