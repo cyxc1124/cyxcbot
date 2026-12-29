@@ -134,6 +134,11 @@ def pending_publications(proofs):
 
     try:
         yield retain_only
+    except Exception, asyncio.CancelledError:
+        # Even failure of the initial comparison requires a fresh check.
+        for gate in gates.values():
+            gate.generation += 1
+        raise
     finally:
         for gate in gates.values():
             gate.release()

@@ -752,3 +752,98 @@ async def test_unchanged_repeat_keeps_permit_and_skips_writer(feed, monkeypatch)
     assert permit.take(1)
     await release(feed, queued)
     assert [p[1] for p in feed.posts] == ["10001"]
+
+
+@pytest.mark.parametrize("hold", ["onebot", "official_qq", "deadline", "tighten"])
+async def test_corrected_auto_rights_before_worker_start(feed, qq, hold):
+    await _patch(feed.env, {TIMEOUT: 1 if hold == "deadline" else 0})
+    m = await feed.start(groups=["10001", "OPEN_A"])
+    now = utcnow()
+    for channel in ("onebot", "official_qq"):
+        await feed.channels.record_channel_disconnected(
+            channel, still_connected=False, at=now - timedelta(hours=2)
+        )
+        lag = 30 if hold == channel else 3600
+        await feed.channels.record_channel_connected(
+            channel, at=now - timedelta(seconds=lag)
+        )
+
+    async with m._delivery_locks["100"]:
+        for age in [1, 120]:
+            m.fetcher.fetch_user_dynamics.return_value = (
+                [post(201, age=age, video=True)],
+                None,
+            )
+            assert await m._check_user_dynamic("100")
+        if hold == "tighten":
+            await _patch(feed.env, {TIMEOUT: 1})
+    await m._drain_pending_deliveries()
+    assert (len(feed.posts), len(qq[3])) == (
+        int(hold == "official_qq"),
+        int(hold == "onebot"),
+    )
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert row["enqueue_reason"] == (
+        "online_timeout" if hold in ("deadline", "tighten") else "offline_backlog"
+    )
+    await release(feed, row)
+    assert len(feed.posts) == len(qq[3]) == 1
+
+
+async def test_corrected_cutoff_never_extends_on_relaxation(feed):
+    from shared.db.models import PushDispatchJob
+    from shared.push.types import ensure_utc, from_unix_timestamp
+
+    await _patch(feed.env, {TIMEOUT: 10})
+    m = await feed.start()
+    now = utcnow()
+    await feed.channels.record_channel_disconnected(
+        "onebot", still_connected=False, at=now - timedelta(hours=2)
+    )
+    await feed.channels.record_channel_connected("onebot", at=now - timedelta(hours=1))
+    async with m._delivery_locks["100"]:
+        for age in [2, 60, 120]:
+            item = post(201, age=age)
+            m.fetcher.fetch_user_dynamics.return_value = [item], None
+            assert await m._check_user_dynamic("100")
+            async with feed.d.session() as db:
+                cutoff = await db.scalar(select(PushDispatchJob.auto_deadline_at))
+            assert ensure_utc(cutoff) == from_unix_timestamp(
+                item.timestamp
+            ) + timedelta(minutes=10)
+            if age == 60:
+                await _patch(feed.env, {TIMEOUT: 0})
+    await m._drain_pending_deliveries()
+    assert len(feed.posts) == 1
+
+
+@pytest.mark.parametrize("restart", [True, False])
+async def test_failed_correction_survives_until_commit_before_release(
+    feed, monkeypatch, restart
+):
+    m = await _dated_feed(feed)
+    await poll(m, [post(103, reliable=False)])
+    (old,) = (await _api(feed.env, "queue"))["items"]
+    store = feed.d.store
+    enqueue = store.enqueue
+
+    async def fail(*args, **kw):
+        await enqueue(*args, **kw)
+        raise RuntimeError("rollback after narrowing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "enqueue", fail)
+        m.fetcher.fetch_user_dynamics.return_value = [post(103, age=120)], None
+        assert not await m._check_user_dynamic("100")
+        if not restart:
+            await release(feed, old)
+            assert not feed.posts
+
+    if restart:
+        m = await feed.start(groups=["10001", "10002"])
+    else:
+        await poll(m, [])
+    (current,) = (await _api(feed.env, "queue"))["items"]
+    await release(feed, current)
+    assert [p[1] for p in feed.posts] == ["10001"]
+    assert not feed.d.publications.pending("100")

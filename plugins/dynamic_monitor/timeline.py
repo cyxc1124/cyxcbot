@@ -14,10 +14,8 @@ from shared.adapter.ids import normalize_target_ids
 from shared.db.defaults import utcnow
 from shared.db.models import DynamicMonitorState, DynamicTimelineCapture
 from shared.push.collection import CollectionContext
-from shared.push.decisions import earlier_dynamic_publications
 from shared.push.legacy_compat import build_request_from_legacy_dynamic_entry
-from shared.push.permit import pending_publications
-from shared.push.tasks import finish_handoff, retry_transaction, sqlite_contention
+from shared.push.tasks import retry_transaction, sqlite_contention
 from shared.push.types import (
     EVENT_TYPE_DYNAMIC,
     EVENT_TYPE_VIDEO,
@@ -207,39 +205,14 @@ class DynamicTimeline:
             m._pending_targets.pop(key, None)
 
     async def _narrow_pending(self, uid, generation, known):
-        if not known:
-            return
-        proofs = {
-            key: PushEnqueueRequest(
-                platform=PLATFORM_BILIBILI,
-                source_plugin=PLUGIN_DYNAMIC_MONITOR,
-                source_key=uid,
-                event_type=EVENT_TYPE_DYNAMIC,
-                event_id=key,
-                event_time=at,
-                enqueue_reason="",
-                targets=[],
-                subscription_scope={},
-            )
-            for key, at in known.items()
-        }
+        await self.dispatcher.publications.narrow(
+            uid, known, lambda apply: self.transaction(uid, generation, apply)
+        )
 
-        async def apply():
-            async with self.dispatcher.session() as db:
-                changed = await earlier_dynamic_publications(db, uid, known)
-            retain_only(changed)
-            if not changed:
-                return
-
-            async def narrow(db):
-                for key in sorted(changed):
-                    await self.dispatcher.store.enqueue(proofs[key], session=db)
-
-            await self.transaction(uid, generation, narrow)
-
-        # Pause synchronously, including the lookup before the writer's turn.
-        with pending_publications(proofs) as retain_only:
-            await finish_handoff(apply())
+    async def retry_publications(self, uid, generation, event_id=None):
+        failed = self.dispatcher.publications.pending(uid, event_id)
+        if failed:
+            await self._narrow_pending(uid, generation, failed)
 
     async def _capture_page(self, uid, generation, posts):
         if not posts:
@@ -299,6 +272,7 @@ class DynamicTimeline:
         m = self.monitor
         await self.reconcile(uid, generation)
         await self.migrate(uid, generation)
+        await self.retry_publications(uid, generation)
         cfg = m.config
         original = m._capture(uid)
         cursor = m.last_dynamic_ids.get(uid, 0) if m.initialized_uids.get(uid) else None

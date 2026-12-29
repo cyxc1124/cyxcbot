@@ -12,6 +12,7 @@ from shared.push.types import (
     OUTCOME_FAILED,
     OUTCOME_PARTIAL,
     OUTCOME_SUCCESS,
+    REASON_OFFLINE_BACKLOG,
     TARGET_STATUS_FAILED,
     TARGET_STATUS_PENDING,
     TARGET_STATUS_REJECTED,
@@ -25,6 +26,7 @@ from shared.push.types import (
 STOP_REASONS = {
     "aborted": "管理员请求中止",
     "interrupted": "批次执行中断",
+    REASON_OFFLINE_BACKLOG: "更正后的发布时间早于通道恢复时间，等待人工放行",
     "channel_lost": "通道离线或连接已变化",
     "deadline": TIMEOUT_REASON,
     "source_expired": "来源已失效",
@@ -125,7 +127,8 @@ def classify_member(
         interrupted=ambiguous
         or (
             status == TARGET_STATUS_PENDING
-            and stop in ("aborted", "interrupted", "channel_lost")
+            and stop
+            in ("aborted", "interrupted", "channel_lost", REASON_OFFLINE_BACKLOG)
         ),
         stop=stop,
     )
