@@ -106,7 +106,7 @@ TLS 代理应保留浏览器原始 Host。若代理改写 Host，请设置启动
 
 ## 推送管理
 
-管理员进入概览时独立读取待处理数量。关闭提醒不会写入队列。推送管理的查询缓存仅在当前管理路由内共享。若其他标签页切换账号，原页面会暂停操作。保存超时后请核实原请求，修改输入前先确认原请求是否可撤销。详见[页面说明](../docs/docs/web-admin/pages.md)和[接口约定](../docs/docs/development/push-admin.md)。
+管理员进入概览时独立读取待处理数量。关闭提醒不会写入队列。推送管理的查询缓存仅在当前管理路由内共享。若其他标签页切换账号，原页面会暂停操作。保存超时后请核实原请求，修改输入前先确认原请求是否可撤销。原命令已写入且字段仍匹配时，较新版本尚未生效也不会让旧值随下次编辑重提。放行前会复查本地媒体，状态变化时需重新确认。详见[页面说明](../docs/docs/web-admin/pages.md)和[接口约定](../docs/docs/development/push-admin.md)。
 
 在 `web/` 运行 `node ../scripts/secure_npm.cjs test` 和 `node ../scripts/secure_npm.cjs run build`。安装项目 Playwright Chromium 后，在仓库根目录执行 `./.venv/bin/pytest tests/push_admin_browser.py`，使用构建产物、真实管理路由、隔离数据库和模拟来源验证延迟回执。在根目录运行 `for test in web/tests/push_*.py; do ./.venv/bin/python "$test" || break; done` 可复验桌面和手机上的选择、确认、历史、批次与跨标签页操作。
 

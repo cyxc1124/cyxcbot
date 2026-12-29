@@ -1,8 +1,15 @@
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { getPushQueueItem } from '../../api/client'
 import type { PushQueueItem } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { PushCommandMessages } from './PushCommandMessages'
-import { channelLabel, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
+import { channelLabel, mediaStatusMeta, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
+
+type MediaPreview = Pick<PushQueueItem, 'id' | 'media_status' | 'media_note' | 'release_blocked_reason'>
+
+function mediaPreview({ id, media_status, media_note, release_blocked_reason }: PushQueueItem): MediaPreview {
+  return { id, media_status, media_note, release_blocked_reason }
+}
 
 type ReleaseDialogProps = {
   notice?: string
@@ -20,6 +27,15 @@ export function ReleaseDialog({
   notice, selection, intervalSeconds, submitting, originalAllowUncertain, error, retry, onCancel, onConfirm,
 }: ReleaseDialogProps) {
   const [confirmed, setConfirmed] = useState(false)
+  const [media, setMedia] = useState(() => selection
+    .filter(item => item.media_status === 'available' || mediaStatusMeta(item.media_status).isWarning)
+    .map(mediaPreview))
+  const [checking, setChecking] = useState(false)
+  const [mediaNotice, setMediaNotice] = useState('')
+  const request = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => request.current?.abort(), [])
+  const warnings = media.filter(item => mediaStatusMeta(item.media_status).isWarning || item.release_blocked_reason)
+  const summaries = new Map(selection.map(item => [item.id, item.summary || item.source_name || item.source_key]))
   const { itemCount, uniqueTargetCount, recipients } = summarizeSelection(selection)
   const uncertain = recipients.filter(({ target }) => target.status === 'uncertain')
   const offline = recipients.filter(({ target }) => target.channel_available === false)
@@ -28,9 +44,46 @@ export function ReleaseDialog({
   const canRelease = recipients.some(({ target }) =>
     target.channel_available !== false && (includeUncertain || target.status !== 'uncertain'),
   )
-  const disabled = !canRelease ||
+  const disabled = !canRelease || media.some(item => item.release_blocked_reason) ||
     selection.some((item) => item.handler_available === false || !!item.release_blocked_reason) ||
     (originalAllowUncertain === true && !confirmed)
+
+  async function confirm() {
+    if (disabled || submitting || request.current) return
+    // File loss does not bump the queue version. Recheck media without
+    // substituting new recipients, versions or commands into this approval.
+    if (media.length) {
+      const controller = new AbortController()
+      request.current = controller
+      setChecking(true)
+      try {
+        const latest = await Promise.all(media.map(async item =>
+          mediaPreview(await getPushQueueItem(item.id, controller.signal)),
+        ))
+        if (controller.signal.aborted) return
+        if (latest.some((item, index) => item.id !== media[index].id || !item.media_status)) {
+          setMediaNotice('无法核实媒体状态，本次未提交。请刷新后重试。')
+          return
+        }
+        if (latest.some((item, index) => item.media_status !== media[index].media_status ||
+          item.media_note !== media[index].media_note || item.release_blocked_reason !== media[index].release_blocked_reason)) {
+          setMedia(latest)
+          setConfirmed(false)
+          setMediaNotice('媒体状态已变化，本次未提交。请核对最新内容后再确认。')
+          return
+        }
+      } catch {
+        if (!controller.signal.aborted) setMediaNotice('无法核实媒体状态，本次未提交。请刷新后重试。')
+        return
+      } finally {
+        request.current = null
+        if (!controller.signal.aborted) setChecking(false)
+      }
+    }
+    setMediaNotice('')
+    setConfirmed(false)
+    onConfirm(includeUncertain)
+  }
 
   return (
     <ConfirmDialog
@@ -39,6 +92,21 @@ export function ReleaseDialog({
       message={
         <div className="space-y-3">
           {notice && <p role="status">{notice}</p>}
+          {mediaNotice && <p role="alert" className="font-medium text-amber-800 dark:text-amber-300">{mediaNotice}</p>}
+          {warnings.length > 0 && (
+            <div role="alert" className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
+              <p className="font-medium">媒体不完整，放行后可能仅发送文字或剩余内容。</p>
+              <ul className="max-h-36 space-y-1 overflow-auto">
+                {warnings.map(item => (
+                  <li key={item.id} className="break-words">
+                    {`消息 #${item.id} · ${mediaStatusMeta(item.media_status).label}`}
+                    {selection.length > 1 && <p className="line-clamp-2">{summaries.get(item.id)}</p>}
+                    <p>{item.release_blocked_reason || item.media_note}</p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {error ? <PushCommandMessages items={selection} /> : (
             retry && <p className="line-clamp-3 break-words">{selection[0]?.summary || selection[0]?.event_id}</p>
           )}
@@ -81,7 +149,7 @@ export function ReleaseDialog({
                     ? <p>原命令包含待核实目标，重试前须再次确认。</p>
                     : uncertain.length < recipients.length && <p>不勾选时，仅放行待发送和明确失败的目标。</p>}
                   <label className="flex cursor-pointer items-center gap-2">
-                    <input type="checkbox" checked={submitting ? includeUncertain : confirmed} disabled={submitting}
+                    <input type="checkbox" checked={submitting ? includeUncertain : confirmed} disabled={submitting || checking}
                       onChange={(event) => setConfirmed(event.target.checked)} />
                     我已核实，确认重发这些消息
                   </label>
@@ -94,16 +162,15 @@ export function ReleaseDialog({
       }
       confirmLabel="确认放行"
       cancelLabel={submitting ? '返回列表' : '取消'}
-      loading={submitting}
+      loading={submitting || checking}
       allowCloseWhileLoading
       error={error}
       confirmDisabled={disabled}
-      onCancel={onCancel}
-      onConfirm={() => {
-        if (disabled || submitting) return
-        setConfirmed(false)
-        onConfirm(includeUncertain)
+      onCancel={() => {
+        request.current?.abort()
+        onCancel()
       }}
+      onConfirm={() => void confirm()}
     />
   )
 }

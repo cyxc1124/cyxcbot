@@ -771,3 +771,27 @@ it('retires only untouched fields when cancellation confirms a superseded write'
   await Form().save()
   expect(write).toHaveBeenLastCalledWith({ [timeout]: 5, expected: { [timeout]: 0 }, command_id: commandId })
 })
+
+it.each([1, 24])('retires a committed interval of %i on unsynced replay before another field is saved', async value => {
+  hooks.data = snapshot({ [interval]: 15 }, 0)
+  Form().setInterval(String(value))
+  const unsynced = (version: number) => ({
+    ...snapshot({ [interval]: value, [timeout]: version === 1 ? 90 : 10 }, version),
+    push_applied: false, push_synced: false, command_version: 1, push_effective_version: 0,
+    push_effective: snapshot({ [interval]: 15 }, 0).push_effective, replayed: version === 2,
+  })
+  write.mockImplementationOnce(async cmd => ({ ...unsynced(1), command_id: cmd.command_id }))
+  await Form().save()
+  expect(Form().retry).toBe(true)
+  write.mockImplementationOnce(async cmd => ({ ...unsynced(2), command_id: cmd.command_id }))
+  await Form().save()
+  expect(write.mock.calls[1][0]).toEqual(write.mock.calls[0][0])
+  expect(Form().pending).toBeUndefined()
+  expect(Form().error).toContain('尚未确认')
+  read.mockResolvedValueOnce(snapshot({ [interval]: 15, [timeout]: 10 }, 3))
+  await Form().verify()
+  expect(Form().intervalRaw).toBe('15')
+  Form().setTimeout('11')
+  await Form().save()
+  expect(write).toHaveBeenLastCalledWith({ [timeout]: 11, expected: { [timeout]: 10 }, command_id: commandId })
+})

@@ -209,10 +209,15 @@ export function usePushSettingsEditor() {
     const submitted = fields.filter(key => command[key] !== undefined)
     const changed = submitted.some(key => result[key] !== command[key])
     const applied = result.push_applied === true && isSynced(result)
-    const superseded = result.replayed && result.command_version !== result.push_version
+    const superseded = result.replayed && result.command_version != null && result.command_version < result.push_version
     if (changed || applied || superseded) finish(!mounted.current, 'committed')
     if (!mounted.current) return
     client.setQueryData(queryKey, result)
+    // A committed field can outlive its reload. Retire it before a later
+    // verification sees the pre-edit value and mistakes it for a fresh edit.
+    if (command.expected_version === undefined && (applied || superseded)) {
+      accept(submitted.filter(key => result[key] === command[key]), command)
+    }
     if (changed) {
       setWarning('confirm')
       return
@@ -221,7 +226,6 @@ export function usePushSettingsEditor() {
       setError('服务器尚未确认本次设置生效，请核实后重试。')
       return
     }
-    if (command.expected_version === undefined) accept(submitted, command)
     showToast('success', '推送设置已保存并热生效（不会自动放行待发送消息）')
   }
 

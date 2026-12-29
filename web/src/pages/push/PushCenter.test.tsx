@@ -116,3 +116,23 @@ describe('Push Management Center UI components & navigation', () => {
     expect(html).toContain('关闭 @全体')
   })
 })
+
+it('identifies each degraded item before a release without warning about healthy media', () => {
+  const selection = [
+    { id: 7, summary: '活动海报', media_status: 'missing', media_note: '原图已丢失', targets: [] },
+    { id: 8, media_status: 'partial_missing', media_note: '缺失 1/2 项', targets: [] },
+    { id: 9, media_status: 'degraded', media_note: null, targets: [] },
+    { id: 10, media_status: 'available', media_note: null, targets: [] },
+  ] as unknown as PushQueueItem[]
+  const html = renderToStaticMarkup(
+    <ReleaseDialog selection={selection} intervalSeconds={15} submitting={false}
+      onCancel={() => {}} onConfirm={() => {}} />,
+  )
+  expect(html).toContain('仅发送文字')
+  expect(html).toContain('活动海报')
+  expect(html).toContain('原图已丢失')
+  expect(html).toContain('缺失 1/2 项')
+  expect(html).toContain('降级可用')
+  for (const id of [7, 8, 9]) expect(html).toContain('消息 #' + id)
+  expect(html).not.toContain('消息 #10')
+})
