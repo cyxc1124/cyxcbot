@@ -1,5 +1,7 @@
 import {
+  Activity,
   createContext,
+  useLayoutEffect,
   useCallback,
   useContext,
   useMemo,
@@ -10,6 +12,10 @@ import {
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../hooks/useMountAsync'
 import {
+  ADMIN_CHANGED,
+  AUTH_VERSION_KEY,
+  bindAdminSession,
+  checkSession,
   clearLegacyToken,
   getMe,
   getSetupStatus,
@@ -18,6 +24,7 @@ import {
   postSetup,
 } from '../api/client'
 import type { LoginRequest, SetupRequest, User } from '../api/types'
+import { AuthShell } from '../components/AuthShell'
 import { getInitErrorOnRefreshFailure } from './authRefresh'
 
 interface AuthState {
@@ -43,6 +50,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [loading, setLoading] = useLoadingOnKeyChange('auth')
   const authOperation = useRef(0)
+  const [paused, setPaused] = useState(false)
+  const recheck = useRef<() => void>(() => {})
+
+  useLayoutEffect(() => {
+    if (!user) return
+    let controller: AbortController | undefined
+    let unbind: (() => void) | undefined
+    const pause = () => {
+      controller?.abort()
+      unbind?.()
+      setPaused(true)
+    }
+    const resume = () => {
+      unbind = bindAdminSession(user.username, pause)
+      setPaused(false)
+    }
+    const verify = async () => {
+      pause()
+      controller = new AbortController()
+      const { signal } = controller
+      const current = await checkSession(signal).catch(() => null)
+      if (!signal.aborted && current?.username === user.username && current.is_admin === user.is_admin) resume()
+    }
+    const changed = (event: StorageEvent) => {
+      if (event.key === AUTH_VERSION_KEY) void verify()
+    }
+    recheck.current = verify
+    resume()
+    window.addEventListener('storage', changed)
+    return () => {
+      window.removeEventListener('storage', changed)
+      controller?.abort()
+      unbind?.()
+    }
+  }, [user])
 
   const refresh = useCallback(async () => {
     const operation = ++authOperation.current
@@ -117,7 +159,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [initialized, initError, user, loading, refresh, login, setup, logout],
   )
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
+  return (
+    <AuthContext.Provider value={value}>
+      <Activity mode={paused ? 'hidden' : 'visible'}>{children}</Activity>
+      {paused && (
+        <AuthShell subtitle="登录状态已更新">
+          <p role="alert">{ADMIN_CHANGED}。本页操作已暂停。</p>
+          <p className="my-4 text-sm">请在其他标签页登录原账号，再返回此页核实。</p>
+          <button className="btn-primary" onClick={() => recheck.current()}>核实登录身份</button>
+          <a className="btn-ghost" href="/login" target="_blank" rel="noopener noreferrer">打开登录页</a>
+        </AuthShell>
+      )}
+    </AuthContext.Provider>
+  )
 }
 
 export function useAuth(): AuthContextValue {

@@ -53,6 +53,21 @@ import type {
   ProxyInput,
   ProxyTestRequest,
   ProxyTestResult,
+  PushBatch,
+  PushBatchAbortResponse,
+  PushBatchListResponse,
+  PushCategory,
+  PushIgnoreResponse,
+  PushQueueDetailResponse,
+  PushQueueItem,
+  PushQueueListResponse,
+  PushRecordListResponse,
+  PushReleaseResponse,
+  PushSettings,
+  PushSettingsCancellation,
+  PushSettingsCommand,
+  PushSettingsUpdate,
+  PushSummary,
   VisionBalanceResult,
   VisionModelsResult,
   VisionProbeRequest,
@@ -94,17 +109,19 @@ import type {
 import { readLogStream } from './logStream'
 
 const TOKEN_KEY = 'cyxcbot_access_token'
-const AUTH_VERSION_KEY = 'cyxcbot_auth_version'
+export const AUTH_VERSION_KEY = 'cyxcbot_auth_version'
 const API_BASE = '/api/v1'
 let authVersion = 0
 
 export class ApiClientError extends Error {
   status: number
+  code?: string
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message)
     this.name = 'ApiClientError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -135,6 +152,36 @@ function markAuthChanged(): void {
   }
 }
 
+// Never rebind a document to a different user. A detached editor can still
+// invoke a mutation or start a follow-up read long after its route closed.
+let pageOwner: string | undefined
+let adminSession: { username: string; onChange: () => void } | undefined
+
+export function bindAdminSession(username: string, onChange: () => void) {
+  pageOwner ??= username
+  if (pageOwner !== username) {
+    adminSession = undefined
+    window.location.replace('/')
+    return
+  }
+  const session = { username, onChange }
+  adminSession = session
+  return () => {
+    if (adminSession !== session) return
+    adminSession = undefined
+    authVersion++
+  }
+}
+
+export const ADMIN_CHANGED = '管理员身份已变更，请重新登录后核实原操作'
+
+// This is not an ordinary write conflict. The original operator still needs
+// to reconcile the command, even if this particular request was refused.
+class AdminChangedError extends Error {
+  readonly status = 409
+  constructor() { super(ADMIN_CHANGED) }
+}
+
 function buildQuery(params: Record<string, string | number | undefined>): string {
   const search = new URLSearchParams()
   for (const [key, value] of Object.entries(params)) {
@@ -148,18 +195,23 @@ function buildQuery(params: Record<string, string | number | undefined>): string
 
 /** 合并开发模式下 StrictMode 触发的并发相同 GET 请求 */
 const inflightGetRequests = new Map<string, Promise<unknown>>()
+// 推送写操作后即使已有同路径 GET 尚未完成，也要发起新读取。
+let pushReadGeneration = 0
 
 function getInflightKey(method: string, path: string, auth: boolean): string | null {
   if (method !== 'GET') return null
-  return `${path}:${auth ? getAuthVersion() : ''}`
+  const generation = path.startsWith('/push/') ? pushReadGeneration : ''
+  return `${path}:${generation}:${auth ? getAuthVersion() : ''}`
 }
 
 async function requestResponse(
   path: string,
   options: RequestInit = {},
   auth = true,
+  session?: typeof adminSession,
 ): Promise<Response> {
   const headers = new Headers(options.headers)
+  if (session) headers.set('X-Cyxcbot-Expected-Admin', encodeURIComponent(session.username))
   headers.set('X-Cyxcbot-Session', 'cookie')
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json')
@@ -178,6 +230,12 @@ async function requestResponse(
     throw new ApiClientError('后端服务暂不可用，数据暂时无法加载', 0)
   }
 
+  if (session && session !== adminSession) throw new AdminChangedError()
+  if (session && response.status === 409 && response.headers.get('X-Cyxcbot-Admin-Changed') === '1') {
+    session.onChange()
+    throw new AdminChangedError()
+  }
+
   if (response.status === 401 && auth) {
     if (version !== getAuthVersion()) {
       throw new ApiClientError('登录状态已更新，请重试', 401)
@@ -189,12 +247,14 @@ async function requestResponse(
   }
 
   if (!response.ok) {
+    let code = response.headers.get('X-Cyxcbot-Error-Code') ?? undefined
     let message = `请求失败 (${response.status})`
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       message = '后端服务暂不可用，数据暂时无法加载'
     } else {
       try {
         const data = await response.json()
+        if (typeof data?.code === 'string') code = data.code
         if (typeof data.detail === 'string') {
           message = data.detail
         } else if (Array.isArray(data.detail)) {
@@ -204,7 +264,8 @@ async function requestResponse(
         // ignore parse errors
       }
     }
-    throw new ApiClientError(message, response.status)
+    if (session && session !== adminSession) throw new AdminChangedError()
+    throw new ApiClientError(message, response.status, code)
   }
   return response
 }
@@ -214,6 +275,9 @@ async function request<T>(
   options: RequestInit = {},
   auth = true,
 ): Promise<T> {
+  const guarded = path.startsWith('/push/') || path === '/settings'
+  const session = guarded ? adminSession : undefined
+  if (guarded && !session) throw new AdminChangedError()
   const method = (options.method ?? 'GET').toUpperCase()
   // 独立取消的请求不能共享 Promise，避免取消旧请求时影响新挂载的页面。
   const inflightKey = options.signal ? null : getInflightKey(method, path, auth)
@@ -226,15 +290,20 @@ async function request<T>(
   }
 
   const execute = async (): Promise<T> => {
-    const response = await requestResponse(path, options, auth)
-    if (response.status === 204) {
-      return undefined as T
-    }
-
-    return response.json() as Promise<T>
+    const response = await requestResponse(path, options, auth, session)
+    const data = response.status === 204 ? undefined : await response.json()
+    if (session && session !== adminSession) throw new AdminChangedError()
+    return data as T
   }
 
   if (!inflightKey) {
+    if (method !== 'GET' && path.startsWith('/push/')) {
+      try {
+        return await execute()
+      } finally {
+        pushReadGeneration++
+      }
+    }
     return execute()
   }
 
@@ -273,11 +342,14 @@ export const postLogout = () => changeSession('/auth/logout', { method: 'POST' }
 
 export const getMe = () => request<User>('/auth/me')
 
+// The original tab stays paused while another tab logs out or switches users.
+export const checkSession = (signal: AbortSignal) => request<User>('/auth/me', { signal }, false)
+
 export const putPassword = (data: ChangePasswordRequest) =>
   changeSession('/auth/password', { method: 'PUT', body: JSON.stringify(data) })
 
 // Settings
-export const getSettings = () => request<Settings>('/settings')
+export const getSettings = (signal?: AbortSignal) => request<Settings>('/settings', { signal })
 
 export const patchSettings = (data: SettingsUpdate) =>
   request<Settings>('/settings', { method: 'PATCH', body: JSON.stringify(data) })
@@ -838,6 +910,132 @@ export const triggerLiveCheck = () =>
 
 export const triggerXCheck = () =>
   request<MonitorActionResult>('/monitors/x/check', { method: 'POST' })
+
+// Unified Push Management
+export const getPushSummary = (signal?: AbortSignal) =>
+  pushRequest<PushSummary>('/push/summary', { signal }, '读取积压数量超时，请稍后重试')
+
+export const getPushQueue = (params: {
+  status?: string
+  category?: PushCategory
+  platform?: string
+  event_type?: string
+  source_key?: string
+  q?: string
+  start_time?: string
+  end_time?: string
+  page?: number
+  page_size?: number
+} = {}, signal?: AbortSignal) =>
+  pushRequest<PushQueueListResponse>(
+    `/push/queue${buildQuery(params as Record<string, string | number | undefined>)}`,
+    { signal }, '读取待发送列表超时，请稍后重试',
+  )
+
+export const getPushQueueItem = (itemId: number, signal?: AbortSignal) =>
+  pushRequest<PushQueueDetailResponse>(`/push/queue/${itemId}`, { signal }, '读取待发送消息超时，请重试')
+
+type PushSelection = Pick<PushQueueItem, 'id' | 'version'>
+
+export const releasePushItems = (
+  selection: PushSelection[],
+  commandId: string,
+  allowUncertain: boolean,
+  expectedIntervalSeconds: number,
+) =>
+  pushRequest<PushReleaseResponse>('/push/queue/release', {
+    method: 'POST',
+    body: JSON.stringify({
+      items: selection.map(({ id, version }) => ({ id, version })),
+      command_id: commandId,
+      expected_interval_seconds: expectedIntervalSeconds,
+      at_all: false,
+      allow_uncertain: allowUncertain,
+    }),
+  }, '放行请求超时，结果未确认')
+
+export const ignorePushItems = (selection: PushSelection[], reason = '', commandId?: string) =>
+  pushRequest<PushIgnoreResponse>('/push/queue/ignore', {
+    method: 'POST',
+    body: JSON.stringify({ items: selection.map(({ id, version }) => ({ id, version })), reason, command_id: commandId }),
+  }, '忽略请求超时，结果未确认')
+
+// 限制每次请求（含响应体）的等待时间，翻页时重新计时。
+async function pushRequest<T>(
+  path: string,
+  { signal: parent, ...options }: RequestInit = {},
+  timeoutMessage = '读取批次超时，请稍后重试',
+  timeoutMs = 8000,
+): Promise<T> {
+  const controller = new AbortController()
+  const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(timeoutMessage))
+      controller.abort()
+    }, timeoutMs)
+  })
+  try {
+    return await Promise.race([request<T>(path, { ...options, signal }), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export const getPushBatches = (params: { status?: string; limit?: number; before_id?: number } = {}, signal?: AbortSignal) =>
+  pushRequest<PushBatchListResponse>(
+    `/push/batches${buildQuery(params as Record<string, string | number | undefined>)}`,
+    { signal },
+  )
+
+export async function getRunningPushBatchPage(beforeId?: number, signal?: AbortSignal) {
+  const page = await getPushBatches({ status: 'running', limit: 100, before_id: beforeId }, signal)
+  const next = page.next_before_id
+  if (next != null && (!Number.isSafeInteger(next) || next < 1 || (beforeId != null && next >= beforeId))) {
+    throw new Error('批次分页位置无效，请刷新后重试')
+  }
+  return page
+}
+
+export const getPushBatch = (batchId: number, signal?: AbortSignal) =>
+  pushRequest<PushBatch>(`/push/batches/${batchId}`, { signal })
+
+export const abortPushBatch = (batchId: number) =>
+  pushRequest<PushBatchAbortResponse>(`/push/batches/${batchId}/abort`, { method: 'POST' }, '中止请求超时，结果未确认，请核实后重试')
+
+export const getPushRecords = (params: {
+  trigger_mode?: string
+  outcome?: string
+  category?: PushCategory
+  platform?: string
+  event_type?: string
+  source_key?: string
+  q?: string
+  start_time?: string
+  end_time?: string
+  page?: number
+  page_size?: number
+} = {}, signal?: AbortSignal) =>
+  pushRequest<PushRecordListResponse>(
+    `/push/records${buildQuery(params as Record<string, string | number | undefined>)}`,
+    { signal }, '读取发送记录超时，请稍后重试',
+  )
+
+export const getPushSettings = (signal?: AbortSignal) =>
+  pushRequest<PushSettings>('/push/settings', { signal }, '读取推送设置超时，请稍后重试')
+
+export const updatePushSettings = (data: PushSettingsUpdate) =>
+  pushRequest<PushSettings>('/push/settings', {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  }, '保存推送设置超时，结果未确认，请核实后重试', 15000)
+
+export const cancelPushSettingsCommand = (command: PushSettingsCommand) =>
+  pushRequest<PushSettingsCancellation>('/push/settings/commands/cancel', {
+    method: 'POST',
+    body: JSON.stringify(command),
+  }, '撤销请求超时，结果未确认，请重试撤销', 15000)
 
 export const getRecentLogs = (
   params: { limit?: number; min_level?: string } = {},

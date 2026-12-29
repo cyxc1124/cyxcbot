@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { createRetryHandler } from '../utils/retryLoad'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import {
   getConnectionsStatus,
   getDynamicMonitorStatus,
   getLiveMonitorStatus,
   getMonitorStatus,
+  getPushSummary,
   getSystemMonitorStatus,
   getXMonitorStatus,
 } from '../api/client'
@@ -22,10 +23,18 @@ import type {
 } from '../api/types'
 import { LoadErrorBanner } from '../components/LoadErrorBanner'
 import { PageLoading } from '../components/LoadingSpinner'
+import { PushBacklogModal } from '../components/PushBacklogModal'
 import { ResourceUsageCard } from '../components/ResourceUsageCard'
 import { StatCard } from '../components/StatCard'
 import { useLiveUptime } from '../hooks/useLiveUptime'
 import { useMountAsync } from '../hooks/useMountAsync'
+import {
+  applyBacklogCount,
+  createBacklogModalState,
+  dismissBacklogModal,
+  handleBacklogQueryError,
+} from './push/pushHelpers'
+import { useAuth } from '../contexts/AuthContext'
 import { formatApiError } from '../utils/apiError'
 import { formatDateTime, formatMemoryMb, formatMemoryUsage, formatStorageSize, formatUptime } from '../utils/format'
 
@@ -107,6 +116,53 @@ function officialQqSubtitle(q: OfficialQqConnectionStatus | undefined) {
 }
 
 export function DashboardPage() {
+  const canManagePush = useAuth().user?.is_admin === true
+  const navigate = useNavigate()
+  const [backlogModal, setBacklogModal] = useState(createBacklogModalState)
+
+  useEffect(() => {
+    if (!canManagePush) return
+    let request: AbortController | undefined
+    const refresh = async () => {
+      // 上次查询若仍未完成，取消后再查，以免迟到的结果覆盖最新数量。
+      request?.abort()
+      request = new AbortController()
+      const { signal } = request
+      try {
+        const { pending_count: count } = await getPushSummary(signal)
+        if (signal.aborted || !Number.isSafeInteger(count) || count < 0) return
+        setBacklogModal((prev) => applyBacklogCount(prev, count))
+      } catch {
+        if (!signal.aborted) setBacklogModal(handleBacklogQueryError)
+      }
+    }
+    void refresh()
+    const timer = setInterval(refresh, 30000)
+    return () => {
+      clearInterval(timer)
+      request?.abort()
+    }
+  }, [canManagePush])
+
+  const dismiss = () => setBacklogModal(dismissBacklogModal)
+
+  return (
+    <>
+      <DashboardOverview />
+      <PushBacklogModal
+        open={canManagePush && backlogModal.open}
+        count={backlogModal.pendingCount ?? 0}
+        onDismiss={dismiss}
+        onGoToQueue={() => {
+          dismiss()
+          navigate('/push/queue')
+        }}
+      />
+    </>
+  )
+}
+
+function DashboardOverview() {
   const [loading, setLoading] = useLoadingOnKeyChange('dashboard')
   const [error, setError] = useState('')
   const [connectionError, setConnectionError] = useState('')
