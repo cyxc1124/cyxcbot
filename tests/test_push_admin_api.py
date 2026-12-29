@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import secrets
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -22,7 +23,6 @@ _ensure_real_db_modules()
 from admin import deps as admin_deps  # noqa: E402
 from admin.app import create_app  # noqa: E402
 from admin.auth.jwt import create_access_token  # noqa: E402
-from admin.auth.password import hash_password  # noqa: E402
 from shared.config import service as config_service_mod  # noqa: E402
 from shared.config.service import ConfigService  # noqa: E402
 from shared.db.base import Model  # noqa: E402
@@ -54,7 +54,6 @@ from shared.push import channel_state as channel_state_mod  # noqa: E402
 from shared.push import dispatcher as dispatcher_mod  # noqa: E402
 from shared.push import queue_store as queue_store_mod  # noqa: E402
 
-_test_password = cache(hash_password)
 _test_app = cache(create_app)
 
 
@@ -146,8 +145,9 @@ async def api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pytestconfig)
     set_target_rate_limiter(limiter)
     set_push_dispatcher(dispatcher)
 
-    admin_hash = _test_password("AdminPass123!")
-    user_hash = _test_password("UserPass123!")
+    # These accounts only exercise token binding, never password login.
+    admin_hash = secrets.token_hex(32)
+    user_hash = secrets.token_hex(32)
     async with _get_session() as session:
         async with session.begin():
             session.add(User(username="admin", password_hash=admin_hash, is_admin=True))
@@ -884,7 +884,14 @@ async def test_release_requires_displayed_interval_and_replays_original_batch(ap
 
     await change_interval(1)
     conflict = await c.post(endpoint, headers=headers, json=body)
-    assert conflict.status_code == 409 and "1 秒" in conflict.json()["detail"]
+    assert conflict.status_code == 409
+    assert conflict.json() == {
+        "code": "push_interval_conflict",
+        "detail": "同一目标发送间隔已变更，请刷新后重新确认放行",
+    }
+    assert (
+        await c.post(endpoint, headers=headers, json=body)
+    ).json() == conflict.json()
     assert (await store.get_item(out.item_id)).version == 1
     assert not handler.sent
     for invalid in (0, 3601, True, "1"):

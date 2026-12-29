@@ -170,13 +170,18 @@ async def push_queue_release(body: PushReleaseRequest, admin: AdminUser):
             command_id=body.command_id,
             allow_uncertain=body.allow_uncertain,
         )
-    except IntervalConflict as exc:
+    except IntervalConflict:
         return JSONResponse(
             status_code=409,
-            content={"detail": str(exc), "code": "push_interval_conflict"},
+            content={
+                "detail": "同一目标发送间隔已变更，请刷新后重新确认放行",
+                "code": "push_interval_conflict",
+            },
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError:
+        raise HTTPException(
+            status_code=409, detail="放行请求与原操作或当前状态不符，请刷新后重新确认"
+        ) from None
     return PushReleaseResponse(**data)
 
 
