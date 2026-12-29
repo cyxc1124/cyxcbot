@@ -946,3 +946,90 @@ async def test_first_capture_rollback_cannot_promote_unknown_snapshot(
     assert len(feed.posts) == 1 and feed.posts[0][1] == "10001"
     assert "首次正文" in feed.posts[0][2]
     assert not feed.d.publications.uncommitted_pages
+
+
+@pytest.mark.parametrize("fault", ["cancel_read", "rollback_write"])
+async def test_mixed_page_keeps_every_first_snapshot_before_old_post_work(
+    feed, monkeypatch, fault
+):
+    from shared.push import publications
+    from shared.push.subscriptions import update_subscriptions
+
+    m = await feed.start()
+    await poll(m, [post(100, reliable=False)])
+    first = post(101, reliable=False)
+    first.title = first.body_text = "初次正文"
+    video = post(102, video=True, reliable=False)
+    video.title = "初次投稿"
+    m.fetcher.fetch_user_dynamics.return_value = (
+        [video, first, post(101), post(100, age=600)],
+        None,
+    )
+    entered, resume = asyncio.Event(), asyncio.Event()
+    compare = publications.earlier_dynamic_publications
+    enqueue = feed.d.store.enqueue
+
+    async def hold_read(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await compare(*args, **kwargs)
+
+    async def fail_write(request, **kwargs):
+        await enqueue(request, **kwargs)
+        assert request.event_id == "100"
+        entered.set()
+        await resume.wait()
+        raise OSError("roll back correction of the previous post")
+
+    with monkeypatch.context() as patch:
+        if fault == "cancel_read":
+            patch.setattr(publications, "earlier_dynamic_publications", hold_read)
+        else:
+            patch.setattr(feed.d.store, "enqueue", fail_write)
+        checking = asyncio.create_task(m._check_user_dynamic("100"))
+        try:
+            await asyncio.wait_for(entered.wait(), 4)
+            first.title = first.body_text = video.title = "后续修改"
+            first.timestamp_from_api = True
+            m.config.dynamic_at_all["100"] = True
+            if fault == "cancel_read":
+                checking.cancel()
+        finally:
+            resume.set()
+        if fault == "cancel_read":
+            with pytest.raises(asyncio.CancelledError):
+                await checking
+        else:
+            assert not await checking
+
+    assert m.last_dynamic_ids["100"] == 100
+    saved = {
+        key: json.loads(raw)
+        for key, raw in feed.d.publications.uncommitted_pages["100"].items()
+    }
+    assert set(saved) == {"101", "102"}
+    for data in saved.values():
+        assert not data["dynamic"]["timestamp_from_api"] and not data["at_all"]
+        assert data["context"]["members"] == [["group:10001", ""]]
+        assert data["context"]["epochs"]
+    async with feed.d.session() as db, db.begin():
+        await update_subscriptions(
+            db,
+            "dynamic_monitor",
+            "100",
+            {("group", "10001"), ("group", "10002")},
+            previous={("group", "10001")},
+        )
+    m = await feed.start(groups=["10001", "10002"])
+    # 101 now has a trusted timestamp, 102 has fallen off the feed.
+    await poll(m, [post(103, reliable=False), post(101), post(100, age=600)])
+    assert m.last_dynamic_ids["100"] == 103 and not feed.posts
+    rows = (await _api(feed.env, "queue"))["items"]
+    assert sorted(r["event_id"] for r in rows) == ["100", "101", "102", "103"]
+    by_id = {r["event_id"]: r for r in rows}
+    for key, body in (("101", "初次正文"), ("102", "初次投稿")):
+        assert body in by_id[key]["summary"]
+        assert [t["target_id"] for t in by_id[key]["targets"]] == ["10001"]
+    await release(feed, by_id["101"], by_id["102"])
+    assert [p[1] for p in feed.posts] == ["10001", "10001"]
+    assert not feed.d.publications.uncommitted_pages

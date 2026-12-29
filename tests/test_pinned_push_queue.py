@@ -896,3 +896,47 @@ async def test_pin_recheck_uses_earliest_time_before_page_deduplication(
     (ordinary,) = (await _api(feed.env, "queue"))["items"]
     await release(feed, ordinary)
     assert [p[1] for p in feed.posts[2:]] == ["10001"]
+
+
+@pytest.mark.parametrize("video", [False, True])
+async def test_cancel_during_pin_rotation_retains_same_page_original(
+    feed, qq, monkeypatch, video
+):
+    m = await start(feed, groups=["10001", "OPEN_A"])
+    first = post(1001, reliable=False, video=video)
+    first.title = first.body_text = "首份正文"
+    items, pin = page(200)
+    m.fetcher.fetch_user_dynamics.return_value = [*items, first], pin
+    writing = asyncio.Event()
+    rotate = m._timeline.pins._write
+
+    async def pause(*args, **kwargs):
+        await rotate(*args, **kwargs)
+        writing.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(m._timeline.pins, "_write", pause)
+        checking = asyncio.create_task(m._check_user_dynamic("100"))
+        try:
+            await asyncio.wait_for(writing.wait(), 4)
+            first.title = first.body_text = "新正文"
+            first.timestamp_from_api = True
+        finally:
+            checking.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await checking
+
+    assert not feed.posts and not qq[3]
+    assert m.last_dynamic_ids["100"] == 1000
+    await poll(m, [*items, post(1001, video=video)], pin)
+    assert not feed.posts and not qq[3]
+    rows = (await _api(feed.env, "queue"))["items"]
+    (ordinary,) = [row for row in rows if row["event_type"] != "pinned"]
+    assert ordinary["summary"] == "首份正文"
+    assert ordinary["event_type"] == ("video" if video else "dynamic")
+    assert not feed.d.publications.uncommitted_pages
+    await release(feed, ordinary)
+    assert len(feed.posts) == len(qq[3]) == 1
+    assert "首份正文" in feed.posts[0][2]
+    assert [row["event_id"] for row in await pins(feed)] == ["200"]

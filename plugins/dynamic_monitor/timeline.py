@@ -226,9 +226,8 @@ class DynamicTimeline:
         for key in keys:
             m._pending_targets.pop(key, None)
 
-    def publications(self, uid, generation, items, *, cursor=None):
-        known = {}
-        staged = {}
+    def _page_times(self, uid, items, cursor):
+        known, staged = {}, {}
         observed = utcnow()
         for item in items:
             published = from_unix_timestamp(item.timestamp)
@@ -239,9 +238,26 @@ class DynamicTimeline:
             key = str(item.id)
             times = staged if cursor is not None and item.id > cursor else known
             times[key] = min(times.get(key, published), published)
-        # A pin check can run before the normal page writer has its turn.
         self.dispatcher.publications.remember(uid, staged)
-        return self._observe_times(uid, generation, known)
+        return known
+
+    def _remember_page(self, uid, items, cursor, ctx, at_all):
+        # Freeze the full page before any cancellable work. A live DynamicItem
+        # or a later read of the config is not a snapshot of first observation.
+        pages = self.dispatcher.publications.uncommitted_pages
+        originals = {}
+        for item in items:
+            if item.id <= cursor:
+                continue
+            key = str(item.id)
+            pending = pages.setdefault(uid, {})
+            if key not in pending:
+                pending[key] = Capture(item, ctx, at_all).dump()
+            originals[key] = pending[key]
+        return originals
+
+    def publications(self, uid, generation, items):
+        return self._observe_times(uid, generation, self._page_times(uid, items, None))
 
     def _observe_times(self, uid, generation, known):
         async def capture(keys):
@@ -265,31 +281,18 @@ class DynamicTimeline:
                 pass
         if event_id is None and uid in publications.uncommitted_pages:
             cursor = self.monitor.last_dynamic_ids.get(uid, 0)
-            originals = [
-                Capture.load(uid, raw)
+            originals = {
+                key: raw
                 for key, raw in publications.uncommitted_pages[uid].items()
                 if int(key) > cursor
-            ]
+            }
             await self._capture_page(uid, generation, originals)
 
-    async def _capture_page(self, uid, generation, posts):
-        originals = {}
-        for post in posts:
-            originals.setdefault(str(post.dynamic.id), post)
-        if not originals:
-            return
-        publications = self.dispatcher.publications
-        try:
-            async with publications.lock(uid):
-                await self._persist_page(uid, generation, originals, originals.keys())
-        except Exception, asyncio.CancelledError:
-            # Do not let a failed first insert replace an unknown-time
-            # original with a later automatic candidate after restart.
-            if originals and self.monitor._check_still_valid(uid, generation):
-                failed = publications.uncommitted_pages.setdefault(uid, {})
-                for key, first in originals.items():
-                    failed.setdefault(key, first.dump())
-            raise
+    async def _capture_page(self, uid, generation, originals, *, keys=()):
+        keys = originals.keys() | set(keys)
+        if keys:
+            async with self.dispatcher.publications.lock(uid):
+                await self._persist_page(uid, generation, originals, keys)
 
     async def _persist_page(self, uid, generation, originals, keys):
         publications = self.dispatcher.publications
@@ -308,10 +311,11 @@ class DynamicTimeline:
             for key in keys:
                 row = existing.get(key)
                 if row is None:
-                    if key in originals:
-                        post = originals[key].narrow(pending.get(key))
-                        db.add(table(uid=uid, dynamic_id=key, payload_json=post.dump()))
-                elif key in pending:
+                    if key not in originals:
+                        continue
+                    row = table(uid=uid, dynamic_id=key, payload_json=originals[key])
+                    db.add(row)
+                if key in pending:
                     first = Capture.load(uid, row.payload_json)
                     corrected = first.narrow(pending[key])
                     if corrected is not first:
@@ -319,10 +323,12 @@ class DynamicTimeline:
             return originals.keys() | existing.keys()
 
         saved = await self.transaction(uid, generation, persist)
-        if failed := publications.uncommitted_pages.get(uid):
-            for key in saved:
-                failed.pop(key, None)
-            if not failed:
+        if buffered := publications.uncommitted_pages.get(uid):
+            # A UID may have been removed and re-added while awaiting COMMIT.
+            for key, raw in originals.items():
+                if buffered.get(key) is raw:
+                    del buffered[key]
+            if not buffered:
                 del publications.uncommitted_pages[uid]
         publications.committed(
             uid, {key: pending[key] for key in saved if key in pending}
@@ -375,6 +381,9 @@ class DynamicTimeline:
             first = not paged
             paged = True
             self.check(uid, generation)
+            known = self._page_times(uid, items, cursor)
+            at_all = cfg.dynamic_at_all.get(uid, False)
+            originals = self._remember_page(uid, items, cursor, ctx, at_all)
             check_pin = first and cfg.bilibili_cookie == m.config.bilibili_cookie
             new_pin = (
                 first_pin
@@ -384,7 +393,7 @@ class DynamicTimeline:
             # Both guards must precede the first database await. Linearize
             # pin rotation under the same UID lock as release validation,
             # before an unrelated capture can wait for a writer.
-            async with self.publications(uid, generation, items, cursor=cursor):
+            async with self._observe_times(uid, generation, known):
                 try:
                     if check_pin:
                         with self.pins.poll_fence(uid, order, new_pin):
@@ -394,7 +403,7 @@ class DynamicTimeline:
                                 generation,
                                 items,
                                 new_pin,
-                                at_all=cfg.dynamic_at_all.get(uid, False),
+                                at_all=at_all,
                             )
                 except StalePoll:
                     raise
@@ -403,12 +412,7 @@ class DynamicTimeline:
                     logger.opt(exception=True).warning(
                         "UP 主 {} 置顶变更未确认，重试前暂停旧轮次", uid
                     )
-            posts = [
-                Capture(item, ctx, cfg.dynamic_at_all.get(uid, False))
-                for item in items
-                if item.id > cursor
-            ]
-            await self._capture_page(uid, generation, posts)
+            await self._capture_page(uid, generation, originals)
 
         result = await m.fetcher.fetch_user_dynamics(
             uid,
