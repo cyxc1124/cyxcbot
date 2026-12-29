@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from test_push_admin_api import api_env as api_env
 from test_push_admin_contract import _api, _selection
 from test_push_legacy_time import plugin as plugin
@@ -16,7 +17,11 @@ from test_push_transport_gateway import qq as qq
 
 from shared.adapter import outbound
 from shared.db.defaults import utcnow
-from shared.db.models import DynamicMonitorState, DynamicTimelineCapture
+from shared.db.models import (
+    DynamicMonitorState,
+    DynamicTimelineCapture,
+    PushSubscriptionState,
+)
 from shared.push import CHANNEL_ONEBOT, media
 from utils.bilibili_api import DynamicFetcher, DynamicItem
 
@@ -216,10 +221,14 @@ async def test_first_subscription_then_paginated_retry_preserves_scope(feed):
         side_effect=[
             {"items": [make(203)], "has_more": True, "offset": "2"},
             None,
-            {"items": [make(202), make(100)]},
+            {"items": [make(203)], "has_more": True, "offset": "2"},
+            {"items": [make(202)], "offset": "3"},
+            {"items": [make(201), make(100)]},
         ]
     )
     m.fetcher._fetch_user_dynamic_page = pages
+    assert not await m._check_user_dynamic("100")
+    assert m.last_dynamic_ids["100"] == 100 and not feed.posts
     assert not await m._check_user_dynamic("100")
     assert m.last_dynamic_ids["100"] == 100 and not feed.posts
     m.config.dynamic_monitor_mapping["100"].append("10002")
@@ -228,9 +237,9 @@ async def test_first_subscription_then_paginated_retry_preserves_scope(feed):
     assert await m._check_user_dynamic("100")
     await m._drain_pending_deliveries()
     assert m.last_dynamic_ids["100"] == 203 and not feed.posts
-    recent = next(
-        r for r in (await _api(feed.env, "queue"))["items"] if r["event_id"] == "203"
-    )
+    pending = (await _api(feed.env, "queue"))["items"]
+    assert sorted(r["event_id"] for r in pending) == ["201", "202", "203"]
+    recent = next(r for r in pending if r["event_id"] == "203")
     assert [t["target_id"] for t in recent["targets"]] == ["10001"]
     async with feed.d.session() as db:
         assert not list(await db.scalars(select(DynamicTimelineCapture)))
@@ -483,3 +492,88 @@ async def test_pending_after_failed_legacy_import_cannot_bypass_queue(
             ) == [data]
     await poll(m, [post()])
     assert not feed.posts and (await _api(feed.env, "summary"))["pending_count"] == 1
+
+
+async def test_committed_baseline_recovers_in_same_monitor(feed, monkeypatch):
+    m = await feed.start(baseline=False)
+    transaction = feed.d.store.worker_transaction
+
+    @asynccontextmanager
+    async def interrupt(db):
+        async with transaction(db):
+            task = asyncio.current_task()
+            event.listen(
+                db.sync_session, "after_commit", lambda _: task.cancel(), once=True
+            )
+            yield
+
+    base = 718371505648435205
+    m.fetcher.fetch_user_dynamics.return_value = [post(base)], base - 1
+    with monkeypatch.context() as patch:
+        patch.setattr(feed.d.store, "worker_transaction", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            await m._check_user_dynamic("100")
+    async with feed.d.session() as db:
+        state = await db.get(DynamicMonitorState, "100")
+        assert (state.initialized, state.last_dynamic_id, state.pinned_dynamic_id) == (
+            True,
+            base,
+            base - 1,
+        )
+    await poll(m, [post(base + 1)], base - 1)
+    assert m.fetcher.fetch_user_dynamics.await_args.kwargs["after_id"] == base
+    assert m.last_dynamic_ids["100"] == base + 1
+    assert len(feed.posts) == 1
+    assert str(base + 1) in feed.posts[0][2]
+    await poll(m, [post(base + 1)], base - 1)
+    assert len(feed.posts) == 1
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("video", [False, True])
+async def test_late_timestamp_only_narrows_original_scope(feed, committed, video):
+    now = utcnow()
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            PushSubscriptionState(
+                source_plugin="dynamic_monitor",
+                source_key="100",
+                members={
+                    "group:10001": "a" * 32,
+                    "group:10002": "b" * 32,
+                    "group:10003": "c" * 32,
+                },
+                joined_at={
+                    f"group:{target}": (now - timedelta(seconds=age)).isoformat()
+                    for target, age in [(10001, 600), (10002, 10), (10003, 600)]
+                },
+            )
+        )
+    await feed.channels.record_channel_disconnected(
+        "onebot", still_connected=False, at=now - timedelta(hours=2)
+    )
+    await feed.channels.record_channel_connected("onebot", at=now - timedelta(hours=1))
+    m = await feed.start(groups=["10001", "10002"])
+    first = post(103, reliable=False, video=video)
+    if committed:
+        await poll(m, [first])
+    else:
+
+        async def interrupted(*args, on_page, **kwargs):
+            await on_page([first])
+            return None
+
+        m.fetcher.fetch_user_dynamics.side_effect = interrupted
+        assert not await m._check_user_dynamic("100")
+        m.fetcher.fetch_user_dynamics.side_effect = None
+    m.config.dynamic_monitor_mapping["100"].append("10003")
+    current = post(103, age=60, video=video)
+    current.title = current.body_text = "后续修改"
+    await poll(m, [current])
+    await poll(m, [post(103, age=1, video=video)])
+    assert not feed.posts
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert "后续修改" not in row["summary"]
+    await release(feed, row)
+    assert [target for _, target, _ in feed.posts] == ["10001"]
+    assert (await _api(feed.env, "summary"))["pending_count"] == 0

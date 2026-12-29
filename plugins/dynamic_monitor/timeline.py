@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -12,11 +12,12 @@ from sqlalchemy import delete, select
 
 from shared.adapter.ids import normalize_target_ids
 from shared.db.defaults import utcnow
-from shared.db.models import DynamicMonitorState, DynamicTimelineCapture
+from shared.db.models import DynamicMonitorState, DynamicTimelineCapture, PushQueueItem
 from shared.push.collection import CollectionContext
 from shared.push.legacy_compat import build_request_from_legacy_dynamic_entry
 from shared.push.tasks import retry_transaction, sqlite_contention
 from shared.push.types import (
+    ACTIVE_QUEUE_STATUSES,
     EVENT_TYPE_DYNAMIC,
     EVENT_TYPE_VIDEO,
     MEDIA_STATUS_DEFERRED,
@@ -24,6 +25,7 @@ from shared.push.types import (
     PLATFORM_BILIBILI,
     PLUGIN_DYNAMIC_MONITOR,
     REASON_OFFLINE_BACKLOG,
+    REASON_UNRELIABLE_EVENT_TIME,
     TARGET_STATUS_SENT,
     PlannedTarget,
     PushEnqueueRequest,
@@ -42,13 +44,17 @@ class Capture:
     dynamic: DynamicItem
     context: CollectionContext
     at_all: bool
+    later_timestamp: int | None = None
 
     def dump(self) -> str:
         ctx = asdict(self.context)
         ctx["started_at"] = self.context.started_at.isoformat()
         return json.dumps(
             dict(
-                dynamic=self.dynamic.to_snapshot_dict(), context=ctx, at_all=self.at_all
+                dynamic=self.dynamic.to_snapshot_dict(),
+                context=ctx,
+                at_all=self.at_all,
+                later_timestamp=self.later_timestamp,
             ),
             ensure_ascii=False,
         )
@@ -70,16 +76,16 @@ class Capture:
                 tuple(map(tuple, ctx["members"])),
             ),
             data["at_all"],
+            data.get("later_timestamp"),
         )
 
     def request(self, config) -> PushEnqueueRequest:
         dynamic = self.dynamic
         uid = self.context.source_key
-        posted = (
-            from_unix_timestamp(dynamic.timestamp)
-            if dynamic.timestamp_from_api
-            else None
+        timestamp = (
+            dynamic.timestamp if dynamic.timestamp_from_api else self.later_timestamp
         )
+        posted = from_unix_timestamp(timestamp) if timestamp else None
         video = dynamic.type == 8
         snippet = (
             dynamic.title
@@ -123,6 +129,7 @@ class DynamicTimeline:
     def __init__(self, monitor: DynamicMonitor):
         self.monitor = monitor
         self.dispatcher = monitor.dispatcher
+        self._uncertain: set[str] = set()
 
     def check(self, uid, generation):
         if self.monitor._stopped or not self.monitor._check_still_valid(
@@ -141,7 +148,24 @@ class DynamicTimeline:
                 self.check(uid, generation)
                 return result
 
-        return await retry_transaction(write, retryable=sqlite_contention)
+        try:
+            return await retry_transaction(write, retryable=sqlite_contention)
+        except Exception, asyncio.CancelledError:
+            # Cancellation or disconnection can arrive after COMMIT succeeded.
+            self._uncertain.add(uid)
+            raise
+
+    async def reconcile(self, uid, generation):
+        if uid not in self._uncertain:
+            return
+        async with self.dispatcher.session() as db:
+            state = await db.get(DynamicMonitorState, uid)
+        self.check(uid, generation)
+        if state is not None:
+            self.monitor.initialized_uids[uid] = state.initialized
+            self.monitor.last_dynamic_ids[uid] = state.last_dynamic_id
+            self.monitor.pinned_dynamic_ids[uid] = state.pinned_dynamic_id
+        self._uncertain.discard(uid)
 
     async def migrate(self, uid, generation):
         """Consume raw legacy rows once. Never manufacture automatic permission."""
@@ -177,25 +201,77 @@ class DynamicTimeline:
         for key in keys:
             m._pending_targets.pop(key, None)
 
+    async def _narrow_pending(self, uid, generation, known):
+        if not known:
+            return
+        # A repeated page may resolve an unknown publication time, even below
+        # the cursor. Never create a queue item or an approval from such a read.
+        q = PushQueueItem
+        async with self.dispatcher.session() as db:
+            pending = (
+                await db.execute(
+                    select(q.event_id, q.event_type)
+                    .distinct()
+                    .where(
+                        q.source_plugin == PLUGIN_DYNAMIC_MONITOR,
+                        q.source_key == uid,
+                        q.event_type.in_((EVENT_TYPE_DYNAMIC, EVENT_TYPE_VIDEO)),
+                        q.event_id.in_(known),
+                        q.status.in_(ACTIVE_QUEUE_STATUSES),
+                        q.event_time_reliable.is_(False),
+                    )
+                )
+            ).all()
+        if not pending:
+            return
+
+        async def narrow(db):
+            for key, kind in sorted(pending):
+                request = known[key].request(self.monitor.config)
+                await self.dispatcher.store.enqueue(
+                    replace(
+                        request, event_type=kind, targets=[], subscription_scope={}
+                    ),
+                    session=db,
+                )
+
+        await self.transaction(uid, generation, narrow)
+
     async def _capture_page(self, uid, generation, posts):
         if not posts:
             return
 
         async def persist(db):
             table = DynamicTimelineCapture
-            existing = set(
-                await db.scalars(
-                    select(table.dynamic_id).where(
+            existing = {
+                row.dynamic_id: row
+                for row in await db.scalars(
+                    select(table)
+                    .where(
                         table.uid == uid,
                         table.dynamic_id.in_([str(p.dynamic.id) for p in posts]),
                     )
+                    .with_for_update()
                 )
-            )
+            }
             for post in posts:
                 key = str(post.dynamic.id)
-                if key not in existing:
-                    db.add(table(uid=uid, dynamic_id=key, payload_json=post.dump()))
-                    existing.add(key)
+                row = existing.get(key)
+                if row is None:
+                    row = table(uid=uid, dynamic_id=key, payload_json=post.dump())
+                    db.add(row)
+                    existing[key] = row
+                elif post.dynamic.timestamp_from_api:
+                    first = Capture.load(uid, row.payload_json)
+                    if not first.dynamic.timestamp_from_api:
+                        timestamp = post.dynamic.timestamp
+                        if (
+                            not first.later_timestamp
+                            or timestamp < first.later_timestamp
+                        ):
+                            row.payload_json = replace(
+                                first, later_timestamp=timestamp
+                            ).dump()
 
         await self.transaction(uid, generation, persist)
 
@@ -221,6 +297,7 @@ class DynamicTimeline:
 
     async def collect(self, uid, generation):
         m = self.monitor
+        await self.reconcile(uid, generation)
         await self.migrate(uid, generation)
         cfg = m.config
         original = m._capture(uid)
@@ -235,15 +312,19 @@ class DynamicTimeline:
             nonlocal paged
             paged = True
             posts = []
+            known = {}
             observed = utcnow()
             for item in items:
-                if item.id <= cursor:
-                    continue
                 published = from_unix_timestamp(item.timestamp)
                 if not item.timestamp_from_api or not published or published > observed:
                     item.timestamp_from_api = False
                     item.timestamp = 0
-                posts.append(Capture(item, ctx, cfg.dynamic_at_all.get(uid, False)))
+                post = Capture(item, ctx, cfg.dynamic_at_all.get(uid, False))
+                if item.id > cursor:
+                    posts.append(post)
+                elif item.timestamp_from_api:
+                    known[str(item.id)] = post
+            await self._narrow_pending(uid, generation, known)
             await self._capture_page(uid, generation, posts)
 
         result = await m.fetcher.fetch_user_dynamics(
@@ -296,6 +377,9 @@ class DynamicTimeline:
             if key in addresses and members.get(key) == identity
         }
         candidates = {(t.target_type, t.target_id) for t in request.targets}
+        if post.later_timestamp:
+            candidates.clear()
+            request.enqueue_reason = REASON_UNRELIABLE_EVENT_TIME
         if post.context.run_id != current.run_id:
             request.enqueue_reason = REASON_OFFLINE_BACKLOG
 

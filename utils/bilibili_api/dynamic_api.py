@@ -130,7 +130,12 @@ class DynamicFetcher:
 
                 if on_page is not None:
                     await on_page(parsed_page)
-                if after_id is None or reached_cursor or not has_more:
+                if after_id is None or reached_cursor:
+                    break
+                if "has_more" not in page and page.get("offset"):
+                    # A continuation without an end marker cannot seal the scan.
+                    return None
+                if not has_more:
                     break
                 offset = page.get("offset")
                 if (

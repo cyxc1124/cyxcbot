@@ -7,6 +7,7 @@ from typing import Optional
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
@@ -184,11 +185,15 @@ class DynamicMonitorState(Model):
     __tablename__ = "shared_db_dynamicmonitorstate"
 
     uid: Mapped[str] = mapped_column(String(32), primary_key=True)
-    last_dynamic_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_dynamic_id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"), default=0, nullable=False
+    )
     initialized: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     pin_origins: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True))
     pinned_queue_item_id: Mapped[Optional[int]] = mapped_column(Integer)
-    pinned_dynamic_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    pinned_dynamic_id: Mapped[Optional[int]] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"), nullable=True
+    )
     pending_deliveries: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False

@@ -113,6 +113,8 @@ Windows 包在 [Releases](https://github.com/cyxc1124/cyxcbot/releases) 下载 `
 
 完整列表见 [`env.example`](env.example) 和 [环境变量](docs/docs/configuration/env-vars.md)。升级前备份数据库和 `.env`，并保留原有 `WEB_SECRET_KEY`。从 1.x 升级见 [2.0 迁移说明](docs/docs/configuration/migration-2.0.md)。
 
+本分支启动时自动升级 B 站动态游标和置顶编号的存储。PostgreSQL 将两列扩展到 64 位，SQLite 沿用原表。升级和回退前请阅读[数据库迁移说明](shared/db/README.md#调度库和草稿库升级)。
+
 从 v3.3.4 升级到 v3.3.5 时无需新增数据库迁移。此版修复 B 站动态截图重复平铺问题，抖音图集最多尝试下载前 3 段实况视频并逐段发送。源码部署请按下方步骤更新依赖并安装 Chromium 160。bcrypt 5.1.0 已停止支持 Intel Mac。
 
 从 v3.3.3 升级到 v3.3.4 时无需新增数据库迁移。此版修复了 `bili2233.cn` 短链及包含该短链的 QQ 小程序卡片解析。
