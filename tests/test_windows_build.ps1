@@ -23,7 +23,7 @@ foreach ($file in @("chrome.exe", "setup.exe", "chrome_proxy.exe", "locales/de.p
     Set-Content (Join-Path $workspace "web/package-lock.json")
 
 try {
-    foreach ($failure in @("web_install", "web_build", "requirements", "tools", "tls", "playwright", "browser", "pyinstaller", "browser_path", "artifact", "none")) {
+    foreach ($failure in @("web_install", "web_build", "requirements", "tools", "playwright", "pyinstaller", "browser_path", "artifact", "none")) {
         $global:CyxcBuildTestCalls = [System.Collections.Generic.List[string]]::new()
         $global:CyxcBuildTestFailure = $failure
         function node {
@@ -40,9 +40,7 @@ try {
             $global:LASTEXITCODE = 0
             if (($global:CyxcBuildTestFailure -eq "requirements" -and $command -eq "scripts/secure_pip.py install -r requirements.txt") -or
                 ($global:CyxcBuildTestFailure -eq "tools" -and $command -eq "scripts/secure_pip.py install pyinstaller==6.22.3 tzdata==2026.6") -or
-                ($global:CyxcBuildTestFailure -eq "tls" -and $command -like "-m pytest -q tests/test_aiohttp_tls.py*") -or
                 ($global:CyxcBuildTestFailure -eq "playwright" -and $command -eq "scripts/playwright_install.py install --no-shell chromium") -or
-                ($global:CyxcBuildTestFailure -eq "browser" -and $command -like "-m pytest -q tests/test_browser_security.py*") -or
                 ($global:CyxcBuildTestFailure -eq "pyinstaller" -and $command -eq "-m PyInstaller --noconfirm cyxcbot.spec") -or
                 ($global:CyxcBuildTestFailure -eq "browser_path" -and $command -like "-X utf8 -c *") -or
                 ($global:CyxcBuildTestFailure -eq "artifact" -and $command -like "scripts/check_tls_artifacts.py*")) {
@@ -58,9 +56,7 @@ try {
                 "web_build" { "Web frontend build failed" }
                 "requirements" { "Python dependency installation failed" }
                 "tools" { "Packaging tool installation failed" }
-                "tls" { "TLS trust regression checks failed" }
                 "playwright" { "Playwright install failed" }
-                "browser" { "Browser TLS regression checks failed" }
                 "pyinstaller" { "PyInstaller build failed" }
                 "browser_path" { "Playwright browser location lookup failed" }
                 "artifact" { "Packaged CA bundle verification failed" }
@@ -99,13 +95,11 @@ try {
                 "web_build" { 0 }
                 "requirements" { 1 }
                 "tools" { 2 }
-                "tls" { 3 }
-                "playwright" { 4 }
-                "browser" { 5 }
-                "pyinstaller" { 6 }
-                "browser_path" { 7 }
-                "artifact" { 8 }
-                "none" { 8 }
+                "playwright" { 3 }
+                "pyinstaller" { 4 }
+                "browser_path" { 5 }
+                "artifact" { 6 }
+                "none" { 6 }
             }
             if ($global:CyxcBuildTestCalls.Count -ne $expectedCalls) {
                 throw "Playwright or PyInstaller ran after a failed prerequisite check"

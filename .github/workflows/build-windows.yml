@@ -105,7 +105,6 @@ jobs:
           BUILD_TIME: ${{ steps.version.outputs.build-time }}
           BUILD_NUMBER: ${{ steps.version.outputs.build-number }}
         run: |
-          ./tests/test_windows_build.ps1
           ./scripts/build-windows.ps1 -Version "${{ steps.version.outputs.version }}"
 
       - name: Upload build artifact

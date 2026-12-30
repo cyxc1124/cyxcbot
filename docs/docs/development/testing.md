@@ -4,15 +4,24 @@ sidebar_position: 2
 
 # 测试
 
-使用仓库根目录的 Python **3.15** 虚拟环境，以及 Node.js **26 LTS（26.13.0+，26.x）**。安装步骤见 [本地开发](../getting-started/local-dev)。按改动范围选择测试；文档文字调整通常只需检查链接与文档构建。
+Python 和前端测试在开发测试机的隔离副本中运行。日常开发按改动范围选择用例。准备发版时建议记录受测提交、运行命令和结果，便于核对候选版本。
 
-## 运行测试
+PR 和镜像推送前的 CI 保留 Ruff、前端 ESLint、类型检查和构建。CodeQL、文档、Docker 和 Windows 构建按各自的触发条件执行。GitHub Actions 与 GitLab CI 均不运行 pytest 或 Vitest，也不连接开发测试机。
+
+## 开发测试机
+
+只同步本次需要的代码和测试文件，排除生产配置、凭据和运行数据。在仓库根目录按 [本地开发](../getting-started/local-dev) 准备 Python **3.15** 的 `.venv`、Node.js **26 LTS（26.13.0+，26.x）** 和 Chromium。Linux 环境需具备 Chromium 运行库及中文字体（如 `fonts-noto-cjk`）。安装前端依赖后即可运行测试，无需启动机器人。
 
 ```bash
-./.venv/bin/pytest
+(cd web && node ../scripts/secure_npm.cjs ci)
+bash scripts/test-dev.sh                            # 常规 Python 和前端套件
+bash scripts/test-dev.sh python tests/test_github_workflows.py
+bash scripts/test-dev.sh web src/pages/push
 ```
 
-测试文件位于 `tests/` 目录，使用 pytest + pytest-asyncio。可将相关文件传给 pytest，仅运行受影响的回归测试，例如 `./.venv/bin/pytest tests/test_dynamic_timestamps.py`。
+单独执行 `python` 或 `web` 子命令时，后续参数分别传给 pytest 和 Vitest。前端文件路径以 `web/` 为基准。脚本为 Python 测试进程生成临时 Web 密钥，默认库使用内存 SQLite。下文的浏览器联测、持续压力测试和独立 PostgreSQL 验收按需单独运行。
+
+Windows 打包相关的 TLS 和浏览器回归包含在常规 Python 套件中。修改打包流程时，在装有 PowerShell 7 的测试环境执行 `pwsh -NoProfile -File tests/test_windows_build.ps1`，核对打包失败处理和归档布局。实际制品仍在构建时校验。
 
 使用隔离数据库和测试目标。不要把启动 `bot.py` 当作无副作用的检查：启动会连接配置的数据库、执行迁移并加载监控任务。
 
@@ -71,7 +80,7 @@ node ../scripts/secure_npm.cjs run build   # 构建静态文档
 node ../scripts/secure_npm.cjs start       # 本地预览（http://localhost:3000）
 ```
 
-文档 workflow 在相关路径变更时触发：`develop` 推送与 PR 仅构建校验，`main` 推送构建成功后将静态制品部署到 GitHub Pages，制品包含 Docusaurus 生成的 `.nojekyll`。Python 和前端检查由独立构建 workflow 执行，见仓库 `.github/workflows/`。
+文档 workflow 在相关路径变更时触发。`develop` 推送与 PR 仅构建校验，`main` 推送构建成功后将静态制品部署到 GitHub Pages，制品包含 Docusaurus 生成的 `.nojekyll`。
 
 ## 编写测试
 

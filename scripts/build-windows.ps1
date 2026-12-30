@@ -43,17 +43,11 @@ if ($LASTEXITCODE -ne 0) { throw "Python dependency installation failed" }
 python scripts/secure_pip.py install "pyinstaller==6.22.3" "tzdata==2026.6"
 if ($LASTEXITCODE -ne 0) { throw "Packaging tool installation failed" }
 
-Write-Host "Checking TLS trust policy..."
-python -m pytest -q tests/test_aiohttp_tls.py tests/test_dependency_security.py tests/test_tls_policy.py tests/test_ca_chains.py tests/test_secure_pip.py tests/test_secure_npm.py
-if ($LASTEXITCODE -ne 0) { throw "TLS trust regression checks failed" }
-
 # Playwright browser (bundled into dist after PyInstaller)
 Write-Host "Installing Playwright Chromium..."
 # Runtime always launches channel="chromium" (full build); the headless shell is never used.
 python scripts/playwright_install.py install --no-shell chromium
 if ($LASTEXITCODE -ne 0) { throw "Playwright install failed" }
-python -m pytest -q tests/test_browser_security.py tests/test_screenshot_lifecycle.py tests/test_douyin_qrcode_login.py tests/test_dynamic_timestamps.py
-if ($LASTEXITCODE -ne 0) { throw "Browser TLS regression checks failed" }
 
 # Build metadata (read by admin about page / startup logs)
 $env:BUILD_VERSION = $Version

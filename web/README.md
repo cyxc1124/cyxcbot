@@ -32,7 +32,11 @@ node ../scripts/secure_npm.cjs run dev
 
 开发服务器默认运行在 http://localhost:5173，API 请求通过 Vite 代理转发到 `http://localhost:8081`。
 
-## 构建
+## 测试与构建
+
+在开发测试机安装依赖后，从仓库根目录运行 `bash scripts/test-dev.sh web`。只验证部分页面时可追加相对 `web/` 的测试文件路径。CI 运行 ESLint、TypeScript 类型检查和 Vite 构建，Vitest 在开发测试机运行。详见 [测试说明](../docs/docs/development/testing.md)。
+
+在 `web/` 目录构建前端。
 
 ```bash
 node ../scripts/secure_npm.cjs run build

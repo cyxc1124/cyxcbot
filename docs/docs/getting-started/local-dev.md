@@ -62,6 +62,8 @@ cd web && node ../scripts/secure_npm.cjs install && node ../scripts/secure_npm.c
 
 ## 代码检查与测试
 
+在开发测试机的隔离副本中运行测试。安装 Python 与前端依赖后，可用 `bash scripts/test-dev.sh` 运行常规 Python 和前端套件。CI 不自动执行这些测试。按改动选择用例的方法见 [测试说明](../development/testing)。
+
 ```bash
 ./.venv/bin/ruff check .
 ./.venv/bin/ruff format --check .
