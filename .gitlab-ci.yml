@@ -1,4 +1,4 @@
-# 测试门禁由 GitHub Actions（ci.yml / build-and-push.yml）统一执行。
+# Python 和前端测试在开发测试机运行。GitHub Actions 负责静态检查与构建。
 # GitLab 仅同步发行 tag，本流水线仅负责通过 Kaniko 构建并推送镜像到 GitLab Registry
 # （K8s Runner 无 Docker daemon；Windows 包由 GitHub Actions 构建）。
 # 作业拉取 Docker Hub 镜像走 Harbor 代理：harbor.cyxc.club/dockerhub/<org>/<镜像>。

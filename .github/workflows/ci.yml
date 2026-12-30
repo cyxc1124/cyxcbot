@@ -84,7 +84,7 @@ jobs:
         run: ruff format --check .
 
   web:
-    name: Web Lint, Test & Build
+    name: Web Lint & Build
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -105,50 +105,7 @@ jobs:
         run: |
           node ../scripts/secure_npm.cjs ci
           node ../scripts/secure_npm.cjs run lint
-          node ../scripts/secure_npm.cjs run test
           node ../scripts/secure_npm.cjs run build
-
-  python:
-    name: Python Test
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Set up Node.js for npm TLS regression
-        uses: actions/setup-node@v7
-        with:
-          node-version: '^26.13.0'
-
-      - name: Install card rendering fonts
-        run: |
-          # Azure font downloads can stall before tests start.
-          if [ -f /etc/apt/apt-mirrors.txt ]; then
-            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
-          fi
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends fonts-noto-cjk
-
-      - name: Install dependencies
-        run: python scripts/secure_pip.py install -r requirements.txt
-
-      - name: Install browser for TLS regression
-        run: python scripts/playwright_install.py install --with-deps --no-shell chromium
-
-      - name: Run tests
-        env:
-          WEB_SECRET_KEY: ci-test-secret-key-not-for-production-use
-        run: pytest -v
 
   docker:
     name: Docker Build Check
@@ -178,7 +135,6 @@ jobs:
       - changes
       - ruff
       - web
-      - python
       - docker
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
@@ -190,11 +146,10 @@ jobs:
           RUN_CODE: ${{ needs.changes.outputs.code }}
           RUFF_RESULT: ${{ needs.ruff.result }}
           WEB_RESULT: ${{ needs.web.result }}
-          PYTHON_RESULT: ${{ needs.python.result }}
           DOCKER_RESULT: ${{ needs.docker.result }}
           REQUIRE_DOCKER: ${{ github.event_name == 'pull_request' || inputs.run-docker-check }}
         run: |
-          echo "changes=${CHANGES_RESULT} code=${RUN_CODE} ruff=${RUFF_RESULT} web=${WEB_RESULT} python=${PYTHON_RESULT} docker=${DOCKER_RESULT} require_docker=${REQUIRE_DOCKER}"
+          echo "changes=${CHANGES_RESULT} code=${RUN_CODE} ruff=${RUFF_RESULT} web=${WEB_RESULT} docker=${DOCKER_RESULT} require_docker=${REQUIRE_DOCKER}"
           if [ "${CHANGES_RESULT}" != "success" ]; then
             echo "Change detection job failed: ${CHANGES_RESULT}" >&2
             exit 1
@@ -203,13 +158,10 @@ jobs:
             echo "Docs-only PR; code checks skipped cleanly."
             exit 0
           fi
-          for name in RUFF_RESULT WEB_RESULT PYTHON_RESULT; do
-            eval "res=\${${name}}"
-            if [ "${res}" != "success" ]; then
-              echo "${name} did not succeed: ${res}" >&2
-              exit 1
-            fi
-          done
+          if [ "${RUFF_RESULT}" != "success" ] || [ "${WEB_RESULT}" != "success" ]; then
+            echo "Lint or web build did not succeed." >&2
+            exit 1
+          fi
           if [ "${REQUIRE_DOCKER}" = "true" ] && [ "${DOCKER_RESULT}" != "success" ]; then
             echo "DOCKER_RESULT did not succeed: ${DOCKER_RESULT}" >&2
             exit 1

@@ -87,7 +87,9 @@ def test_ci_workflow_supports_required_checks_and_fast_ruff_lint() -> None:
 
     gate = wf["jobs"]["ci-gate"]
     assert gate["if"] == "${{ always() && !cancelled() }}"
-    assert set(gate["needs"]) == {"changes", "ruff", "web", "python", "docker"}
+    assert set(gate["needs"]) == {"changes", "ruff", "web", "docker"}
+    assert "python" not in wf["jobs"]
+    assert "PYTHON_RESULT" not in str(gate)
 
     ruff_job = wf["jobs"]["ruff"]
     setup_python = next(
@@ -100,11 +102,10 @@ def test_ci_workflow_supports_required_checks_and_fast_ruff_lint() -> None:
     install_ruff = next(s for s in ruff_job["steps"] if s.get("name") == "Install Ruff")
     assert "awk -F'#'" in install_ruff["run"]
 
-    python_job = wf["jobs"]["python"]
-    font_step = next(
-        s for s in python_job["steps"] if "fonts-noto-cjk" in s.get("run", "")
-    )
-    assert "if [ -f /etc/apt/apt-mirrors.txt ]" in font_step["run"]
+    web_steps = wf["jobs"]["web"]["steps"]
+    commands = "\n".join(step.get("run", "") for step in web_steps)
+    assert "secure_npm.cjs run lint" in commands
+    assert "secure_npm.cjs run build" in commands
 
     docker_job = wf["jobs"]["docker"]
     build_step = next(
@@ -114,6 +115,23 @@ def test_ci_workflow_supports_required_checks_and_fast_ruff_lint() -> None:
     )
     assert build_step["with"]["push"] is False
     assert "cache-to" not in build_step["with"]
+
+
+def test_ci_keeps_suites_on_the_development_machine() -> None:
+    for path in WORKFLOWS_DIR.glob("*.yml"):
+        for job in _load_workflow(path.name)["jobs"].values():
+            for step in job.get("steps", []):
+                run = step.get("run", "")
+                assert not re.search(
+                    r"\b(pytest|vitest|test-dev\.sh|test_windows_build\.ps1)\b"
+                    r"|\b(?:npm|secure_npm\.cjs) (?:run )?test\b",
+                    run,
+                ), (path.name, step.get("name"))
+
+    # The Windows packaging step used to launch pytest indirectly.
+    script = (ROOT / "scripts/build-windows.ps1").read_text(encoding="utf-8")
+    assert "pytest" not in script
+    assert "scripts/check_tls_artifacts.py" in script
 
 
 def test_windows_workflow_splits_release_permissions_and_eliminates_branch_push_builds() -> (
