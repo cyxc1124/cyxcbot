@@ -302,12 +302,18 @@ async def test_new_binding_cannot_adopt_earlier_pages_or_block_new_posts(
     assert m.last_tweet_ids["alice"] == "152"
 
 
-async def test_stop_while_downloading_clears_finished_tasks(feed, plugin, monkeypatch):
+@pytest.mark.parametrize("count", [1, 5])
+async def test_stop_while_downloading_clears_finished_tasks(
+    feed, plugin, monkeypatch, count
+):
     m = await start_x(feed, plugin)
     downloading = asyncio.Event()
+    started = []
 
-    async def stall(*args):
-        downloading.set()
+    async def stall(session, post, directory):
+        started.append(post.id)
+        if len(started) == min(count, 2):
+            downloading.set()
         await asyncio.Event().wait()
 
     monkeypatch.setattr(
@@ -316,9 +322,12 @@ async def test_stop_while_downloading_clears_finished_tasks(feed, plugin, monkey
     monkeypatch.setattr(
         plugin("x_monitor", "x_monitor"), "remove_poll_job", lambda: None
     )
-    item = tweet(201)
-    item.media_items = [TweetMediaItem("video", "https://media.invalid/one.mp4")]
-    m.client.fetch_user_tweets.return_value = [item]
+    items = [tweet(201 + i) for i in range(count)]
+    for item in items:
+        item.media_items = [
+            TweetMediaItem("video", f"https://media.invalid/{item.id}.mp4")
+        ]
+    m.client.fetch_user_tweets.return_value = items[::-1]
     assert await m._check_user_tweets("alice")
     await asyncio.wait_for(downloading.wait(), 4)
     # A busy loop cannot be interrupted by asyncio.wait_for. Count
@@ -335,6 +344,7 @@ async def test_stop_while_downloading_clears_finished_tasks(feed, plugin, monkey
 
     monkeypatch.setattr(asyncio, "gather", bounded)
     await asyncio.wait_for(m.stop_monitoring(), 5)
+    assert len(started) == min(count, 2)
     assert not m._delivery_tasks and not m._handler.downloads and not feed.posts
     assert feed.d.get_handler("x_monitor") is None
 
@@ -701,6 +711,71 @@ async def test_history_download_does_not_hold_the_auto_turn(feed, plugin, monkey
     (row,) = (await _api(feed.env, "queue"))["items"]
     assert row["event_id"] == "101" and row["media_status"] == "available"
     assert len(feed.posts) == 1 and "首份推文102" in feed.posts[0][2]
+
+
+@pytest.mark.parametrize("manual", [False, True])
+async def test_backlog_reserves_download_capacity_for_delivery(
+    feed, plugin, monkeypatch, manual
+):
+    m = await start_x(feed, plugin)
+    busy, resume, sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started = []
+
+    async def download(session, post, directory):
+        started.append(post.id)
+        if len(started) <= 2:
+            if len(started) == 2:
+                busy.set()
+            await resume.wait()
+        path = directory / "image.jpg"
+        path.write_bytes(b"image")
+        post.media_items[0].file_path = path
+
+    original = feed.bot.send_group_msg
+
+    async def send(**params):
+        receipt = await original(**params)
+        if "首份推文105" in str(params["message"]):
+            sent.set()
+        return receipt
+
+    monkeypatch.setattr(feed.bot, "send_group_msg", send)
+    monkeypatch.setattr(
+        plugin("x_monitor", "push_handler"), "materialize_tweet_media", download
+    )
+    posts = [tweet(i) for i in range(101, 104)]
+    if not manual:
+        posts.append(tweet(104, 0))
+    for post in posts:
+        post.media_items = [
+            TweetMediaItem("image", f"https://media.invalid/{post.id}.jpg")
+        ]
+    if not manual:
+        posts.append(tweet(105, 0))
+    m.client.fetch_user_tweets.return_value = posts[::-1]
+    try:
+        assert await m._check_user_tweets("alice")
+        await asyncio.wait_for(busy.wait(), 5)
+        if manual:
+            rows = (await _api(feed.env, "queue"))["items"]
+            (queued,) = [row for row in rows if row["event_id"] not in started]
+            first = queued["event_id"]
+            await asyncio.wait_for(release(feed, queued), 5)
+        else:
+            first = "104"
+            await asyncio.wait_for(sent.wait(), 5)
+        assert len(started) == 3 and started[-1] == first
+        assert f"首份推文{first}" in feed.posts[0][2] and "CQ:image" in feed.posts[0][2]
+        if not manual:
+            assert "首份推文105" in feed.posts[1][2]
+    finally:
+        resume.set()
+        await asyncio.wait_for(m._drain_pending_deliveries(), 6)
+    assert len(feed.posts) == (1 if manual else 2)
+    assert sorted(started) == sorted(post.id for post in posts if post.media_items)
+    rows = (await _api(feed.env, "queue"))["items"]
+    assert {row["event_id"] for row in rows} == {"101", "102", "103"} - {first}
+    assert all(row["media_status"] == "available" for row in rows)
 
 
 @pytest.mark.parametrize("author", ["", "77", "42"])

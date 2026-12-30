@@ -39,6 +39,8 @@ from shared.push.types import (
 from utils.x_api.download import materialize_tweet_media
 from utils.x_api.models import TweetItem, TweetMediaItem
 
+_DOWNLOAD_LIMIT = 3
+
 
 def snapshot(tweet, template):
     entries = [dict(kind=entry.kind, url=entry.url) for entry in tweet.media_items]
@@ -153,7 +155,8 @@ class XPushHandler:
         self.m = monitor
         self.d = monitor.dispatcher
         self.downloads = {}
-        self.slots = asyncio.Semaphore(3)
+        self.slots = asyncio.Semaphore(_DOWNLOAD_LIMIT)
+        self.background_slots = asyncio.Semaphore(_DOWNLOAD_LIMIT - 1)
 
     async def get_active_targets(self, source_key):
         cfg = self.m.config
@@ -182,7 +185,7 @@ class XPushHandler:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def archive(self, item):
+    def _download_task(self, item):
         if self.m._stopped:
             raise RuntimeError("X 监控已停止")
         task = self.downloads.get(item.id)
@@ -196,12 +199,35 @@ class XPushHandler:
                     t.exception()
 
             task.add_done_callback(done)
+        return task
+
+    async def archive(self, item, *, background=False):
+        task = self.downloads.get(item.id)
+        if background and task is None:
+            # Wait before registering the shared task so a manual release can
+            # start the same post immediately. Its stored state is read again.
+            await self.background_slots.acquire()
+            try:
+                if self.m._stopped:
+                    return
+                task = self._download_task(item)
+            finally:
+                if task is None:
+                    self.background_slots.release()
+                else:
+                    # Cancellation of a waiter does not end the shared download.
+                    task.add_done_callback(lambda _: self.background_slots.release())
+        else:
+            task = self._download_task(item)
         try:
-            return await asyncio.shield(task)
+            saved = await asyncio.shield(task)
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
             raise RuntimeError("推文保存已中断") from None
+        if not saved and not background:
+            raise ValueError("推文已处理")
+        return saved
 
     async def _archive(self, item):
         async with self.slots:
@@ -211,7 +237,8 @@ class XPushHandler:
                 or saved.dedupe_key != item.dedupe_key
                 or saved.status not in ACTIVE_QUEUE_STATUSES
             ):
-                raise ValueError("推文已处理")
+                # A queued archive may have been released or ignored meanwhile.
+                return None
             data = json.loads(saved.payload_json)
             if data.get("snapshot_kind") == "x_legacy_pending":
                 tweet = await self.m.client.get_tweet_by_id(saved.event_id)

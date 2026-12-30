@@ -443,4 +443,4 @@ class TweetTimeline:
         if item and any(t.status == TARGET_STATUS_SENT for t in item.targets):
             self.m.new_tweets_total += 1
         if item and item.media_status == MEDIA_STATUS_DEFERRED and not self.m._stopped:
-            await self.m._handler.archive(item)
+            await self.m._handler.archive(item, background=True)
