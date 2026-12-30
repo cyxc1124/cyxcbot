@@ -41,6 +41,7 @@ from shared.adapter.bots import (
     is_official_qq_bot,
     iter_official_bots,
     iter_onebot_bots,
+    onebot_push_available,
 )
 from shared.adapter.ids import is_numeric_qq_id, normalize_target_id
 from shared.adapter.inbound import (
@@ -363,6 +364,45 @@ def _onebot_explicit_rejection(result: dict) -> bool:
     )
 
 
+def _onebot_push_bots(guard):
+    bound = getattr(guard, "retry_account", None)
+    return [
+        bot
+        for bot in iter_onebot_bots()
+        if onebot_push_available(bot)
+        and (bound is None or (bound and getattr(bot, "self_id", None) == bound))
+    ]
+
+
+def _onebot_may_fallback(guard, bot, exc, *, group: bool) -> bool:
+    if getattr(guard, "in_flight", False):
+        return False
+    bind = getattr(guard, "bind_retry_account", None)
+    if bind is None:
+        return True
+    # retcode 100 is shared by ordinary failures and membership errors.
+    # A definite rejection alone does not authorize a second account.
+    if isinstance(exc, OneBotActionFailed):
+        info = exc.info
+        reason = str(
+            info.get("wording") or info.get("message") or info.get("msg") or ""
+        ).strip()
+        relationship = (
+            {"本账号不是群成员", "机器人不是群成员", "不在该群中", "机器人不在该群中"}
+            if group
+            else {"不是好友", "对方不是好友", "对方不是你的好友", "该用户不是好友"}
+        )
+        if (
+            _onebot_explicit_rejection(info)
+            and info["retcode"] in (100, 1200)
+            and reason in relationship
+        ):
+            return getattr(guard, "retry_account", None) is None and guard.can_retry()
+        bind(getattr(bot, "self_id", None))
+        return False
+    return not getattr(guard, "handed_off", False)
+
+
 def _validate_onebot_envelope(result: Any) -> None:
     # The SDK strips the envelope. Check it before an async or contradictory
     # response can look like a successful message number in the returned data.
@@ -452,6 +492,7 @@ class _OneBotPostAdapter:
             or self.adapter.connections.get(self.self_id) is not self.socket
             or getattr(self.socket, "closed", False)
             or (self.socket is None and self.adapter.driver is not self.driver)
+            or not onebot_push_available(self.bot)
             or not any(bot is self.bot for bot in iter_onebot_bots())
         ):
             raise OneBotApiNotAvailable
@@ -1728,7 +1769,7 @@ async def send_group(
             raise ValueError("OneBot 消息续传下标超出范围")
         if start == 1:
             return
-        bots = iter_onebot_bots()
+        bots = _onebot_push_bots(can_send)
         if not bots:
             raise RuntimeError("没有可用的机器人实例")
         last_exc: Exception | None = None
@@ -1756,7 +1797,7 @@ async def send_group(
             ):
                 raise
             except Exception as exc:
-                if getattr(can_send, "in_flight", False):
+                if not _onebot_may_fallback(can_send, bot, exc, group=True):
                     raise
                 last_exc = exc
                 continue
@@ -1821,7 +1862,7 @@ async def send_user(
             raise ValueError("OneBot 消息续传下标超出范围")
         if start == 1:
             return
-        bots = iter_onebot_bots()
+        bots = _onebot_push_bots(can_send)
         if not bots:
             raise RuntimeError("没有可用的机器人实例")
         last_exc: Exception | None = None
@@ -1847,7 +1888,7 @@ async def send_user(
             ):
                 raise
             except Exception as exc:
-                if getattr(can_send, "in_flight", False):
+                if not _onebot_may_fallback(can_send, bot, exc, group=False):
                     raise
                 last_exc = exc
                 continue

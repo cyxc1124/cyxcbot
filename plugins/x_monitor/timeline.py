@@ -428,18 +428,19 @@ class TweetTimeline:
         )
 
     async def deliver(self, name, plan):
-        async with self.m._delivery_locks[name]:
-            if self.m._stopped:
-                return
-            task = self.d.start_auto(plan) if plan.ticket else None
-            if task:
-                await asyncio.shield(task)
-            item = await self.d.store.get_item(plan.item_id)
-            if item and any(t.status == TARGET_STATUS_SENT for t in item.targets):
-                self.m.new_tweets_total += 1
-            if (
-                item
-                and item.media_status == MEDIA_STATUS_DEFERRED
-                and not self.m._stopped
-            ):
-                await self.m._handler.archive(item)
+        if self.m._stopped:
+            return
+        if plan.ticket:
+            async with self.m._delivery_locks[name]:
+                if self.m._stopped:
+                    return
+                task = self.d.start_auto(plan)
+                if task:
+                    await asyncio.shield(task)
+        # Historical downloads have their own per-item coalescing and capacity.
+        # They must not occupy the account's automatic delivery turn.
+        item = await self.d.store.get_item(plan.item_id)
+        if item and any(t.status == TARGET_STATUS_SENT for t in item.targets):
+            self.m.new_tweets_total += 1
+        if item and item.media_status == MEDIA_STATUS_DEFERRED and not self.m._stopped:
+            await self.m._handler.archive(item, background=True)

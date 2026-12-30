@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
 from nonebot.log import logger
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from shared.adapter.ids import normalize_target_ids
 from shared.db.defaults import utcnow
@@ -256,8 +257,26 @@ class DynamicTimeline:
             originals[key] = pending[key]
         return originals
 
-    def publications(self, uid, generation, items):
-        return self._observe_times(uid, generation, self._page_times(uid, items, None))
+    @asynccontextmanager
+    async def publications(self, ctx, generation, items):
+        # A pin validation can be the first time we see the ordinary post.
+        # Keep the evidence, not a release decision, until the full scan finishes.
+        uid = ctx.source_key
+        cursor = self.monitor.last_dynamic_ids.get(uid, 0)
+        known = self._page_times(uid, items, None)
+        originals = self._remember_page(
+            uid, items, cursor, ctx, self.monitor.config.dynamic_at_all.get(uid, False)
+        )
+        async with self._observe_times(uid, generation, known):
+            yield
+        if originals:
+            async with self.dispatcher.publications.lock(uid):
+                cursor = self.monitor.last_dynamic_ids.get(uid, 0)
+                fresh = {
+                    key: raw for key, raw in originals.items() if int(key) > cursor
+                }
+                if fresh:
+                    await self._persist_page(uid, generation, fresh, fresh.keys())
 
     def _observe_times(self, uid, generation, known):
         async def capture(keys):
@@ -429,16 +448,38 @@ class DynamicTimeline:
             return True
         if not paged:
             await on_page(items, pinned)
-        async with self.dispatcher.session() as db:
-            keys = await db.scalars(
-                select(DynamicTimelineCapture.dynamic_id).where(
-                    DynamicTimelineCapture.uid == uid
-                )
+        for key, scope in reversed(await self._page_scopes(uid, cursor)):
+            bounded = replace(
+                ctx,
+                members=tuple(
+                    (name, sub) for name, sub in ctx.members if scope.get(name) == sub
+                ),
             )
-        for key in sorted(keys, key=int):
-            if int(key) > cursor:
-                await self._stage(uid, generation, key, ctx, original)
+            await self._stage(uid, generation, key, bounded, original)
         return pin_ok
+
+    async def _page_scopes(self, uid, cursor):
+        # A lower ID predates the first observation of every higher ID.
+        # Keep each boundary so a later scan can still admit genuinely new posts.
+        table = DynamicTimelineCapture
+        pending = []
+        first = None
+        async with self.dispatcher.session() as db:
+            rows = await db.stream(
+                select(table.dynamic_id, table.payload_json)
+                .where(table.uid == uid)
+                .order_by(func.length(table.dynamic_id).desc(), table.dynamic_id.desc())
+                .execution_options(yield_per=32)
+            )
+            async for key, payload in rows:
+                if int(key) <= cursor:
+                    continue
+                observed = Capture.load(uid, payload).context
+                if first is None or observed.started_at < first:
+                    first = observed.started_at
+                    scope = dict(observed.members)
+                pending.append((key, scope))
+        return pending
 
     async def _stage(self, uid, generation, key, current, original):
         m = self.monitor

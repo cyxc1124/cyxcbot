@@ -79,8 +79,12 @@ class LivePushHandler:
         if not valid_observation(key, room) or cfg is not self.m.config:
             return unknown
         async with sessions.locks[key]:
-            if not sessions.current(key, state):
+            if not sessions.current(key, state) or cfg is not self.m.config:
                 return unknown
+            if room.live_start_time > state.start_time and await sessions.supersede(
+                item, state, room
+            ):
+                return expired
             async with self.m.dispatcher.session() as db:
                 row = await db.get(LiveMonitorState, key)
                 if not row or not row.start_time:

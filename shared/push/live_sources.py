@@ -532,6 +532,32 @@ async def merge_live_states(
         original = live_session_id(previous, old)
         if not original:
             continue
+        # Keep the configured polling key, but choose the broadcast by its
+        # verified start time. A later idle check can touch an older row.
+        stamp = previous.start_time or 0
+        snapshot = old.get("last_live_room_info") or {}
+        if (
+            session
+            and (row.start_time or 0) < stamp <= utcnow().timestamp()
+            and type(snapshot.get("live_start_time")) is int
+            and snapshot["live_start_time"] == stamp
+            and int(row.room_id)
+            in (snapshot.get("room_id"), snapshot.get("short_room_id"))
+            and original in _event_ids(row.room_id, f"{row.room_id}:{stamp}")
+        ):
+            from shared.push.queue_store import PushQueueStore
+
+            await preserve_live_stops(db, row)
+            await PushQueueStore().expire_by_source(
+                PLUGIN_LIVE_MONITOR,
+                row.room_id,
+                [EVENT_TYPE_LIVE_START, EVENT_TYPE_LIVE_END],
+                reason="同号直播间已换场",
+                exclude_event_id=original,
+                session=db,
+            )
+            session = None
+            data = {}
         if (
             not session
             and not data.get("pending_start")
@@ -543,6 +569,7 @@ async def merge_live_states(
             row.streamer_name = previous.streamer_name
             data["session_id"] = session
             for name in (
+                "observed_start_only",
                 "session_observed_at",
                 "previous_start",
                 "end_observed_at",

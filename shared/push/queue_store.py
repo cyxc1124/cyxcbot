@@ -1151,8 +1151,11 @@ class PushQueueStore:
         ignored_ids: list[int] = []
         results: list[ItemActionResult] = []
 
+        # Acquire every page in the same global order as claim_for_release.
+        # Preserve the administrator's selection order in the response only.
+        positions = {item_id: index for index, item_id in enumerate(unique_ids)}
         async with _use_session(session) as db:
-            for page in batched(unique_ids, _MAINTENANCE_PAGE):
+            for page in batched(sorted(unique_ids), _MAINTENANCE_PAGE):
                 rows = await db.scalars(
                     select(PushQueueItem)
                     .options(
@@ -1275,6 +1278,8 @@ class PushQueueStore:
                 if len(ignored_ids) > start:
                     await preserve_decisions(db, ignored_ids[start:])
 
+        ignored_ids.sort(key=positions.__getitem__)
+        results.sort(key=lambda result: positions[result.item_id])
         return ignored_ids, results
 
     async def _expire_events(

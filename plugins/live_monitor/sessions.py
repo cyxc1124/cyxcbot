@@ -25,7 +25,7 @@ from shared.push.live_sources import (
 from shared.push.permit import pending_expiry
 from shared.push.policy import read_policy
 from shared.push.subscriptions import capture_subscriptions
-from shared.push.tasks import retry_transaction, sqlite_contention
+from shared.push.tasks import finish_handoff, retry_transaction, sqlite_contention
 from shared.push.types import (
     EVENT_TYPE_LIVE_END as END,
 )
@@ -112,6 +112,79 @@ class LiveSessions:
             return False
         finally:
             self.active.discard(task)
+
+    async def supersede(self, item, state, room):
+        """Called under the room lock. A release can observe a successor before the poller."""
+        key = item.source_key
+        stamp = room.live_start_time
+        session = f"{live_room_number(key)}:{stamp}"
+
+        async def write():
+            async with self.d.session() as db, self.d.store.worker_transaction(db):
+                cfg = self.m.config
+                await capture_subscriptions(
+                    PLUGIN,
+                    key,
+                    cfg.live_monitor_mapping.get(key, []),
+                    cfg.live_monitor_user_mapping.get(key, []),
+                    session=db,
+                    lock=True,
+                )
+                row = await db.get(LiveMonitorState, key, with_for_update=True)
+                if not row or not row.start_time or stamp <= row.start_time:
+                    return False
+                if (
+                    live_session_id(row, json.loads(row.pending_notifications or "{}"))
+                    != item.event_id
+                ):
+                    return False
+                await preserve_live_stops(db, row)
+                await self.d.store.expire_by_source(
+                    PLUGIN,
+                    key,
+                    [START, END],
+                    reason="直播场次已更换",
+                    exclude_event_id=session,
+                    session=db,
+                )
+                # Do not create or approve a new reminder on an admin's recheck.
+                row.start_time = stamp
+                row.previous_status = LiveStatus.UNKNOWN.name
+                row.pending_notifications = json.dumps(
+                    {
+                        "session_id": session,
+                        "observed_start_only": room.is_living(),
+                        "last_live_room_info": room.to_dict(),
+                    },
+                    ensure_ascii=False,
+                )
+                if not self.current(key, state) or cfg is not self.m.config:
+                    raise RuntimeError("直播监控已更新")
+                return True
+
+        with ExitStack() as fences:
+            for kind in (START, END):
+                fences.enter_context(
+                    pending_expiry(
+                        SimpleNamespace(
+                            source_plugin=PLUGIN,
+                            platform=PLATFORM_BILIBILI,
+                            event_type=kind,
+                            source_key=key,
+                            event_id=item.event_id,
+                        )
+                    )
+                )
+
+            async def persist():
+                if not await retry_transaction(write, retryable=sqlite_contention):
+                    return False
+                state.start_time = stamp
+                self.applied[key] = next(self.orders)
+                self.previous.pop(key, None)
+                return True
+
+            return await finish_handoff(persist())
 
     async def poll(self, key, state):
         cfg = self.m.config
@@ -215,7 +288,8 @@ class LiveSessions:
         stamp = room.live_start_time
         if stamp and stamp < prior:
             return None
-        if live and not was_live and prior and stamp <= prior:
+        observed_only = data.pop("observed_start_only", False)
+        if live and not was_live and prior and stamp == prior and not observed_only:
             return None
         # A later known start supersedes every reminder of the old session.
         new = live and (not was_live or stamp > prior)
@@ -246,9 +320,11 @@ class LiveSessions:
                 data["last_live_user_info"] = user.to_dict()
         plan = None
         if not baseline and session:
-            if data.get("pending_start_delivery") or data.get("pending_end_delivery"):
+            has_snapshot = data.get("pending_start_delivery") or data.get(
+                "pending_end_delivery"
+            )
+            if has_snapshot:
                 retain_pending_stops(data)
-                await preserve_live_stops(db, row, data)
             direction = "start" if live else "end"
             pending = data.get("pending_" + direction, False)
             if not live or new or pending:
@@ -265,6 +341,11 @@ class LiveSessions:
                     pending,
                     was_live,
                 )
+            if has_snapshot:
+                # Filter vetoed recipients in memory first. Writing a lone stop
+                # before admission would make this look like an event whose
+                # original roster was lost. Commit both facts with the cursor.
+                await preserve_live_stops(db, row, data)
         for name in list(data):
             if name.startswith("pending_"):
                 del data[name]
@@ -328,7 +409,13 @@ class LiveSessions:
             request = build_request_from_legacy_live_entry(
                 key,
                 direction,
-                legacy.to_data(),
+                # Keep pending-media:// digests until promotion verifies the original
+                # file. Re-serializing would prune other rooms' unclaimed images.
+                dict(
+                    data[f"pending_{direction}_delivery"],
+                    groups=legacy.groups,
+                    users=legacy.users,
+                ),
                 session_id=session,
                 start_time=row.start_time,
                 streamer_name=name,
@@ -406,6 +493,16 @@ class LiveSessions:
         }
         if len(auto) < len(request.targets):
             request.enqueue_reason = REASON_LIVE_RECOVERY
-        return await self.d.stage_event(
+        plan = await self.d.stage_event(
             request, session=db, collection=ctx, auto_targets=auto
         )
+        if live and legacy and plan.action == "skipped":
+            # A same-room alias may already own the pending recipients.
+            existing = await self.d.store.get_by_dedupe_key(
+                request.resolved_dedupe_key(), session=db
+            )
+            if not existing or members.keys() - {
+                f"{t.target_type}:{t.target_id}" for t in existing.targets
+            }:
+                raise RuntimeError("旧开播仍有目标未入队，保留快照等待重试")
+        return plan

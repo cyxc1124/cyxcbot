@@ -649,3 +649,35 @@ async def test_revocation_at_last_hook(dispatcher_env, monkeypatch, transport, c
     assert len(calls) == int(change == "rollback")
     (target,) = (await store.get_item(item)).targets
     assert (target.status == "sent") == bool(calls)
+
+
+@pytest.mark.parametrize("scope", ["group", "user"])
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_onebot_temporary_rejection_does_not_switch_accounts(
+    dispatcher_env, monkeypatch, scope, automatic
+):
+    from nonebot.adapters.onebot.v11.exception import ActionFailed
+
+    calls = []
+    bots = []
+
+    async def first(**kwargs):
+        calls.append("first")
+        if len(calls) == 1:
+            bots.reverse()
+            raise ActionFailed(status="failed", retcode=100, message="暂时拒绝")
+        return {"message_id": 123}
+
+    async def second(**kwargs):
+        calls.append("second")
+        return {"message_id": 456}
+
+    bots.extend(
+        SimpleNamespace(self_id=str(index), send_group_msg=send, send_private_msg=send)
+        for index, send in enumerate((first, second), start=1)
+    )
+    monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: list(bots))
+    target = await _dispatch_text(dispatcher_env, scope, "10001", automatic=automatic)
+    assert calls == (["first", "first"] if automatic else ["first"])
+    assert target.status == ("sent" if automatic else "failed")
+    assert target.part_progress == int(automatic)
