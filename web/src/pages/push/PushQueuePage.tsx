@@ -366,9 +366,16 @@ export function PushQueuePage() {
                         </span>
                         <span>ID: {item.source_key}</span>
                         {item.event_type === 'pinned' && <span>发现置顶变更：{formatDateTime(item.observed_at)}</span>}
-                        <span>
-                          {item.event_type === 'pinned' ? '原帖发布' : '原始时间'}：{item.event_time ? formatDateTime(item.event_time) : '未知（保守暂存）'}
-                        </span>
+                        {item.event_type === 'live_start' || item.event_type === 'live_end' ? (
+                          <>
+                            <span>场次 {item.event_id}</span>
+                            <span>{item.event_type === 'live_start' ? '开播时间' : '发现下播'} {formatDateTime(item.event_time || item.observed_at)}</span>
+                          </>
+                        ) : (
+                          <span>
+                            {item.event_type === 'pinned' ? '原帖发布' : '原始时间'}：{item.event_time ? formatDateTime(item.event_time) : '未知（保守暂存）'}
+                          </span>
+                        )}
                         {item.source_url && (
                           <a
                             href={item.source_url}

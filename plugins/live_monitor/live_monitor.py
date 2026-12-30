@@ -84,7 +84,7 @@ class LiveMonitor(PollingMonitorMixin):
 
     _monitor_label = "直播监控"
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, dispatcher=None):
         self.config = config
         self.is_running = False
         # 房间状态缓存: room_id -> LiveRoomState
@@ -104,6 +104,8 @@ class LiveMonitor(PollingMonitorMixin):
             include_room_info=config.include_room_info,
             templates=config.message_templates,
         )
+        self.dispatcher = dispatcher
+        self._sessions = None
         self._state_store = LiveMonitorStateStore()
         self._delivery = LiveNotificationDelivery(
             self._sender,
@@ -155,6 +157,8 @@ class LiveMonitor(PollingMonitorMixin):
                     "停止房间 {} 弹幕客户端时出错", room_id
                 )
         self._danmaku_client_epoch.pop(room_id, None)
+        if self._sessions:
+            self._sessions.forget(room_id)
         self.room_states.pop(room_id, None)
         self.initialized_rooms.pop(room_id, None)
 
@@ -176,6 +180,18 @@ class LiveMonitor(PollingMonitorMixin):
                 self.initialized_rooms[room_id] = False
 
         await self._load_persisted_states()
+        self._connect_queue()
+
+    def _connect_queue(self):
+        from shared.push import PLUGIN_LIVE_MONITOR, get_push_dispatcher
+
+        from .push_handler import LivePushHandler
+        from .sessions import LiveSessions
+
+        self.dispatcher = self.dispatcher or get_push_dispatcher()
+        self._sessions = LiveSessions(self)
+        self._handler = LivePushHandler(self)
+        self.dispatcher.register_handler(PLUGIN_LIVE_MONITOR, self._handler)
 
         if not self.config.bilibili_cookie:
             logger.warning("直播监控: 未登录 B 站 直播间信息可能无法获取")
@@ -374,7 +390,7 @@ class LiveMonitor(PollingMonitorMixin):
         # 初始化资源
         await self.init_resources()
 
-        # 每次启动都重新建立基准，避免启动时已开播的房间误推送
+        # 已有房间先复核持久化场次，只有首次订阅建立静默基准
         for room_id in self.room_states:
             self.initialized_rooms[room_id] = False
 
@@ -411,6 +427,12 @@ class LiveMonitor(PollingMonitorMixin):
         logger.info("正在停止直播监控...")
         self.is_running = False
 
+        if self._sessions:
+            from shared.push import PLUGIN_LIVE_MONITOR
+
+            if self.dispatcher.get_handler(PLUGIN_LIVE_MONITOR) is self._handler:
+                self.dispatcher.unregister_handler(PLUGIN_LIVE_MONITOR)
+            await self._sessions.stop()
         await self._cancel_reload_tasks()
 
         # 停止所有 WebSocket 客户端
@@ -538,6 +560,8 @@ class LiveMonitor(PollingMonitorMixin):
 
     async def _handle_live_signal(self, room_id: str):
         """处理开播信号（来自 WebSocket）"""
+        if self._sessions is not None:
+            return await self._sessions.check(room_id)
         logger.debug("房间 {} 收到开播信号", room_id)
 
         if not self._is_active_room(room_id):
@@ -617,6 +641,8 @@ class LiveMonitor(PollingMonitorMixin):
 
     async def _handle_preparing_signal(self, room_id: str, round_status: Optional[int]):
         """处理关播信号（来自 WebSocket）"""
+        if self._sessions is not None:
+            return await self._sessions.check(room_id)
         logger.debug("房间 {} 收到关播信号 (round={})", room_id, round_status)
 
         if not self._is_active_room(room_id):
@@ -670,6 +696,8 @@ class LiveMonitor(PollingMonitorMixin):
 
     async def _initialize_room(self, room_id: str) -> bool:
         """记录房间当前直播状态作为基准，不触发推送"""
+        if self._sessions is not None:
+            return await self._sessions.check(room_id)
         if not self._is_active_room(room_id):
             return False
 
@@ -738,6 +766,8 @@ class LiveMonitor(PollingMonitorMixin):
 
     async def _check_room_status(self, room_id: str) -> bool:
         """检查单个房间的直播状态，拉取失败返回 False。"""
+        if self._sessions is not None:
+            return await self._sessions.check(room_id)
         if not self._is_active_room(room_id):
             return True
 
@@ -900,7 +930,15 @@ class LiveMonitor(PollingMonitorMixin):
 
     async def check_room_now(self, room_id: str) -> Optional[Dict]:
         """立即检查指定房间的状态（用于手动触发）"""
-        room_info, user_info = await api_manager.get_room_and_user_info(int(room_id))
+        if self._sessions is not None:
+            if not await self._sessions.check(room_id):
+                return None
+            state = self.room_states[room_id]
+            room_info, user_info = state.room_info, state.user_info
+        else:
+            room_info, user_info = await api_manager.get_room_and_user_info(
+                int(room_id)
+            )
 
         if room_info:
             return {
@@ -962,9 +1000,13 @@ async def start_live_monitor():
 
             logger.info("B站直播监控已启动")
 
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
+            instance, live_monitor_instance = live_monitor_instance, None
+            if instance:
+                await instance.stop_monitoring()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             logger.opt(exception=True).error("启动直播监控失败")
-            live_monitor_instance = None
 
 
 async def stop_live_monitor():
