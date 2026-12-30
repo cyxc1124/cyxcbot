@@ -555,7 +555,7 @@ async def test_legacy_resume_after_new_admission(
     assert (
         len(feed.posts) == 3
         and "CQ:video" in feed.posts[1][2]
-        and "https://x.com/" in feed.posts[2][2]
+        and feed.posts[2][2].strip() == t.url
     ), (
         feed.posts,
         [
