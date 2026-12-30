@@ -77,8 +77,11 @@ async def test_non_live_expiry_keeps_exact_source_and_event_ids(isolated_push_db
 
 
 @pytest.mark.parametrize("rejoined", [False, True])
+@pytest.mark.parametrize(
+    "record", [{"start_delivery_recorded": True}, {}], ids=["marked", "legacy"]
+)
 async def test_imported_start_evidence_requires_original_recipient_and_kind(
-    isolated_push_db, rejoined
+    isolated_push_db, rejoined, record
 ):
     session, _ = isolated_push_db
     async with session() as db, db.begin():
@@ -93,7 +96,7 @@ async def test_imported_start_evidence_requires_original_recipient_and_kind(
                     pending_notifications=json.dumps(
                         {
                             "session_id": "0777:123",
-                            "start_delivery_recorded": True,
+                            **record,
                             "start_delivered_groups": ["1001", "1002"],
                             "start_delivered_users": ["1001", "1002"],
                         }

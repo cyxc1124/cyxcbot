@@ -20,7 +20,6 @@ from shared.config.command_aliases import (
 )
 from shared.config.service import get_config_service
 from shared.notify.message_template import safe_text_message
-from shared.onebot.lifecycle import stop_monitor_if_no_bots
 from utils.bilibili_api import api_manager
 
 from . import live_monitor as live_monitor_mod
@@ -46,10 +45,15 @@ __plugin_meta__ = PluginMetadata(
 driver = get_driver()
 
 
+@driver.on_startup
+async def _start_live_collection():
+    await start_live_monitor()
+
+
 @driver.on_bot_connect
 async def _(bot):
     """机器人连接后开始监控"""
-    if is_console_bot(bot):
+    if is_console_bot(bot) or live_monitor_mod.live_monitor_instance is not None:
         return
     logger.info(f"机器人 {bot.self_id} 已连接，开始初始化直播监控...")
     try:
@@ -57,21 +61,6 @@ async def _(bot):
         logger.info("直播监控初始化完成")
     except Exception as e:
         logger.error(f"直播监控初始化失败: {e}")
-
-
-@driver.on_bot_disconnect
-async def _(bot):
-    """机器人断开连接时，仅在没有其他 Bot 在线时停止监控"""
-    try:
-        stopped = await stop_monitor_if_no_bots(
-            stop_live_monitor,
-            bot_self_id=bot.self_id,
-            monitor_name="直播监控",
-        )
-        if stopped:
-            logger.info("直播监控已停止")
-    except Exception as e:
-        logger.error(f"直播监控停止失败: {e}")
 
 
 @driver.on_shutdown

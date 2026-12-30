@@ -21,10 +21,21 @@ BASE_HEADERS = {
 }
 
 # 正则表达式用于从HTML页面提取直播状态（备用方案）
-_LIVE_STATUS_PATTERN = re.compile(rb'"live_status"\s*:\s*(\d)')
+_LIVE_STATUS_PATTERN = re.compile(rb'"live_status"\s*:\s*([012])(?=\s*[,}])')
 _INFO_PATTERN = re.compile(
     rb"<script>\s*window\.__NEPTUNE_IS_MY_WAIFU__\s*=\s*(\{.*?\})\s*</script>"
 )
+
+
+def _parse_room(data: dict, room_id: int) -> RoomInfo:
+    room = RoomInfo.from_api_data(data)
+    if (
+        room.live_status == LiveStatus.UNKNOWN
+        or room.room_id <= 0
+        or room_id not in (room.room_id, room.short_room_id)
+    ):
+        raise ValueError("无法核实直播间或直播状态")
+    return room
 
 
 class LiveApi:
@@ -55,12 +66,12 @@ class LiveApi:
         try:
             # 优先尝试 API
             room_info_data = await self._get_room_info_via_api(room_id)
-            return RoomInfo.from_api_data(room_info_data)
+            return _parse_room(room_info_data, room_id)
         except Exception:
             try:
                 # 备用方案：从HTML页面解析
                 room_info_data = await self._get_room_info_via_html(room_id)
-                return RoomInfo.from_api_data(room_info_data)
+                return _parse_room(room_info_data, room_id)
             except Exception:
                 return None
 
@@ -85,7 +96,7 @@ class LiveApi:
         """
         try:
             room_info_data = await self._get_room_info_via_api(room_id)
-            return LiveStatus(int(room_info_data["live_status"]))
+            return _parse_room(room_info_data, room_id).live_status
         except Exception:
             try:
                 status = await self._get_live_status_via_html(room_id)
@@ -99,20 +110,20 @@ class LiveApi:
         """同时获取房间信息和用户信息"""
         try:
             data = await self._get_info_by_room(room_id)
-            room_info = RoomInfo.from_api_data(data["room_info"])
+            room_info = _parse_room(data["room_info"], room_id)
             user_info = UserInfo.from_api_data(data)
             return room_info, user_info
         except Exception:
             try:
                 page_data = await self._get_room_page_data_via_html(room_id)
-                room_info = RoomInfo.from_api_data(page_data["room_info"])
+                room_info = _parse_room(page_data["room_info"], room_id)
                 user_info = UserInfo.from_api_data(page_data)
                 return room_info, user_info
             except Exception:
                 # getInfoByRoom 与 HTML 均已失败，不再重复请求；仅 get_info 是新接口，不含主播信息。
                 try:
                     data = await self._get_room_info_via_get_info(room_id)
-                    return RoomInfo.from_api_data(data), None
+                    return _parse_room(data, room_id), None
                 except Exception:
                     return None, None
 

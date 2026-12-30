@@ -4,16 +4,26 @@ B站直播数据模型
 """
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 
 
 class LiveStatus(IntEnum):
     """直播状态枚举"""
 
+    UNKNOWN = -1  # 未提供可信状态，不能据此判断下播
     PREPARING = 0  # 未开播/准备中
     LIVE = 1  # 直播中
     ROUND = 2  # 轮播中
+
+    @classmethod
+    def from_api_value(cls, value: object) -> "LiveStatus":
+        # bool 和浮点数在 Python 中也可能等于 0 或 1。
+        if isinstance(value, cls):
+            return value
+        if type(value) is int and value in (0, 1, 2):
+            return cls(value)
+        return cls.UNKNOWN
 
 
 @dataclass
@@ -40,11 +50,18 @@ class RoomInfo:
         """从API响应数据创建RoomInfo对象"""
         # 处理开播时间
         live_start_time = data.get("live_start_time", 0)
+        if isinstance(live_start_time, str) and live_start_time.isdecimal():
+            live_start_time = int(live_start_time)
+        if type(live_start_time) is not int or live_start_time < 0:
+            raise ValueError("无效的开播时间")
         if not live_start_time:
             live_time = data.get("live_time")
             if live_time and live_time != "0000-00-00 00:00:00":
                 try:
                     dt = datetime.fromisoformat(live_time)
+                    if dt.tzinfo is None:
+                        # get_info 的本地时间按北京时间解释，避免 UTC 部署误判为未来场次。
+                        dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
                     live_start_time = int(dt.timestamp())
                 except ValueError, TypeError, OverflowError:
                     live_start_time = 0
@@ -57,12 +74,12 @@ class RoomInfo:
         return cls(
             uid=data.get("uid", 0),
             room_id=int(data.get("room_id", 0)),
-            short_room_id=int(data.get("short_id", 0)),
+            short_room_id=int(data.get("short_id", data.get("short_room_id", 0))),
             area_id=data.get("area_id", 0),
             area_name=data.get("area_name", ""),
             parent_area_id=data.get("parent_area_id", 0),
             parent_area_name=data.get("parent_area_name", ""),
-            live_status=LiveStatus(data.get("live_status", 0)),
+            live_status=LiveStatus.from_api_value(data.get("live_status")),
             live_start_time=live_start_time,
             online=int(data.get("online", 0)),
             title=data.get("title", ""),
