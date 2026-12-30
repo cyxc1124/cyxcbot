@@ -69,6 +69,18 @@ def _serialize_queue_target(target, channels) -> Dict[str, Any]:
     }
 
 
+def _saved_tweet(item) -> str | None:
+    if item.source_plugin != "x_monitor" or item.event_type != "tweet":
+        return None
+    try:
+        data = json.loads(item.payload_json)
+    except ValueError, TypeError, RecursionError:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("text"), str):
+        return data["text"]
+    return None
+
+
 def _serialize_queue_item(item, dispatcher, channels, media) -> Dict[str, Any]:
     targets = [_serialize_queue_target(t, channels) for t in item.targets]
     counts = dict.fromkeys(
@@ -109,6 +121,7 @@ def _serialize_queue_item(item, dispatcher, channels, media) -> Dict[str, Any]:
         "last_outcome": item.last_outcome,
         "last_attempt_at": item.last_attempt_at,
         "summary": item.summary,
+        "tweet_text": _saved_tweet(item),
         "source_url": item.source_url,
         "media_status": media.status,
         "media_note": media.note,

@@ -221,5 +221,8 @@ class DeliveryGuardMixin:
     async def _drain_pending_deliveries(self) -> None:
         """等待所有后台投递任务完成。"""
         while self._delivery_tasks:
-            tasks = list(self._delivery_tasks)
+            tasks = self._delivery_tasks.copy()
             await asyncio.gather(*tasks, return_exceptions=True)
+            # gather on completed tasks can return before their done callbacks.
+            # Retire this snapshot without losing tasks spawned during the wait.
+            self._delivery_tasks.difference_update(tasks)

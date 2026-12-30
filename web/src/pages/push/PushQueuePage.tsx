@@ -430,6 +430,15 @@ export function PushQueuePage() {
                   </p>
                 )}
 
+                {item.event_type === 'tweet' && item.tweet_text && (
+                  <details className="ml-7 text-sm">
+                    <summary className="cursor-pointer font-medium text-primary">查看已保存的推文</summary>
+                    <p className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-secondary/60 p-3 leading-6">
+                      {item.tweet_text}
+                    </p>
+                  </details>
+                )}
+
                 {pending ? (
                   <p className="ml-7 text-sm text-amber-700 dark:text-amber-300">
                     这条消息的{action.pending?.command.kind === 'ignore' ? '忽略' : '放行'}结果尚未确认。更改勾选不会撤销请求。

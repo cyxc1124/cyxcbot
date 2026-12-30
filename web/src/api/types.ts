@@ -998,6 +998,7 @@ export interface PushQueueItem {
   last_outcome: string | null
   last_attempt_at: string | null
   summary: string
+  tweet_text?: string | null
   source_url: string
   media_status: string
   media_note: string | null

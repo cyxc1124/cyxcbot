@@ -44,6 +44,7 @@ from shared.db.models import (
     PushQueueItem,
     PushQueueTarget,
     PushSubscriptionState,
+    XTimelineCapture,
 )
 from shared.push.channel_state import ChannelAvailabilityService
 from shared.push.decisions import (
@@ -1984,14 +1985,17 @@ class PushQueueStore:
         # finish during the scan also contribute their names to this set.
         with media_reference_scan() as referenced:
             async with _use_session(None) as db:
-                payloads = await db.stream_scalars(
-                    select(PushQueueItem.payload_json).execution_options(yield_per=16)
-                )
-                try:
-                    async for page in payloads.partitions(16):
-                        referenced.update(collect_referenced_media_names(page))
-                finally:
-                    await payloads.close()
+                # An incomplete X scan can own the only durable reference
+                # before the item is admitted to the queue.
+                for table in (PushQueueItem, XTimelineCapture):
+                    payloads = await db.stream_scalars(
+                        select(table.payload_json).execution_options(yield_per=16)
+                    )
+                    try:
+                        async for page in payloads.partitions(16):
+                            referenced.update(collect_referenced_media_names(page))
+                    finally:
+                        await payloads.close()
             pruned_media = prune_unreferenced_media(
                 referenced,
                 min_age_seconds=prune_media_min_age_seconds,

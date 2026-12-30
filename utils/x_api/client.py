@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -51,6 +52,38 @@ class TimelineCatchup:
     fetching: bool = False
 
 
+def _valid_timeline_page(payload: Any) -> bool:
+    """An error or incomplete page must never look like a successful final page."""
+    if not isinstance(payload, dict) or payload.get("errors") or payload.get("error"):
+        return False
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        return False
+    if "next_token" in meta and (
+        not isinstance(meta["next_token"], str) or not meta["next_token"].strip()
+    ):
+        return False
+    rows = payload.get("data", [] if meta.get("result_count") == 0 else None)
+    if not isinstance(rows, list):
+        return False
+    if "result_count" in meta and (
+        type(meta["result_count"]) is not int or meta["result_count"] != len(rows)
+    ):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("text", ""), str):
+            return False
+        tweet_id = str(row.get("id", ""))
+        if (
+            not tweet_id.isascii()
+            or not tweet_id.isdecimal()
+            or len(tweet_id) > 32
+            or tweet_id.startswith("0")
+        ):
+            return False
+    return True
+
+
 class XApiClient:
     """Minimal X API v2 client for user lookup and recent tweets."""
 
@@ -61,7 +94,6 @@ class XApiClient:
     ) -> None:
         self.session = session
         self.bearer = (bearer or "").strip()
-        self._user_cache: Dict[str, XUser] = {}
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -77,9 +109,6 @@ class XApiClient:
         key = (username or "").strip().lstrip("@").strip().lower()
         if not key:
             return None
-        cached = self._user_cache.get(key)
-        if cached:
-            return cached
         if not self.bearer:
             logger.warning("X API: 未配置 Bearer Token，无法查询用户")
             return None
@@ -116,7 +145,6 @@ class XApiClient:
             .lower(),
             name=str(data.get("name") or ""),
         )
-        self._user_cache[user.username.lower()] = user
         return user
 
     async def fetch_user_tweets(
@@ -130,6 +158,7 @@ class XApiClient:
         max_pages: int = 20,
         paginate: bool = False,
         catchup: TimelineCatchup | None = None,
+        on_page: Callable[[list[TweetItem]], Awaitable[None]] | None = None,
     ) -> Optional[List[TweetItem]]:
         """Fetch recent tweets for a user id. Returns None on request failure.
 
@@ -137,6 +166,9 @@ class XApiClient:
         ``pagination_token`` until exhausted. If the page cap is hit while more
         results remain, returns ``None`` for one-off callers. Monitors pass
         catch-up state to resume before the oldest fetched ID on the next poll.
+        The optional on_page hook must complete before fetching the next page.
+        When used, the caller persists and combines posts across catch-up polls.
+        A page callback alone cannot advance the feed cursor.
         """
         uid = str(user_id or "").strip()
         if not uid:
@@ -163,15 +195,15 @@ class XApiClient:
                 pagination_token=pagination_token,
             )
             payload = await self._get_user_timeline_page(uid, params)
-            if payload is None:
-                # 中途失败时丢弃已拉到的部分结果，避免游标被推到最新 ID 后永久漏帖
+            if not _valid_timeline_page(payload) or (
+                on_page and any("text" not in r for r in payload.get("data", []))
+            ):
+                logger.warning("X API 时间线分页不完整: user_id={}", uid)
                 return None
 
+            start = len(items)
             media_by_key = _index_media(payload.get("includes"))
-            page_rows = payload.get("data") or []
-            for row in page_rows:
-                if not isinstance(row, dict) or not row.get("id"):
-                    continue
+            for row in payload.get("data", []):
                 tweet_id = str(row["id"])
                 media_urls = _media_urls_for_tweet(row, media_by_key)
                 media_items = _media_items_for_tweet(row, media_by_key)
@@ -192,9 +224,11 @@ class XApiClient:
                     )
                 )
 
-            meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
-            next_token = str(meta.get("next_token") or "").strip()
-            if not next_token or not page_rows:
+            if on_page is not None and len(items) > start:
+                await on_page(items[start:])
+
+            next_token = payload["meta"].get("next_token", "").strip()
+            if not next_token:
                 break
             pagination_token = next_token
         else:
@@ -216,7 +250,9 @@ class XApiClient:
                         "X API 推文翻页未完成: user_id={} pages={}", uid, page_limit
                     )
                     return None
-                catchup.items.update((item.id, item) for item in items)
+                # 按页落库的调用方自己合并已采集的推文，无需在内存里保留全部积压。
+                if on_page is None:
+                    catchup.items.update((item.id, item) for item in items)
                 catchup.until_id = oldest
                 logger.info(
                     "X API 推文积压将在下一轮继续拉取: user_id={} pages={}",

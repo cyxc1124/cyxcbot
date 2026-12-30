@@ -233,6 +233,7 @@ class PushDispatcher:
         self._channel_service = channel_service
         self._handlers: dict[str, _HandlerRegistration] = {}
         self.publications = PublicationCorrections(self)
+        self.x_uncommitted_pages: dict[str, dict[str, str]] = {}
         self.pending_pin_changes: dict[str, PendingPinChange] = {}
         self._active_batches: dict[int, _ActiveBatchState] = {}
         self._run_id = uuid4().hex

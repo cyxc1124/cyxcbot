@@ -333,6 +333,9 @@ def build_request_from_legacy_live_entry(
     )
 
 
+X_QUEUE_PLAN_PREFIX = "queue:"
+
+
 def legacy_x_layout_matches(item, target, prepared, *, at_all: bool) -> bool:
     """Check the rendered body when available and project the v2 group reminder."""
     if item.source_plugin != PLUGIN_X_MONITOR or not target.part_progress:
@@ -343,7 +346,8 @@ def legacy_x_layout_matches(item, target, prepared, *, at_all: bool) -> bool:
     old = str(payload["legacy_fingerprint"] or "").removeprefix(X_ROSTER_PREFIX).strip()
     plan = x_delivery.saved_plan(old)
     if old == target.plan_fingerprint and plan.body:
-        if plan.body != x_delivery.saved_plan(prepared.fingerprint).body:
+        rendered = prepared.fingerprint.removeprefix(X_QUEUE_PLAN_PREFIX)
+        if plan.body != x_delivery.saved_plan(rendered).body:
             return False
     if target.target_type != "group":
         return True
