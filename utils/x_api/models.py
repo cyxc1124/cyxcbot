@@ -38,6 +38,7 @@ class TweetItem:
     url: str
     media_urls: List[str] = field(default_factory=list)
     media_items: List[TweetMediaItem] = field(default_factory=list)
+    author_id: str = ""
 
     def parse_created_at_utc(self) -> datetime | None:
         """Parse ISO-8601 created_at into timezone-aware UTC datetime; None if invalid."""

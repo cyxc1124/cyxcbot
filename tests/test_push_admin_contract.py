@@ -462,3 +462,32 @@ async def test_attempts_are_scoped_to_the_original_message_and_auditable(
     assert all(
         "delivery_attempts" not in i for i in (await _api(api_env, "queue"))["items"]
     )
+
+
+async def test_ignore_locks_in_id_order_across_pages_but_preserves_selection(
+    api_env, monkeypatch
+):
+    from shared.push import queue_store
+
+    store = api_env["store"]
+    ids = [
+        (await store.enqueue(replace(_claim_request("10001"), event_id=str(i)))).item_id
+        for i in (201, 202, 203, 204)
+    ]
+    rows = await _pending(api_env, *ids)
+    observed = []
+    original = store._item_record
+
+    def record(row, *args, **kw):
+        observed.append(row.id)
+        return original(row, *args, **kw)
+
+    monkeypatch.setattr(queue_store, "_MAINTENANCE_PAGE", 2)
+    monkeypatch.setattr(store, "_item_record", record)
+    selected = [ids[i] for i in (3, 1, 0, 2)]
+    result = await _api(
+        api_env, "queue/ignore", {"items": [_selection(rows[i]) for i in selected]}
+    )
+    assert observed == sorted(ids)
+    assert result["ignored_ids"] == selected
+    assert [r["item_id"] for r in result["results"]] == selected

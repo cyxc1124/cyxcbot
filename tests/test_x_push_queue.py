@@ -42,6 +42,7 @@ def tweet(tid, age=600, text=None):
         "alice",
         "作者",
         f"https://x.com/alice/status/{tid}",
+        author_id="42",
     )
 
 
@@ -665,3 +666,65 @@ async def test_first_profile_write_checks_database_before_caching(
         assert saved.user_id == expected and saved.name == "Alice"
     assert resolved.id == m.config.x_user_ids["alice"] == expected
     m.client.get_user_by_username.assert_awaited_once()
+
+
+async def test_history_download_does_not_hold_the_auto_turn(feed, plugin, monkeypatch):
+    m = await start_x(feed, plugin)
+    started, resume, submitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def archive(session, post, directory):
+        started.set()
+        await resume.wait()
+        clip = directory / "held.mp4"
+        clip.write_bytes(b"archive")
+        post.media_items[0].file_path = clip
+
+    async def send(**params):
+        submitted.set()
+        return await original(**params)
+
+    original = feed.bot.send_group_msg
+    monkeypatch.setattr(feed.bot, "send_group_msg", send)
+    monkeypatch.setattr(
+        plugin("x_monitor", "push_handler"), "materialize_tweet_media", archive
+    )
+    old = tweet(101)
+    old.media_items = [TweetMediaItem("video", "https://media.invalid/v.mp4")]
+    m.client.fetch_user_tweets.return_value = [tweet(102, 0), old]
+    try:
+        assert await m._check_user_tweets("alice")
+        await asyncio.wait_for(started.wait(), 5)
+        await asyncio.wait_for(submitted.wait(), 5)
+    finally:
+        resume.set()
+        await m._drain_pending_deliveries()
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert row["event_id"] == "101" and row["media_status"] == "available"
+    assert len(feed.posts) == 1 and "首份推文102" in feed.posts[0][2]
+
+
+@pytest.mark.parametrize("author", ["", "77", "42"])
+async def test_legacy_lookup_requires_matching_numeric_author(feed, plugin, author):
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            XMonitorState(
+                username="alice",
+                initialized=True,
+                last_tweet_id="100",
+                pending_tweet_id="101",
+                pending_group_ids="10001",
+                pending_user_ids="",
+            )
+        )
+    m = await start_x(feed, plugin)
+    old = tweet(101)
+    old.author_id = author
+    m.client.get_tweet_by_id = AsyncMock(return_value=old)
+    (entry,) = (await _api(feed.env, "queue"))["items"]
+    await release(feed, entry)
+    assert len(feed.posts) == int(author == "42")
+    if author == "42":
+        import json
+
+        row = await feed.d.store.get_item(entry["id"])
+        assert json.loads(row.payload_json)["user_id"] == "42"

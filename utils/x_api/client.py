@@ -340,6 +340,7 @@ class XApiClient:
         tweet_id_str = str(data["id"])
         return TweetItem(
             id=tweet_id_str,
+            author_id=author_id,
             text=str(data.get("text") or ""),
             created_at=str(data.get("created_at") or ""),
             username=handle,

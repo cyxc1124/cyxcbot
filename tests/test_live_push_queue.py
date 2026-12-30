@@ -554,3 +554,122 @@ async def test_unmarked_alias_receipt_restores_only_the_confirmed_group(
         await check(monitor, source, info())
     assert not await queue(feed)
     assert feed.posts == ([] if conflict else [("group", "10001", "旧下播")])
+
+
+@pytest.mark.parametrize("next_live", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_release_detecting_successor_fences_both_old_directions(
+    feed, plugin, monkeypatch, qq, next_live, restart
+):
+    groups = ["10001", "OPEN_A"]
+    m, s = await start_live(feed, plugin, monkeypatch, groups)
+    now = utcnow()
+    await feed.channels.record_channel_disconnected(
+        "onebot", still_connected=False, at=now - timedelta(hours=2)
+    )
+    await feed.channels.record_channel_connected("onebot", at=now - timedelta(hours=1))
+    await check(m, s, info())
+    await check(m, s, info(start_at(300)))
+    assert len(feed.posts) == 1 and not qq[3]
+    (old,) = await queue(feed)
+    successor = start_at(60)
+    s.room = info(successor)
+    await release(feed, old)
+    assert (await _api(feed.env, f"queue/{old['id']}"))["status"] == "expired"
+    assert not await queue(feed) and len(feed.posts) == 1 and not qq[3]
+    if restart:
+        m, s = await start_live(feed, plugin, monkeypatch, groups)
+    for _ in range(2):
+        await check(m, s, info(successor if next_live else 0))
+    if next_live:
+        (new,) = await queue(feed)
+        assert (
+            new["event_id"] == f"100:{successor}" and new["event_type"] == "live_start"
+        )
+        assert len(feed.posts) == 2
+    else:
+        assert not await queue(feed) and len(feed.posts) == 1
+    assert not qq[3]
+
+
+async def test_recovery_selects_broadcast_by_start_not_last_poll(
+    feed, plugin, monkeypatch
+):
+    newest = start_at(1800)
+    async with feed.d.session() as db, db.begin():
+        for key, stamp, group, age in (
+            ("100", newest - 1200, "10001", 5),
+            ("0100", newest, "10002", 10),
+        ):
+            db.add(_live_target(key, group))
+            db.add(
+                LiveMonitorState(
+                    room_id=key,
+                    start_time=stamp,
+                    previous_status="PREPARING",
+                    updated_at=utcnow() - timedelta(minutes=age),
+                    pending_notifications=json.dumps(
+                        dict(
+                            start_delivered_groups=[group],
+                            last_live_room_info=info(stamp).to_dict(),
+                        )
+                    ),
+                )
+            )
+    cfg = await feed.env["cfg"].load()
+    m, s = await start_live(feed, plugin, monkeypatch, cfg.live_monitor_mapping["100"])
+    await check(m, s, info())
+    (row,) = await queue(feed)
+    assert row["event_id"] == f"100:{newest}"
+    await release(feed, row)
+    assert [p[1] for p in feed.posts] == ["10002"]
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+async def test_live_import_keeps_sibling_and_verifies_original_ref(
+    feed, plugin, monkeypatch, tmp_path, corrupt
+):
+    import os
+
+    from nonebot.adapters.onebot.v11 import MessageSegment
+
+    from shared.notify import pending_media
+
+    monkeypatch.setattr(pending_media, "PENDING_MEDIA_DIR", tmp_path / "legacy")
+    stamp = start_at(14 * 3600)
+    paths = []
+    async with feed.d.session() as db, db.begin():
+        for key, byte in [(100, b"A"), (101, b"B")]:
+            delivery = PendingDelivery(
+                Message(MessageSegment.image(byte * 5000)), ["10001"], []
+            ).to_data()
+            ref = delivery["message"][0]["data"]["file"]
+            paths.append(pending_media.PENDING_MEDIA_DIR / ref.split("://")[1])
+            db.add(
+                LiveMonitorState(
+                    room_id=str(key),
+                    previous_status="LIVE",
+                    start_time=stamp,
+                    pending_notifications=json.dumps(
+                        dict(
+                            pending_start=True,
+                            pending_start_groups=["10001"],
+                            pending_start_delivery=delivery,
+                            last_live_room_info=info(stamp, key=key).to_dict(),
+                        )
+                    ),
+                )
+            )
+    for path in paths:
+        os.utime(path, (stamp, stamp))
+    if corrupt:
+        paths[0].write_bytes(b"X" * 5000)
+    monkeypatch.setattr(pending_media, "_last_prune", 0.0)
+    m, s = await start_live(feed, plugin, monkeypatch)
+    await check(m, s, info(stamp))
+    assert paths[1].read_bytes() == b"B" * 5000
+    (row,) = await queue(feed)
+    assert row["media_status"] == ("missing" if corrupt else "available")
+    if not corrupt:
+        await release(feed, row)
+        assert "CQ:image" in feed.posts[0][2]

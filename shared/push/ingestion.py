@@ -392,6 +392,12 @@ async def _apply_publication_time(
     )
     by_source = {state.source_key: state for state in states}
     for row in earlier:
+        # The queue clock drives filtering, approval and outbox ordering.
+        # Keep the first body and its original automatic decision intact.
+        row.event_time = published
+        row.event_time_reliable = True
+        row.updated_at = now
+        row.version += 1
         eligible = members_at(
             by_source.get(row.source_key),
             (member_name(t) for t in row.targets),

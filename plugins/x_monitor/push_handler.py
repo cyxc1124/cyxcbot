@@ -167,7 +167,10 @@ class XPushHandler:
         data = json.loads(item.payload_json)
         expected = data.get("user_id")
         bound = self.m.config.x_user_ids.get(item.source_key)
-        if expected and expected != bound:
+        # The first lookup must prove ownership before any rendering.
+        if bound and not expected and data.get("snapshot_kind") == "x_legacy_pending":
+            return ReleaseValidationResult("valid")
+        if not expected or expected != bound:
             return ReleaseValidationResult(
                 "unverifiable", "X 账号已变化，不能沿用历史接收范围"
             )
@@ -216,9 +219,12 @@ class XPushHandler:
                     not tweet
                     or str(tweet.id) != saved.event_id
                     or tweet.username.lower() != saved.source_key.lower()
+                    or not tweet.author_id
+                    or tweet.author_id != self.m.config.x_user_ids.get(saved.source_key)
                 ):
                     raise ValueError("旧推文未保存正文且无法核实原帖，等待人工处理")
                 data.update(snapshot(tweet, self.m.config.message_templates.push))
+                data["user_id"] = tweet.author_id
             elif saved.media_status != MEDIA_STATUS_DEFERRED:
                 return saved
             tweet = TweetItem.from_snapshot_dict(data)
@@ -281,10 +287,17 @@ class XPushHandler:
             item.media_status == MEDIA_STATUS_DEFERRED
             or data.get("snapshot_kind") == "x_legacy_pending"
         ):
-            item = await self.archive(item)
-            if not item or item.media_status == MEDIA_STATUS_DEFERRED:
+            saved = await self.archive(item)
+            if not saved or saved.media_status == MEDIA_STATUS_DEFERRED:
                 raise ValueError("推文素材尚未就绪")
-            data = json.loads(item.payload_json)
+            # Final submission checks use the execution's original detached item.
+            item.payload_json = saved.payload_json
+            data = json.loads(saved.payload_json)
+            item = saved
+        if not data.get("user_id") or data["user_id"] != self.m.config.x_user_ids.get(
+            item.source_key
+        ):
+            raise ValueError("推文作者与当前订阅不符，等待复核")
         if not data.get("id") or data["id"] != item.event_id:
             raise ValueError("推文快照不完整")
         return await asyncio.to_thread(_render, data, item)

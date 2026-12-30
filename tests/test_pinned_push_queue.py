@@ -981,3 +981,41 @@ async def test_older_undated_video_keeps_original_members_after_restart(
     (item,) = (await _api(feed.env, "queue?event_type=video"))["items"]
     await release(feed, item)
     assert [p[1] for p in feed.posts if "内容 1001" in p[2]] == ["10002"]
+
+
+@pytest.mark.parametrize("initial_time_known", [False, True])
+async def test_publication_correction_updates_filter_and_manual_order(
+    feed, initial_time_known
+):
+    from urllib.parse import urlencode
+
+    from shared.db.defaults import utcnow
+
+    m = await start(feed)
+    await reconnect(feed)
+    video_id, ordinary_id = (1001, 1002) if initial_time_known else (1002, 1001)
+    first = post(video_id, video=True, reliable=initial_time_known, age=300)
+    first.is_pinned = True
+    normal = post(ordinary_id, age=600)
+    baseline = post(1000, age=5000)
+    await poll(m, [first, normal, baseline], video_id)
+    (pin,) = await pins(feed)
+    corrected = post(video_id, video=True, age=1200 if initial_time_known else 450)
+    m.fetcher.fetch_user_dynamics.return_value = [corrected, normal, baseline], None
+    await release(feed, pin)
+    assert not feed.posts
+    await feed.start()
+    rows = (await _api(feed.env, "queue"))["items"]
+    assert [r["event_id"] for r in rows] == ["1001", "1002"]
+    cutoff = utcnow() - timedelta(seconds=900 if initial_time_known else 400)
+    selected = await _api(
+        feed.env, "queue?" + urlencode({"end_time": cutoff.isoformat()})
+    )
+    assert selected["total"] == (1 if initial_time_known else 2)
+    result = await release(feed, *reversed(rows))
+    assert result["accepted_ids"] == [r["id"] for r in rows]
+    assert (
+        len(feed.posts) == 2
+        and "内容 1001" in feed.posts[0][2]
+        and "内容 1002" in feed.posts[1][2]
+    )
