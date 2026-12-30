@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Set
 import aiohttp
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from shared.config.service import get_config_service
 from shared.config.shared_media import chmod_shared_media_file, ensure_shared_media_dir
@@ -342,12 +342,11 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self._user_ids.clear()
 
         # 同步 DB 缓存的 user_id（热重载后优先用库内资料，避免重复 User: Read）
-        for username, uid in self.config.x_user_ids.items():
-            if username and uid:
-                self._user_ids[username] = uid
-        for username in list(self._user_ids):
-            if username not in self.config.x_monitor_mapping:
-                self._user_ids.pop(username, None)
+        self._user_ids = {
+            name: uid
+            for name, uid in self.config.x_user_ids.items()
+            if name in self.config.x_monitor_mapping and uid
+        }
 
         new_usernames: list[str] = list(readded)
         for username in self.config.x_monitor_mapping.keys():
@@ -425,35 +424,57 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         await self._cleanup_resources()
         logger.info("X 监控已完全停止")
 
-    async def _persist_user_profile(self, username: str, user: XUser) -> None:
-        """Write resolved X user id / display name back to XTarget."""
-        key = (username or "").strip().lstrip("@").strip().lower()
-        if not key or not user.id:
-            return
+    async def _lookup_profile(self, key: str) -> Optional[XUser]:
+        # A profile response is allowed to fill a cache, never to supersede
+        # a newer admin decision or a replacement subscription.
+        config, client = self.config, self.client
+        sessions = self.dispatcher.session if self.dispatcher else get_session
+        async with sessions() as db:
+            row = (
+                await db.execute(
+                    select(
+                        XTarget.id,
+                        XTarget.name,
+                        XTarget.user_id,
+                        XTarget.created_at,
+                        XTarget.updated_at,
+                    ).where(XTarget.username == key, XTarget.enabled.is_(True))
+                )
+            ).one_or_none()
+        if not row or self.config is not config or self.client is not client:
+            return None
+        if row.user_id:
+            # A concurrent refresh already populated the binding. Do not
+            # resolve the handle again while its reload is still pending.
+            self._user_ids[key] = config.x_user_ids[key] = row.user_id
+            return XUser(row.user_id, key, row.name or key)
+        user = await client.get_user_by_username(key)
+        if not user or not user.id or user.username.lower() != key:
+            return None
+        if self.config is not config or self.client is not client:
+            return None
         display = (user.name or user.username or key).strip() or key
-        self._user_ids[key] = user.id
-        self.config.x_user_ids[key] = user.id
-        kept_name = display
-        try:
-            async with get_session() as session:
-                async with session.begin():
-                    row = await session.scalar(
-                        select(XTarget).where(XTarget.username == key)
-                    )
-                    if row is None:
-                        return
-                    row.user_id = user.id
-                    current_name = (row.name or "").strip()
-                    if should_fill_display_name(current_name) and display:
-                        row.name = display
-                        current_name = display
-                    kept_name = current_name or display
-        except Exception:
-            logger.opt(exception=True).warning(
-                "持久化 X 用户资料失败: username={}", key
+        kept_name = display if should_fill_display_name(row.name) else row.name
+        async with sessions() as db, db.begin():
+            saved = await db.scalar(
+                update(XTarget)
+                .where(
+                    XTarget.id == row.id,
+                    XTarget.created_at == row.created_at,
+                    XTarget.updated_at == row.updated_at,
+                    XTarget.username == key,
+                    XTarget.enabled.is_(True),
+                    XTarget.user_id == row.user_id,
+                )
+                .values(user_id=user.id, name=kept_name)
+                .returning(XTarget.id)
             )
-            return
-        self.config.x_display_names[key] = kept_name
+        if saved is None or self.config is not config or self.client is not client:
+            return None
+        self._user_ids[key] = user.id
+        config.x_user_ids[key] = user.id
+        config.x_display_names[key] = kept_name
+        return user
 
     async def _resolve_user(
         self, username: str, *, force_refresh: bool = False
@@ -465,21 +486,12 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             return None
 
         if not force_refresh:
-            cached_id = self._user_ids.get(key) or self.config.x_user_ids.get(key)
+            cached_id = self.config.x_user_ids.get(key) or self._user_ids.get(key)
             if cached_id:
                 name = self.config.x_display_names.get(key) or key
                 return XUser(id=cached_id, username=key, name=name)
 
-        user = await self.client.get_user_by_username(key)
-        if user:
-            await self._persist_user_profile(key, user)
-            return user
-
-        cached_id = self._user_ids.get(key) or self.config.x_user_ids.get(key)
-        if cached_id:
-            name = self.config.x_display_names.get(key) or key
-            return XUser(id=cached_id, username=key, name=name)
-        return None
+        return await self._lookup_profile(key)
 
     async def _check_user_tweets(self, username: str) -> bool:
         if self._stopped or (self.dispatcher and not self._timeline):

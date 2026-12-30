@@ -2,6 +2,8 @@
 
 import asyncio
 from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -23,10 +25,13 @@ from test_dynamic_push_queue import (
 )
 from test_push_admin_contract import _api
 
+from admin.api.v1 import targets
+from shared.config import shared_media
 from shared.db.defaults import utcnow
-from shared.db.models import XMonitorState, XTimelineCapture
+from shared.db.models import XMonitorState, XTarget, XTargetGroup, XTimelineCapture
+from shared.notify.x_delivery import ROSTER_PREFIX
 from utils.x_api import XApiClient
-from utils.x_api.models import TweetItem
+from utils.x_api.models import TweetItem, TweetMediaItem, XUser
 
 
 def tweet(tid, age=600, text=None):
@@ -160,8 +165,6 @@ async def test_channel_and_legacy(feed, plugin, qq):
 async def test_retained_media_and_full_text_after_delete(
     feed, plugin, monkeypatch, missing
 ):
-    from utils.x_api.models import TweetMediaItem
-
     handler = plugin("x_monitor", "push_handler")
 
     async def archive(session, post, directory):
@@ -296,3 +299,369 @@ async def test_new_binding_cannot_adopt_earlier_pages_or_block_new_posts(
     await release(feed, old)
     assert len(feed.posts) == 1
     assert m.last_tweet_ids["alice"] == "152"
+
+
+async def test_stop_while_downloading_clears_finished_tasks(feed, plugin, monkeypatch):
+    m = await start_x(feed, plugin)
+    downloading = asyncio.Event()
+
+    async def stall(*args):
+        downloading.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        plugin("x_monitor", "push_handler"), "materialize_tweet_media", stall
+    )
+    monkeypatch.setattr(
+        plugin("x_monitor", "x_monitor"), "remove_poll_job", lambda: None
+    )
+    item = tweet(201)
+    item.media_items = [TweetMediaItem("video", "https://media.invalid/one.mp4")]
+    m.client.fetch_user_tweets.return_value = [item]
+    assert await m._check_user_tweets("alice")
+    await asyncio.wait_for(downloading.wait(), 4)
+    # A busy loop cannot be interrupted by asyncio.wait_for. Count
+    # synchronous waits on an already finished task as a hard guard.
+    gather = asyncio.gather
+    seen = set()
+
+    def bounded(*tasks, **kwargs):
+        for task in tasks:
+            if task in m._delivery_tasks and task.done():
+                assert task not in seen
+                seen.add(task)
+        return gather(*tasks, **kwargs)
+
+    monkeypatch.setattr(asyncio, "gather", bounded)
+    await asyncio.wait_for(m.stop_monitoring(), 5)
+    assert not m._delivery_tasks and not m._handler.downloads and not feed.posts
+    assert feed.d.get_handler("x_monitor") is None
+
+
+async def setup_monitor(feed, plugin, monkeypatch, user_id):
+    mod = plugin("x_monitor", "x_monitor")
+    monkeypatch.setattr(mod, "get_session", feed.d.session)
+    monkeypatch.setattr(targets, "get_session", feed.d.session)
+    async with feed.d.session() as db, db.begin():
+        target = XTarget(
+            username="alice",
+            user_id=user_id,
+            name="Alice",
+            groups=[XTargetGroup(group_id="10001")],
+        )
+        db.add(target)
+        await db.flush()
+        pk = target.id
+    await feed.env["cfg"].load()
+    m = await start_x(feed, plugin, baseline=False)
+    await m.reload_config()
+    assert m.config.x_user_ids.get("alice") == user_id
+
+    async def reload_monitor(snapshot):
+        await m.reload_config()
+
+    feed.env["cfg"].register_reload_callback(reload_monitor)
+    return pk, m
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_new_recipient_never_receives_older_page_without_clock(
+    feed, plugin, monkeypatch, restart
+):
+    pk, m = await setup_monitor(feed, plugin, monkeypatch, "42")
+    assert await m._check_user_tweets("alice")
+    t = tweet(103)
+    client = XApiClient(object(), "test")
+    fetch = client.fetch_user_tweets
+    client.fetch_user_tweets = lambda *a, **kw: fetch(*a, max_pages=1, **kw)
+    client._get_user_timeline_page = AsyncMock(
+        side_effect=[
+            {
+                "data": [{"id": "103", "text": "first", "created_at": t.created_at}],
+                "meta": {"next_token": "n"},
+            },
+            {
+                "data": [{"id": "102", "text": "before-join"}],
+                "meta": {"result_count": 1},
+            },
+        ]
+    )
+    m.client = client
+    assert await m._check_user_tweets("alice")
+    assert m.last_tweet_ids["alice"] == "100"
+    await targets.update_x_target(
+        pk, targets.XTargetUpdate(group_ids=["10001", "10002"]), None
+    )
+    assert set(m.config.x_monitor_mapping["alice"]) == {"10001", "10002"}
+    if restart:
+        m = await start_x(feed, plugin, ["10001", "10002"])
+        missing = tweet(102, text="before-join")
+        missing.created_at = ""
+        await scan(m, tweet(104, 0), missing)
+        assert sorted(p[1] for p in feed.posts) == ["10001", "10002"]
+        feed.posts.clear()
+    else:
+        assert await m._check_user_tweets("alice")
+        assert client._get_user_timeline_page.await_args.args[1]["until_id"] == "103"
+    await m._drain_pending_deliveries()
+    rows = (await _api(feed.env, "queue"))["items"]
+    assert len(rows) == 2 and not feed.posts
+    row = next(r for r in rows if r["event_id"] == "102")
+    await release(feed, row)
+    assert sorted(p[1] for p in feed.posts if "before-join" in p[2]) == ["10001"]
+
+
+async def test_late_lookup_cannot_overwrite_admin_rebinding(feed, plugin, monkeypatch):
+    pk, m = await setup_monitor(feed, plugin, monkeypatch, None)
+    monkeypatch.setattr(
+        targets, "resolve_x_user", AsyncMock(return_value=XUser("77", "alice", "New"))
+    )
+
+    async def old_reply(*args, **kwargs):
+        updated = await targets.refresh_x_target_profile(pk, None)
+        assert updated.x_user_id == m.config.x_user_ids["alice"] == "77"
+        async with feed.d.session() as db:
+            assert (await db.get(XTarget, pk)).user_id == "77"
+        return XUser("42", "alice", "Old")
+
+    m.client.get_user_by_username = AsyncMock(side_effect=old_reply)
+    await m._check_user_tweets("alice")  # Initial baseline, lookup overlaps Admin.
+
+    async def lookup_by_id(uid, **kw):
+        return [tweet(102, 0, text="former-owner")] if uid == "42" else []
+
+    m.client.fetch_user_tweets.side_effect = lookup_by_id
+    assert await m._check_user_tweets("alice")
+    await m._drain_pending_deliveries()
+    async with feed.d.session() as db:
+        stored = (await db.get(XTarget, pk)).user_id
+    actual = (
+        stored,
+        m.config.x_user_ids["alice"],
+        m.client.fetch_user_tweets.await_args.args[0],
+        [p[1] for p in feed.posts if "former-owner" in p[2]],
+    )
+    assert actual == ("77", "77", "77", [])
+
+
+def mock_media(plugin, monkeypatch, tmp_path, shared):
+    handler = plugin("x_monitor", "push_handler")
+
+    async def archive(session, post, directory):
+        for part in post.media_items:
+            video = directory / "clip.mp4"
+            video.write_bytes(b"sample video")
+            part.file_path = video
+
+    monkeypatch.setattr(handler, "materialize_tweet_media", archive)
+    monkeypatch.setattr(shared_media, "_DEFAULT", tmp_path / "default-shared")
+    monkeypatch.setattr(
+        handler,
+        "get_config_service",
+        lambda: SimpleNamespace(
+            get_snapshot=lambda: SimpleNamespace(link_parser_shared_media_dir=shared)
+        ),
+    )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_shared_video(feed, plugin, monkeypatch, tmp_path, explicit):
+    shared = str(tmp_path / "explicit-shared") if explicit else ""
+    mock_media(plugin, monkeypatch, tmp_path, shared)
+    m = await start_x(feed, plugin)
+    t = tweet(201)
+    t.media_items = [TweetMediaItem("video", "https://media.invalid/video.mp4")]
+    await scan(m, t)
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    paths = []
+    original = feed.bot.send_group_msg
+
+    async def check(**kwargs):
+        for seg in kwargs["message"]:
+            if seg.type == "video":
+                path = Path.from_uri(seg.data["file"])
+                assert path.is_file()
+                paths.append(path)
+                if path.parent != shared_media.resolve_shared_media_dir(shared):
+                    from shared.adapter.outbound import OneBotActionFailed
+
+                    raise OneBotActionFailed(
+                        status="failed",
+                        retcode=1200,
+                        message="video outside mounted directory",
+                    )
+        return await original(**kwargs)
+
+    feed.bot.send_group_msg = check
+    await release(feed, row)
+    assert len(paths) == 1, (feed.posts, (await _api(feed.env, "queue"))["items"])
+    after = (await _api(feed.env, "queue"))["items"]
+    assert paths[0].parent == shared_media.resolve_shared_media_dir(shared), (
+        paths,
+        feed.posts,
+        [
+            (r["targets"][0]["part_progress"], r["targets"][0]["total_parts"])
+            for r in after
+        ],
+    )
+    assert not paths[0].exists()
+
+
+@pytest.mark.parametrize("old_prefix", [False, True])
+async def test_legacy_resume_after_new_admission(
+    feed, plugin, monkeypatch, tmp_path, old_prefix
+):
+    mock_media(plugin, monkeypatch, tmp_path, str(tmp_path / "shared"))
+    t = tweet(101)
+    clip = tmp_path / "sample.mp4"
+    clip.write_bytes(b"sample video")
+    t.media_items = [TweetMediaItem("video", "https://media.invalid/video.mp4", clip)]
+    sender = plugin("x_monitor", "sender").XSender()
+    fp = sender.plan_fingerprint(
+        sender.build_tweet_message(t), at_all_enabled=old_prefix
+    )
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            XMonitorState(
+                username="alice",
+                initialized=True,
+                last_tweet_id="100",
+                pending_tweet_id="101#" + ROSTER_PREFIX + fp,
+                pending_group_ids="10001",
+                pending_user_ids="",
+            )
+        )
+    m = await start_x(feed, plugin, ["10001"])
+    m.client.get_tweet_by_id = AsyncMock(return_value=t)
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    send = feed.bot.send_group_msg
+
+    async def disconnect(**kwargs):
+        result = await send(**kwargs)
+        await feed.channels.record_channel_disconnected("onebot", still_connected=False)
+        return result
+
+    feed.bot.send_group_msg = disconnect
+    await release(feed, row, at_all=False)
+    assert len(feed.posts) == 1 and "首份推文" in feed.posts[0][2], feed.posts
+    feed.bot.send_group_msg = send
+    await feed.channels.record_channel_connected("onebot")
+    m = await start_x(feed, plugin, ["10001", "10002"])
+    m.config.message_templates.push = "替换模板"
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert row["targets"][0]["part_progress"] == 1, row
+    await release(feed, row, at_all=False)
+    after = (await _api(feed.env, "queue"))["items"]
+    assert (
+        len(feed.posts) == 3
+        and "CQ:video" in feed.posts[1][2]
+        and "https://x.com/" in feed.posts[2][2]
+    ), (
+        feed.posts,
+        [
+            (
+                r["status_reason"],
+                r["targets"][0]["part_progress"],
+                r["targets"][0]["total_parts"],
+            )
+            for r in after
+        ],
+    )
+
+
+@pytest.mark.parametrize("media_first", [False, True])
+async def test_legacy_new_qq_cursor(
+    feed, plugin, qq, monkeypatch, tmp_path, media_first
+):
+    from nonebot.drivers import Response
+
+    mock_media(plugin, monkeypatch, tmp_path, str(tmp_path / "shared"))
+    t = tweet(101)
+    photo = tmp_path / "sample.jpg"
+    photo.write_bytes(b"sample video")
+    t.media_items = [TweetMediaItem("image", "https://media.invalid/photo.jpg", photo)]
+    template = "{media}{text}" if media_first else "{text}{media}"
+    sender = plugin("x_monitor", "sender").XSender()
+    sender.templates.push = template
+    fp = sender.plan_fingerprint(sender.build_tweet_message(t), at_all_enabled=True)
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            XMonitorState(
+                username="alice",
+                initialized=True,
+                last_tweet_id="100",
+                pending_tweet_id="101#" + ROSTER_PREFIX + fp,
+                pending_group_ids="OPEN_A",
+                pending_user_ids="",
+            )
+        )
+    m = await start_x(feed, plugin, ["OPEN_A"])
+    m.config.message_templates.push = template
+    m.config.x_at_all["alice"] = True
+    m.client.get_tweet_by_id = AsyncMock(return_value=t)
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    peer = qq[1][0].adapter
+    send = peer.request
+    sends = []
+
+    async def disconnect(req):
+        if req.url.path.endswith("/files"):
+            return Response(200, content=b'{"file_info":"image","ttl":60}')
+        result = await send(req)
+        if req.url.path.endswith("/messages"):
+            sends.append(
+                req.json.get("content") or req.json.get("media", {}).get("file_info")
+            )
+            if len(sends) == 1:
+                await feed.channels.record_channel_disconnected(
+                    "official_qq", still_connected=False
+                )
+        return result
+
+    monkeypatch.setattr(peer, "request", disconnect)
+    await release(feed, row, at_all=True)
+    assert len(qq[3]) == 1 and "提醒" in sends[0], sends
+    await feed.channels.record_channel_connected("official_qq")
+    m = await start_x(feed, plugin, ["OPEN_A", "OPEN_B"])
+    m.config.message_templates.push = "替换模板"
+    (row,) = (await _api(feed.env, "queue"))["items"]
+    assert row["targets"][0]["part_progress"] == 1, row
+    await release(feed, row, at_all=False)
+    after = (await _api(feed.env, "queue"))["items"]
+    assert len(sends) == 3 and sorted(sends[1:]) == sorted(["image", t.text]), (
+        sends,
+        [
+            (
+                r["status_reason"],
+                r["targets"][0]["part_progress"],
+                r["targets"][0]["total_parts"],
+            )
+            for r in after
+        ],
+    )
+
+
+@pytest.mark.parametrize("concurrent_write", [False, True])
+async def test_first_profile_write_checks_database_before_caching(
+    feed, plugin, monkeypatch, concurrent_write
+):
+    pk, m = await setup_monitor(feed, plugin, monkeypatch, None)
+
+    async def lookup(key):
+        if concurrent_write:
+            # Commit before the reload callback can replace the monitor config.
+            async with feed.d.session() as db, db.begin():
+                (await db.get(XTarget, pk)).user_id = "77"
+        return XUser("42", key, "New name")
+
+    m.client.get_user_by_username = AsyncMock(side_effect=lookup)
+    resolved = await m._resolve_user("alice")
+    expected = "77" if concurrent_write else "42"
+    if concurrent_write:
+        assert resolved is None and not m._user_ids.get("alice")
+        resolved = await m._resolve_user("alice")
+    async with feed.d.session() as db:
+        saved = await db.get(XTarget, pk)
+        assert saved.user_id == expected and saved.name == "Alice"
+    assert resolved.id == m.config.x_user_ids["alice"] == expected
+    m.client.get_user_by_username.assert_awaited_once()

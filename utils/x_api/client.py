@@ -94,7 +94,6 @@ class XApiClient:
     ) -> None:
         self.session = session
         self.bearer = (bearer or "").strip()
-        self._user_cache: Dict[str, XUser] = {}
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -110,9 +109,6 @@ class XApiClient:
         key = (username or "").strip().lstrip("@").strip().lower()
         if not key:
             return None
-        cached = self._user_cache.get(key)
-        if cached:
-            return cached
         if not self.bearer:
             logger.warning("X API: 未配置 Bearer Token，无法查询用户")
             return None
@@ -149,7 +145,6 @@ class XApiClient:
             .lower(),
             name=str(data.get("name") or ""),
         )
-        self._user_cache[user.username.lower()] = user
         return user
 
     async def fetch_user_tweets(

@@ -26,6 +26,7 @@ from shared.push.contracts import (
     ReleaseValidationResult,
     TargetSendResult,
 )
+from shared.push.legacy_compat import X_QUEUE_PLAN_PREFIX
 from shared.push.tasks import retry_transaction, sqlite_contention
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
@@ -90,6 +91,10 @@ def _render(data, item):
         and x_delivery.saved_plan(old).body == x_delivery.saved_plan(fingerprint).body
     ):
         compatible = frozenset({old})
+    if "legacy_fingerprint" in data:
+        # A migrated item may have both original offsets and fresh queue
+        # receipts. Only the recipient bound by freeze_render changes format.
+        fingerprint = X_QUEUE_PLAN_PREFIX + fingerprint
     missing = len(available) != len(entries)
     return PreparedPushMessage(
         message,
@@ -125,19 +130,18 @@ async def _onebot_batches(message):
                 shared = (
                     get_config_service().get_snapshot().link_parser_shared_media_dir
                 )
-                if shared:
-                    copy = temp.enter_context(
-                        NamedTemporaryFile(
-                            dir=ensure_shared_media_dir(shared),
-                            prefix="x_",
-                            suffix=path.suffix,
-                            delete_on_close=False,
-                        )
+                copy = temp.enter_context(
+                    NamedTemporaryFile(
+                        dir=ensure_shared_media_dir(shared),
+                        prefix="x_",
+                        suffix=path.suffix,
+                        delete_on_close=False,
                     )
-                    copy.close()
-                    await asyncio.to_thread(shutil.copyfile, path, copy.name)
-                    path = Path(copy.name).resolve()
-                    chmod_shared_media_file(path)
+                )
+                copy.close()
+                await asyncio.to_thread(shutil.copyfile, path, copy.name)
+                path = Path(copy.name).resolve()
+                chmod_shared_media_file(path)
                 localized.append(MessageSegment.video(path))
             else:
                 localized.append(segment)

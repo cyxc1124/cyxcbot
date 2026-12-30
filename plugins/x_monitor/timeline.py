@@ -8,7 +8,7 @@ from dataclasses import asdict
 from datetime import datetime
 
 from nonebot.log import logger
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from shared.db.defaults import utcnow
 from shared.db.models import XMonitorState, XTimelineCapture
@@ -305,13 +305,8 @@ class TweetTimeline:
             await on_page(tweets)
         if catchup.until_id:
             return True
-        async with self.d.session() as db:
-            ids = list(
-                await db.scalars(
-                    select(XTimelineCapture.tweet_id).filter_by(username=name)
-                )
-            )
-        for tid in sorted(ids, key=int):
+        pending = await self._page_scopes(name, user.id)
+        for tid, upper_scope in reversed(pending):
 
             async def admit(db, tid=tid):
                 valid()
@@ -327,7 +322,9 @@ class TweetTimeline:
                 advance = not changed and int(tid) > int(cursor)
                 plan = None
                 if advance or changed:
-                    plan = await self.stage(db, ctx, data, changed=changed)
+                    plan = await self.stage(
+                        db, ctx, data, changed=changed, upper_scope=upper_scope
+                    )
                 if advance:
                     state = await db.get(XMonitorState, name, with_for_update=True)
                     if not state or state.last_tweet_id != m.last_tweet_ids[name]:
@@ -345,7 +342,35 @@ class TweetTimeline:
                 m._spawn_delivery_task(self.deliver(name, plan))
         return True
 
-    async def stage(self, db, current, data, *, changed):
+    async def _page_scopes(self, name, user_id):
+        # A later page may be fetched after a reload or a restart. An older
+        # snowflake was already present when we saw a newer one, even if its
+        # publication time is missing. Newer posts keep their own recipients.
+        table = XTimelineCapture
+        pending = []
+        first = None
+        upper_scope = None
+        async with self.d.session() as db:
+            rows = await db.stream(
+                select(table.tweet_id, table.payload_json)
+                .where(table.username == name)
+                .order_by(func.length(table.tweet_id).desc(), table.tweet_id.desc())
+                .execution_options(yield_per=32)
+            )
+            async for tid, raw in rows:
+                data = json.loads(raw)
+                if data["user_id"] != user_id:
+                    pending.append((tid, None))
+                    continue
+                context = data["context"]
+                observed = datetime.fromisoformat(context["started_at"])
+                if first is None or observed < first:
+                    first = observed
+                    upper_scope = dict(context["members"])
+                pending.append((tid, upper_scope))
+        return pending
+
+    async def stage(self, db, current, data, *, changed, upper_scope):
         raw = data.pop("context")
         raw["started_at"] = datetime.fromisoformat(raw["started_at"])
         ctx = CollectionContext(**raw)
@@ -357,6 +382,7 @@ class TweetTimeline:
             key: identity
             for key, identity in ctx.members
             if members.get(key) == identity
+            and (upper_scope is None or upper_scope.get(key) == identity)
         }
         targets = [PlannedTarget(*key.split(":", 1)) for key in scope]
         at = datetime.fromisoformat(data["published"]) if data["published"] else None
