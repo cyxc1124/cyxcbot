@@ -940,3 +940,44 @@ async def test_cancel_during_pin_rotation_retains_same_page_original(
     assert len(feed.posts) == len(qq[3]) == 1
     assert "首份正文" in feed.posts[0][2]
     assert [row["event_id"] for row in await pins(feed)] == ["200"]
+
+
+@pytest.mark.parametrize("pin_first", [False, True])
+async def test_older_undated_video_keeps_original_members_after_restart(
+    feed, pin_first
+):
+    from shared.push.subscriptions import update_subscriptions
+
+    groups = ["10001", "10002"]
+    m = await start(feed, groups=groups)
+    await reconnect(feed)
+    old = post(1001, video=True, reliable=False)
+    old.is_pinned = pin_first
+    if pin_first:
+        await poll(m, *page(200))
+        (prior,) = await pins(feed)
+        m.fetcher.fetch_user_dynamics.return_value = [old, post(1000, age=600)], 1001
+        await release(feed, prior)
+    else:
+
+        async def partial(*args, on_page, **kwargs):
+            await on_page([post(1002, age=600)])
+            return None
+
+        m.fetcher.fetch_user_dynamics.side_effect = partial
+        assert not await m._check_user_dynamic("100")
+    assert not feed.posts and m.last_dynamic_ids["100"] == 1000
+    async with feed.d.session() as db, db.begin():
+        before = {("group", g) for g in groups}
+        for new_groups in (["10002"], [*groups, "10003"]):
+            members = {("group", g) for g in new_groups}
+            await update_subscriptions(
+                db, "dynamic_monitor", "100", members, previous=before
+            )
+            before = members
+    m = await feed.start(groups=new_groups)
+    await poll(m, [post(1003), old, post(1000, age=600)], 1001 if pin_first else None)
+    assert sorted(p[1] for p in feed.posts if "1003" in p[2]) == new_groups
+    (item,) = (await _api(feed.env, "queue?event_type=video"))["items"]
+    await release(feed, item)
+    assert [p[1] for p in feed.posts if "内容 1001" in p[2]] == ["10002"]

@@ -43,6 +43,11 @@ def iter_connected_bots() -> Iterator[Any]:
     yield from get_bots().values()
 
 
+def onebot_push_available(bot: Any) -> bool:
+    # The SDK keeps the bot registered across account-level heartbeat outages.
+    return getattr(bot, "_cyxcbot_push_online", None) is not False
+
+
 def iter_onebot_bots() -> list[Any]:
     """OneBot V11 plus test doubles; excludes Console and official QQ."""
     return [

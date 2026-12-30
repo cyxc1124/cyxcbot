@@ -41,10 +41,11 @@ async def runtime(isolated_push_db, monkeypatch):
 
     # Exercise SQLite's real write contention without waiting five seconds per attempt.
     async with session() as db:
+        if db.get_bind().dialect.name == "sqlite":
 
-        @event.listens_for(db.get_bind(), "checkout")
-        def short_timeout(conn, *_):
-            conn.execute("PRAGMA busy_timeout = 5").close()
+            @event.listens_for(db.get_bind(), "checkout")
+            def short_timeout(conn, *_):
+                conn.execute("PRAGMA busy_timeout = 5").close()
 
     yield SimpleNamespace(
         svc=svc,
@@ -209,3 +210,50 @@ async def test_failed_disconnect_does_not_overwrite_a_newer_connection(runtime):
     await asyncio.wait_for(retry, timeout=3)
     assert r.svc.get_state(CHANNEL_ONEBOT) == restored == await _persisted()
     r.callback.assert_awaited_once_with(CHANNEL_ONEBOT)
+
+
+async def test_heartbeat_recovery_requires_last_active_onebot(runtime, monkeypatch):
+    from nonebot.adapters.onebot.v11 import Message
+    from nonebot.adapters.onebot.v11.event import HeartbeatMetaEvent
+
+    from shared.adapter import outbound
+
+    r = runtime
+    a, b = SimpleNamespace(self_id="1"), SimpleNamespace(self_id="2")
+    r.bots[:] = [a, b]
+    await r.connect(a)
+    before = r.svc.get_state(CHANNEL_ONEBOT)
+
+    async def report(bot, online):
+        event = HeartbeatMetaEvent(
+            time=int(r.clock.current.timestamp()),
+            self_id=int(bot.self_id),
+            post_type="meta_event",
+            meta_event_type="heartbeat",
+            status={"online": online, "good": online},
+            interval=5000,
+        )
+        await channel_state._on_push_heartbeat(bot, event)
+        return r.svc.get_state(CHANNEL_ONEBOT)
+
+    assert (await report(a, False)).available
+    assert not channel_state.onebot_push_available(a)
+    monkeypatch.setattr(outbound, "iter_onebot_bots", lambda: r.bots)
+    a.send_group_msg = AsyncMock()
+    b.send_group_msg = AsyncMock(return_value={"message_id": 123})
+    await outbound.send_group("10001", Message("在线对照"))
+    a.send_group_msg.assert_not_awaited()
+    b.send_group_msg.assert_awaited_once()
+    assert r.svc.get_state(CHANNEL_ONEBOT).epoch == before.epoch
+    assert not (await report(b, False)).available
+    r.clock.advance(minutes=1)
+    after = await report(a, True)
+    assert after.available and after.recovered_at == r.clock.current
+    assert after.epoch > before.epoch and r.callback.await_count == 1
+    r.clock.advance(minutes=1)
+    assert (await report(a, True)).recovered_at == after.recovered_at
+    replacement = SimpleNamespace(self_id="1")
+    r.bots[:] = [replacement, b]
+    await r.connect(replacement)
+    assert (await report(a, False)).available
+    assert channel_state.onebot_push_available(replacement)

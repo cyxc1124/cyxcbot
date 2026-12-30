@@ -103,7 +103,7 @@ class PinTracker:
                 "unverifiable", "无法核实当前置顶，等待重新确认"
             )
         items, pin = result
-        async with self.timeline.publications(uid, generation, evidence or items):
+        async with self.timeline.publications(ctx, generation, evidence or items):
             return await self._validate_round(item, ctx, order, generation, items, pin)
 
     async def _validate_round(self, item, ctx, order, generation, items, pin):

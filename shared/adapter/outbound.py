@@ -41,6 +41,7 @@ from shared.adapter.bots import (
     is_official_qq_bot,
     iter_official_bots,
     iter_onebot_bots,
+    onebot_push_available,
 )
 from shared.adapter.ids import is_numeric_qq_id, normalize_target_id
 from shared.adapter.inbound import (
@@ -452,6 +453,7 @@ class _OneBotPostAdapter:
             or self.adapter.connections.get(self.self_id) is not self.socket
             or getattr(self.socket, "closed", False)
             or (self.socket is None and self.adapter.driver is not self.driver)
+            or not onebot_push_available(self.bot)
             or not any(bot is self.bot for bot in iter_onebot_bots())
         ):
             raise OneBotApiNotAvailable
@@ -1728,7 +1730,7 @@ async def send_group(
             raise ValueError("OneBot 消息续传下标超出范围")
         if start == 1:
             return
-        bots = iter_onebot_bots()
+        bots = [bot for bot in iter_onebot_bots() if onebot_push_available(bot)]
         if not bots:
             raise RuntimeError("没有可用的机器人实例")
         last_exc: Exception | None = None
@@ -1821,7 +1823,7 @@ async def send_user(
             raise ValueError("OneBot 消息续传下标超出范围")
         if start == 1:
             return
-        bots = iter_onebot_bots()
+        bots = [bot for bot in iter_onebot_bots() if onebot_push_available(bot)]
         if not bots:
             raise RuntimeError("没有可用的机器人实例")
         last_exc: Exception | None = None

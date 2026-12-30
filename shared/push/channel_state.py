@@ -25,6 +25,7 @@ from shared.adapter.bots import (
     is_official_qq_bot,
     iter_official_bots,
     iter_onebot_bots,
+    onebot_push_available,
 )
 from shared.db.defaults import utcnow
 from shared.db.models import PushChannelState
@@ -67,13 +68,15 @@ def has_runtime_bots(channel: str) -> bool:
     if channel == CHANNEL_OFFICIAL_QQ:
         return bool(iter_official_bots())
     if channel == CHANNEL_ONEBOT:
-        return bool(iter_onebot_bots())
+        return any(onebot_push_available(bot) for bot in iter_onebot_bots())
     return False
 
 
 def _connections(channel: str) -> tuple[Any, ...]:
     return tuple(
-        iter_official_bots() if channel == CHANNEL_OFFICIAL_QQ else iter_onebot_bots()
+        iter_official_bots()
+        if channel == CHANNEL_OFFICIAL_QQ
+        else filter(onebot_push_available, iter_onebot_bots())
     )
 
 
@@ -720,11 +723,38 @@ def set_channel_availability_service(
     _service_instance = service
 
 
+_heartbeat_installed = False
+
+
+async def _on_push_heartbeat(bot, event) -> None:
+    from nonebot.adapters.onebot.v11.event import HeartbeatMetaEvent
+
+    if not isinstance(event, HeartbeatMetaEvent) or not _hooks_installed:
+        return
+    channels = _hooks_installed[1]
+    # Ignore a delayed event from a retired instance, even for the same self_id.
+    if channels.stopping or not any(active is bot for active in iter_onebot_bots()):
+        return
+    online = event.status.online and event.status.good
+    if online == onebot_push_available(bot):
+        return
+    bot._cyxcbot_push_online = online
+    try:
+        if online:
+            await channels.record_channel_connected(
+                CHANNEL_ONEBOT, verify_connected=True
+            )
+        else:
+            await channels.record_channel_disconnected(CHANNEL_ONEBOT)
+    except Exception:
+        logger.opt(exception=True).warning("记录 OneBot 心跳可用状态失败")
+
+
 def install_channel_lifecycle_hooks(
     driver: Any, *, service: ChannelAvailabilityService | None = None
 ) -> None:
     """Register NoneBot connect/disconnect/shutdown hooks for channel tracking."""
-    global _hooks_installed
+    global _hooks_installed, _heartbeat_installed
     if not all(
         callable(getattr(driver, attr, None))
         for attr in ("on_bot_connect", "on_bot_disconnect", "on_shutdown")
@@ -738,6 +768,11 @@ def install_channel_lifecycle_hooks(
     ):
         return
     _hooks_installed = (driver, channels)
+    if not _heartbeat_installed:
+        from nonebot.message import event_preprocessor
+
+        event_preprocessor(_on_push_heartbeat)
+        _heartbeat_installed = True
 
     @driver.on_bot_connect
     async def _on_push_bot_connect(bot) -> None:
