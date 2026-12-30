@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from nonebot.adapters.onebot.v11 import Message
+from sqlalchemy import select
 from test_dynamic_push_queue import (
     api_env as api_env,
 )
@@ -27,10 +28,11 @@ from test_push_admin_contract import _api
 from test_push_target_identity import _live_target
 
 from shared.db.defaults import utcnow
-from shared.db.models import LiveMonitorState
+from shared.db.models import LiveMonitorState, PushDecision
 from shared.notify.delivery import DeliveryJournal, PendingDelivery, send_pending_target
 from shared.push.legacy_compat import build_request_from_legacy_live_entry
 from shared.push.subscriptions import update_subscriptions
+from shared.push.types import EnqueueOutcome
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo, api_manager
 
 
@@ -365,6 +367,99 @@ async def test_old_pending_snapshot_needs_current_session_and_manual_approval(
     assert len(feed.posts) == 1 and "升级前的开播正文" in feed.posts[0][2]
     await check(m, s, previous)
     assert len(feed.posts) == 1 and not await queue(feed)
+
+
+@pytest.mark.parametrize("stop", ["cursor", "in_flight", "rejected"])
+async def test_legacy_start_veto_only_blocks_its_own_recipient(
+    feed, plugin, monkeypatch, qq, stop
+):
+    stamp = start_at()
+    groups = ["OPENID_A", "OPENID_B", "10001", "10002"]
+    old = PendingDelivery(Message("旧开播"), groups, [])
+    if stop == "cursor":
+        old.group_starts["OPENID_A"] = 1
+    elif stop == "in_flight":
+        old.in_flight = "group:OPENID_A"
+    else:
+        old.outcomes = {"group:OPENID_A": stop}
+    snapshot = json.dumps(
+        dict(
+            pending_start=True,
+            pending_start_groups=groups,
+            pending_start_delivery=old.to_data(),
+            last_live_room_info=info(stamp).to_dict(),
+        )
+    )
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            LiveMonitorState(
+                room_id="100",
+                previous_status="LIVE",
+                start_time=stamp,
+                pending_notifications=snapshot,
+            )
+        )
+        original = {("group", g) for g in groups}
+        # 10002 left and rejoined after the broadcast. 10003 is new.
+        for keep in (original - {("group", "10002")}, original | {("group", "10003")}):
+            await update_subscriptions(
+                db, "live_monitor", "100", keep, previous=original
+            )
+    await feed.channels.record_channel_connected("official_qq")
+    current = groups + ["10003"]
+    for _ in range(2):
+        m, s = await start_live(feed, plugin, monkeypatch, current)
+        await check(m, s, info(stamp))
+        (row,) = await queue(feed)
+        assert sorted(t["target_id"] for t in row["targets"]) == ["10001", "OPENID_B"]
+        assert not feed.posts and not qq[3]
+    async with feed.d.session() as db:
+        assert await db.scalar(
+            select(PushDecision.decision).where(
+                PushDecision.target_key == "group:OPENID_A"
+            )
+        ) == ("rejected" if stop == "rejected" else "uncertain")
+    await release(feed, row)
+    m, s = await start_live(feed, plugin, monkeypatch, current)
+    await check(m, s, info(stamp))
+    assert not await queue(feed)
+    assert feed.posts == [("group", "10001", "旧开播")]
+    assert qq[3] == [("1", "/v2/groups/OPENID_B/messages")]
+
+
+async def test_skipped_legacy_start_keeps_snapshot_for_retry(feed, plugin, monkeypatch):
+    stamp = start_at()
+    old = PendingDelivery(
+        Message("旧开播"), ["10001", "10002"], [], group_starts={"10001": 1}
+    )
+    snapshot = json.dumps(
+        dict(pending_start=True, pending_start_delivery=old.to_data())
+    )
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            LiveMonitorState(
+                room_id="100",
+                previous_status="LIVE",
+                start_time=stamp,
+                pending_notifications=snapshot,
+            )
+        )
+    m, s = await start_live(feed, plugin, monkeypatch, old.groups)
+    s.room = info(stamp)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            feed.d.store,
+            "enqueue",
+            AsyncMock(return_value=EnqueueOutcome("skipped", 0, "unused")),
+        )
+        assert not await m._check_room_status("100")
+    async with feed.d.session() as db:
+        assert (await db.get(LiveMonitorState, "100")).pending_notifications == snapshot
+        assert not await db.scalar(select(PushDecision.id))
+    await check(m, s, s.room)
+    (row,) = await queue(feed)
+    assert [t["target_id"] for t in row["targets"]] == ["10002"]
+    assert not feed.posts
 
 
 async def test_query_unmonitored_room_does_not_create_a_subscription(

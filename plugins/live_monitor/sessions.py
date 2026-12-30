@@ -320,9 +320,11 @@ class LiveSessions:
                 data["last_live_user_info"] = user.to_dict()
         plan = None
         if not baseline and session:
-            if data.get("pending_start_delivery") or data.get("pending_end_delivery"):
+            has_snapshot = data.get("pending_start_delivery") or data.get(
+                "pending_end_delivery"
+            )
+            if has_snapshot:
                 retain_pending_stops(data)
-                await preserve_live_stops(db, row, data)
             direction = "start" if live else "end"
             pending = data.get("pending_" + direction, False)
             if not live or new or pending:
@@ -339,6 +341,11 @@ class LiveSessions:
                     pending,
                     was_live,
                 )
+            if has_snapshot:
+                # Filter vetoed recipients in memory first. Writing a lone stop
+                # before admission would make this look like an event whose
+                # original roster was lost. Commit both facts with the cursor.
+                await preserve_live_stops(db, row, data)
         for name in list(data):
             if name.startswith("pending_"):
                 del data[name]
@@ -486,6 +493,16 @@ class LiveSessions:
         }
         if len(auto) < len(request.targets):
             request.enqueue_reason = REASON_LIVE_RECOVERY
-        return await self.d.stage_event(
+        plan = await self.d.stage_event(
             request, session=db, collection=ctx, auto_targets=auto
         )
+        if live and legacy and plan.action == "skipped":
+            # A same-room alias may already own the pending recipients.
+            existing = await self.d.store.get_by_dedupe_key(
+                request.resolved_dedupe_key(), session=db
+            )
+            if not existing or members.keys() - {
+                f"{t.target_type}:{t.target_id}" for t in existing.targets
+            }:
+                raise RuntimeError("旧开播仍有目标未入队，保留快照等待重试")
+        return plan
