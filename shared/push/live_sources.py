@@ -424,6 +424,7 @@ def _merge_receipts(
         if stopped:
             data.setdefault(f"{status}_stopped", {}).update(stopped)
     identities = old.get("start_subscriptions") or {}
+    stopped = {canonical_member(name) for name in data.get("start_stopped") or {}}
     for kind in ("group", "user"):
         end = f"end_delivered_{kind}s"
         if old.get(end):
@@ -438,7 +439,17 @@ def _merge_receipts(
             )
             if target in (data.get(start) or []):
                 continue
-            if not old.get("start_delivery_recorded") or identity is None:
+            # 旧直发只在收到完整成功回执后才写入逐目标名单，没有整场标记。
+            # 这份名单不能为后来创建的订阅或存在冲突的目标证明送达。
+            legacy_receipt = (
+                "start_delivery_recorded" not in old
+                and isinstance(old[start], list)
+                and previous == identity == ""
+                and name not in stopped
+            )
+            if identity is None or not (
+                old.get("start_delivery_recorded") or legacy_receipt
+            ):
                 # 仅证明同场已发，不能为另一个来源补造下播资格。
                 data.setdefault("start_stopped", {})[name] = "uncertain"
                 continue

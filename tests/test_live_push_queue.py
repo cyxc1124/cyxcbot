@@ -28,10 +28,10 @@ from test_push_target_identity import _live_target
 
 from shared.db.defaults import utcnow
 from shared.db.models import LiveMonitorState
-from shared.notify.delivery import PendingDelivery
+from shared.notify.delivery import DeliveryJournal, PendingDelivery, send_pending_target
 from shared.push.legacy_compat import build_request_from_legacy_live_entry
 from shared.push.subscriptions import update_subscriptions
-from utils.bilibili_api import RoomInfo, UserInfo, api_manager
+from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo, api_manager
 
 
 def info(start=0, *, live=None, key=100):
@@ -492,3 +492,65 @@ async def test_cleanup_of_legacy_end_snapshot_keeps_stop_across_polls_and_restar
     (latest,) = await queue(feed)
     await release(feed, latest)
     assert len(feed.posts) == 1
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_unmarked_alias_receipt_restores_only_the_confirmed_group(
+    feed, plugin, monkeypatch, conflict
+):
+    groups = ["10001", "10002"]
+    stamp = start_at()
+    async with feed.d.session() as db, db.begin():
+        db.add_all([_live_target(key, *groups) for key in ("100", "0100")])
+    monitor, _ = await start_live(feed, plugin, monkeypatch, groups)
+    state = monitor.room_states["100"]
+    state.start_time = stamp
+    state.previous_status = LiveStatus.LIVE
+    state.last_live_room_info = info(stamp)
+    state.pending_start = True
+    state.pending_start_groups = groups.copy()
+    state.pending_start_delivery = PendingDelivery(Message("开播"), groups.copy(), [])
+
+    async def save():
+        await monitor._state_store.persist("0100", state)
+
+    async def ack(*, on_part_sent):
+        await on_part_sent(1)
+
+    await send_pending_target(
+        "group",
+        groups[0],
+        ack,
+        journal=DeliveryJournal(state.pending_start_delivery, save),
+        on_part_sent=None,
+    )
+    state.clear_pending_start()
+    state.previous_status = LiveStatus.PREPARING
+    state.pending_end = True
+    state.pending_end_groups = groups.copy()
+    state.pending_end_delivery = PendingDelivery(Message("旧下播"), groups.copy(), [])
+    await save()
+    async with feed.d.session() as db, db.begin():
+        alias = await db.get(LiveMonitorState, "0100")
+        data = json.loads(alias.pending_notifications)
+        assert data["start_delivered_groups"] == ["10001"]
+        assert "start_delivery_recorded" not in data
+        if conflict:
+            data["start_stopped"] = {"group:010001": "uncertain"}
+            alias.pending_notifications = json.dumps(data)
+        db.add(
+            LiveMonitorState(
+                room_id="100", start_time=stamp, previous_status="PREPARING"
+            )
+        )
+
+    for _ in range(2):
+        monitor, source = await start_live(feed, plugin, monkeypatch, groups)
+        await check(monitor, source, info())
+        for row in await queue(feed):
+            assert row["event_type"] == "live_end"
+            assert [t["target_id"] for t in row["targets"]] == ["10001"]
+            await release(feed, row)
+        await check(monitor, source, info())
+    assert not await queue(feed)
+    assert feed.posts == ([] if conflict else [("group", "10001", "旧下播")])
