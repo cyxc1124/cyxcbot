@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Callable, Dict, List, Optional, Tuple
 
 from nonebot_plugin_orm import get_session
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
-from shared.db.models import XMonitorState
+from shared.db.models import XMonitorState, XTimelineCapture
 from utils.x_api.models import tweet_id_as_int
 
 from .delivery_retry import (
@@ -112,6 +112,9 @@ class XMonitorStateStore:
     async def delete(self, username: str) -> None:
         async with get_session() as session:
             async with session.begin():
+                await session.execute(
+                    delete(XTimelineCapture).filter_by(username=username)
+                )
                 row = await session.get(XMonitorState, username)
                 if row:
                     await session.delete(row)

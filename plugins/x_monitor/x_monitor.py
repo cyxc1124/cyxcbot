@@ -34,6 +34,7 @@ from shared.notify.x_delivery import (
     retry_offsets,
     saved_plan,
 )
+from shared.push import PLUGIN_X_MONITOR, get_push_dispatcher
 from utils.x_api import TweetItem, XApiClient, XUser, create_session
 from utils.x_api.client import TimelineCatchup
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
@@ -48,8 +49,10 @@ from .check_logic import (
 from .config import Config
 from .delivery_retry import ROSTER_PREFIX, failed_targets_with_resume, stopped_target
 from .poll_scheduler import register_poll_job, remove_poll_job
+from .push_handler import XPushHandler
 from .sender import XSender
 from .state_store import XMonitorStateStore
+from .timeline import TweetTimeline
 
 x_monitor_instance: Optional["XMonitor"] = None
 _config_reload_registered = False
@@ -90,8 +93,12 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     _monitor_label = "X 监控"
     _delivery_task_name = "X 投递"
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, dispatcher=None):
         super().__init__()
+        self.dispatcher = dispatcher
+        self._timeline = None
+        self._handler = None
+        self._stopped = False
         self.config = config
         self.last_tweet_ids: Dict[str, str] = {}
         self.initialized_usernames: Dict[str, bool] = {}
@@ -143,6 +150,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self._pending_tweet_delivery.pop(username, None)
         self._failing_since.pop(username, None)
         self._timeline_catchup.pop(username, None)
+        if self._timeline:
+            self._timeline.forget(username)
 
     def _failure_expired(self, username: str, tweet_id: str) -> bool:
         """同一条推文持续失败超过上限；首次调用开始计时。"""
@@ -248,6 +257,22 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             )
 
         await self._load_persisted_states()
+        await self._connect_queue()
+
+    async def _connect_queue(self):
+        self.dispatcher = self.dispatcher or get_push_dispatcher()
+        self._timeline = TweetTimeline(self)
+        self._handler = XPushHandler(self)
+        for username in list(self._pending_tweet_delivery):
+            try:
+                await self._timeline.migrate(
+                    username, self._check_generation.get(username, 0)
+                )
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "X {} 旧投递导入未完成，下轮重试", username
+                )
+        self.dispatcher.register_handler(PLUGIN_X_MONITOR, self._handler)
 
     async def _load_persisted_states(self):
         usernames = list(self.config.x_monitor_mapping.keys())
@@ -363,8 +388,9 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         )
 
     async def start_monitoring(self):
-        self.is_running = True
+        self._stopped = False
         await self.init_resources()
+        self.is_running = True
         logger.info(
             "X 监控已启动，{}模式，目标周期: {}秒",
             "分散检查" if self.config.use_stagger_poll else "批量检查",
@@ -385,6 +411,14 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     async def stop_monitoring(self):
         logger.info("正在停止 X 监控...")
         self.is_running = False
+        self._stopped = True
+        if (
+            self._handler
+            and self.dispatcher.get_handler(PLUGIN_X_MONITOR) is self._handler
+        ):
+            self.dispatcher.unregister_handler(PLUGIN_X_MONITOR)
+        if self._timeline:
+            await self._timeline.stop()
         remove_poll_job()
         await self._cancel_reload_tasks()
         await self._drain_pending_deliveries()
@@ -448,8 +482,11 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return None
 
     async def _check_user_tweets(self, username: str) -> bool:
+        if self._stopped or (self.dispatcher and not self._timeline):
+            return False
         return await self._coalesce_delivery_check(
-            username, self._check_user_tweets_once
+            username,
+            self._timeline.check if self._timeline else self._check_user_tweets_once,
         )
 
     async def _check_user_tweets_once(self, username: str) -> bool:
@@ -964,9 +1001,13 @@ async def start_x_monitor():
             x_monitor_instance = XMonitor(config)
             await x_monitor_instance.start_monitoring()
             logger.info("X 监控已启动")
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
+            monitor, x_monitor_instance = x_monitor_instance, None
+            if monitor is not None:
+                await monitor.stop_monitoring()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             logger.opt(exception=True).error("启动 X 监控失败")
-            x_monitor_instance = None
 
 
 async def stop_x_monitor():

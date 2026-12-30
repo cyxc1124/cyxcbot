@@ -90,6 +90,7 @@ class PushQueueItemResponse(BaseModel):
     last_outcome: Optional[str] = None
     last_attempt_at: Optional[datetime] = None
     summary: str
+    tweet_text: str | None = None
     source_url: str
     media_status: str
     media_note: Optional[str] = None

@@ -203,6 +203,8 @@ export function enqueueReasonLabel(reason: string, statusReason: string | null):
       return '在线推送超时'
     case 'unreliable_event_time':
       return '发布时间不可靠'
+    case 'x_account_changed':
+      return 'X 账号已变化'
     case 'legacy_pending':
       return '旧版本待投递'
     case 'pinned_change_backlog':
