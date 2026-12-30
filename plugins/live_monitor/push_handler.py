@@ -19,7 +19,7 @@ from shared.push.contracts import (
     TargetSendResult,
 )
 from shared.push.execution import can_prepare_push
-from shared.push.live_sources import live_session_id
+from shared.push.live_sources import confirmed_live_starts, live_session_id
 from shared.push.types import (
     CHANNEL_OFFICIAL_QQ,
     CHANNEL_ONEBOT,
@@ -155,6 +155,24 @@ class LivePushHandler:
     async def send_to_target(
         self, item, prepared, target, *, at_all, effective_start, on_part_sent, can_send
     ):
+        if item.event_type == EVENT_TYPE_LIVE_END:
+            # Imported snapshots may predate the admission check. Recheck the
+            # projected recipient, without disqualifying other group members.
+            async with self.m.dispatcher.session() as db:
+                row = await db.get(LiveMonitorState, item.source_key)
+                data = json.loads(row.pending_notifications or "{}") if row else {}
+                if not row or live_session_id(row, data) != item.event_id:
+                    return TargetSendResult(
+                        False, error="直播场次已失效", actually_attempted=False
+                    )
+                confirmed = await confirmed_live_starts(
+                    db, item.source_key, item.event_id, data
+                )
+                name = f"{target.target_type}:{target.target_id}"
+                if confirmed.get(name) != target.subscription_id:
+                    return TargetSendResult(
+                        False, error="缺少同场开播送达回执", actually_attempted=False
+                    )
         opts = dict(start=effective_start, on_part_sent=on_part_sent, can_send=can_send)
         if target.target_type == "group":
             await outbound.send_group(

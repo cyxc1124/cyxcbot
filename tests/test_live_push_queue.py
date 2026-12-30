@@ -1,11 +1,13 @@
 """Drive real live observations, queue actions and local adapter receipts."""
 
 import asyncio
+import json
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from nonebot.adapters.onebot.v11 import Message
 from test_dynamic_push_queue import (
     api_env as api_env,
 )
@@ -22,9 +24,12 @@ from test_dynamic_push_queue import (
     release,
 )
 from test_push_admin_contract import _api
+from test_push_target_identity import _live_target
 
 from shared.db.defaults import utcnow
 from shared.db.models import LiveMonitorState
+from shared.notify.delivery import PendingDelivery
+from shared.push.legacy_compat import build_request_from_legacy_live_entry
 from shared.push.subscriptions import update_subscriptions
 from utils.bilibili_api import RoomInfo, UserInfo, api_manager
 
@@ -328,12 +333,6 @@ async def test_first_signal_after_channel_reconnect_uses_broadcast_start(
 async def test_old_pending_snapshot_needs_current_session_and_manual_approval(
     feed, plugin, monkeypatch, still_live
 ):
-    import json
-
-    from nonebot.adapters.onebot.v11 import Message
-
-    from shared.notify.delivery import PendingDelivery
-
     stamp = start_at()
     previous = info(stamp)
     old = PendingDelivery(Message("升级前的开播正文"), ["10001"], [])
@@ -366,3 +365,130 @@ async def test_old_pending_snapshot_needs_current_session_and_manual_approval(
     assert len(feed.posts) == 1 and "升级前的开播正文" in feed.posts[0][2]
     await check(m, s, previous)
     assert len(feed.posts) == 1 and not await queue(feed)
+
+
+async def test_query_unmonitored_room_does_not_create_a_subscription(
+    feed, plugin, monkeypatch
+):
+    m, source = await start_live(feed, plugin, monkeypatch)
+    await check(m, source, info())
+    fetch = AsyncMock(return_value=(info(start_at(), key=200), None))
+    monkeypatch.setattr(api_manager, "get_room_and_user_info", fetch)
+    result = await m.check_room_now("200")
+    assert result["room_id"] == 200 and result["is_living"]
+    fetch.assert_awaited_once_with(200)
+    assert "200" not in m.room_states
+    async with feed.d.session() as db:
+        assert await db.get(LiveMonitorState, "200") is None
+    assert not feed.posts and not await queue(feed)
+
+
+async def test_first_reliable_broadcast_after_failed_restart_check(
+    feed, plugin, monkeypatch, qq
+):
+    groups = ["10001", "OPEN_A"]
+    m, s = await start_live(feed, plugin, monkeypatch, groups)
+    await check(m, s, info())
+    m, s = await start_live(feed, plugin, monkeypatch, groups)
+    now = utcnow()
+    await feed.channels.record_channel_disconnected(
+        "onebot", still_connected=False, at=now - timedelta(hours=1)
+    )
+    await feed.channels.record_channel_connected(
+        "onebot", at=now - timedelta(minutes=5)
+    )
+    s.room = None
+    assert not await m._initialize_room("100")
+    s.room = info(start_at(60))
+    assert await m._handle_live_signal("100")
+    await asyncio.gather(*m._sessions.deliveries)
+    await check(m, s, s.room)
+    assert len(feed.posts) == 1 and not qq[3]
+    (pending,) = await queue(feed)
+    await release(feed, pending)
+    assert len(feed.posts) == len(qq[3]) == 1
+
+
+@pytest.mark.parametrize("source", ["alias", "queued"])
+async def test_old_end_requires_individual_receipts_even_after_import(
+    feed, plugin, monkeypatch, source
+):
+    groups = ["10001", "10002"]
+    stamp = start_at()
+    legacy = PendingDelivery(Message("旧下播"), groups, []).to_data()
+    current = {"start_delivered_groups": ["10001"]}
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            LiveMonitorState(
+                room_id="100",
+                previous_status="PREPARING",
+                start_time=stamp,
+                pending_notifications=json.dumps(current),
+            )
+        )
+        if source == "alias":
+            db.add_all([_live_target("0100", *groups), _live_target("100", *groups)])
+            db.add(
+                LiveMonitorState(
+                    room_id="0100",
+                    previous_status="PREPARING",
+                    start_time=stamp,
+                    updated_at=utcnow() - timedelta(minutes=1),
+                    pending_notifications=json.dumps(
+                        dict(
+                            pending_end=True,
+                            pending_end_groups=groups,
+                            pending_end_delivery=legacy,
+                        )
+                    ),
+                )
+            )
+        else:
+            request = build_request_from_legacy_live_entry(
+                "100", "end", legacy, session_id=f"100:{stamp}", start_time=stamp
+            )
+            await feed.d.store.enqueue(request, session=db)
+    m, s = await start_live(feed, plugin, monkeypatch, groups)
+    await check(m, s, info())
+    (end,) = await queue(feed)
+    if source == "alias":
+        assert [t["target_id"] for t in end["targets"]] == ["10001"]
+    await release(feed, end)
+    assert [post[1] for post in feed.posts] == ["10001"]
+
+
+@pytest.mark.parametrize("outcome", ["in_flight", "rejected", "uncertain"])
+async def test_cleanup_of_legacy_end_snapshot_keeps_stop_across_polls_and_restart(
+    feed, plugin, monkeypatch, outcome
+):
+    stamp = start_at()
+    old = PendingDelivery(Message("旧下播"), ["10001"], [])
+    if outcome == "in_flight":
+        old.in_flight = "group:10001"
+    else:
+        old.outcomes = {"group:10001": outcome}
+    data = dict(
+        start_delivered_groups=["10001"],
+        pending_end=True,
+        pending_end_groups=["10001"],
+        pending_end_delivery=old.to_data(),
+        last_live_room_info=info(stamp).to_dict(),
+    )
+    async with feed.d.session() as db, db.begin():
+        db.add(
+            LiveMonitorState(
+                room_id="100",
+                previous_status="PREPARING",
+                start_time=stamp,
+                pending_notifications=json.dumps(data),
+            )
+        )
+    for _ in range(2):
+        m, s = await start_live(feed, plugin, monkeypatch)
+        await check(m, s, info())
+        await check(m, s, info())
+        assert not await queue(feed) and not feed.posts
+    await check(m, s, info(stamp + 10))
+    (latest,) = await queue(feed)
+    await release(feed, latest)
+    assert len(feed.posts) == 1

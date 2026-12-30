@@ -55,6 +55,7 @@ from shared.push.types import (
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
+    dedupe_key_for,
 )
 
 
@@ -195,6 +196,39 @@ def _snapshot_stops(snapshot: dict) -> dict[str, str]:
             ):
                 stops[name] = TARGET_STATUS_UNCERTAIN
     return stops
+
+
+def retain_pending_stops(data: dict) -> None:
+    """Carry vetoes across removal of the last legacy recipient and snapshot."""
+    for direction in ("start", "end"):
+        pending = data.get(f"pending_{direction}_delivery") or {}
+        for name, outcome in _snapshot_stops(pending).items():
+            if outcome != TARGET_STATUS_SENT:
+                data.setdefault(f"{direction}_stopped", {})[name] = outcome
+
+
+async def confirmed_live_starts(
+    db: AsyncSession, key: str, session: str, data: dict
+) -> dict[str, str]:
+    """Return only same-session receipts in the polling key's subscription space."""
+    identities = data.get("start_subscriptions") or {}
+    confirmed = {}
+    for kind in ("group", "user"):
+        for value in data.get(f"start_delivered_{kind}s") or []:
+            name = f"{kind}:{normalize_target_id(value)}"
+            confirmed[name] = identities.get(
+                name, identities.get(f"{kind}:{value}", "")
+            )
+    starts = await live_receipts(
+        db, dedupe_key_for(PLATFORM_BILIBILI, EVENT_TYPE_LIVE_START, key, session)
+    )
+    if starts:
+        for target in starts.targets:
+            if target.status == TARGET_STATUS_SENT:
+                confirmed[f"{target.target_type}:{target.target_id}"] = (
+                    target.subscription_id
+                )
+    return confirmed
 
 
 async def live_stops(
@@ -508,12 +542,8 @@ async def merge_live_states(
                     data[name] = old[name]
         if not session or original not in _event_ids(row.room_id, session):
             continue
-        for entry in (data, old):
-            for status in ("start", "end"):
-                snapshot = entry.get(f"pending_{status}_delivery") or {}
-                for name, outcome in _snapshot_stops(snapshot).items():
-                    if outcome != "sent":
-                        entry.setdefault(f"{status}_stopped", {})[name] = outcome
+        retain_pending_stops(data)
+        retain_pending_stops(old)
         current = members.get(row.room_id)
         _merge_receipts(
             data, old, current, before, imported=previous.room_id in imported
@@ -525,16 +555,25 @@ async def merge_live_states(
                 _transfer_pending(data, {}, status)
                 continue
             # 留下不能确认连续订阅的原记录，不让一个已退订目标阻止其他目标恢复。
+            # A different legacy body is queued independently. Apply the
+            # same start-receipt requirement before it can bypass normal polling.
+            confirmed = (
+                await confirmed_live_starts(db, row.room_id, session, data)
+                if status == "end"
+                else None
+            )
             pending = dict(old)
             remaining = {}
             for kind in ("group", "user"):
                 field = f"{prefix}_{kind}s"
                 pending[field], remaining[field] = [], []
                 for target in normalize_target_ids(_pending_ids(old, prefix, kind)):
-                    identity = _continuous_identity(
-                        f"{kind}:{target}", "", before, current
+                    name = f"{kind}:{target}"
+                    identity = _continuous_identity(name, "", before, current)
+                    eligible = identity == "" and (
+                        confirmed is None or confirmed.get(name) == identity
                     )
-                    (pending if identity == "" else remaining)[field].append(target)
+                    (pending if eligible else remaining)[field].append(target)
             if not (pending[f"{prefix}_groups"] or pending[f"{prefix}_users"]):
                 continue
             if _transfer_pending(data, pending, status) or await _queue_legacy_snapshot(

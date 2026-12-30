@@ -15,7 +15,13 @@ from shared.adapter.ids import live_room_number, normalize_target_id
 from shared.db.defaults import utcnow
 from shared.db.models import LiveMonitorState, PushSubscriptionState
 from shared.push.legacy_compat import build_request_from_legacy_live_entry
-from shared.push.live_sources import live_session_id, live_stops, preserve_live_stops
+from shared.push.live_sources import (
+    confirmed_live_starts,
+    live_session_id,
+    live_stops,
+    preserve_live_stops,
+    retain_pending_stops,
+)
 from shared.push.permit import pending_expiry
 from shared.push.policy import read_policy
 from shared.push.subscriptions import capture_subscriptions
@@ -31,7 +37,6 @@ from shared.push.types import (
     MEDIA_STATUS_NONE,
     PLATFORM_BILIBILI,
     REASON_LIVE_RECOVERY,
-    TARGET_STATUS_SENT,
     PlannedTarget,
     PushEnqueueRequest,
     dedupe_key_for,
@@ -56,14 +61,6 @@ def valid_observation(key, room):
         and type(room.live_start_time) is int
         and 0 <= room.live_start_time <= int(utcnow().timestamp())
     )
-
-
-def _scope(data):
-    return {
-        f"{kind}:{normalize_target_id(value)}"
-        for kind in ("group", "user")
-        for value in data.get(f"start_delivered_{kind}s", [])
-    }
 
 
 class LiveSessions:
@@ -249,6 +246,9 @@ class LiveSessions:
                 data["last_live_user_info"] = user.to_dict()
         plan = None
         if not baseline and session:
+            if data.get("pending_start_delivery") or data.get("pending_end_delivery"):
+                retain_pending_stops(data)
+                await preserve_live_stops(db, row, data)
             direction = "start" if live else "end"
             pending = data.get("pending_" + direction, False)
             if not live or new or pending:
@@ -306,21 +306,10 @@ class LiveSessions:
             }
             members = {name: sub for name, sub in members.items() if name in saved}
         if not live:
-
-            def dedupe(kind):
-                return dedupe_key_for(PLATFORM_BILIBILI, kind, key, session)
-
-            starts = await self.d.store.get_by_dedupe_key(dedupe(START), session=db)
-            ends = await self.d.store.get_by_dedupe_key(dedupe(END), session=db)
-            # Only positive evidence of a completed start grants an end.
-            confirmed = {
-                k: (data.get("start_subscriptions") or {}).get(k, "")
-                for k in _scope(data)
-            }
-            if starts:
-                for t in starts.targets:
-                    if t.status == TARGET_STATUS_SENT:
-                        confirmed[f"{t.target_type}:{t.target_id}"] = t.subscription_id
+            confirmed = await confirmed_live_starts(db, key, session, data)
+            ends = await self.d.store.get_by_dedupe_key(
+                dedupe_key_for(PLATFORM_BILIBILI, END, key, session), session=db
+            )
             stopped = await live_stops(db, row, data, "end")
             if ends:
                 stopped.update(f"{t.target_type}:{t.target_id}" for t in ends.targets)
@@ -392,8 +381,17 @@ class LiveSessions:
         # against the current channel's recovery boundary. An end has only
         # an observation time and requires uninterrupted observation.
         epochs = dict(ctx.epochs)
-        if not before or pending or (not live and not was_live):
+        if pending or (not live and (not before or not was_live)):
             epochs.clear()
+        elif live and not before:
+            # An existing room can first respond after a new broadcast has
+            # started. Its timestamp, unlike an end observation, is verifiable.
+            epochs = {
+                ch: epoch
+                for ch, epoch in epochs.items()
+                if self.d.channel_service.decide_for_channel(ch, published).action
+                == "auto"
+            }
         elif not live:
             prior_epochs = dict(before.epochs)
             epochs = {

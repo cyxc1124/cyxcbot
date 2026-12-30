@@ -930,7 +930,7 @@ class LiveMonitor(PollingMonitorMixin):
 
     async def check_room_now(self, room_id: str) -> Optional[Dict]:
         """立即检查指定房间的状态（用于手动触发）"""
-        if self._sessions is not None:
+        if self._sessions is not None and self._is_active_room(room_id):
             if not await self._sessions.check(room_id):
                 return None
             state = self.room_states[room_id]
