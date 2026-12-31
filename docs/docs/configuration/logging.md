@@ -32,6 +32,8 @@ NoneBot 每条入站事件会打一条 SUCCESS dump，并为每个命中的 Matc
 
 `LOG_LEVEL` 和 `LOG_FILE_LEVEL` 是各通道尚未在 Web 保存时的默认值。进入 Web Admin → 运行日志 → **显示选项 → 输出级别**，可分别点击终端与文件级别，点击即保存并立即生效，重启后保留；保存值优先于环境变量。两者支持 `TRACE`、`DEBUG`、`INFO`、`SUCCESS`、`WARNING`、`ERROR`、`CRITICAL`。修改终端级别不会同时修改文件级别。
 
+Web Admin 启动时会把 `LOG_LEVEL` 换算为数字传给 Uvicorn，因此 `SUCCESS`（25）等所有支持的级别均可使用。运行时调整输出级别只改变各输出通道的筛选，无法恢复 Uvicorn 在源头已过滤的记录。
+
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `LOG_LEVEL` | `INFO` | **终端**的初始最低输出级别 |
