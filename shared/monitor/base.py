@@ -221,7 +221,7 @@ class DeliveryGuardMixin:
         if not self.is_running or not self._check_still_valid(*key):
             return
         result = await self._coalesce_delivery_check(key[0], check)
-        if result is None:
+        if result is None or not self.is_running or not self._check_still_valid(*key):
             return
         self._touch_last_check_at()
         if result:

@@ -97,3 +97,44 @@ async def test_overlapping_checks_report_one_deferred_poll(
     assert calls == 2
     status = "成功" if source == "x" else "失败"
     assert any(f"补查 {target} {status}" in line for line in messages)
+
+
+@pytest.mark.parametrize("change", ["stop", "remove", "replace"])
+@pytest.mark.parametrize("source", ["dynamic", "x"])
+async def test_recheck_ignores_result_that_became_stale(
+    source, change, plugin, messages
+):
+    if source == "dynamic":
+        mod = plugin("dynamic_monitor", "dynamic_monitor")
+        target = "100"
+        monitor = mod.DynamicMonitor(mod.Config(dynamic_monitor_mapping={target: []}))
+    else:
+        mod = plugin("x_monitor", "x_monitor")
+        target = "alice"
+        monitor = mod.XMonitor(mod.Config(x_monitor_mapping={target: []}))
+    monitor.is_running = True
+    monitor.last_check_at = "previous"
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def check(_):
+        started.set()
+        await release.wait()
+        return change == "replace"
+
+    recheck = asyncio.create_task(monitor._recheck((target, 0), check))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if change == "stop":
+            monitor.is_running = False
+        elif change == "remove":
+            getattr(monitor.config, f"{source}_monitor_mapping").pop(target)
+        else:
+            monitor._bump_check_generation(target)
+    finally:
+        release.set()
+        await recheck
+
+    assert not monitor._target_delivery_checks
+    assert monitor.last_check_at == "previous"
+    assert not any(f"补查 {target}" in line for line in messages)
