@@ -185,6 +185,7 @@ export interface AiImageCacheEntry {
 export interface AiImageCachePage {
   items: AiImageCacheEntry[]
   total: number
+  unedited_total?: number
   page: number
   page_size: number
 }

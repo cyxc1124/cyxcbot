@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { patchSettings } from '../../api/client'
 import type { Settings } from '../../api/types'
+import { ConfirmButton } from '../../components/ConfirmButton'
 import { CommandAliasCard } from '../../components/CommandAliasCard'
 import {
   COMMAND_FIELDS,
@@ -45,14 +46,16 @@ function ExtraPrefixesCard({
           <label className="label mb-0 text-xs text-muted-foreground" htmlFor="command-extra-prefixes">
             前缀（每行一个）
           </label>
-          <button
-            type="button"
+          <ConfirmButton
             className="link-inline text-xs disabled:opacity-50"
             disabled={disabled}
-            onClick={onReset}
+            dialogTitle="恢复默认前缀"
+            message="将用默认前缀替换当前输入。保存设置后生效。"
+            confirmLabel="确认恢复"
+            onConfirm={onReset}
           >
             恢复默认
-          </button>
+          </ConfirmButton>
         </div>
         <textarea
           id="command-extra-prefixes"

@@ -9,6 +9,7 @@ import {
   updatePrivateStatusPolicy,
 } from '../api/client'
 import type { Friend, Group, OneBotListStatus, StatusCheckDisplayOptions } from '../api/types'
+import { ConfirmButton } from './ConfirmButton'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { PageLoading } from './LoadingSpinner'
 import { ToggleSwitch } from './ToggleSwitch'
@@ -298,14 +299,16 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
             >
               全部启用
             </button>
-            <button
-              type="button"
+            <ConfirmButton
               className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
-              onClick={() => void handleToggleAll(false)}
+              dialogTitle={isGroup ? '关闭全部群组的状态查询' : '关闭全部好友的状态查询'}
+              message={`将关闭所有${isGroup ? '群组' : '好友'}的状态查询权限。超级用户和系统设置中额外允许的 QQ 号不受影响。`}
+              confirmLabel="确认关闭"
+              onConfirm={() => handleToggleAll(false)}
             >
               全部关闭
-            </button>
+            </ConfirmButton>
           </div>
         )}
       </div>

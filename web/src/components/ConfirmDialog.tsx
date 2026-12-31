@@ -62,7 +62,7 @@ export function ConfirmDialog({
       }}
     >
       <div className="max-h-[90dvh] space-y-5 overflow-y-auto rounded-[14px] border border-border bg-popover p-4 shadow-[var(--popover-shadow)] sm:p-6">
-        <div className="space-y-2">
+        <div className="space-y-2 text-left whitespace-normal">
           <h3 id={titleId} className="text-[17px] leading-6 font-semibold text-foreground">
             {title}
           </h3>

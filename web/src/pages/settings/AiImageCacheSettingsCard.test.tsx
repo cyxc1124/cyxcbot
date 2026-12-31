@@ -1,6 +1,7 @@
 import { Children, isValidElement, useState, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { getAiImageCache } from '../../api/client'
 import type { Settings } from '../../api/types'
 import { AiImageCacheSettingsCard } from './AiImageCacheSettingsCard'
 import { useSettingsForm } from './SettingsContext'
@@ -9,6 +10,10 @@ vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(), useState: vi.fn(),
 }))
 vi.mock('./SettingsContext', () => ({ useSettingsForm: vi.fn() }))
+vi.mock('../../api/client', async (original) => ({
+  ...await original<typeof import('../../api/client')>(),
+  getAiImageCache: vi.fn(),
+}))
 const showToast = vi.fn()
 vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ showToast }) }))
 
@@ -36,8 +41,14 @@ function setLimit(value: string) {
   ;(find((item) => item.id === 'ai-image-cache-max-entries').onChange as (event: unknown) => void)({ target: { value } })
 }
 
-function submit() {
-  ;(find((item) => Boolean(item.onSubmit)).onSubmit as (event: unknown) => void)({ preventDefault: vi.fn() })
+function submit(element = { isConnected: true }) {
+  ;(find((item) => Boolean(item.onSubmit)).onSubmit as (event: unknown) => void)({
+    preventDefault: vi.fn(), currentTarget: element,
+  })
+}
+
+function dialog() {
+  return elements(renderCard()).find((item) => item.title === '调低缓存上限并清理记录')
 }
 
 describe('AI image cache settings', () => {
@@ -55,7 +66,10 @@ describe('AI image cache settings', () => {
     vi.mocked(useSettingsForm).mockImplementation(() => ({
       settings, savePartial, saving: false, formDisabled: false,
     }) as unknown as ReturnType<typeof useSettingsForm>)
-    savePartial.mockResolvedValue(undefined)
+    savePartial.mockResolvedValue(true)
+    vi.mocked(getAiImageCache).mockResolvedValue({
+      items: [], total: 300, unedited_total: 120, page: 1, page_size: 1,
+    })
   })
 
   it('shows the saved switch and limit', () => {
@@ -70,7 +84,68 @@ describe('AI image cache settings', () => {
     setLimit('120')
     submit()
     await vi.waitFor(() => expect(onSaved).toHaveBeenCalledOnce())
+    expect(getAiImageCache).toHaveBeenCalledWith(1, 1)
+    expect(dialog()).toBeUndefined()
     expect(savePartial).toHaveBeenCalledWith({ ai_image_cache_enabled: false, ai_image_cache_max_entries: 120 })
+  })
+
+  it('previews only the excess unedited rows and keeps the draft on cancel', async () => {
+    setLimit('100')
+    submit()
+    await vi.waitFor(() => expect(dialog()).toBeDefined())
+    expect(renderToStaticMarkup(renderCard())).toContain('预计立即清理 20 条记录')
+    expect(savePartial).not.toHaveBeenCalled()
+    ;(dialog()!.onCancel as () => void)()
+    expect(dialog()).toBeUndefined()
+    expect(find((item) => item.id === 'ai-image-cache-max-entries').value).toBe('100')
+    expect(onSaved).not.toHaveBeenCalled()
+
+    submit()
+    await vi.waitFor(() => expect(dialog()).toBeDefined())
+    expect(savePartial).not.toHaveBeenCalled()
+    ;(dialog()!.onConfirm as () => void)()
+    await vi.waitFor(() => expect(onSaved).toHaveBeenCalledOnce())
+    expect(savePartial).toHaveBeenCalledExactlyOnceWith({ ai_image_cache_enabled: true, ai_image_cache_max_entries: 100 })
+    expect(dialog()).toBeUndefined()
+  })
+
+  it.each(['500', '600'])('skips the preview without lowering the limit to %s', async (value) => {
+    setLimit(value)
+    submit()
+    await vi.waitFor(() => expect(onSaved).toHaveBeenCalledOnce())
+    expect(getAiImageCache).not.toHaveBeenCalled()
+    expect(dialog()).toBeUndefined()
+  })
+
+  it('does not save on a failed count or after leaving the page', async () => {
+    vi.mocked(getAiImageCache).mockRejectedValueOnce(new Error('统计失败'))
+    setLimit('140')
+    submit()
+    await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith('error', '统计失败'))
+    submit({ isConnected: false })
+    await vi.waitFor(() => expect(getAiImageCache).toHaveBeenCalledTimes(2))
+    expect(savePartial).not.toHaveBeenCalled()
+    expect(onSaved).not.toHaveBeenCalled()
+  })
+
+  it('requires confirmation when an older server cannot exclude edited rows', async () => {
+    vi.mocked(getAiImageCache).mockResolvedValue({ items: [], total: 250, page: 1, page_size: 1 })
+    setLimit('120')
+    submit()
+    await vi.waitFor(() => expect(dialog()).toBeDefined())
+    expect(renderToStaticMarkup(renderCard())).toContain('可能会清理')
+    expect(savePartial).not.toHaveBeenCalled()
+  })
+
+  it('keeps the edited limit without refreshing the list if saving fails', async () => {
+    savePartial.mockResolvedValueOnce(false)
+    setLimit('110')
+    submit()
+    await vi.waitFor(() => expect(dialog()).toBeDefined())
+    ;(dialog()!.onConfirm as () => void)()
+    await vi.waitFor(() => expect(dialog()).toBeUndefined())
+    expect(onSaved).not.toHaveBeenCalled()
+    expect(find((item) => item.id === 'ai-image-cache-max-entries').value).toBe('110')
   })
 
   it.each(['0', '10001', '1.5', ''])('rejects %j as the limit', (value) => {

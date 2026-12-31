@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import type { Settings } from '../../api/types'
+import { ConfirmButton } from '../../components/ConfirmButton'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
 import { ProxySettingCard } from './ProxySettingCard'
 import { useSettingsForm } from './SettingsContext'
@@ -142,14 +143,16 @@ export function SettingsAiImageSourcesPage() {
           />
         </div>
         {keyConfigured && (
-          <button
-            type="button"
+          <ConfirmButton
             className="btn-secondary"
             disabled={disabled}
-            onClick={() => { void savePartial({ ai_image_openai_api_key: '' }) }}
+            dialogTitle="清除检测密钥"
+            message="清除已保存的 OpenAI API Key 后，OpenAI C2PA 和 SynthID 将显示为未完成检测，直至重新配置密钥。本地 C2PA 和视觉模型不受影响。"
+            confirmLabel="确认清除"
+            onConfirm={() => savePartial({ ai_image_openai_api_key: '' })}
           >
             清除检测密钥
-          </button>
+          </ConfirmButton>
         )}
       </div>
 

@@ -9,6 +9,7 @@ import {
 } from '../api/client'
 import type { RustRconGroupPolicyItem, RustRconUserPolicyItem } from '../api/types'
 import { useRustRconPolicies } from '../hooks/useRustRconPolicies'
+import { ConfirmButton } from './ConfirmButton'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { PageLoading } from './LoadingSpinner'
 import { RustRconPolicyHint, RustRconPolicyTable } from './RustRconPolicyTable'
@@ -89,14 +90,16 @@ export function RustRconGroupPolicyTab() {
             >
               全部启用
             </button>
-            <button
-              type="button"
+            <ConfirmButton
               className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
-              onClick={() => void handleToggleAll(false)}
+              dialogTitle="关闭全部群组的 Rust 远控"
+              message={`将移除列表中全部 ${groups.length} 个群组的自定义远控权限，恢复为默认关闭。服务器绑定会保留。`}
+              confirmLabel="确认关闭"
+              onConfirm={() => handleToggleAll(false)}
             >
               全部关闭
-            </button>
+            </ConfirmButton>
           </div>
         )}
       </div>
@@ -189,14 +192,16 @@ export function RustRconUserPolicyTab() {
             >
               全部启用
             </button>
-            <button
-              type="button"
+            <ConfirmButton
               className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
-              onClick={() => void handleToggleAll(false)}
+              dialogTitle="关闭全部好友的 Rust 远控"
+              message={`将移除列表中全部 ${users.length} 个好友的自定义远控权限，恢复为默认关闭。服务器绑定会保留。`}
+              confirmLabel="确认关闭"
+              onConfirm={() => handleToggleAll(false)}
             >
               全部关闭
-            </button>
+            </ConfirmButton>
           </div>
         )}
       </div>

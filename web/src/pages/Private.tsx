@@ -6,6 +6,7 @@ import { createRetryHandler } from '../utils/retryLoad'
 import { getPrivateMessagePolicy, updatePrivateMessagePolicy } from '../api/client'
 import type { Friend, OneBotListStatus } from '../api/types'
 import { resolveOneBotListStatus } from '../utils/rosterStatus'
+import { ConfirmButton } from '../components/ConfirmButton'
 import { DouyinLinkParserUserPolicyTab } from '../components/DouyinLinkParserPolicyTabs'
 import { LinkParserUserPolicyTab } from '../components/LinkParserPolicyTabs'
 import { XLinkParserUserPolicyTab } from '../components/XLinkParserPolicyTabs'
@@ -173,14 +174,16 @@ export function PrivatePage() {
             >
               全部启用
             </button>
-            <button
-              type="button"
+            <ConfirmButton
               className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
-              onClick={() => void handleToggleAll(false)}
+              dialogTitle="关闭全部好友消息"
+              message="机器人将停止响应所有好友的消息，包括当前搜索结果以外的好友。监控主动推送不受影响。"
+              confirmLabel="确认关闭"
+              onConfirm={() => handleToggleAll(false)}
             >
               全部关闭
-            </button>
+            </ConfirmButton>
           </div>
         )}
       </div>

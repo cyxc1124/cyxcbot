@@ -91,8 +91,11 @@ describe('AI image detection sources', () => {
 
     settings = { ...settings, ai_image_openai_api_key: { configured: true, preview: null } }
     state = []
-    const button = elements(renderPage()).find((props) => props.type === 'button' && props.className === 'btn-secondary')!
-    ;(button.onClick as () => void)()
+    const button = elements(renderPage()).find((props) => props.children === '清除检测密钥')!
+    expect(button.dialogTitle).toBe('清除检测密钥')
+    expect(button.message).toContain('OpenAI C2PA 和 SynthID')
+    expect(savePartial).not.toHaveBeenCalled()
+    ;(button.onConfirm as () => void)()
     expect(savePartial).toHaveBeenCalledWith({ ai_image_openai_api_key: '' })
   })
 

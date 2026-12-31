@@ -52,7 +52,7 @@ interface SettingsContextValue {
   saving: boolean
   formDisabled: boolean
   /** 仅提交传入字段，避免跨设置页脏数据互相覆盖 */
-  savePartial: (payload: SettingsPatch) => Promise<void>
+  savePartial: (payload: SettingsPatch) => Promise<boolean>
   testing: boolean
   handleTestLogin: () => Promise<void>
   loggingOut: boolean
@@ -97,8 +97,10 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       const updated = await patchSettings(payload)
       setSettings(updated)
       showToast('success', '设置已保存')
+      return true
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : '保存失败')
+      return false
     } finally {
       setSaving(false)
     }

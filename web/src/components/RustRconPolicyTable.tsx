@@ -1,3 +1,4 @@
+import { ConfirmButton } from './ConfirmButton'
 import { ToggleSwitch } from './ToggleSwitch'
 import type { RustRconPolicyRow } from '../hooks/useRustRconPolicies'
 
@@ -79,12 +80,13 @@ export function RustRconPolicyTable<T extends RustRconPolicyRow>({
         <tbody className="divide-y divide-border">
           {items.map((item) => {
             const itemId = getItemId(item)
+            const displayName = getDisplayName(item)
             const saving = savingIds.has(itemId) || togglingAll
             const disabled = saving || !editable
             return (
               <tr key={itemId} className="transition-colors hover:bg-hover">
                 <td className="px-4 py-3 font-medium text-foreground">
-                  {getDisplayName(item) ?? '—'}
+                  {displayName ?? '—'}
                   {saving && (
                     <span className="ml-2 text-[11px] font-normal text-muted-foreground">保存中…</span>
                   )}
@@ -98,14 +100,22 @@ export function RustRconPolicyTable<T extends RustRconPolicyRow>({
                   />
                 </td>
                 <td className="px-4 py-3 text-right">
-                  <button
-                    type="button"
+                  <ConfirmButton
                     className="btn-secondary btn-compact"
                     disabled={disabled || !item.customized}
-                    onClick={() => onReset(itemId)}
+                    dialogTitle="恢复 Rust 远控默认权限"
+                    message={
+                      <span className="break-words">
+                        {displayName && `${displayName} · `}{idColumnLabel} {itemId}
+                        <br />
+                        将移除此会话的自定义权限，立即关闭 Rust 远控。服务器绑定会保留。
+                      </span>
+                    }
+                    confirmLabel="确认恢复"
+                    onConfirm={() => onReset(itemId)}
                   >
                     恢复默认
-                  </button>
+                  </ConfirmButton>
                 </td>
               </tr>
             )
