@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
+import { fieldsChanged } from '../../utils/formChanges'
 import {
   createVisionProvider,
   deleteVisionProvider,
@@ -167,6 +169,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
 
   return (
     <div className="card">
+      <UnsavedChanges when={provider ? dirty : !!initialDraft && fieldsChanged(draft, initialDraft)} />
       <div className="flex items-center gap-3">
         <button
           type="button"

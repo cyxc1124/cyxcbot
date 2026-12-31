@@ -10,6 +10,7 @@ import { formatApiError } from '../utils/apiError'
 import { createRetryHandler } from '../utils/retryLoad'
 import {
   buildForm,
+  commandsChanged,
   parseLines,
   type CommandForm,
   type CommandFormValue,
@@ -24,11 +25,14 @@ export function useRustPlayerCommands() {
   const [form, setForm] = useState<CommandForm>(() =>
     buildForm(null, RUST_PLAYER_COMMAND_FIELDS),
   )
+  const [savedForm, setSavedForm] = useState(form)
 
   const load = useCallback(async () => {
     try {
       const settings = await getSettings()
-      setForm(buildForm(settings, RUST_PLAYER_COMMAND_FIELDS))
+      const next = buildForm(settings, RUST_PLAYER_COMMAND_FIELDS)
+      setForm(next)
+      setSavedForm(next)
       setError('')
     } catch (err) {
       setError(formatApiError(err, '加载失败'))
@@ -73,7 +77,9 @@ export function useRustPlayerCommands() {
       setSaving(true)
       try {
         const updated = await patchSettings({ command_aliases: payload })
-        setForm(buildForm(updated, RUST_PLAYER_COMMAND_FIELDS))
+        const next = buildForm(updated, RUST_PLAYER_COMMAND_FIELDS)
+        setForm(next)
+        setSavedForm(next)
         showToast('success', '群管命令已保存')
       } catch (err) {
         showToast('error', formatApiError(err, '保存失败'))
@@ -86,6 +92,7 @@ export function useRustPlayerCommands() {
 
   return {
     form,
+    dirty: commandsChanged(form, savedForm),
     loading,
     error,
     saving,

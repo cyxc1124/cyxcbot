@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { deleteAiImageCacheEntry, getAiImageCachePreview, updateAiImageCacheEntry } from '../../api/client'
 import type { AiImageCacheEntry } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
@@ -95,6 +96,7 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
 
   return (
     <div className="card">
+      <UnsavedChanges when={dirty} scope="cache-entry" />
       <button
         type="button"
         className="flex w-full min-w-0 items-center gap-3 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-ring"

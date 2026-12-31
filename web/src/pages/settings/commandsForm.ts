@@ -9,6 +9,12 @@ import {
 export type CommandFormValue = { enabled: boolean; text: string }
 export type CommandForm = Partial<Record<CommandId, CommandFormValue>>
 
+export function commandsChanged(form: CommandForm, saved: CommandForm): boolean {
+  return (Object.keys(form) as CommandId[]).some((key) =>
+    form[key]?.enabled !== saved[key]?.enabled || form[key]?.text !== saved[key]?.text,
+  )
+}
+
 export function parseLines(text: string): string[] {
   return text
     .split('\n')

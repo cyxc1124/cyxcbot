@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
+import { fieldsChanged } from '../../utils/formChanges'
 import { Link } from 'react-router-dom'
 import { createProxy, deleteProxy, testProxy, updateProxy } from '../../api/client'
 import type { ProxiesResult, ProxyEntry, ProxyScheme } from '../../api/types'
@@ -115,6 +117,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
 
   return (
     <div className="card">
+      <UnsavedChanges when={proxy ? dirty : !!initialDraft && fieldsChanged(draft, initialDraft)} />
       <button
         type="button"
         className="flex w-full min-w-0 items-center gap-3 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-ring"

@@ -1,4 +1,6 @@
 import { useMemo, useState } from 'react'
+import { UnsavedChanges } from './UnsavedChanges'
+import { useConfirmDiscard } from '../hooks/useConfirmDiscard'
 import { ConfirmDialog } from './ConfirmDialog'
 import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
@@ -14,6 +16,7 @@ export function RustShopItemsTab() {
     error,
     retryLoad,
     showForm,
+    dirty,
     editingId,
     form,
     setForm,
@@ -29,6 +32,10 @@ export function RustShopItemsTab() {
     handleToggleEnabled,
     handleDelete,
   } = useRustShopItems()
+  const confirmDiscard = useConfirmDiscard()
+  const cancelEdit = () => confirmDiscard({
+    action: resetForm, message: '取消编辑将丢失商城商品尚未保存的修改。',
+  })
 
   const [query, setQuery] = useState('')
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid')
@@ -49,6 +56,7 @@ export function RustShopItemsTab() {
 
   return (
     <div className="space-y-5">
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
           <div>
@@ -141,7 +149,7 @@ export function RustShopItemsTab() {
               <button type="submit" className="btn-primary" disabled={saving}>
                 {saving ? '保存中…' : '保存'}
               </button>
-              <button type="button" className="btn-secondary" disabled={saving} onClick={resetForm}>
+              <button type="button" className="btn-secondary" disabled={saving} onClick={cancelEdit}>
                 取消
               </button>
             </div>

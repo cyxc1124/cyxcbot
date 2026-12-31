@@ -88,6 +88,12 @@ export function usePushSettingsEditor() {
   const autoRateLimit = draft[rate]?.raw ?? saved?.[rate] ?? false
   const values = { [interval]: Number(intervalRaw), [timeout]: Number(timeoutRaw), [rate]: autoRateLimit }
   const edited = fields.filter(key => draft[key] && values[key] !== saved?.[key])
+  // 已提交、等待核实的命令可以恢复，只保护尚未提交的输入。
+  const dirty = fields.some(key => {
+    const entry = draft[key]
+    const baseline = pending?.[key] ?? saved?.[key]
+    return entry && baseline !== undefined && !matches(entry.raw, baseline)
+  })
   const changed = edited.some(key => draft[key]?.original !== saved?.[key])
   const conflict = warning ?? (changed ? 'confirm' : undefined)
   const reloading = pending?.expected_version !== undefined
@@ -262,7 +268,7 @@ export function usePushSettingsEditor() {
   }
 
   return {
-    saved, busy, error, conflict, pending, retry, reloading, cancelling,
+    saved, busy, dirty, error, conflict, pending, retry, reloading, cancelling,
     rechecking: !saved && requests.revision !== editor.revision,
     loadError: query.isError ? formatApiError(query.error, '加载推送设置失败') : '',
     intervalRaw, timeoutRaw, autoRateLimit,

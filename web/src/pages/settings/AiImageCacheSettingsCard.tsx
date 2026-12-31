@@ -1,4 +1,6 @@
 import { useState, type FormEvent } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
+import { fieldsChanged } from '../../utils/formChanges'
 import { getAiImageCache } from '../../api/client'
 import type { Settings } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
@@ -75,6 +77,7 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
 
   return (
     <ValidatedForm className="card space-y-4" onSubmit={(event) => void handleSubmit(event)}>
+      <UnsavedChanges when={fieldsChanged(form, formFrom(settings))} />
       <div className="border-b border-border pb-3">
         <h3 className="section-title">缓存设置</h3>
         <p className="mt-0.5 text-xs text-muted-foreground">保存后立即生效。</p>

@@ -1,11 +1,13 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../contexts/ToastContext'
+import { useConfirmDiscard } from '../hooks/useConfirmDiscard'
 import { ChangePasswordDialog } from './ChangePasswordDialog'
 import { Icon } from './Icon'
 
 export function UserMenu() {
   const { user, logout } = useAuth()
+  const confirmDiscard = useConfirmDiscard()
   const { showToast } = useToast()
   const detailsRef = useRef<HTMLDetailsElement>(null)
   const [changingPassword, setChangingPassword] = useState(false)
@@ -77,7 +79,7 @@ export function UserMenu() {
           </button>
           <button
             type="button"
-            onClick={() => void handleLogout()}
+            onClick={() => confirmDiscard({ action: handleLogout, message: '退出登录将丢失当前页面尚未保存的修改。' })}
             disabled={loggingOut}
             className="btn-ghost min-h-9 w-full justify-start rounded-[7px] px-2.5 text-[13px] text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
           >
