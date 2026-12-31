@@ -68,6 +68,8 @@ OneBot V11 与官方 QQ Bot 可以同时在线：数字 QQ 号 / 群号走 OneBo
 | 动态 / 直播 / X 推送 | ✅ | ✅（以平台权限和实际回执为准） |
 | Rust、群专属头衔、AI 图片检测 | ✅ | — |
 
+启用 OneBot 群远控后，可以保留默认的 `status` 命令。发送 `@机器人 rcon1 status` 只查询对应的 Rust 服务器，单独发送 `status` 仍按机器人的状态查询权限处理。详见 [RCON 远控](docs/docs/plugins/rust-rcon.md)。
+
 ## 快速开始
 
 以 Docker Compose 为例，使用 GHCR 预构建镜像：

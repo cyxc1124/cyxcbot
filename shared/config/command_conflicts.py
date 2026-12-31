@@ -54,7 +54,9 @@ def new_rcon_command_conflict(
                 for record in proposed_custom
                 if record.enabled and record.binding_id in binding_ids
             )
-        command_ids = config if group else ("status", "dynamic_extract")
+        command_ids = (
+            config if group else ("status", "dynamic_extract", "ai_image_detect")
+        )
         for record, name, custom in records:
             old_record = (old_custom if custom else old_bindings).get(record.id)
             for cid in command_ids:
@@ -66,7 +68,8 @@ def new_rcon_command_conflict(
                 )
                 configurations = ({cid: old_entry}, {cid: entry})
                 for trigger in entry.triggers:
-                    bases = {trigger, name, f"{name} {trigger}"}
+                    # RCON 独占触发词后的参数；仍检查整句别名、前缀和各命令的实际参数语法。
+                    bases = {trigger, name}
                     if cid == "dynamic_extract":
                         bases.update(
                             {
