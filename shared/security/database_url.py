@@ -3,7 +3,12 @@
 
 def mask_database_url(url: str) -> str:
     """Hide credentials while keeping driver/host/db name visible."""
-    if "@" in url and "://" in url:
+    base = url.partition("?")[0].partition("#")[0]
+    # An @ after a delimiter could belong to the query or to an unescaped password.
+    if "@" in url[len(base) :] or "://" not in base:
+        return "(已设置)"
+    url = base
+    if "@" in url:
         scheme, rest = url.split("://", 1)
         if "@" in rest:
             creds, host_part = rest.rsplit("@", 1)

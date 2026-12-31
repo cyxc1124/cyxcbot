@@ -10,6 +10,7 @@ from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter  # 添加OneBot
 from nonebot.adapters.qq import Adapter as QQAdapter
 from nonebot.log import LoguruHandler, logger
 
+from shared.logging.levels import default_log_levels
 from shared.security.database_url import mask_database_url
 from shared.security.tls import configure_tls
 
@@ -189,14 +190,20 @@ from shared.db.alembic_repair import repair_alembic_version_if_needed
 repair_alembic_version_if_needed(_db_url)
 _configure_alembic_auto_upgrade()
 
-# 初始化 NoneBot
-# alembic_startup_check=True：通过 Alembic upgrade 应用 migrations/ 中的迁移。
-# 勿用 False（sync）：模型与库不一致且 autogenerate 失败时会回退为删表重建，导致数据丢失。
-nonebot.init(
-    sqlalchemy_database_url=_db_url,
-    alembic_startup_check=True,
-    alembic_version_locations=_migrations_dir,
-)
+# NoneBot 初始化时会在 DEBUG 打印完整配置。此时只有终端 sink，临时限制到 INFO 及以上。
+# 插件可能再次解析 .env。NoneBot 2.5 的配置模块只记录带原值的解析 TRACE。
+logger.disable("nonebot.config")
+_terminal_level, _ = default_log_levels()
+with logger.contextualize(
+    nonebot_log_level=max(logging.INFO, logger.level(_terminal_level).no)
+):
+    # alembic_startup_check=True：通过 Alembic upgrade 应用 migrations/ 中的迁移。
+    # 勿用 False（sync）：模型与库不一致且 autogenerate 失败时会回退为删表重建，导致数据丢失。
+    nonebot.init(
+        sqlalchemy_database_url=_db_url,
+        alembic_startup_check=True,
+        alembic_version_locations=_migrations_dir,
+    )
 
 nonebot.load_plugin("nonebot_plugin_orm")
 import admin.startup  # noqa: F401
