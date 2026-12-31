@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DynamicTarget, XTarget } from '../api/types'
 import { useTargetMappings } from '../hooks/useTargetMappings'
 import { TargetMappingSection } from './TargetMappingSection'
+import { targetTypeMeta } from './targetMapping/types'
 
 vi.mock('../hooks/useTargetMappings', () => ({
   useTargetMappings: vi.fn(),
@@ -62,6 +63,9 @@ function makeHookState(overrides: Partial<ReturnType<typeof useTargetMappings>> 
     clearSelection: vi.fn(),
     resetForm: vi.fn(),
     handleSubmit: vi.fn(),
+    pendingDelete: null,
+    requestDelete: vi.fn(),
+    cancelDelete: vi.fn(),
     handleDelete: vi.fn(),
     toggleEnabled: vi.fn(),
     toggleAtAll: vi.fn(),
@@ -70,12 +74,12 @@ function makeHookState(overrides: Partial<ReturnType<typeof useTargetMappings>> 
   }
 }
 
-describe('TargetMappingSection desktop read-only table and split detail', () => {
+describe('TargetMappingSection subscription list and split detail', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  it('renders a read-only desktop table with clear text badges and only detail/edit actions when unselected', () => {
+  it('renders the dynamic table with detailed badges and keeps switches in details', () => {
     vi.mocked(useTargetMappings).mockReturnValue(makeHookState())
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -105,9 +109,8 @@ describe('TargetMappingSection desktop read-only table and split detail', () => 
     expect(table).toContain('详情')
     expect(table).toContain('编辑')
 
-    // Multi-row table must NOT expose inline switches or delete buttons to single-togglingId hook
     expect(table).not.toContain('role="switch"')
-    expect(table).not.toContain('删除')
+    expect(html).not.toContain('<dialog')
     // Must keep mobile card container and status filter bar
     expect(html).toContain('md:hidden')
     expect(html).toContain('aria-label="状态筛选"')
@@ -115,6 +118,43 @@ describe('TargetMappingSection desktop read-only table and split detail', () => 
     // Individual targets have no per-target check time.
     expect(html).not.toContain('最近检查')
     expect(html).not.toContain('版本冲突')
+  })
+
+  it.each([
+    ['dynamic', sampleTarget, 'UP 主 UID 12608342', '2 个群和 1 个好友'],
+    ['live', { ...sampleTarget, room_id: '79801' }, '直播间房间号 79801', '2 个群和 1 个好友'],
+    ['x', sampleXTarget, 'X 用户名 elonmusk', '1 个群'],
+  ] as const)('identifies the %s subscription in both lists and the delete dialog', (type, target, identity, recipients) => {
+    vi.mocked(useTargetMappings).mockReturnValue(
+      makeHookState({
+        type,
+        ...targetTypeMeta(type),
+        targets: [target],
+        pendingDelete: { target, error: '订阅已变更，请刷新后重试' },
+      }),
+    )
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <TargetMappingSection
+          type={type}
+          title="订阅"
+          description="管理推送目标"
+          pollSchedule={null}
+          checking={false}
+          onCheck={vi.fn()}
+        />
+      </MemoryRouter>,
+    )
+    const deleteLabel = `aria-label="删除订阅，${identity}"`
+    expect(html.match(/<table\b[\s\S]*?<\/table>/)?.[0]).toContain(deleteLabel)
+    expect(html.match(/<ul\b[\s\S]*?<\/ul>/)?.[0]).toContain(deleteLabel)
+    const dialog = html.match(/<dialog\b[\s\S]*?<\/dialog>/)?.[0] ?? ''
+    expect(dialog).toContain(target.name)
+    expect(dialog).toContain(identity)
+    expect(dialog).toContain(recipients)
+    expect(dialog).toContain('取消')
+    expect(dialog).toContain('确认删除')
+    expect(dialog).toContain('订阅已变更，请刷新后重试')
   })
 
   it('displays X user identity and read-only @全体 / 已禁用 badges clearly in the desktop table', () => {
@@ -147,7 +187,7 @@ describe('TargetMappingSection desktop read-only table and split detail', () => 
     expect(table).toContain('badge-info')
     expect(table).toContain('已禁用')
     expect(table).not.toContain('role="switch"')
-    expect(table).not.toContain('删除')
+    expect(table).toContain('>删除</button>')
   })
 
   it('keeps single-target switches, delete, and back-to-list navigation inside TargetDetail when selected', () => {
@@ -174,7 +214,8 @@ describe('TargetMappingSection desktop read-only table and split detail', () => 
     expect(html).toContain('aria-label="订阅详情"')
     expect(html).toContain('← 返回列表')
     expect(html).toContain('role="switch"')
-    expect(html).toContain('删除')
+    expect(html).toContain('>删除</button>')
+    expect(html).not.toContain('删除订阅，UP 主 UID')
     expect(html).toContain('推送群组')
     expect(html).toContain('推送好友')
     expect(html).toContain('测试群')

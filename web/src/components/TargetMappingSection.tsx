@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import type { MonitorPollSchedule, XTarget } from '../api/types'
 import { useTargetMappings } from '../hooks/useTargetMappings'
 import { formatDateTime } from '../utils/format'
+import { ConfirmDialog } from './ConfirmDialog'
 import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { MonitorPollScheduleCard } from './MonitorPollScheduleCard'
@@ -26,6 +27,16 @@ interface TargetMappingSectionProps {
 }
 
 type StatusFilter = 'all' | 'enabled' | 'disabled'
+
+function deleteImpact(target: SubscriptionTarget) {
+  const recipients = [
+    target.group_ids.length && `${target.group_ids.length} 个群`,
+    target.user_ids.length && `${target.user_ids.length} 个好友`,
+  ].filter(Boolean).join('和 ')
+  return recipients
+    ? `删除后将停止向 ${recipients}推送。此操作无法撤销。`
+    : '删除后将移除此订阅的推送设置。此操作无法撤销。'
+}
 
 export function TargetMappingSection({
   type,
@@ -62,6 +73,9 @@ export function TargetMappingSection({
     clearSelection,
     resetForm,
     handleSubmit,
+    pendingDelete,
+    requestDelete,
+    cancelDelete,
     handleDelete,
     toggleEnabled,
     toggleAtAll,
@@ -99,6 +113,22 @@ export function TargetMappingSection({
     setStatusFilter('all')
   }
 
+  const renderListDeleteButton = (target: SubscriptionTarget) => {
+    if (showSplit) return null
+    return (
+      <button
+        type="button"
+        className="btn-ghost btn-compact shrink-0 text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+        aria-label={`删除订阅，${idLabel} ${getTargetId(target, type)}`}
+        aria-haspopup="dialog"
+        disabled={togglingId === target.id || refreshingId === target.id}
+        onClick={() => requestDelete(target)}
+      >
+        删除
+      </button>
+    )
+  }
+
   const renderCompactListItems = (items: SubscriptionTarget[]) => (
     <ul className="flex-1 divide-y divide-border/70 overflow-y-auto p-1.5">
       {items.map((target) => {
@@ -106,11 +136,11 @@ export function TargetMappingSection({
         const displayName = getTargetDisplayName(target, type, targetLabel)
         const isSelected = selectedId === target.id
         return (
-          <li key={target.id} className="py-0.5 first:pt-0 last:pb-0">
+          <li key={target.id} className="flex items-center gap-1 py-0.5 first:pt-0 last:pb-0">
             <button
               type="button"
               onClick={() => selectTarget(target)}
-              className={`w-full rounded-[9px] px-3 py-2.5 text-left transition-colors duration-150 ${
+              className={`min-w-0 flex-1 rounded-[9px] px-3 py-2.5 text-left transition-colors duration-150 ${
                 isSelected ? 'bg-sidebar-accent text-foreground' : 'hover:bg-hover'
               }`}
             >
@@ -136,6 +166,7 @@ export function TargetMappingSection({
                 {target.at_all && <span className="text-[11px] text-body">@全体</span>}
               </div>
             </button>
+            {renderListDeleteButton(target)}
           </li>
         )
       })}
@@ -315,7 +346,6 @@ export function TargetMappingSection({
 
           {!showSplit ? (
             <>
-              {/* Desktop unselected view: read-only compact table; single-target writes remain in TargetDetail */}
               <div className="hidden md:block">
                 {filteredTargets.length === 0 ? (
                   <div className="card flex flex-col items-center justify-center gap-2 py-12 text-center">
@@ -369,7 +399,7 @@ export function TargetMappingSection({
                               key={target.id}
                               className="transition-colors hover:bg-hover"
                             >
-                              <td className="max-w-[280px] px-4 py-3 align-middle">
+                              <td className="max-w-[200px] px-4 py-3 align-middle xl:max-w-[280px]">
                                 <button
                                   type="button"
                                   onClick={() => selectTarget(target)}
@@ -430,6 +460,7 @@ export function TargetMappingSection({
                                   >
                                     编辑
                                   </button>
+                                  {renderListDeleteButton(target)}
                                 </div>
                               </td>
                             </tr>
@@ -539,7 +570,7 @@ export function TargetMappingSection({
                     onToggleEnabled={toggleEnabled}
                     onToggleAtAll={toggleAtAll}
                     onEdit={openEdit}
-                    onDelete={handleDelete}
+                    onDelete={requestDelete}
                     onRefreshProfile={type === 'x' ? refreshProfile : undefined}
                   />
                 ) : (
@@ -554,6 +585,27 @@ export function TargetMappingSection({
       )}
 
       {(!selectedTarget || showForm) && subscriptionStatus}
+
+      {pendingDelete && (
+        <ConfirmDialog
+          open
+          title="删除订阅"
+          message={
+            <div className="space-y-2 break-words">
+              <p className="font-medium text-foreground">
+                {pendingDelete.target.name && `${pendingDelete.target.name} · `}
+                {idLabel} {getTargetId(pendingDelete.target, type)}
+              </p>
+              <p>{deleteImpact(pendingDelete.target)}</p>
+            </div>
+          }
+          confirmLabel="确认删除"
+          loading={pendingDelete.loading}
+          error={pendingDelete.error}
+          onCancel={cancelDelete}
+          onConfirm={() => void handleDelete()}
+        />
+      )}
     </div>
   )
 }

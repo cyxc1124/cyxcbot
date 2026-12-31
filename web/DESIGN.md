@@ -168,13 +168,13 @@
 | 参考图 | 路由 | 页面重点 |
 |---|---|---|
 | [仪表盘](../docs/design/web-admin/dashboard-light.webp) | `/` | 总览与看板。先显示运行状态与计数，再分组展示连接、监控和资源。管理员可从积压提醒前往待发送列表。 |
-| [B 站 · 动态订阅](../docs/design/web-admin/bilibili-dynamic.webp) | `/bilibili/dynamic` | 未选中时桌面用只读紧凑数据表（名称/UID、群与好友推送目标数、只读 `@全体` / 启停文字徽标、创建时间，以及详情/编辑入口），选中后展开分栏详情执行单条启停、@全体开关与删除，顶部可返回列表；移动端为紧凑卡片列表。单目标接口不含独立最近检查时间（见监控器调度栏或仪表盘）。保留立即检查与目标编辑。 |
-| [B 站 · 直播订阅](../docs/design/web-admin/bilibili-live.webp) | `/bilibili/live` | 直播订阅接口不含单间封面与单间开播布尔态（当前开播总数见仪表盘），未选中时复用只读紧凑数据表（名称/房间号、推送目标数、只读 `@全体` / 启停徽标、创建时间与详情/编辑），启停、@全体开关与删除留在单条详情内，不虚构封面或状态列。 |
+| [B 站 · 动态订阅](../docs/design/web-admin/bilibili-dynamic.webp) | `/bilibili/dynamic` | 桌面紧凑表格展示名称/UID、群与好友推送目标数、只读 `@全体` / 启停徽标、创建时间，以及详情、编辑、删除入口。手机卡片的删除按钮与详情入口分开。分栏详情保留启停、@全体开关、删除与返回列表。各入口复用站内确认框，显示 UP 主 UID 与推送范围。单目标接口不含独立最近检查时间（见监控器调度栏或仪表盘）。保留立即检查与目标编辑。 |
+| [B 站 · 直播订阅](../docs/design/web-admin/bilibili-live.webp) | `/bilibili/live` | 复用动态订阅的紧凑表格、手机卡片与分栏详情。列表和详情均提供删除入口，站内确认框显示房间号与推送范围。直播订阅接口不含单间封面与单间开播布尔态（当前开播总数见仪表盘），不虚构封面或状态列。 |
 | [B 站 · 链接解析](../docs/design/web-admin/bilibili-parser.webp) | `/bilibili/parser` | 策略表。群组和好友分开，保留视频、直播、动态分项。图中的预览只示意内容区比例。 |
 | [B 站 · 消息模板](../docs/design/web-admin/bilibili-templates.webp) | `/bilibili/templates` | 模板编辑与消息预览。保留订阅、命令和解析分类、图片提取子项、单项保存与切换草稿确认。 |
 | [B 站 · 订阅参数](../docs/design/web-admin/bilibili-settings.webp) | `/bilibili/settings` | 动态与直播分组。把间隔、分散检查和频率预估放在一起。按条件显示图片模式、取色来源和 WebSocket 设置。 |
 | [B 站 · 账号管理](../docs/design/web-admin/bilibili-account.webp) | `/bilibili/account` | 账号列表与扫码区。首账号用途、验证与移除状态可辨。图中的可选轮换策略和异常自动跳过不代表已有能力。 |
-| [X · 推文订阅](../docs/design/web-admin/x-subscriptions.webp) | `/x/subscriptions` | 复用只读紧凑数据表与选中详情分栏，以用户名及已缓存 `x_user_id` 识别，展示推送目标数、只读 `@全体` / 启停徽标、创建时间与详情/编辑；启停、@全体开关、删除及「更新用户信息」刷新资料均在单条详情区操作。单目标接口不含最近检查时间。刷新资料也需核对订阅版本。 |
+| [X · 推文订阅](../docs/design/web-admin/x-subscriptions.webp) | `/x/subscriptions` | 复用动态订阅的紧凑表格、手机卡片与分栏详情，以用户名及已缓存 `x_user_id` 识别。列表和详情均提供删除入口，站内确认框显示用户名与推送范围。启停、@全体开关及「更新用户信息」保留在详情区。单目标接口不含最近检查时间。刷新资料也需核对订阅版本。 |
 | [X · 链接解析](../docs/design/web-admin/x-parser.webp) | `/x/parser` | 复用群组／好友策略表。入口与会话页共用同一份配置，示例推文不作为开关清单。 |
 | [X · 消息模板](../docs/design/web-admin/x-templates.webp) | `/x/templates` | 推送与链接解析分组。编辑区和预览并排，长文本与多媒体限制在预览列内。 |
 | [X · 订阅参数](../docs/design/web-admin/x-settings.webp) | `/x/settings` | 间隔与分散检查为主，估算值明确标注为预估。不要添加图中未实现的推文类型筛选。 |
