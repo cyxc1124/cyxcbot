@@ -37,6 +37,12 @@ interface UseTargetMappingsOptions {
   onTargetsChanged?: () => void | Promise<void>
 }
 
+interface PendingDelete {
+  target: SubscriptionTarget
+  loading?: boolean
+  error?: string
+}
+
 async function fetchTargets(type: TargetType) {
   if (type === 'dynamic') return getDynamicTargets()
   if (type === 'x') return getXTargets()
@@ -55,6 +61,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   const [editingTarget, setEditingTarget] = useState<SubscriptionTarget | null>(null)
   const [form, setForm] = useState<TargetFormState>(() => emptyForm(type))
   const [saving, setSaving] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
   const [togglingId, setTogglingId] = useState<number | null>(null)
   const [refreshingId, setRefreshingId] = useState<number | null>(null)
 
@@ -188,8 +195,13 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     }
   }
 
-  const handleDelete = async (target: SubscriptionTarget) => {
-    if (!confirm('确定要删除此订阅吗？')) return
+  const requestDelete = (target: SubscriptionTarget) => setPendingDelete({ target })
+  const cancelDelete = () => setPendingDelete(null)
+
+  const handleDelete = async () => {
+    if (!pendingDelete || pendingDelete.loading) return
+    const { target } = pendingDelete
+    setPendingDelete({ target, loading: true })
     try {
       if (type === 'dynamic') {
         await deleteDynamicTarget(target)
@@ -198,13 +210,19 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
       } else {
         await deleteLiveTarget(target)
       }
-      if (selectedId === target.id) clearSelection()
-      showToast('success', '已删除')
-      await load()
-      await notifyTargetsChanged()
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '删除失败')
+      setPendingDelete({ target, error: formatApiError(err, '删除失败') })
+      return
     }
+
+    setPendingDelete(null)
+    if (selectedId === target.id) clearSelection()
+    setTargets((items) => items.filter((item) => item.id !== target.id))
+    showToast('success', '订阅已删除')
+    await load()
+    await notifyTargetsChanged().catch((err) => {
+      showToast('error', formatApiError(err, '刷新监控状态失败'))
+    })
   }
 
   const toggleEnabled = async (target: SubscriptionTarget, enabled: boolean) => {
@@ -288,6 +306,9 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     clearSelection,
     resetForm,
     handleSubmit,
+    pendingDelete,
+    requestDelete,
+    cancelDelete,
     handleDelete,
     toggleEnabled,
     toggleAtAll,
