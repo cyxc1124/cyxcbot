@@ -7,7 +7,9 @@ from typing import Optional
 
 import aiohttp
 from nonebot.log import logger
+from sqlalchemy import update
 
+from admin.schemas.targets import XTargetResponse
 from shared.config.proxy import ProxyConfig
 from shared.config.service import get_config_service
 from shared.db.models import DynamicTarget, LiveTarget, XTarget
@@ -216,7 +218,7 @@ _X_PROFILE_RETRY_SECONDS = 600
 _x_profile_attempts: dict[str, float] = {}
 
 
-def _claim_x_profile_lookups(items: list[tuple[int, str]]) -> list[tuple[int, str]]:
+def _claim_x_profile_lookups(items: list[XTargetResponse]) -> list[XTargetResponse]:
     """Drop items looked up within the cooldown and mark the rest as attempted."""
     now = time.monotonic()
     for key in [
@@ -225,31 +227,33 @@ def _claim_x_profile_lookups(items: list[tuple[int, str]]) -> list[tuple[int, st
         if now - at >= _X_PROFILE_RETRY_SECONDS
     ]:
         del _x_profile_attempts[key]
-    claimed: list[tuple[int, str]] = []
-    for target_id, username in items:
-        if username in _x_profile_attempts:
+    claimed = []
+    for item in items:
+        if item.username in _x_profile_attempts:
             continue
-        _x_profile_attempts[username] = now
-        claimed.append((target_id, username))
+        _x_profile_attempts[item.username] = now
+        claimed.append(item)
     return claimed
 
 
-async def resolve_missing_x_target_names(
-    items: list[tuple[int, str]],
-) -> None:
+async def resolve_missing_x_target_names(items: list[XTargetResponse]) -> None:
     """Background: resolve and persist missing X target display names / user_ids."""
     items = _claim_x_profile_lookups(items)
     if not items:
         return
-    resolved: list[tuple[int, str, str, str | None]] = []
+    resolved: list[tuple[XTargetResponse, XUser]] = []
     try:
-        for target_id, username in items:
-            user = await resolve_x_user(username)
-            if not user:
+        for item in items:
+            user = await resolve_x_user(item.username)
+            if (
+                not user
+                or not user.id
+                or user.username.lower() != item.username.lower()
+            ):
                 continue
-            name = (user.name or user.username or "").strip()
-            if name:
-                resolved.append((target_id, username, name, user.id))
+            if item.x_user_id and item.x_user_id != user.id:
+                continue
+            resolved.append((item, user))
     except Exception as exc:
         logger.warning("批量解析 X target 名称失败: {}", exc)
         return
@@ -257,13 +261,21 @@ async def resolve_missing_x_target_names(
         return
     from nonebot_plugin_orm import get_session
 
-    async with get_session() as db:
-        async with db.begin():
-            for target_id, username, name, user_id in resolved:
-                target = await db.get(XTarget, target_id)
-                if target is None or target.username != username:
-                    continue
-                if not target.name:
-                    target.name = name
-                if user_id and not target.user_id:
-                    target.user_id = user_id
+    async with get_session() as db, db.begin():
+        for item, user in resolved:
+            # 在写入时核对列表快照，避免覆盖并发编辑或复用同一主键的新订阅。
+            await db.execute(
+                update(XTarget)
+                .where(
+                    XTarget.id == item.id,
+                    XTarget.username == item.username,
+                    XTarget.created_at == item.created_at,
+                    XTarget.updated_at == item.updated_at,
+                    XTarget.name == item.name,
+                    XTarget.user_id == item.x_user_id,
+                )
+                .values(
+                    name=item.name or user.name.strip() or user.username,
+                    user_id=item.x_user_id or user.id,
+                )
+            )
