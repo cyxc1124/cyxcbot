@@ -3,6 +3,7 @@ import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../hooks/useMountAsync'
 import { createRetryHandler } from '../utils/retryLoad'
 import { getSettings, patchSettings } from '../api/client'
+import { ConfirmButton } from '../components/ConfirmButton'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { Icon } from '../components/Icon'
 import { LoadErrorBanner } from '../components/LoadErrorBanner'
@@ -124,14 +125,16 @@ function TemplateDetailPanel({
           </div>
           <p className="mt-0.5 text-xs text-muted-foreground">{field.description}</p>
         </div>
-        <button
-          type="button"
+        <ConfirmButton
           className="btn-secondary btn-compact"
           disabled={disabled || saving}
-          onClick={onReset}
+          dialogTitle="恢复默认模板"
+          message={`将用「${field.label}」的默认模板替换当前草稿。保存模板后生效。`}
+          confirmLabel="确认恢复"
+          onConfirm={onReset}
         >
           恢复默认
-        </button>
+        </ConfirmButton>
       </div>
 
       {/* 55:45 编辑与预览并排（窄屏上下排列，先编辑后预览） */}

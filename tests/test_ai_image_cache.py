@@ -105,7 +105,11 @@ async def test_admin_edits_win_and_are_never_pruned(stored):
         "结论：管理员复核\n已确认",
     ]
     # 调低上限后立即生效，修改过的仍保留。
+    page = await cache_api.list_cache(None, page=1, page_size=1)
+    assert (page.total, page.unedited_total, len(page.items)) == (3, 2, 1)
     await cache.prune(1)
+    page = await cache_api.list_cache(None, page=2, page_size=1)
+    assert (page.total, page.unedited_total) == (2, 1)
     assert sorted(entry.result for entry in await _entries()) == [
         "结论：5",
         "结论：管理员复核\n已确认",

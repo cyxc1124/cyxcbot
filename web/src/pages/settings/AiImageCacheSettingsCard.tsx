@@ -1,13 +1,18 @@
 import { useState, type FormEvent } from 'react'
+import { getAiImageCache } from '../../api/client'
 import type { Settings } from '../../api/types'
+import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
 import { ValidatedForm, ValidatedInput } from '../../components/ValidatedForm'
 import { useToast } from '../../contexts/ToastContext'
+import { formatApiError } from '../../utils/apiError'
 import { useSettingsForm } from './SettingsContext'
 
 /** 需与 shared/config/ai_image.py 的 CACHE_MAX_ENTRIES_* 保持一致 */
 const DEFAULT_MAX_ENTRIES = 500
 const MAX_ENTRIES_LIMIT = 10000
+
+type CacheSettings = Required<Pick<Settings, 'ai_image_cache_enabled' | 'ai_image_cache_max_entries'>>
 
 function formFrom(settings: Settings | null) {
   return {
@@ -22,22 +27,50 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
   const { settings, formDisabled, saving, savePartial } = useSettingsForm()
   const [form, setForm] = useState(() => formFrom(settings))
   const [syncedSettings, setSyncedSettings] = useState(settings)
-  const disabled = formDisabled || saving
+  const [checking, setChecking] = useState(false)
+  const [pending, setPending] = useState<{ payload: CacheSettings; excess?: number } | null>(null)
+  const savedLimit = settings?.ai_image_cache_max_entries ?? DEFAULT_MAX_ENTRIES
+  const disabled = formDisabled || saving || checking
 
   if (settings !== syncedSettings) {
     setSyncedSettings(settings)
     setForm(formFrom(settings))
+    setPending(null)
   }
 
-  const handleSubmit = async (event: FormEvent) => {
+  const save = async (payload: CacheSettings) => {
+    if (await savePartial(payload)) onSaved()
+    setPending(null)
+  }
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (disabled || pending) return
+    const element = event.currentTarget
     const maxEntries = Number(form.maxEntries)
     if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES_LIMIT) {
       showToast('error', `最多保留条数须为 1–${MAX_ENTRIES_LIMIT} 的整数`)
       return
     }
-    await savePartial({ ai_image_cache_enabled: form.enabled, ai_image_cache_max_entries: maxEntries })
-    onSaved()
+    const payload = { ai_image_cache_enabled: form.enabled, ai_image_cache_max_entries: maxEntries }
+    if (maxEntries < savedLimit) {
+      setChecking(true)
+      try {
+        // 保存前重新统计，当前页可能只有部分记录，且用户可能刚刚复核过回复。
+        const { total, unedited_total: unedited } = await getAiImageCache(1, 1)
+        if (!element.isConnected) return
+        if ((unedited ?? total) > maxEntries) {
+          setPending({ payload, excess: unedited == null ? undefined : unedited - maxEntries })
+          return
+        }
+      } catch (err) {
+        showToast('error', formatApiError(err, '无法核对缓存数量，请重试'))
+        return
+      } finally {
+        setChecking(false)
+      }
+    }
+    await save(payload)
   }
 
   return (
@@ -74,13 +107,43 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
             onChange={(event) => setForm({ ...form, maxEntries: event.target.value })}
           />
           <p className="mt-1.5 text-xs leading-5 text-muted-foreground">
-            1–{MAX_ENTRIES_LIMIT} 条，默认 {DEFAULT_MAX_ENTRIES}。超出时删除最久没有被询问的未修改记录，修改过的记录不计入；调低后保存时立即清理。每条记录含一张预览图，通常几十 KB。
+            1–{MAX_ENTRIES_LIMIT} 条，默认 {DEFAULT_MAX_ENTRIES}。调低上限需要清理时，会先请你确认，再删除最久未被询问的记录。修改过的回复不计入上限。每条记录含一张预览图，通常几十 KB。
           </p>
         </div>
       </div>
-      <button type="submit" className="settings-save" disabled={disabled}>
-        {saving ? '保存中…' : '保存设置'}
+      {/* 核对数量期间保留触发按钮的焦点，取消弹框时可自动返回。 */}
+      <button
+        type="submit"
+        className="settings-save aria-disabled:cursor-wait"
+        disabled={formDisabled || saving}
+        aria-disabled={checking || undefined}
+        aria-busy={checking || undefined}
+      >
+        {checking ? '核对中…' : saving ? '保存中…' : '保存设置'}
       </button>
+      {pending && (
+        <ConfirmDialog
+          open
+          title="调低缓存上限并清理记录"
+          message={
+            <div className="space-y-2">
+              <p>
+                未修改记录上限将从 {savedLimit} 条调低到{' '}
+                {pending.payload.ai_image_cache_max_entries} 条。
+                {pending.excess == null
+                  ? '当前服务未提供未修改记录数，保存后可能会清理超出上限的记录。'
+                  : `按当前数量，预计立即清理 ${pending.excess} 条记录。`}
+              </p>
+              <p>优先删除最久未被询问的记录及其预览图，无法撤销。人工修改过的回复会保留。</p>
+            </div>
+          }
+          confirmLabel="确认保存并清理"
+          loading={saving}
+          confirmDisabled={formDisabled}
+          onConfirm={() => void save(pending.payload)}
+          onCancel={() => setPending(null)}
+        />
+      )}
     </ValidatedForm>
   )
 }

@@ -1,3 +1,4 @@
+import { ConfirmButton } from './ConfirmButton'
 import { ToggleSwitch } from './ToggleSwitch'
 import type { CommandField } from '../constants/commandAliases'
 import type { CommandFormValue } from '../pages/settings/commandsForm'
@@ -42,14 +43,16 @@ export function CommandAliasCard({
           <label className="label mb-0 text-xs text-muted-foreground" htmlFor={`command-${field.id}`}>
             触发词（每行一个）
           </label>
-          <button
-            type="button"
+          <ConfirmButton
             className="link-inline text-xs disabled:opacity-50"
             disabled={disabled}
-            onClick={onReset}
+            dialogTitle="恢复默认命令"
+            message={`将启用「${field.label}」并用默认触发词替换当前输入。保存设置后生效。`}
+            confirmLabel="确认恢复"
+            onConfirm={onReset}
           >
             恢复默认
-          </button>
+          </ConfirmButton>
         </div>
         <textarea
           id={`command-${field.id}`}

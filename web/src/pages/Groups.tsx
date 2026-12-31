@@ -6,6 +6,7 @@ import { createRetryHandler } from '../utils/retryLoad'
 import { getMessagePolicy, updateMessagePolicy } from '../api/client'
 import type { Group, OneBotListStatus } from '../api/types'
 import { resolveOneBotListStatus } from '../utils/rosterStatus'
+import { ConfirmButton } from '../components/ConfirmButton'
 import { GroupSpecialTitlePolicyTab } from '../components/GroupSpecialTitlePolicyTab'
 import { DouyinLinkParserGroupPolicyTab } from '../components/DouyinLinkParserPolicyTabs'
 import { LinkParserGroupPolicyTab } from '../components/LinkParserPolicyTabs'
@@ -175,14 +176,16 @@ export function GroupsPage() {
             >
               全部启用
             </button>
-            <button
-              type="button"
+            <ConfirmButton
               className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
-              onClick={() => void handleToggleAll(false)}
+              dialogTitle="关闭全部群消息"
+              message="机器人将停止响应所有群的消息，包括当前搜索结果以外的群。监控主动推送不受影响。"
+              confirmLabel="确认关闭"
+              onConfirm={() => handleToggleAll(false)}
             >
               全部关闭
-            </button>
+            </ConfirmButton>
           </div>
         )}
       </div>

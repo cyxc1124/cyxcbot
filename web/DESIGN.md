@@ -136,7 +136,9 @@
 | 指标与资源 | [StatCard](src/components/StatCard.tsx)、[ResourceUsageCard](src/components/ResourceUsageCard.tsx) | 同行数字、单位、说明分别对齐。缺值用 `—`，真实零值显示 0。没有动作的卡片不加跳转箭头或手形光标。 |
 | 标签与列表 | [SubPageTabs](src/components/SubPageTabs.tsx)、[Pagination](src/components/Pagination.tsx)、[TargetMappingSection](src/components/TargetMappingSection.tsx) | 列表上方左侧放范围、数量，右侧放搜索和筛选。文本靠左、同列数值靠右，行末保留操作。切换列表时保留编辑草稿。仅对本页生效的批量勾选须标明范围。 |
 | 表单与开关 | [ChoiceCardGroup](src/components/ChoiceCardGroup.tsx)、[ToggleSwitch](src/components/ToggleSwitch.tsx)、[ProxyPicker](src/components/ProxyPicker.tsx) | 模式互斥用原生单选，启停用开关，多选用复选框。下拉框选择对象。区分立即生效与待保存，开关不能承担未说明的保存操作。 |
-| 提示与确认 | [LoadErrorBanner](src/components/LoadErrorBanner.tsx)、[ConfirmDialog](src/components/ConfirmDialog.tsx)、[ToastContainer](src/components/ToastContainer.tsx) | 加载失败在受影响区说明与重试，字段错误就近显示。成功用短反馈。删除、清空写明对象和影响，确认动作使用危险色。 |
+| 提示与确认 | [LoadErrorBanner](src/components/LoadErrorBanner.tsx)、[ConfirmButton](src/components/ConfirmButton.tsx)、[ConfirmDialog](src/components/ConfirmDialog.tsx)、[ToastContainer](src/components/ToastContainer.tsx) | 加载失败在受影响区说明与重试，字段错误就近显示。成功用短反馈。删除、清空写明对象和影响，确认动作使用危险色。 |
+
+**操作确认。** 清除检测密钥、恢复默认和批量关闭先展示作用对象、影响范围和生效时机。表格内的弹框也保持标题与正文左对齐。只覆盖草稿时说明仍需保存。调低缓存上限时仅在可能清理记录时确认，显示新旧上限和可核实的预计清理数。默认聚焦「取消」，提交期间禁止重复确认。普通单项开关不增加弹框。
 
 **表单。** 沿用 `setting-row`、`setting-input`、`settings-save`。宽屏左右对齐，窄屏标签在上。输入框和常规按钮最小高 40 px。每个独立保存范围只有一个明确的主动作，次要操作用白底描边或文字。保存中防重复提交，失败保留输入，成功后再更新显示。隐藏从属选项时不丢弃原值。密钥只显示配置状态，留空、替换和清除依接口分别表达。
 
@@ -206,7 +208,7 @@
 | [AI 图片检测 · 检测来源](../docs/design/web-admin/ai-image-sources.webp) | `/ai-image/sources` | 本地 C2PA、OpenAI C2PA、SynthID 分行。明确哪些开关会上传原图。密钥只读配置状态。 |
 | [AI 图片检测 · 视觉模型](../docs/design/web-admin/ai-image-vision.webp) | `/ai-image/vision` | 供应商摘要列表，按项展开编辑。保留即时启停、独立保存与放弃、测试和删除确认。没有固定主备限制。 |
 | [AI 图片检测 · 触发命令](../docs/design/web-admin/ai-image-command.webp) | `/ai-image/command` | 命令开关与可编辑触发词。冲突靠近具体词条提示，引用图片的对话示例不替代真实默认值。 |
-| [AI 图片检测 · 检测缓存](../docs/design/web-admin/ai-image-cache.webp) | `/ai-image/cache` | 缓存策略与结果列表分区。保留预览图、SHA-256、修改标记、复用信息、分页、删除与清空确认。 |
+| [AI 图片检测 · 检测缓存](../docs/design/web-admin/ai-image-cache.webp) | `/ai-image/cache` | 缓存策略与结果列表分区。保留预览图、SHA-256、修改标记、复用信息、分页、删除与清空确认。见[调低上限的清理确认](../docs/design/web-admin/ai-image-cache-confirm.webp)（Chromium 模拟数据实测，深色，390 × 844）。 |
 | [运行日志](../docs/design/web-admin/logs.webp) | `/logs` | 工具栏与高密度虚拟列表。时间、级别、模块与消息对齐。保留 SSE 重连、暂停显示、跟随和换行行为。 |
 | [系统 · 机器人接入](../docs/design/web-admin/system-connections.webp) | `/system/connections` | 区分 OneBot 连接说明与官方 QQ Bot 配置。Webhook 接入状态不能标成持续在线。 |
 | [系统 · 权限管理](../docs/design/web-admin/system-permissions.webp) | `/system/permissions` | 将超级用户与状态查询额外授权分区，提供群组和好友范围的入口。 |

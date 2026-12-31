@@ -59,7 +59,13 @@ async def list_cache(
 ):
     fingerprint = _fingerprint()
     async with get_session() as session:
-        total = await session.scalar(select(func.count()).select_from(AiImageCache))
+        total, edited = (
+            await session.execute(
+                select(func.count(), func.count(AiImageCache.edited_at)).select_from(
+                    AiImageCache
+                )
+            )
+        ).one()
         rows = (
             await session.execute(
                 select(AiImageCache, AiImageCache.preview.is_not(None))
@@ -71,7 +77,11 @@ async def list_cache(
         ).all()
         items = [_entry(row, has_preview, fingerprint) for row, has_preview in rows]
     return AiImageCacheListResponse(
-        items=items, total=total or 0, page=page, page_size=page_size
+        items=items,
+        total=total,
+        unedited_total=total - edited,
+        page=page,
+        page_size=page_size,
     )
 
 

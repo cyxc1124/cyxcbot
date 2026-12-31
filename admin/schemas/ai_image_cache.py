@@ -27,6 +27,7 @@ class AiImageCacheEntry(BaseModel):
 class AiImageCacheListResponse(BaseModel):
     items: list[AiImageCacheEntry] = Field(default_factory=list)
     total: int
+    unedited_total: int = Field(description="全部页面中计入自动清理上限的未修改记录数")
     page: int
     page_size: int
 

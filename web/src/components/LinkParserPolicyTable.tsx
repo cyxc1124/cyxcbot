@@ -1,4 +1,5 @@
 import { useId } from 'react'
+import { ConfirmButton } from './ConfirmButton'
 import { ToggleSwitch } from './ToggleSwitch'
 import type { LinkParserPolicyRow } from '../hooks/useLinkParserPolicies'
 
@@ -96,13 +97,14 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
         <tbody className="divide-y divide-border">
           {items.map((item) => {
             const itemId = getItemId(item)
+            const displayName = getDisplayName(item)
             const saving = savingIds.has(itemId) || togglingAll
             const disabled = !(item.editable ?? editable)
             return (
               <tr key={itemId} className="transition-colors hover:bg-hover">
                 <td className="px-4 py-3 font-medium text-foreground">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span>{getDisplayName(item) ?? '—'}</span>
+                    <span>{displayName ?? '—'}</span>
                     <span className="badge-neutral text-[10px]">
                       {item.source === 'official' ? '官方 QQ' : 'OneBot'}
                       {disabled ? ' · 只读' : ''}
@@ -163,16 +165,24 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
                   />
                 </td>
                 <td className="px-4 py-3 text-right">
-                  <button
-                    type="button"
+                  <ConfirmButton
                     className={`btn-secondary btn-compact whitespace-nowrap${item.customized ? '' : ' invisible'}${!disabled && item.customized ? ' disabled:opacity-100' : ''}`}
                     aria-hidden={!item.customized}
                     aria-busy={saving || undefined}
                     disabled={saving || disabled || !item.customized}
-                    onClick={() => void onReset(itemId)}
+                    dialogTitle="恢复 B 站链接解析默认设置"
+                    message={
+                      <span className="break-words">
+                        {displayName && `${displayName} · `}{idColumnLabel} {itemId}
+                        <br />
+                        将清除此会话的自定义设置，关闭视频、直播、动态链接解析和发送视频。
+                      </span>
+                    }
+                    confirmLabel="确认恢复"
+                    onConfirm={() => onReset(itemId)}
                   >
                     恢复默认
-                  </button>
+                  </ConfirmButton>
                 </td>
               </tr>
             )

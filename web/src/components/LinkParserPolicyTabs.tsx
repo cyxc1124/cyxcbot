@@ -14,6 +14,7 @@ import type {
 } from '../api/types'
 import { useLinkParserPolicies } from '../hooks/useLinkParserPolicies'
 import { resolveOneBotListStatus } from '../utils/rosterStatus'
+import { ConfirmButton } from './ConfirmButton'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { GlobalPolicyHint, LinkParserPolicyTable } from './LinkParserPolicyTable'
 import { PageLoading } from './LoadingSpinner'
@@ -42,6 +43,7 @@ function mergeUserItem(
 
 function BulkToggleButtons({
   label,
+  disableMessage,
   enableLabel = '启用可编辑项',
   disableLabel = '关闭可编辑项',
   busy,
@@ -52,6 +54,7 @@ function BulkToggleButtons({
   onDisable,
 }: {
   label: string
+  disableMessage: string
   enableLabel?: string
   disableLabel?: string
   busy: boolean
@@ -73,15 +76,17 @@ function BulkToggleButtons({
       >
         {enableLabel}
       </button>
-      <button
-        type="button"
+      <ConfirmButton
         className={`btn-secondary btn-compact${editable && !noneEnabled ? ' disabled:opacity-100' : ''}`}
         aria-busy={busy || undefined}
         disabled={busy || !editable || noneEnabled}
-        onClick={onDisable}
+        dialogTitle={`批量关闭 B 站${label}`}
+        message={disableMessage}
+        confirmLabel="确认关闭"
+        onConfirm={onDisable}
       >
         {disableLabel}
-      </button>
+      </ConfirmButton>
     </div>
   )
 }
@@ -127,7 +132,7 @@ export function LinkParserGroupPolicyTab() {
       enabled ? '已为可编辑群组启用发送视频' : '已为可编辑群组关闭发送视频',
   })
 
-  const policyEditable = groups.some((group) => group.editable ?? groupListAvailable)
+  const editableCount = groups.filter((group) => group.editable ?? groupListAvailable).length
 
   if (loading && groups.length === 0 && !error) return <PageLoading />
   if (error && groups.length === 0) return <LoadErrorBanner message={error} onRetry={retryLoad} />
@@ -142,21 +147,23 @@ export function LinkParserGroupPolicyTab() {
           <div className="flex min-w-0 flex-col items-start gap-2 xl:items-end">
             <BulkToggleButtons
               label="链接解析"
+              disableMessage={`将关闭 ${editableCount} 个可编辑群组的视频、直播和动态链接解析，同时关闭发送视频。只读群组不受影响。`}
               busy={busy}
-              editable={policyEditable}
+              editable={editableCount > 0}
               allEnabled={allEnabled}
               noneEnabled={noneEnabled}
               onEnable={() => void handleToggleAll(true)}
-              onDisable={() => void handleToggleAll(false)}
+              onDisable={() => handleToggleAll(false)}
             />
             <BulkToggleButtons
               label="发送视频"
+              disableMessage={`将关闭 ${editableCount} 个可编辑群组的发送视频功能。保留各群的链接解析设置。`}
               busy={busy}
-              editable={policyEditable}
+              editable={editableCount > 0}
               allEnabled={allSendVideoEnabled}
               noneEnabled={noneSendVideoEnabled}
               onEnable={() => void handleToggleAllSendVideo(true)}
-              onDisable={() => void handleToggleAllSendVideo(false)}
+              onDisable={() => handleToggleAllSendVideo(false)}
             />
           </div>
         )}
@@ -244,7 +251,7 @@ export function LinkParserUserPolicyTab() {
       enabled ? '已为可编辑好友启用发送视频' : '已为可编辑好友关闭发送视频',
   })
 
-  const policyEditable = users.some((user) => user.editable ?? friendListAvailable)
+  const editableCount = users.filter((user) => user.editable ?? friendListAvailable).length
 
   if (loading && users.length === 0 && !error) return <PageLoading />
   if (error && users.length === 0) return <LoadErrorBanner message={error} onRetry={retryLoad} />
@@ -259,21 +266,23 @@ export function LinkParserUserPolicyTab() {
           <div className="flex min-w-0 flex-col items-start gap-2 xl:items-end">
             <BulkToggleButtons
               label="链接解析"
+              disableMessage={`将关闭 ${editableCount} 个可编辑好友的视频、直播和动态链接解析，同时关闭发送视频。只读好友不受影响。`}
               busy={busy}
-              editable={policyEditable}
+              editable={editableCount > 0}
               allEnabled={allEnabled}
               noneEnabled={noneEnabled}
               onEnable={() => void handleToggleAll(true)}
-              onDisable={() => void handleToggleAll(false)}
+              onDisable={() => handleToggleAll(false)}
             />
             <BulkToggleButtons
               label="发送视频"
+              disableMessage={`将关闭 ${editableCount} 个可编辑好友的发送视频功能。保留各好友的链接解析设置。`}
               busy={busy}
-              editable={policyEditable}
+              editable={editableCount > 0}
               allEnabled={allSendVideoEnabled}
               noneEnabled={noneSendVideoEnabled}
               onEnable={() => void handleToggleAllSendVideo(true)}
-              onDisable={() => void handleToggleAllSendVideo(false)}
+              onDisable={() => handleToggleAllSendVideo(false)}
             />
           </div>
         )}

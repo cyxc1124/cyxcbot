@@ -7,6 +7,7 @@ import {
   updateGroupSpecialTitlePolicy,
 } from '../api/client'
 import type { Group } from '../api/types'
+import { ConfirmButton } from './ConfirmButton'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { PageLoading } from './LoadingSpinner'
 import { ToggleSwitch } from './ToggleSwitch'
@@ -204,14 +205,16 @@ export function GroupSpecialTitlePolicyTab() {
             >
               全部启用
             </button>
-            <button
-              type="button"
+            <ConfirmButton
               className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
-              onClick={() => void handleToggleAll(false)}
+              dialogTitle="关闭全部群头衔权限"
+              message="所有群都将无法通过头衔命令自助设置专属头衔。已设置的头衔会保留。"
+              confirmLabel="确认关闭"
+              onConfirm={() => handleToggleAll(false)}
             >
               全部关闭
-            </button>
+            </ConfirmButton>
           </div>
         )}
       </div>
