@@ -7,6 +7,14 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 
 
+def is_web_admin_enabled() -> bool:
+    return os.getenv("WEB_ADMIN_ENABLED", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+
+
 def get_web_host() -> str:
     return os.getenv("WEB_HOST", "0.0.0.0")
 

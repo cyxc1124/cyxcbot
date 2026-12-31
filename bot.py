@@ -232,10 +232,12 @@ _install_stdlib_log_bridge(ORMLoguruHandler)
 configure_logging()
 logger.info("日志级别: {}", os.getenv("LOG_LEVEL", "INFO").upper())
 
+from admin.config import is_web_admin_enabled
 from shared.logging.broadcast import install_log_broadcast
 from shared.logging.file_sink import install_file_log_sink
 
-install_log_broadcast()
+if is_web_admin_enabled():
+    install_log_broadcast()
 install_file_log_sink()
 
 # 记录启动配置（在 NoneBot 初始化之后）

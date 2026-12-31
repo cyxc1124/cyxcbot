@@ -8,6 +8,8 @@ import os
 from nonebot import get_driver
 from nonebot.log import logger
 
+from admin.config import is_web_admin_enabled
+
 driver = get_driver()
 _push_shutdown_registered = False
 
@@ -176,7 +178,7 @@ async def stop_system_metrics_sampler():
 @driver.on_startup
 async def start_web_admin_server():
     """Launch FastAPI on WEB_PORT alongside NoneBot."""
-    if os.getenv("WEB_ADMIN_ENABLED", "true").lower() in ("0", "false", "no"):
+    if not is_web_admin_enabled():
         logger.info("已通过 WEB_ADMIN_ENABLED 禁用 Web Admin")
         return
 
