@@ -13,7 +13,14 @@ from utils.x_api.url_parser import resolve_tco
 @pytest.fixture
 def records():
     rows = []
-    sink = logger.add(rows.append, level=0, diagnose=False)
+    sink = logger.add(
+        rows.append,
+        level=0,
+        diagnose=False,
+        filter=lambda record: (
+            record["function"] in ("resolve_short_url", "resolve_tco")
+        ),
+    )
     try:
         with logger.contextualize(nonebot_log_level="CRITICAL"):
             yield rows
