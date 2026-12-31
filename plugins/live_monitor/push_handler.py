@@ -78,7 +78,11 @@ class LivePushHandler:
         room = await api_manager.get_room_info(int(key))
         if not valid_observation(key, room) or cfg is not self.m.config:
             return unknown
-        async with sessions.locks[key]:
+        snapshot = json.loads(item.payload_json or "{}")
+        original_room = (snapshot.get("room_info") or {}).get("room_id")
+        if original_room and original_room != room.room_id:
+            return expired
+        async with sessions.locks[str(room.room_id)]:
             if not sessions.current(key, state) or cfg is not self.m.config:
                 return unknown
             if room.live_start_time > state.start_time and await sessions.supersede(
@@ -91,6 +95,9 @@ class LivePushHandler:
                     return unknown
                 data = json.loads(row.pending_notifications or "{}")
                 if live_session_id(row, data) != item.event_id:
+                    return expired
+                saved_room = (data.get("last_live_room_info") or {}).get("room_id")
+                if saved_room and saved_room != room.room_id:
                     return expired
                 if room.live_start_time and room.live_start_time < row.start_time:
                     return unknown

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from typing import NamedTuple
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from sqlalchemy import and_, exists, or_, select
@@ -21,6 +22,7 @@ from shared.db.models import (
     LiveMonitorState,
     LiveTarget,
     PushAttempt,
+    PushDecision,
     PushPlanTarget,
     PushQueueItem,
     PushQueueTarget,
@@ -50,6 +52,7 @@ from shared.push.types import (
     PLUGIN_LIVE_MONITOR,
     QUEUE_STATUS_COMPLETED,
     QUEUE_STATUS_EXPIRED,
+    QUEUE_STATUS_IGNORED,
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
@@ -177,6 +180,134 @@ def live_session_id(row: LiveMonitorState, data: dict) -> str | None:
     return None
 
 
+class LiveAliasClaim(NamedTuple):
+    subscription: str
+    sent: bool
+    withdrawn: bool = False
+
+
+async def live_alias_claims(
+    db: AsyncSession,
+    key: str,
+    event: str,
+    session: str,
+    room: dict,
+    *,
+    item_id: int | None = None,
+) -> dict[str, LiveAliasClaim]:
+    """Read the other room number's original subscription and confirmed receipt."""
+    if not isinstance(room, dict):
+        return {}
+    real, short = room.get("room_id"), room.get("short_room_id")
+    if (
+        type(real) is not int
+        or type(short) is not int
+        or min(real, short) <= 0
+        or real == short
+        or live_room_number(key) not in (str(real), str(short))
+    ):
+        return {}
+    prefix, _, stamp = session.partition(":")
+    if (
+        live_room_number(prefix) not in (str(real), str(short))
+        or stamp != str(room.get("live_start_time"))
+        or not stamp.isdecimal()
+        or not int(stamp)
+    ):
+        return {}
+
+    # 新场次以真实房号命名，旧短号快照仍保留其原始事件 ID。
+    peer = str(short if int(key) == real else real)
+    sources = live_room_variants(peer)
+    sessions = {f"{real}:{stamp}", f"{peer}:{stamp}"}
+    event_ids = {f"{source}:{stamp}" for source in sources} | sessions
+    target, item = PushQueueTarget, PushQueueItem
+    # 只有退订前从未进入执行计划的目标可交由另一条连续订阅承接。
+    withdrawn = and_(
+        target.status == TARGET_STATUS_UNSUBSCRIBED,
+        target.part_progress == 0,
+        target.owner_batch_id.is_(None),
+        target.in_flight_part.is_(None),
+        ~exists().where(PushPlanTarget.target_pk == target.id),
+        ~exists().where(PushAttempt.target_pk == target.id),
+    )
+    query = (
+        select(
+            target.target_type,
+            target.target_id,
+            target.subscription_id,
+            target.status,
+            withdrawn,
+        )
+        .join(item, target.item_id == item.id)
+        .where(
+            item.source_plugin == PLUGIN_LIVE_MONITOR,
+            item.source_key.in_(sources),
+            item.event_type == event,
+            item.event_id.in_(event_ids),
+        )
+    )
+    if item_id is not None:
+        # 旧库两侧可能各自已有待发正文。未发送时只允许较早的计划继续，
+        # 另一侧已有进度或终态则绝不从头发送。
+        query = query.where(
+            or_(
+                item.id < item_id,
+                target.status.in_(STOP_STATUSES),
+                target.part_progress > 0,
+                target.in_flight_part.is_not(None),
+            )
+        )
+    claims = {}
+    for kind, recipient, identity, status, retired in await db.execute(query):
+        name = f"{kind}:{normalize_target_id(recipient)}"
+        if name not in claims or claims[name].withdrawn or status == TARGET_STATUS_SENT:
+            claims[name] = LiveAliasClaim(
+                identity, status == TARGET_STATUS_SENT, retired
+            )
+
+    keys = {
+        _event_key(PLATFORM_BILIBILI, event, source, event_id)
+        for source in sources
+        for event_id in sessions
+    }
+    decision = PushDecision
+    rows = await db.execute(
+        select(decision.target_key, decision.subscription_id, decision.decision).where(
+            decision.event_key.in_(keys),
+            decision.target_key != "*",
+            decision.decision.in_(
+                STOP_STATUSES | {QUEUE_STATUS_EXPIRED, QUEUE_STATUS_IGNORED}
+            ),
+        )
+    )
+    for name, identity, status in rows:
+        name = canonical_member(name)
+        if name not in claims or claims[name].withdrawn or status == TARGET_STATUS_SENT:
+            claims[name] = LiveAliasClaim(identity, status == TARGET_STATUS_SENT)
+
+    # 旧直发台账可能尚未迁入队列。没有原订阅身份的结果只止发，不授予下播资格。
+    direction = "start" if event == EVENT_TYPE_LIVE_START else "end"
+    states = await db.scalars(
+        select(LiveMonitorState).where(
+            LiveMonitorState.room_id.in_(sources),
+            LiveMonitorState.start_time == int(stamp),
+        )
+    )
+    for state in states:
+        data = json.loads(state.pending_notifications or "{}")
+        if live_session_id(state, data) not in event_ids:
+            continue
+        if (data.get("last_live_room_info") or {}).get("room_id", real) != real:
+            continue
+        stopped = _recorded_stops(data, direction)
+        stopped.update(_snapshot_stops(data.get(f"pending_{direction}_delivery") or {}))
+        for name in stopped:
+            if name not in claims or claims[name].withdrawn:
+                claims[name] = LiveAliasClaim("", False)
+    return claims
+
+
 def _snapshot_stops(snapshot: dict) -> dict[str, str]:
     """Retain the original cursor evidence before a merge or removal loses its body."""
     stops = pending_outcomes(snapshot)
@@ -228,13 +359,21 @@ async def confirmed_live_starts(
                 confirmed[f"{target.target_type}:{target.target_id}"] = (
                     target.subscription_id
                 )
+    if shared := data.get("start_alias_subscriptions"):
+        claims = await live_alias_claims(
+            db,
+            key,
+            EVENT_TYPE_LIVE_START,
+            session,
+            data.get("last_live_room_info") or {},
+        )
+        for name, (identity, peer_identity) in shared.items():
+            if claims.get(name) == LiveAliasClaim(peer_identity, True):
+                confirmed.setdefault(name, identity)
     return confirmed
 
 
-async def live_stops(
-    db: AsyncSession, row: LiveMonitorState, data: dict, direction: str
-) -> set[str]:
-    """Only suppress a repeat. An alias cannot acknowledge this pending body."""
+def _recorded_stops(data: dict, direction: str) -> set[str]:
     stopped = {
         canonical_member(name) for name in data.get(f"{direction}_stopped") or {}
     }
@@ -243,6 +382,14 @@ async def live_stops(
             f"{kind}:{normalize_target_id(target)}"
             for target in data.get(f"{direction}_delivered_{kind}s") or []
         )
+    return stopped
+
+
+async def live_stops(
+    db: AsyncSession, row: LiveMonitorState, data: dict, direction: str
+) -> set[str]:
+    """Only suppress a repeat. An alias cannot acknowledge this pending body."""
+    stopped = _recorded_stops(data, direction)
     if session_id := live_session_id(row, data):
         item = PushQueueItem(
             platform=PLATFORM_BILIBILI,
@@ -773,6 +920,20 @@ async def _live_conflicts(db, item, claimed, variants, source):
     if decisions.get("*") == QUEUE_STATUS_EXPIRED:
         return claimed, session
     conflicts = claimed.intersection(peers)
+    payload = json.loads(item.payload_json or "{}")
+    alternate = await live_alias_claims(
+        db,
+        item.source_key,
+        item.event_type,
+        item.event_id,
+        payload.get("room_info") or {},
+        item_id=item.id,
+    )
+    conflicts.update(
+        (kind, key)
+        for kind, key in claimed
+        if (claim := alternate.get(f"{kind}:{key}")) and not claim.withdrawn
+    )
     conflicts.update(
         (kind, key) for kind, key in claimed if f"{kind}:{key}" in decisions
     )
