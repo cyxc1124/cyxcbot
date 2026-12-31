@@ -192,16 +192,24 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return True
 
     async def _init_new_usernames(self, usernames: List[str]) -> None:
+        if not self.client or not self.client.bearer:
+            return
         cycle = CheckCycleLogger("X 监控初始化")
+        deferred = 0
         results = await run_with_concurrency(usernames, self._check_target)
         for username, result in zip(usernames, results):
             if isinstance(result, BaseException):
                 cycle.record_error(username, result)
             elif result is False:
                 cycle.record_failure(username)
-            elif result is True:
+            elif result is None:
+                deferred += 1
+            else:
                 cycle.record_success()
-        cycle.emit_summary()
+        if deferred:
+            logger.debug("X 监控初始化：{} 个目标已合并，待补查", deferred)
+        if not deferred or cycle.failure_ids:
+            cycle.emit_summary()
 
     async def drain_reload_tasks(self) -> None:
         """等待热重载触发的后台初始化完成。"""

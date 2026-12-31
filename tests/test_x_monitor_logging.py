@@ -132,3 +132,32 @@ async def test_deferred_failure_escapes_finished_poll_context(plugin, warnings):
     await monitor._drain_pending_deliveries()
     assert sum("HTTP 429" in message for message in warnings) == 1
     assert all("分页" not in message for message in warnings)
+
+
+async def test_new_users_do_not_warn_while_polling_is_paused(plugin, warnings):
+    monitor = make_monitor(plugin, 2)
+    monitor.client.bearer = ""
+    await monitor._init_new_usernames(["user1", "user2"])
+    monitor.client.session.get.assert_not_called()
+    assert not warnings
+
+
+async def test_initialization_does_not_claim_success_for_deferred_targets(
+    plugin, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    monitor = make_monitor(plugin, 2)
+    monkeypatch.setattr(monitor, "_check_target", AsyncMock(side_effect=[True, None]))
+    lines = []
+    sink = logger.add(
+        lambda msg: lines.append(msg.record["message"]),
+        level="DEBUG",
+        filter=lambda record: "X 监控初始化" in record["message"],
+    )
+    try:
+        await monitor._init_new_usernames(["user1", "user2"])
+    finally:
+        logger.remove(sink)
+    assert any("1 个目标" in line and "待补查" in line for line in lines)
+    assert not any("全部成功" in line for line in lines)
