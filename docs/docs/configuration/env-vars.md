@@ -25,7 +25,7 @@ sidebar_position: 1
 | `WEB_HOST` | `0.0.0.0` | API 监听地址 |
 | `WEB_PORT` | `8081` | API 监听端口 |
 | `WEB_SECRET_KEY` | — | JWT 签名与 Cookie 加密密钥。Web Admin **启动时必填**（≥32 字符，勿用占位值）；未设置时机器人仍可启动，但面板不监听 |
-| `WEB_ADMIN_ENABLED` | `true` | 设为 `false` 可禁用 Web Admin（跳过密钥校验） |
+| `WEB_ADMIN_ENABLED` | `true` | 设为 `false` 可禁用 Web Admin 和 Web 日志广播，跳过密钥校验 |
 | `WEB_PUBLIC_ORIGIN` | — | 反向代理改写 Host 时，填写浏览器访问面板的源，例如 `https://bot.example.com`，用于 Cookie 会话的 Origin 校验；不含路径、查询参数或片段 |
 
 生成示例：
