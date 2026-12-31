@@ -172,7 +172,7 @@ export function LinkParserGroupPolicyTab() {
         <p className={`rounded-[9px] px-3 py-2 text-xs ${groupListStatus === 'offline' ? 'bg-surface-subtle text-muted-foreground' : 'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'}`}>
           {groupListStatus === 'offline'
             ? '使用官方 Bot 无需连接 OneBot。当前仅展示已缓存的官方 QQ 群，可单独修改其解析策略。'
-            : 'OneBot 群列表尚未完整同步，数字 QQ 群暂为只读；已缓存的官方 QQ 群可编辑。'}
+            : '群列表不完整，数字 QQ 群暂为只读。可单独配置列表中的官方群。'}
         </p>
       )}
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
@@ -291,7 +291,7 @@ export function LinkParserUserPolicyTab() {
         <p className={`rounded-[9px] px-3 py-2 text-xs ${friendListStatus === 'offline' ? 'bg-surface-subtle text-muted-foreground' : 'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'}`}>
           {friendListStatus === 'offline'
             ? '使用官方 Bot 无需连接 OneBot。当前仅展示已缓存的官方 QQ 用户，可单独修改其解析策略。'
-            : 'OneBot 好友列表尚未完整同步，数字 QQ 用户暂为只读；已缓存的官方 QQ 用户可编辑。'}
+            : '好友列表不完整，数字 QQ 用户暂为只读。可单独配置列表中的官方好友。'}
         </p>
       )}
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
