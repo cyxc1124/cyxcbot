@@ -136,6 +136,9 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return self._is_active_username(target_id)
 
     def _target_ids(self) -> List[str]:
+        # 缺少凭据时跳过整轮，避免逐个博主计为失败。
+        if not self.client or not self.client.bearer:
+            return []
         return self._username_list()
 
     async def _check_target(self, target_id: str) -> bool:
@@ -226,10 +229,15 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         )
 
     async def _rebuild_session(self) -> None:
+        previous = self.client
         if self.session and not self.session.closed:
             await self.session.close()
         self.session = create_session(self.config.x_proxy)
         self.client = XApiClient(self.session, self.config.x_api_bearer)
+        if not self.client.bearer and (previous is None or previous.bearer):
+            logger.warning(
+                "X 监控: 未配置 Bearer Token，暂停轮询，请在「X → 账号与代理」中配置"
+            )
 
     async def init_resources(self):
         await self._rebuild_session()
@@ -241,9 +249,6 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 if username and uid
             }
         )
-
-        if not self.config.x_api_bearer:
-            logger.warning("X 监控: 未配置 Bearer Token，无法拉取推文")
 
         proxy = self.config.x_proxy
         if proxy.enabled and not proxy.is_configured:
@@ -495,6 +500,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
     async def _check_user_tweets(self, username: str) -> bool:
         if self._stopped or (self.dispatcher and not self._timeline):
+            return False
+        if not self.client or not self.client.bearer:
             return False
         return await self._coalesce_delivery_check(
             username,

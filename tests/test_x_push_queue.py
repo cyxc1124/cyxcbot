@@ -74,6 +74,44 @@ async def scan(m, *posts):
     await asyncio.wait_for(m._drain_pending_deliveries(), 6)
 
 
+async def test_missing_bearer_pauses_polling_until_reload(feed, plugin, monkeypatch):
+    mod = plugin("x_monitor", "x_monitor")
+    monkeypatch.setattr(plugin("x_monitor"), "get_session", feed.d.session)
+    config = mod.Config(
+        x_monitor_mapping={"alice": ["10001"], "bob": ["10002"]},
+        x_user_ids={"alice": "42", "bob": "43"},
+    )
+    monkeypatch.setattr(mod.Config, "from_service", lambda: config)
+    warnings = []
+    monkeypatch.setattr(mod.logger, "warning", lambda msg, *args: warnings.append(msg))
+    m = mod.XMonitor(config, dispatcher=feed.d)
+    try:
+        await m.init_resources()
+        m.is_running = True
+        await m._check_all_targets()
+        await m._check_next_target()
+        await m._check_next_target()
+        assert len(warnings) == 1 and "未配置 Bearer Token" in warnings[0]
+        assert m.checks_total == 0 and m.last_check_at is None
+
+        config = config.model_copy(update={"x_api_bearer": "test"})
+        await m.reload_config()
+        m.client.fetch_user_tweets = AsyncMock(return_value=[tweet(100)])
+        await m._check_next_target()
+        m.client.fetch_user_tweets.assert_awaited_once()
+        assert m.last_tweet_ids["alice"] == "100"
+
+        config = config.model_copy(update={"x_api_bearer": ""})
+        await m.reload_config()
+        await m.reload_config()
+        await m._check_all_targets()
+        assert len(warnings) == 2 and "未配置 Bearer Token" in warnings[1]
+        assert m.checks_total == 1 and m.last_tweet_ids["alice"] == "100"
+        assert (await m.run_manual_check(["alice"]))["failed"] == ["alice"]
+    finally:
+        await m._cleanup_resources()
+
+
 async def test_mixed_recovery_deletion_and_new_subscription(feed, plugin):
     m = await start_x(feed, plugin)
     await scan(m, tweet(102, 0), tweet(101))

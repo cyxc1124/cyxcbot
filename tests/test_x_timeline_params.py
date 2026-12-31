@@ -9,6 +9,20 @@ import pytest
 from utils.x_api.client import XApiClient, build_user_timeline_params
 
 
+async def test_missing_bearer_skips_requests_without_per_call_warnings(monkeypatch):
+    from utils.x_api.client import logger
+
+    warning = MagicMock()
+    monkeypatch.setattr(logger, "warning", warning)
+    session = MagicMock()
+    client = XApiClient(session, "  ")
+    assert await client.get_user_by_username("alice") is None
+    assert await client.fetch_user_tweets("42") is None
+    assert await client.get_tweet_by_id("100") is None
+    session.get.assert_not_called()
+    warning.assert_not_called()
+
+
 def test_build_params_without_since_id():
     params = build_user_timeline_params(max_results=5)
     assert params["max_results"] == "5"

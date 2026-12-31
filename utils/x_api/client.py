@@ -107,10 +107,7 @@ class XApiClient:
     async def get_user_by_username(self, username: str) -> Optional[XUser]:
         """Resolve username (without @) to XUser."""
         key = (username or "").strip().lstrip("@").strip().lower()
-        if not key:
-            return None
-        if not self.bearer:
-            logger.warning("X API: 未配置 Bearer Token，无法查询用户")
+        if not key or not self.bearer:
             return None
 
         url = f"{_API_BASE}/users/by/username/{key}"
@@ -171,10 +168,7 @@ class XApiClient:
         A page callback alone cannot advance the feed cursor.
         """
         uid = str(user_id or "").strip()
-        if not uid:
-            return None
-        if not self.bearer:
-            logger.warning("X API: 未配置 Bearer Token，无法拉取推文")
+        if not uid or not self.bearer:
             return None
 
         # since_id 增量或已初始化的零游标追赶都需要翻页，避免一次只拿最新 5 条漏帖
@@ -293,10 +287,7 @@ class XApiClient:
     async def get_tweet_by_id(self, tweet_id: str) -> Optional[TweetItem]:
         """Fetch a single tweet by ID with author + media expansions."""
         tid = str(tweet_id or "").strip()
-        if not tid:
-            return None
-        if not self.bearer:
-            logger.warning("X API: 未配置 Bearer Token，无法拉取推文")
+        if not tid or not self.bearer:
             return None
 
         url = f"{_API_BASE}/tweets/{tid}"
