@@ -4,6 +4,7 @@ import type { MonitorPollSchedule } from '../api/types'
 import { TargetMappingSection } from '../components/TargetMappingSection'
 import { useToast } from '../contexts/ToastContext'
 import { useMountAsync } from '../hooks/useMountAsync'
+import { monitorCheckToastType } from '../utils/monitorCheck'
 
 export function DynamicMonitorPage() {
   const { showToast } = useToast()
@@ -21,7 +22,7 @@ export function DynamicMonitorPage() {
     setChecking(true)
     try {
       const result = await triggerDynamicCheck()
-      showToast(result.success ? 'success' : 'error', result.message)
+      showToast(monitorCheckToastType(result), result.message)
       await loadStatus()
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : '操作失败')

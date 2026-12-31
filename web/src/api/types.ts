@@ -754,6 +754,10 @@ export interface AboutInfo {
 export interface MonitorActionResult {
   success: boolean
   message: string
+  result?: {
+    deferred_uids?: string[]
+    deferred_usernames?: string[]
+  } | null
 }
 
 export interface RuntimeLogEntry {

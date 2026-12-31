@@ -514,7 +514,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
         return await self._lookup_profile(key)
 
-    async def _check_user_tweets(self, username: str) -> bool:
+    async def _check_user_tweets(self, username: str) -> bool | None:
         if self._stopped or (self.dispatcher and not self._timeline):
             return False
         if not self.client or not self.client.bearer:

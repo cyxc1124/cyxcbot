@@ -153,7 +153,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     def _target_ids(self) -> List[str]:
         return self._uid_list()
 
-    async def _check_target(self, target_id: str) -> bool:
+    async def _check_target(self, target_id: str) -> bool | None:
         if self._timeline is None or self._stopped:
             return False
         return await self._check_user_dynamic(target_id)
@@ -444,7 +444,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         await self._cleanup_resources()
         logger.info("UP主动态监控已完全停止")
 
-    async def _check_user_dynamic(self, uid: str) -> bool:
+    async def _check_user_dynamic(self, uid: str) -> bool | None:
         if self._stopped:
             return False
         # The plugin binds its dispatcher before initialization. Only standalone

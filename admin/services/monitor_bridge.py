@@ -112,6 +112,30 @@ async def reload_all_monitors() -> None:
     await reload_x_monitor()
 
 
+def _target_check_result(outcome: dict[str, list[str]], suffix: str) -> Dict[str, Any]:
+    checked = outcome["checked"]
+    failed = outcome["failed"]
+    deferred = outcome.get("deferred")
+    result = {f"checked_{suffix}": checked, f"failed_{suffix}": failed}
+    if deferred:
+        result[f"deferred_{suffix}"] = deferred
+        message = f"{len(deferred)} 个目标已合并，待补查"
+        if checked or failed:
+            message = f"{len(checked)} 个成功，{len(failed)} 个失败，{message}"
+    elif not checked and failed:
+        message = f"All {len(failed)} check(s) failed"
+    else:
+        message = f"Checked {len(checked)} target(s)"
+        if failed:
+            message += f", {len(failed)} failed"
+
+    return {
+        "success": bool(checked) or not (failed or deferred),
+        "message": message,
+        "result": result,
+    }
+
+
 async def trigger_dynamic_check(uid: Optional[str] = None) -> Dict[str, Any]:
     instance = get_dynamic_monitor_instance()
     if not instance or not instance.is_running:
@@ -123,25 +147,7 @@ async def trigger_dynamic_check(uid: Optional[str] = None) -> Dict[str, Any]:
         return {"success": False, "message": "No dynamic targets configured"}
 
     outcome = await instance.run_manual_check(uids)
-    checked = outcome["checked"]
-    failed = outcome["failed"]
-
-    if not checked and failed:
-        return {
-            "success": False,
-            "message": f"All {len(failed)} check(s) failed",
-            "result": {"checked_uids": checked, "failed_uids": failed},
-        }
-
-    message = f"Checked {len(checked)} target(s)"
-    if failed:
-        message += f", {len(failed)} failed"
-
-    return {
-        "success": True,
-        "message": message,
-        "result": {"checked_uids": checked, "failed_uids": failed},
-    }
+    return _target_check_result(outcome, "uids")
 
 
 async def trigger_live_check(room_id: Optional[str] = None) -> Dict[str, Any]:
@@ -212,25 +218,7 @@ async def trigger_x_check(username: Optional[str] = None) -> Dict[str, Any]:
         return {"success": False, "message": "No X targets configured"}
 
     outcome = await instance.run_manual_check(usernames)
-    checked = outcome["checked"]
-    failed = outcome["failed"]
-
-    if not checked and failed:
-        return {
-            "success": False,
-            "message": f"All {len(failed)} check(s) failed",
-            "result": {"checked_usernames": checked, "failed_usernames": failed},
-        }
-
-    message = f"Checked {len(checked)} target(s)"
-    if failed:
-        message += f", {len(failed)} failed"
-
-    return {
-        "success": True,
-        "message": message,
-        "result": {"checked_usernames": checked, "failed_usernames": failed},
-    }
+    return _target_check_result(outcome, "usernames")
 
 
 def get_monitor_status() -> Dict[str, Any]:

@@ -23,6 +23,10 @@ class CheckCycleLogger:
         self._checked = 0
         self._failures: List[str] = []
         self._success_cycles = 0
+        self._deferred = 0
+
+    def record_deferred(self) -> None:
+        self._deferred += 1
 
     def record_success(self) -> None:
         self._checked += 1
@@ -54,15 +58,21 @@ class CheckCycleLogger:
         return list(self._failures)
 
     def emit_summary(self, *, log_success_at_info: bool = False) -> None:
-        if self._checked <= 0:
+        if not self._checked and not self._deferred:
             self.reset()
             return
 
+        deferred = f"{self._deferred} 个目标已合并，待补查。" if self._deferred else ""
         if self._failures:
             logger.warning(
+                f"{deferred}"
                 f"{self.label}本轮检查完成: {self._checked} 个目标, "
                 f"{len(self._failures)} 个失败 ({self._failure_details()})"
             )
+            self._success_cycles = 0
+        elif self._deferred:
+            log = logger.info if log_success_at_info else logger.debug
+            log("{}本轮检查，{} 个成功，{}", self.label, self._checked, deferred)
             self._success_cycles = 0
         else:
             if log_success_at_info:
@@ -88,3 +98,4 @@ class CheckCycleLogger:
         self._reasons.clear()
         self._checked = 0
         self._failures.clear()
+        self._deferred = 0
