@@ -37,6 +37,6 @@ CI 在涉及代码、依赖或打包配置的 PR 上构建校验（纯文档及�
 
 ## 注意事项
 
-- 动态截图和抖音扫码使用 Playwright 1.66.0。Windows 包内置配套的完整 Chromium 160，升级时请一并更新包内的 `ms-playwright` 目录（不含 headless shell 与 ffmpeg）。
+- 当前源码构建的 Windows 包使用 Playwright 1.66.1，内置配套的完整 Chromium 161，用于动态截图和抖音扫码。升级时请用新包中的 `ms-playwright` 目录替换旧目录。该目录不含 headless shell 与 ffmpeg。
 - 数据文件默认保存在程序目录下的 `data/` 文件夹
 - 跨主机接入时按需放行 8080（OneBot / 官方 QQ Webhook）与 8081（Web Admin）端口；官方回调还需公网 HTTPS 转发

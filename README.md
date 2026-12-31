@@ -119,7 +119,9 @@ Windows 包在 [Releases](https://github.com/cyxc1124/cyxcbot/releases) 下载 `
 
 技术栈：NoneBot2（OneBot V11 / 官方 QQ 适配器）、FastAPI、SQLAlchemy + Alembic、React + TypeScript + Tailwind CSS + Vite、Playwright（Chromium）。
 
-需要 **Python 3.15** 和 **Node.js 26 LTS**（26.13.0+，使用 nvm 时在仓库根目录运行 `nvm use`）。依赖请通过仓库的包装脚本安装，它们使用过滤后的 CA 信任库。源码升级到 Playwright 1.66.0 后，请重新运行下面的浏览器安装命令，为动态截图和抖音扫码安装配套的 Chromium 160。
+需要 **Python 3.15** 和 **Node.js 26 LTS**（26.13.0+，使用 nvm 时在仓库根目录运行 `nvm use`）。依赖请通过仓库的包装脚本安装，它们使用过滤后的 CA 信任库。
+
+动态截图和抖音扫码使用 Playwright 1.66.1 配套的 Chromium 161。已有源码环境升级时，即使已安装 Chromium 160，也请依次运行下方的依赖和浏览器安装命令，然后重启机器人。
 
 ```bash
 python3.15 -m venv .venv
