@@ -118,6 +118,8 @@ def configure_logging() -> None:
     """
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    # aiosqlite logs the bound values along with every statement at DEBUG.
+    logging.getLogger("aiosqlite").setLevel(logging.WARNING)
     log_level = os.getenv("LOG_LEVEL", "INFO").upper()
     if log_level == "DEBUG":
         logging.getLogger("aiohttp").setLevel(logging.WARNING)

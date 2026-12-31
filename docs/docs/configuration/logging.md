@@ -165,3 +165,4 @@ Uvicorn 启动时使用 `log_config=None`、`access_log=False`，并调用 `brid
 | 磁盘无文件 | 确认 `LOG_FILE_ENABLED=true`；检查 `data/logs/` 权限 |
 | `data/` 磁盘占满 | 在 Web 提高文件日志级别减少写入，或缩短 `LOG_FILE_RETENTION` 后重启；确认 `data/` 卷已挂载 |
 | 需要 HTTP 访问审计 | 在 Nginx / 反向代理侧记录 access log；本程序默认不写 Uvicorn access |
+| 查不到 SQLite 的逐条 SQL | SQLite 异步驱动 `aiosqlite` 只采集 `WARNING` 及以上记录。即使开启业务 `DEBUG` 或查看 Web 缓冲，驱动也不会输出逐条 SQL 和绑定参数。 |
