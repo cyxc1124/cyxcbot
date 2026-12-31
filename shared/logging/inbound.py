@@ -1,0 +1,131 @@
+"""Keep routine NoneBot inbound activity out of operational logs."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+from nonebot.log import logger
+
+if TYPE_CHECKING:
+    from loguru import Record
+
+
+# 只处理 NoneBot 适配器内带原始事件、连接地址或校验异常的日志。
+_ADAPTER_ERRORS = (
+    "OneBot V11 | Bad url",
+    "OneBot V11 | Error while setup websocket",
+    "OneBot V11 | Event Parser Error",
+    "OneBot V11 | Failed to parse event.",
+    "OneBot V11 | Error while process data from websocket",
+    "QQ | Failed to parse event",
+    "QQ | Unknown payload from server",
+    "QQ | Unknown payload type",
+    "QQ | Error while parsing data from webhook",
+    "QQ | Error while setup websocket",
+    "QQ | Error while process data from websocket",
+    "QQ | Error while receiving server hello event",
+    "QQ | Received unexpected payload while authenticating",
+    "QQ | Received unexpected event while authenticating",
+)
+
+
+def _keep_service_log(record: logging.LogRecord) -> bool:
+    # Uvicorn 的连接状态行和 ASGI TRACE 都可能包含查询参数，不能改动请求本身。
+    match record.name, record.msg, record.args:
+        case (
+            "uvicorn.error",
+            '%s - "WebSocket %s" [accepted]'
+            | '%s - "WebSocket %s" 403'
+            | '%s - "WebSocket %s" %d',
+            (client, str() as path, *status),
+        ):
+            record.args = (client, path.partition("?")[0], *status)
+        case (
+            "uvicorn.asgi",
+            "%s [%d] Started scope=%s",
+            (client, task, {"type": "websocket", "query_string": _} as scope),
+        ):
+            record.args = (client, task, {**scope, "query_string": b""})
+    # websockets 用 < 和 > 标记双向握手头及数据帧，Uvicorn 复用 uvicorn.error。
+    return record.levelno > logging.DEBUG or not str(record.msg).startswith(
+        ("< ", "> ")
+    )
+
+
+def is_matcher_dispatch(message: str) -> bool:
+    return message.startswith("Event will be handled by Matcher(") or (
+        message.startswith("Matcher(") and message.endswith(" running complete")
+    )
+
+
+def _normalize_inbound(record: Record) -> None:
+    source = record["name"]
+    level = record["level"]
+    message = record["message"]
+    if source == "nonebot.utils" and level.name in ("DEBUG", "WARNING", "ERROR"):
+        if message.startswith(
+            ("OneBot V11 | WebSocket Connection to ", "QQ | WebSocket Connection to ")
+        ) and message.endswith(" established"):
+            record["message"] = (
+                message.partition(" | ")[0] + " | WebSocket Connection established"
+            )
+            return
+        for prefix in _ADAPTER_ERRORS:
+            if message.startswith(prefix):
+                # Pydantic 校验异常的正文也会包含输入，不能交给输出端再次格式化。
+                exc = record["exception"]
+                record["message"] = prefix + (f" ({exc.type.__name__})" if exc else "")
+                record["exception"] = None
+                return
+
+    if level.name == "TRACE":
+        if (
+            source == "nonebot.internal.matcher.matcher"
+            and " run with incoming args: " in message
+        ):
+            record["message"] = "Matcher 开始执行（已省略入参）"
+        elif source == "nonebot.utils" and message.startswith(
+            "QQ | Received payload: "
+        ):
+            record["message"] = "QQ 收到事件（已省略内容）"
+        return
+
+    if (
+        source == "nonebot.message"
+        and level.name == "SUCCESS"
+        and record["function"] == "handle_event"
+    ):
+        record["message"] = "收到入站事件（已省略内容）"
+        target = logger.level("TRACE")
+    elif (
+        source in ("nonebot.message", "nonebot.internal.matcher.matcher")
+        and level.name == "INFO"
+        and is_matcher_dispatch(message)
+    ):
+        target = logger.level("DEBUG")
+    else:
+        return
+
+    level.name, level.no, level.icon = target.name, target.no, target.icon
+
+
+def install_inbound_log_policy() -> None:
+    """Install once after nonebot.init(), independently of the Web and file sinks."""
+    for name in (
+        "websockets.client",
+        "websockets.server",
+        "uvicorn.error",
+        "uvicorn.asgi",
+    ):
+        logging.getLogger(name).addFilter(_keep_service_log)
+
+    # Loguru 只有一个全局 patcher。先按原始模块名识别，再让 NoneBot 缩短模块名。
+    previous = logger._core.patcher
+
+    def patch(record: Record) -> None:
+        _normalize_inbound(record)
+        if previous is not None:
+            previous(record)
+
+    logger.configure(patcher=patch)
