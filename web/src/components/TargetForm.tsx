@@ -50,6 +50,7 @@ export function TargetForm({
               id="subscription-target-id"
               className="input font-mono"
               value={form.id}
+              disabled={saving}
               onChange={(e) => {
                 const id = e.target.value
                 setForm((f) => ({
@@ -67,6 +68,7 @@ export function TargetForm({
             <input
               className="input"
               value={form.name}
+              disabled={saving}
               onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
               placeholder={`留空将自动从 ${nameSource} 获取`}
             />

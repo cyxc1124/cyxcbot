@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   createDynamicTarget,
   createLiveTarget,
@@ -98,7 +98,11 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   const selectedTarget =
     selectedId !== null ? targets.find((t) => t.id === selectedId) ?? null : null
 
+  // 取消后再新建或重开同一行也属于另一份草稿。
+  const editorVersion = useRef(0)
   const resetForm = useCallback(() => {
+    editorVersion.current++
+    setSaving(false)
     setShowForm(false)
     setEditingTarget(null)
     setForm(emptyForm(type))
@@ -112,6 +116,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const openEdit = useCallback(
     (target: SubscriptionTarget) => {
+      editorVersion.current++
+      setSaving(false)
       setEditingTarget(target)
       setSelectedId(target.id)
       setForm(formFromTarget(target, type))
@@ -121,19 +127,19 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   )
 
   const selectTarget = useCallback((target: SubscriptionTarget) => {
-    setShowForm(false)
-    setEditingTarget(null)
+    resetForm()
     setSelectedId(target.id)
-  }, [])
+  }, [resetForm])
 
   const clearSelection = useCallback(() => {
+    resetForm()
     setSelectedId(null)
-    setShowForm(false)
-    setEditingTarget(null)
-  }, [])
+  }, [resetForm])
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
+    if (saving) return
+    const submittedVersion = editorVersion.current
     setSaving(true)
     try {
       const idValue = form.id.trim()
@@ -150,48 +156,29 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
         user_ids: form.user_ids,
       }
 
+      let saved: SubscriptionTarget
       if (type === 'dynamic') {
-        if (editingTarget) {
-          await updateDynamicTarget(editingTarget, { uid: idValue, ...payload, name: form.name })
-          showToast('success', '订阅已更新')
-        } else {
-          const created = await createDynamicTarget({ uid: idValue, ...payload })
-          setSelectedId(created.id)
-          showToast('success', '订阅已创建')
-        }
+        saved = editingTarget
+          ? await updateDynamicTarget(editingTarget, { uid: idValue, ...payload, name: form.name })
+          : await createDynamicTarget({ uid: idValue, ...payload })
       } else if (type === 'x') {
-        if (editingTarget) {
-          await updateXTarget(editingTarget, {
-            username: idValue,
-            ...payload,
-            name: form.name,
-          })
-          showToast('success', '订阅已更新')
-        } else {
-          const created = await createXTarget({ username: idValue, ...payload })
-          setSelectedId(created.id)
-          showToast('success', '订阅已创建')
-        }
-      } else if (editingTarget) {
-        await updateLiveTarget(editingTarget, {
-          room_id: idValue,
-          ...payload,
-          name: form.name,
-        })
-        showToast('success', '订阅已更新')
+        saved = editingTarget
+          ? await updateXTarget(editingTarget, { username: idValue, ...payload, name: form.name })
+          : await createXTarget({ username: idValue, ...payload })
       } else {
-        const created = await createLiveTarget({ room_id: idValue, ...payload })
-        setSelectedId(created.id)
-        showToast('success', '订阅已创建')
+        saved = editingTarget
+          ? await updateLiveTarget(editingTarget, { room_id: idValue, ...payload, name: form.name })
+          : await createLiveTarget({ room_id: idValue, ...payload })
       }
 
-      resetForm()
+      showToast('success', editingTarget ? '订阅已更新' : '订阅已创建')
+      if (submittedVersion === editorVersion.current) selectTarget(saved)
       await load()
       await notifyTargetsChanged()
     } catch (err) {
       showToast('error', formatApiError(err, '保存失败'))
     } finally {
-      setSaving(false)
+      if (submittedVersion === editorVersion.current) setSaving(false)
     }
   }
 
