@@ -15,6 +15,8 @@ from typing import Any
 
 from nonebot.log import logger as nb_logger
 
+from shared.logging.inbound import is_matcher_dispatch
+
 # Per-tier ring capacity. INFO+ and DEBUG are stored separately so monitor
 # DEBUG floods cannot starve the default Web /logs INFO view.
 MAX_HISTORY = 2000
@@ -228,17 +230,18 @@ def _source_path(record: dict[str, Any]) -> str:
 
 
 def web_broadcast_filter(record: dict[str, Any]) -> bool:
-    """Keep this record in Web /logs.
-
-    NoneBot inbound event SUCCESS dumps and Matcher dispatch INFO stay on
-    console and the file sink; a busy group otherwise floods /logs.
-    """
+    """Keep framework event and dispatch noise out of the Web ring buffer."""
+    if record.get("name") not in (
+        "nonebot",
+        "nonebot.message",
+        "nonebot.internal.matcher.matcher",
+    ):
+        return True
     message = str(record["message"])
-    if message.startswith("Event will be handled by Matcher("):
+    level = _level_name(record)
+    if level in ("INFO", "DEBUG") and is_matcher_dispatch(message):
         return False
-    if message.startswith("Matcher(") and message.endswith(" running complete"):
-        return False
-    if _level_name(record) == "SUCCESS" and (
+    if level == "SUCCESS" and (
         _source_path(record).endswith("/nonebot/message.py")
         or _ADAPTER_EVENT_DUMP_RE.match(message)
     ):
@@ -282,8 +285,7 @@ def install_log_broadcast() -> None:
     Uvicorn must use ``log_config=None`` plus ``bridge_uvicorn_loggers()`` so its
     loggers propagate to root; do not attach separate stdlib handlers here.
 
-    NoneBot inbound event dumps and Matcher dispatch lines are filtered out so
-    they remain on stdout / file logs only.
+    Matcher dispatch stays out of the Web buffer even at DEBUG.
     """
     global _installed
     if _installed:

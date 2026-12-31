@@ -213,6 +213,10 @@ install_file_log_sink()
 # 记录启动配置（在 NoneBot 初始化之后）
 log_startup_config()
 
+from shared.logging.inbound import install_inbound_log_policy
+
+install_inbound_log_policy()
+
 # 配置控制台适配器为无头模式
 nonebot.get_driver().config.console_headless_mode = True
 

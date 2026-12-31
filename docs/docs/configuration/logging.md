@@ -24,7 +24,9 @@ sidebar_position: 4
 
 Uvicorn（Web Admin）的服务级日志（启动、错误）经同一管道汇入；HTTP **access** 日志默认关闭，不会刷屏 Web `/logs`。
 
-NoneBot 每条入站事件会打一条 SUCCESS dump，并为每个命中的 Matcher 打「will be handled / running complete」。这些**只保留在终端和磁盘日志**，不进入 Web `/logs` 环形缓冲，避免群聊刷屏干扰排障。
+机器人收到消息时，常规事件日志只在终端或文件的 `TRACE` 级别留下接收标记，省略消息正文。排查命令匹配时，可单独把终端或文件级别调至 `DEBUG`，查看 Matcher 开始和结束的调度记录。Web 面板过滤这些调度记录。
+
+已识别的 OneBot 和官方 QQ 事件解析错误保留错误摘要，省略原始数据包和校验输入。WebSocket 握手头和消息帧的逐条调试输出也会过滤。其他服务诊断仍按级别输出。
 
 ## 环境变量
 
@@ -109,7 +111,7 @@ docker compose logs -f cyxcbot
 - 前端通过 `fetch` 携带管理员 Bearer Token；断线后间隔 **3 秒**重连，回放当前级别的最近缓存并按会话和日志 ID 去重。鉴权失败停止重试，登录过期时跳转登录页。
 - 暂停只停止显示更新，仍接收并保留最多 **2000** 条待显示日志；清空仅影响当前显示。
 - 服务端缓冲收录 `DEBUG` 及以上（终端级别为 `INFO` 时不显示 `DEBUG`）；要在页面上看 `DEBUG`，勾选该级别或使用「开发」预设。默认视图仍按 INFO 门槛查询，避免 DEBUG 洪峰挤占 INFO 历史。
-- 入站事件 dump 与 Matcher 调度行只出现在终端 / 磁盘，不进入本页。
+- Web 不展示框架入站事件和 Matcher 调度行。
 - 需管理员登录；重启后 Web 缓冲清空。查历史请用磁盘文件或 `docker compose logs`。
 
 SSE 接口为 `GET /api/v1/logs/stream`，与 OneBot 的 HTTP / WebSocket 接入独立。FastAPI 在空闲时每 **15 秒**发送心跳，并设置 `Cache-Control: no-cache`、`X-Accel-Buffering: no`。反向代理需允许流式响应，避免对该接口缓冲，读取超时应大于心跳间隔。断线时间过长或日志量超过缓存容量时，较早日志无法补发。
@@ -133,7 +135,8 @@ except Exception:
 
 | 级别 | 用途 |
 |------|------|
-| `debug` | 轮询细节、单次检查、开发诊断 |
+| `trace` | 框架内部流程、已去除正文的入站事件标记 |
+| `debug` | Matcher 调度、轮询细节、单次检查、开发诊断 |
 | `info` | 启动、配置变更、用户可见操作结果 |
 | `success` | 可选；重大里程碑，如插件加载完成 |
 | `warning` | 可降级继续、配置缺失、重试 |
