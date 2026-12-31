@@ -11,9 +11,8 @@ export function RustPlayerCommandsTab() {
   const { form, loading, error, saving, retryLoad, updateField, handleReset, handleSubmit } =
     useRustPlayerCommands()
 
-  if (loading && !error && RUST_PLAYER_COMMAND_FIELDS.every((field) => !form[field.id])) {
-    return <PageLoading />
-  }
+  if (loading) return <PageLoading />
+  if (error) return <LoadErrorBanner message={error} onRetry={retryLoad} />
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
@@ -21,8 +20,6 @@ export function RustPlayerCommandsTab() {
         自定义 Rust 群管相关命令的触发词，保存后立即生效。关闭后该命令不再响应；已填写的触发词会保留，方便随时重新启用。触发词会与 RCON
         绑定及全局命令做冲突检测。
       </p>
-
-      {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
       <div className="space-y-3.5">
         {RUST_PLAYER_COMMAND_FIELDS.map((field) => {

@@ -168,7 +168,7 @@ Rust 群管回复为插件内置文案，不在此页。模板仍按单项保存
 |------|------|------|
 | 远控与权限 | `/rust/remote/servers` | 服务器连接、触发词、密码与允许执行 QQ |
 | 远控与权限 | `/rust/remote/groups`、`/rust/remote/friends` | 群 / 好友 RCON 总开关 |
-| 远控与权限 | `/rust/remote/commands` | 群管命令触发词 |
+| 远控与权限 | `/rust/remote/commands` | 群管命令读取成功后才可编辑，读取失败可重试。保存只提交改过的触发词或开关 |
 | 远控与权限 | `/rust/remote/custom` | 自定义远控指令 |
 | 玩家与积分 | `/rust/players/accounts` | 签到区间、在线加成、首次绑定奖励、SteamID 与积分 |
 | 玩家与积分 | `/rust/players/shop` | 积分商城商品（支持卡片网格与紧凑列表切换及本地搜索） |

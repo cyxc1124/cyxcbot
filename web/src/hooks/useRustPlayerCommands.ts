@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState, type FormEvent } from 'react'
 import { getSettings, patchSettings } from '../api/client'
-import type { Settings } from '../api/types'
+import type { CommandAliasEntry, Settings } from '../api/types'
 import {
   RUST_PLAYER_COMMAND_FIELDS,
   type RustPlayerCommandId,
@@ -21,21 +21,25 @@ export function useRustPlayerCommands() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [form, setForm] = useState<CommandForm>(() =>
-    buildForm(null, RUST_PLAYER_COMMAND_FIELDS),
-  )
+  const [savedForm, setSavedForm] = useState<CommandForm | null>(null)
+  const [form, setForm] = useState<CommandForm>({})
+
+  const applySettings = useCallback((settings: Settings) => {
+    const next = buildForm(settings, RUST_PLAYER_COMMAND_FIELDS)
+    setSavedForm(next)
+    setForm(next)
+  }, [])
 
   const load = useCallback(async () => {
     try {
-      const settings = await getSettings()
-      setForm(buildForm(settings, RUST_PLAYER_COMMAND_FIELDS))
+      applySettings(await getSettings())
       setError('')
     } catch (err) {
-      setError(formatApiError(err, '加载失败'))
+      setError(formatApiError(err, '加载失败') || '加载失败')
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [applySettings])
 
   const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load])
 
@@ -57,23 +61,32 @@ export function useRustPlayerCommands() {
   const handleSubmit = useCallback(
     async (event: FormEvent) => {
       event.preventDefault()
+      if (!savedForm || loading || error || saving) return
 
-      const payload: Settings['command_aliases'] = {}
+      const payload: Record<string, Partial<CommandAliasEntry>> = {}
       for (const field of RUST_PLAYER_COMMAND_FIELDS) {
         const value = form[field.id]
-        if (!value) continue
+        const previous = savedForm[field.id]
+        if (!value || !previous) continue
         const triggers = parseLines(value.text)
         if (value.enabled && triggers.length === 0) {
           showToast('error', `「${field.label}」已启用但未填写触发词`)
           return
         }
-        payload[field.id] = { enabled: value.enabled, triggers }
+        const change: Partial<CommandAliasEntry> = {}
+        if (value.enabled !== previous.enabled) change.enabled = value.enabled
+        if (triggers.join('\n') !== previous.text) change.triggers = triggers
+        if (Object.keys(change).length) payload[field.id] = change
+      }
+      if (!Object.keys(payload).length) {
+        showToast('info', '群管命令没有变化')
+        return
       }
 
       setSaving(true)
       try {
         const updated = await patchSettings({ command_aliases: payload })
-        setForm(buildForm(updated, RUST_PLAYER_COMMAND_FIELDS))
+        applySettings(updated)
         showToast('success', '群管命令已保存')
       } catch (err) {
         showToast('error', formatApiError(err, '保存失败'))
@@ -81,7 +94,7 @@ export function useRustPlayerCommands() {
         setSaving(false)
       }
     },
-    [form, showToast],
+    [applySettings, error, form, loading, savedForm, saving, showToast],
   )
 
   return {

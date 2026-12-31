@@ -113,7 +113,7 @@ TLS 代理应保留浏览器原始 Host。若代理改写 Host，请设置启动
 | `/ai-image/command` | AI 图片检测触发词与开关 |
 | `/ai-image/cache` | AI 图片检测缓存：缓存开关与保留上限（经设置接口保存），预览图、回复与 SHA-256 列表，修改或删除结果、清空全部（预览图经会话请求取回后以 Blob 显示） |
 | `/bilibili/parser`、`/x/parser`、`/douyin/parser` | 对应平台的群组 / 好友解析策略 |
-| `/rust/remote/servers`、`groups`、`friends`、`commands`、`custom` | Rust 远控与权限下的服务器、会话权限、命令 |
+| `/rust/remote/servers`、`groups`、`friends`、`commands`、`custom` | Rust 远控与权限下的服务器、会话权限、命令。群管命令加载成功后才可保存，仅提交修改过的触发词和开关 |
 | `/rust/players/accounts`、`/rust/players/shop` | Rust 玩家积分与绑定、积分商城 |
 | `/logs` | 实时运行日志（SSE，Cookie 会话鉴权，断线重连）。暂停期间继续接收，去重后保留最近 2000 条。重连回放的同一条日志只显示、导出一次。 |
 | `/about` | 版本与构建信息 |
