@@ -3,6 +3,7 @@ import { ApiClientError, putPassword } from '../api/client'
 import { useToast } from '../contexts/ToastContext'
 import { acceptPasswordInput, getPasswordValidationError, MIN_PASSWORD_LENGTH } from '../utils/password'
 import { PasswordInput } from './PasswordInput'
+import { ValidatedForm } from './ValidatedForm'
 
 export function ChangePasswordDialog({ username, onClose }: { username: string; onClose: () => void }) {
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -54,7 +55,7 @@ export function ChangePasswordDialog({ username, onClose }: { username: string; 
       onCancel={(event) => { if (loading) event.preventDefault() }}
       onClose={onClose}
     >
-      <form onSubmit={handleSubmit} className="space-y-4" aria-busy={loading}>
+      <ValidatedForm onSubmit={handleSubmit} className="space-y-4" aria-busy={loading}>
         <div>
           <h2 id={titleId} className="text-[17px] leading-6 font-semibold text-foreground">修改密码</h2>
           <p className="mt-1 text-[13px] text-muted-foreground">修改后，其他设备需要使用新密码重新登录。</p>
@@ -111,7 +112,7 @@ export function ChangePasswordDialog({ username, onClose }: { username: string; 
           <button type="button" className="btn-secondary" disabled={loading} onClick={() => dialogRef.current?.close()}>取消</button>
           <button type="submit" className="btn-primary" disabled={loading}>{loading ? '保存中…' : '保存密码'}</button>
         </div>
-      </form>
+      </ValidatedForm>
     </dialog>
   )
 }

@@ -5,6 +5,7 @@ import { useAuth } from '../contexts/AuthContext'
 import { AuthShell } from '../components/AuthShell'
 import { PasswordInput } from '../components/PasswordInput'
 import { Icon } from '../components/Icon'
+import { ValidatedForm, ValidatedInput } from '../components/ValidatedForm'
 import {
   getLoginPasswordValidationError,
   MIN_PASSWORD_LENGTH,
@@ -41,16 +42,16 @@ export function LoginPage() {
 
   return (
     <AuthShell subtitle="登录 Web 管理面板">
-      <form onSubmit={handleSubmit} className="space-y-4" aria-busy={loading}>
+      <ValidatedForm onSubmit={handleSubmit} className="space-y-4" aria-busy={loading}>
         <div>
           <label className="label" htmlFor="username">
             用户名
           </label>
           <div className="relative">
-            <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-icon-muted">
+            <span className="pointer-events-none absolute top-0 left-3 flex h-11 items-center text-icon-muted">
               <Icon name="user" className="size-4" />
             </span>
-            <input
+            <ValidatedInput
               id="username"
               name="username"
               className="input h-11 pl-9 text-sm"
@@ -90,7 +91,7 @@ export function LoginPage() {
           {loading ? '登录中…' : '登录'}
           {!loading && <Icon name="arrow-right" className="size-4" />}
         </button>
-      </form>
+      </ValidatedForm>
 
       {initialized === false && (
         <p className="mt-6 text-center text-xs text-muted-foreground">

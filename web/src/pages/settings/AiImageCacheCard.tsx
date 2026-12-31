@@ -3,6 +3,7 @@ import { deleteAiImageCacheEntry, getAiImageCachePreview, updateAiImageCacheEntr
 import type { AiImageCacheEntry } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { Icon } from '../../components/Icon'
+import { ValidatedForm, ValidatedTextarea } from '../../components/ValidatedForm'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import { formatDateTime, formatStorageSize } from '../../utils/format'
@@ -136,9 +137,9 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
               </p>
             )}
           </div>
-          <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void save() }}>
+          <ValidatedForm className="space-y-3" onSubmit={(event) => { event.preventDefault(); void save() }}>
             <label className="label" htmlFor={id('result')}>回复内容</label>
-            <textarea
+            <ValidatedTextarea
               id={id('result')}
               className="input min-h-64 text-sm leading-relaxed"
               value={draft}
@@ -170,7 +171,7 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
                 删除
               </button>
             </div>
-          </form>
+          </ValidatedForm>
         </div>
       )}
 

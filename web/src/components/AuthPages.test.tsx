@@ -24,6 +24,7 @@ describe.each(['login', 'setup'] as const)('%s appearance', (page) => {
 
   it('retains username validation and the correct password-manager semantics', () => {
     const html = render(page)
+    expect(html).toMatch(/<form\b[^>]*noValidate/i)
     const username = html.match(/<input\b[^>]*id="username"[^>]*>/)?.[0]
     for (const attribute of ['name="username"', 'minLength="3"', 'maxLength="64"', 'autoComplete="username"']) {
       expect(username).toContain(attribute)

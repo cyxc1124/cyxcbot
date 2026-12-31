@@ -4,6 +4,7 @@ import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { PageLoading } from './LoadingSpinner'
 import { ToggleSwitch } from './ToggleSwitch'
+import { ValidatedForm, ValidatedInput } from './ValidatedForm'
 import { useRustShopItems } from '../hooks/useRustShopItems'
 
 export function RustShopItemsTab() {
@@ -78,7 +79,7 @@ export function RustShopItemsTab() {
         {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
         {showForm && (
-          <form onSubmit={handleSubmit} className="record-card space-y-4">
+          <ValidatedForm onSubmit={handleSubmit} className="record-card space-y-4">
             <h4 className="text-sm font-semibold text-foreground">
               {editingId === null ? '添加商品' : '编辑商品'}
             </h4>
@@ -103,7 +104,7 @@ export function RustShopItemsTab() {
               </label>
               <label className="space-y-1.5">
                 <span className="block text-xs font-medium text-foreground">所需积分</span>
-                <input
+                <ValidatedInput
                   type="number"
                   min={1}
                   max={1000000}
@@ -117,7 +118,7 @@ export function RustShopItemsTab() {
               </label>
               <label className="space-y-1.5">
                 <span className="block text-xs font-medium text-foreground">排序（越小越靠前）</span>
-                <input
+                <ValidatedInput
                   type="number"
                   className="input w-full tabular-nums"
                   value={form.sort_order}
@@ -144,7 +145,7 @@ export function RustShopItemsTab() {
                 取消
               </button>
             </div>
-          </form>
+          </ValidatedForm>
         )}
 
         {!showForm && items.length === 0 && !error && (

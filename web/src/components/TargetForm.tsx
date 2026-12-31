@@ -3,6 +3,7 @@ import type { Friend, Group } from '../api/types'
 import { FriendSelector } from './FriendSelector'
 import { GroupSelector } from './GroupSelector'
 import { ToggleSwitch } from './ToggleSwitch'
+import { ValidatedForm, ValidatedInput } from './ValidatedForm'
 import type { TargetFormState, TargetType } from './targetMapping/types'
 
 interface TargetFormProps {
@@ -41,11 +42,12 @@ export function TargetForm({
           {editingId ? '编辑订阅' : '新建订阅'}
         </h3>
       </div>
-      <form onSubmit={onSubmit} className="space-y-5">
+      <ValidatedForm onSubmit={onSubmit} className="space-y-5">
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="label">{idLabel}</label>
-            <input
+            <label className="label" htmlFor="subscription-target-id">{idLabel}</label>
+            <ValidatedInput
+              id="subscription-target-id"
               className="input font-mono"
               value={form.id}
               onChange={(e) => {
@@ -136,7 +138,7 @@ export function TargetForm({
             取消
           </button>
         </div>
-      </form>
+      </ValidatedForm>
     </div>
   )
 }
