@@ -306,15 +306,24 @@ async def test_native_default_parser_off_and_master_guard_off(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["group", "c2c"])
-@pytest.mark.parametrize("failure", ["media", "cover", "permission", "url", "cancel"])
-async def test_native_rejection_or_cancellation_cleans_video(
+@pytest.mark.parametrize(
+    "failure", [None, "media", "cover", "permission", "url", "cancel"]
+)
+async def test_native_send_cleans_only_its_own_video(
     scope, failure, pipeline, tmp_path, monkeypatch
 ):
-    plugin, _, _ = pipeline
+    plugin, snapshot, _ = pipeline
     event = _event(scope, "BV1xx411c7mD")
-    path = tmp_path / "clip.mp4"
+    shared = tmp_path / "bilibili_media"
+    snapshot.link_parser_shared_media_dir = str(shared)
+    (shared / "archive").mkdir(parents=True)
+    keep = [shared / "other.mp4", shared / "archive" / "saved.txt"]
+    for other in keep:
+        other.write_bytes(b"keep")
+    path = shared / "clip.mp4"
     path.write_bytes(b"video")
-    monkeypatch.setattr(plugin, "download_bilibili_video", AsyncMock(return_value=path))
+    download = AsyncMock(return_value=path)
+    monkeypatch.setattr(plugin, "download_bilibili_video", download)
     bot = QQBot(MagicMock(), "app", _bot_info("app", "secret", False))
     calls = []
 
@@ -351,7 +360,10 @@ async def test_native_rejection_or_cancellation_cleans_video(
         if failure == "url":
             assert len(calls) == 4
             assert "https://" not in calls[-1].extract_plain_text()
+    assert download.await_args.kwargs["output_dir"] == shared
     assert not path.exists()
+    for other in keep:
+        assert other.read_bytes() == b"keep"
 
 
 @pytest.mark.asyncio

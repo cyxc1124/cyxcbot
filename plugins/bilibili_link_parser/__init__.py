@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import shutil
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -304,14 +303,11 @@ def _message_id_of(send_result: object) -> object:
 
 
 def _cleanup_temp(file_path: Path | None) -> None:
-    """发送后删除视频文件；共享目录本身不删（仅清理偶然的 bilibili_* 临时目录）。"""
+    """发送端只拥有本次下载的文件，父目录由其他任务共享。"""
     if file_path is None:
         return
     try:
-        parent = file_path.parent
         file_path.unlink(missing_ok=True)
-        if parent.name.startswith("bilibili_") and parent.exists():
-            shutil.rmtree(parent, ignore_errors=True)
     except Exception:
         logger.opt(exception=True).debug("清理 B 站临时文件失败: {}", file_path)
 
