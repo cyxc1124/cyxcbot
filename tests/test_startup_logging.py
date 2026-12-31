@@ -40,6 +40,15 @@ with (
 config = nonebot.get_driver().config
 assert config.web_secret_key == "dotenv-marker"
 assert config.sqlalchemy_database_url == os.environ["SQLALCHEMY_DATABASE_URL"]
+# Plugins may parse the same environment after terminal initialization.
+from nonebot.config import Config
+
+sink = logger.add("trace.log", level="TRACE", diagnose=False)
+try:
+    assert Config(_env_file=".env").web_secret_key == "dotenv-marker"
+    logger.trace("runtime trace active")
+finally:
+    logger.remove(sink)
 logger.log(config.log_level, "runtime logging active")
 """,
             str(root),
@@ -54,6 +63,9 @@ logger.log(config.log_level, "runtime logging active")
     )
     assert result.returncode == 0, result.stderr
     output = result.stdout + result.stderr
+    disk = (tmp_path / "trace.log").read_text(encoding="utf-8")
+    assert "runtime trace active" in disk
+    assert "dotenv-marker" not in disk
     assert "dotenv-marker" not in output
     assert "db-marker" not in output
     assert ("Current Env" in output) == (level != "WARNING")

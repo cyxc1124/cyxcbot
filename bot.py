@@ -189,6 +189,8 @@ repair_alembic_version_if_needed(_db_url)
 _configure_alembic_auto_upgrade()
 
 # NoneBot 初始化时会在 DEBUG 打印完整配置。此时只有终端 sink，临时限制到 INFO 及以上。
+# 插件可能再次解析 .env。NoneBot 2.5 的配置模块只记录带原值的解析 TRACE。
+logger.disable("nonebot.config")
 _terminal_level, _ = default_log_levels()
 with logger.contextualize(
     nonebot_log_level=max(logging.INFO, logger.level(_terminal_level).no)
