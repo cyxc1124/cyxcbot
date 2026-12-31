@@ -9,6 +9,7 @@ B站直播监控核心模块
 """
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime
 from typing import Dict, Optional, Set
 
@@ -93,8 +94,8 @@ class LiveMonitor(PollingMonitorMixin):
         self.initialized_rooms: Dict[str, bool] = {}
         # WebSocket 客户端: room_id -> DanmakuClient
         self._danmaku_clients: Dict[str, DanmakuClient] = {}
-        # 每次注册客户端时递增，用于忽略过期的 in-flight start 失败
-        self._danmaku_client_epoch: Dict[str, int] = {}
+        # 重建或移除房间后，旧任务不得删除或恢复当前客户端。
+        self._danmaku_client_epoch: Dict[str, object] = {}
         # 热重载/启动时的房间初始化与弹幕连接：放后台，避免拖住保存配置的请求
         self._reload_tasks: Set[asyncio.Task] = set()
         # aiohttp session for WebSocket
@@ -167,8 +168,8 @@ class LiveMonitor(PollingMonitorMixin):
         # 初始化API管理器
         await api_manager.init(self.config.bilibili_cookie)
 
-        # 初始化 WebSocket session
-        self._ws_session = aiohttp.ClientSession()
+        # 会话跨账号复用，只发送当前客户端显式提供的 Cookie。
+        self._ws_session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
 
         await init_card_image_downloader()
 
@@ -225,6 +226,24 @@ class LiveMonitor(PollingMonitorMixin):
         old_cookie = self.config.bilibili_cookie
         self.config = Config.from_service()
         self._delivery.retain_configured_targets(self.room_states)
+
+        cookie_changed = old_cookie != self.config.bilibili_cookie
+        if cookie_changed:
+            # 在首次 await 前撤销所有旧连接，避免逐房间建连期间旧账号仍在重连。
+            revoked, self._danmaku_clients = self._danmaku_clients, {}
+            self._danmaku_client_epoch.clear()
+            closing = asyncio.gather(
+                *(self._stop_client(key, client) for key, client in revoked.items()),
+                return_exceptions=True,
+            )
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                # 关停流程已看不到这些客户端，须在传播取消前完成回收。
+                while not closing.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(closing)
+                raise
 
         await api_manager.init(self.config.bilibili_cookie)
 
@@ -290,15 +309,13 @@ class LiveMonitor(PollingMonitorMixin):
                 await self._stop_danmaku_clients()
 
             restart_room_ids: list[str] = []
-            if (
-                not ws_toggled
-                and self.config.use_websocket
-                and old_cookie != self.config.bilibili_cookie
-            ):
+            if not ws_toggled and self.config.use_websocket:
                 restart_room_ids = [
                     room_id
                     for room_id in self._configured_room_ids()
                     if room_id not in new_room_ids
+                    and (cookie_changed or room_id in self._danmaku_client_epoch)
+                    and room_id not in self._danmaku_clients
                 ]
 
             if (
@@ -347,20 +364,18 @@ class LiveMonitor(PollingMonitorMixin):
             await run_with_concurrency(new_room_ids, self._initialize_room)
 
         for room_id in restart_room_ids:
-            if not self._should_connect_danmaku(room_id):
+            if (
+                not self._should_connect_danmaku(room_id)
+                or room_id in self._danmaku_clients
+            ):
                 continue
             try:
                 await self._restart_single_danmaku_client(room_id)
             except Exception:
                 logger.opt(exception=True).error(
-                    "房间 {} Cookie 热更新 WebSocket 客户端失败", room_id
+                    "房间 {} 重建 WebSocket 客户端失败，继续使用 API 轮询", room_id
                 )
             await asyncio.sleep(LIVE_DANMAKU_CLIENT_START_GAP_SECONDS)
-        if restart_room_ids:
-            logger.info(
-                "直播监控 Cookie 已变更，已更新 {} 个 WebSocket 客户端",
-                len(restart_room_ids),
-            )
 
         connect_ids = self._configured_room_ids() if start_all else new_room_ids
         for room_id in connect_ids:
@@ -463,24 +478,32 @@ class LiveMonitor(PollingMonitorMixin):
             # 避免同时连接过多
             await asyncio.sleep(LIVE_DANMAKU_CLIENT_START_GAP_SECONDS)
 
+    @staticmethod
+    async def _stop_client(room_id: str, client: DanmakuClient) -> None:
+        try:
+            await client.stop()
+        except Exception:
+            logger.opt(exception=True).warning("停止房间 {} 弹幕客户端时出错", room_id)
+
     async def _restart_single_danmaku_client(self, room_id: str) -> None:
-        """停止并重建单个房间的弹幕客户端（凭据变更等场景）。"""
+        """同一身份重建失败时，仅允许当前轮次恢复原连接。"""
         old_client = self._danmaku_clients.pop(room_id, None)
+        epoch = self._danmaku_client_epoch[room_id] = object()
         try:
             await self._start_single_danmaku_client(room_id)
         except BaseException:
-            if old_client is not None:
+            if (
+                old_client is not None
+                and self._danmaku_client_epoch.get(room_id) is epoch
+                and self._should_connect_danmaku(room_id)
+                and room_id not in self._danmaku_clients
+            ):
                 self._danmaku_clients[room_id] = old_client
+                old_client = None
             raise
-
-        if old_client:
-            try:
-                await old_client.stop()
-                logger.debug("房间 {} WebSocket 监控已停止（凭据变更）", room_id)
-            except Exception:
-                logger.opt(exception=True).warning(
-                    "停止房间 {} 弹幕客户端时出错", room_id
-                )
+        finally:
+            if old_client is not None:
+                await self._stop_client(room_id, old_client)
 
     async def _start_single_danmaku_client(self, room_id: str):
         """启动单个房间的弹幕客户端"""
@@ -505,32 +528,28 @@ class LiveMonitor(PollingMonitorMixin):
         client.on_live = on_live
         client.on_preparing = on_preparing
 
-        start_epoch = self._danmaku_client_epoch.get(room_id, 0) + 1
-        self._danmaku_client_epoch[room_id] = start_epoch
+        start_epoch = self._danmaku_client_epoch.setdefault(room_id, object())
         self._danmaku_clients[room_id] = client
         try:
             await client.start()
-        except Exception:
+        except BaseException:
             # 仅移除本次 epoch 仍有效的注册，避免 Cookie 热重载等场景下
             # 过期的 in-flight 启动失败误删已替换或已恢复的旧客户端。
             if (
-                self._danmaku_client_epoch.get(room_id) == start_epoch
+                self._danmaku_client_epoch.get(room_id) is start_epoch
                 and self._danmaku_clients.get(room_id) is client
             ):
                 self._danmaku_clients.pop(room_id, None)
+                await self._stop_client(room_id, client)
             raise
+        if self._danmaku_clients.get(room_id) is not client:
+            return
         logger.debug("房间 {} WebSocket 监控已启动", room_id)
 
     async def _stop_danmaku_clients(self):
         """停止所有弹幕客户端"""
         for room_id, client in list(self._danmaku_clients.items()):
-            try:
-                await client.stop()
-                logger.debug("房间 {} 弹幕客户端已停止", room_id)
-            except Exception:
-                logger.opt(exception=True).warning(
-                    "停止房间 {} 弹幕客户端时出错", room_id
-                )
+            await self._stop_client(room_id, client)
         self._danmaku_clients.clear()
         self._danmaku_client_epoch.clear()
         logger.info("所有 WebSocket 客户端已停止")

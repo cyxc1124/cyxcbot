@@ -159,6 +159,7 @@ class DanmakuClient:
         self._danmu_info: Dict[str, Any] = DEFAULT_DANMU_INFO
         self._host_index = 0
         self._running = False
+        self._startup_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._message_task: Optional[asyncio.Task] = None
         self._reconnect_task: Optional[asyncio.Task] = None
@@ -247,14 +248,27 @@ class DanmakuClient:
             bool(self._buvid),
         )
 
-        try:
+        async def open_connection() -> None:
             await self._update_danmu_info()
             await self._connect()
+
+        # 独立取消旧身份的握手，避免把逐个启动其他房间的任务一起取消。
+        self._startup_task = asyncio.create_task(open_connection())
+        try:
+            await self._startup_task
+            if not self._running:
+                return
             logger.info("房间 {} 弹幕客户端已启动", self.room_id)
+        except asyncio.CancelledError:
+            if not self._running and not asyncio.current_task().cancelling():
+                return
+            raise
         except Exception:
             logger.opt(exception=True).error("房间 {} 弹幕客户端启动失败", self.room_id)
             self._running = False
             raise
+        finally:
+            self._startup_task = None
 
     async def stop(self) -> None:
         """停止弹幕客户端"""
@@ -265,6 +279,11 @@ class DanmakuClient:
         self._running = False
 
         # 取消任务
+        if self._startup_task and not self._startup_task.done():
+            self._startup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._startup_task
+
         if self._heartbeat_task:
             self._heartbeat_task.cancel()
             with suppress(asyncio.CancelledError):
