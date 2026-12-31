@@ -30,10 +30,13 @@ from shared.config.ai_image import (
 from shared.config.command_aliases import (
     DEFAULT_EXTRA_PREFIXES,
     command_prefixes,
+    merge_partial_command_aliases,
     normalize_command_aliases,
     normalize_extra_prefixes,
     serialize_command_aliases,
+    validation_error,
 )
+from shared.config.command_conflicts import new_rcon_command_conflict
 from shared.config.douyin_link_parser_policy import (
     DouyinLinkParserGroupPolicyRecord,
     DouyinLinkParserUserPolicyRecord,
@@ -659,14 +662,18 @@ class ConfigService:
                     saved = await policy.apply_policy_update(session, values, current)
                     values = {**values, policy.VERSION_KEY: str(saved.version)}
                     on_commit(session, lambda: self.observe_push_policy(saved))
-                for key, value in values.items():
-                    row = await session.get(SystemSetting, key)
-                    if row:
-                        row.value = value
-                    else:
-                        session.add(SystemSetting(key=key, value=value))
+                await self._write_settings(session, values)
 
         return decision
+
+    @staticmethod
+    async def _write_settings(session, values: dict[str, str]) -> None:
+        for key, value in values.items():
+            row = await session.get(SystemSetting, key)
+            if row:
+                row.value = value
+            else:
+                session.add(SystemSetting(key=key, value=value))
 
     async def _read_bilibili_accounts(self) -> tuple[BilibiliAccount, ...]:
         return load_accounts(
@@ -764,7 +771,48 @@ class ConfigService:
             await self.set_settings({PROXIES_KEY: stored})
         await self.reload()
 
-    async def set_settings_with_proxy_check(self, values: dict[str, str]) -> None:
+    async def _merge_command_settings(self, session, patch: dict) -> dict[str, str]:
+        from shared.db.setting_lock import lock_setting
+
+        # 只改前缀也必须和别名共用同一把锁。上一次提交后的热重载可能还没完成。
+        await lock_setting(session, "command_aliases", "{}")
+        settings, _ = await self._load_settings(session)
+        current = AppConfigSnapshot(
+            command_aliases=settings["command_aliases"],
+            command_extra_prefixes=settings["command_extra_prefixes"],
+            rust_rcon_bindings=await self._load_rust_rcon_bindings(session),
+            rust_rcon_custom_commands=await self._load_rust_rcon_custom_commands(
+                session
+            ),
+        )
+        prefixes = (
+            normalize_extra_prefixes(patch["command_extra_prefixes"])
+            if "command_extra_prefixes" in patch
+            else current.command_extra_prefixes
+        )
+        aliases = normalize_command_aliases(
+            merge_partial_command_aliases(
+                serialize_command_aliases(current.command_aliases),
+                patch.get("command_aliases", {}),
+            )
+        )
+        error = validation_error(aliases, prefixes) or new_rcon_command_conflict(
+            aliases, current, prefixes
+        )
+        if error:
+            raise ValueError(error)
+        updates = {}
+        if "command_aliases" in patch:
+            updates["command_aliases"] = json.dumps(
+                serialize_command_aliases(aliases), ensure_ascii=False
+            )
+        if "command_extra_prefixes" in patch:
+            updates["command_extra_prefixes"] = json.dumps(prefixes, ensure_ascii=False)
+        return updates
+
+    async def set_settings_with_proxy_check(
+        self, values: dict[str, str], *, command_patch: dict | None = None
+    ) -> None:
         """Write settings; feature proxy ids in ``values`` must exist when written."""
         async with self._proxy_lock:
             known = proxy_ids(await self.get_setting(PROXIES_KEY))
@@ -773,7 +821,14 @@ class ConfigService:
                 for key in FEATURE_PROXY_KEYS
             ):
                 raise ValueError("所选代理不存在，请刷新页面后重新选择")
-            await self.set_settings(values)
+            if not command_patch:
+                await self.set_settings(values)
+                return
+            if values.keys() & policy.FIELDS or policy.VERSION_KEY in values:
+                raise ValueError("推送设置需独立保存")
+            async with get_session() as session, session.begin():
+                commands = await self._merge_command_settings(session, command_patch)
+                await self._write_settings(session, {**values, **commands})
 
     async def _load_settings(self, session) -> tuple[dict, policy.Policy]:
         result: dict = {}
