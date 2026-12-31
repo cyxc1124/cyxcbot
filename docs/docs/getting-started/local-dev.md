@@ -10,7 +10,7 @@ sidebar_position: 6
 
 前端开发与 Windows 本地打包统一使用 Node.js **26 LTS（26.13.0+，26.x）**。使用 nvm 时，在仓库根目录运行 `nvm install`、`nvm use`。安装与构建使用本仓库的 CA 包装器，Playwright 使用官方随包的 Node。
 
-动态截图和抖音扫码使用 Playwright 1.66.0 与完整的 Chromium 160。已有源码环境升级时，重新执行第 2、3 步并重启机器人。可运行 `./.venv/bin/python scripts/check_tls_artifacts.py` 验证 Node 的 CA 信任库、Chromium 的证书校验与截图功能。
+动态截图和抖音扫码使用 Playwright 1.66.1 与完整的 Chromium 161。已有源码环境升级时，即使已安装 Chromium 160，也需要重新执行第 2、3 步并重启机器人。可运行 `./.venv/bin/python scripts/check_tls_artifacts.py` 验证 Node 的 CA 信任库、Chromium 的证书校验与截图功能。
 
 ```bash
 # 1. 创建虚拟环境
