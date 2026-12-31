@@ -21,11 +21,12 @@ export function computePolicyAfterToggle(
     if (!restrict) {
       return { restrict: false, enabled_ids: [] }
     }
-    const nextEnabled = [...new Set([...enabledIds, itemId])]
-    if (listComplete && nextEnabled.length >= allIds.length) {
+    const nextEnabled = new Set(enabledIds).add(itemId)
+    // 白名单可能保留已离开群组或已删除好友的 ID。
+    if (listComplete && allIds.length > 0 && allIds.every((id) => nextEnabled.has(id))) {
       return { restrict: false, enabled_ids: [] }
     }
-    return { restrict: true, enabled_ids: nextEnabled }
+    return { restrict: true, enabled_ids: [...nextEnabled] }
   }
 
   if (!restrict) {
