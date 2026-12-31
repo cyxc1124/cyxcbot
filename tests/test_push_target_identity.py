@@ -15,6 +15,7 @@ from test_push_queue import isolated_push_db as _isolated_push_db
 
 from admin import deps
 from admin.api.v1 import targets
+from admin.services import target_metadata
 from shared.config import service
 from shared.db.models import (
     DynamicMonitorState,
@@ -36,6 +37,7 @@ from shared.push.live_sources import (
 )
 from shared.push.pin_origins import pin_origins_with_receipts
 from shared.push.subscriptions import capture_subscriptions
+from utils.x_api import XUser
 
 isolated_push_db = _isolated_push_db
 
@@ -60,6 +62,109 @@ async def target_api(isolated_push_db, monkeypatch):
 
 def _revision(row):
     return {k: row[k] for k in ("created_at", "updated_at")}
+
+
+@pytest.fixture
+def x_profile_jobs(target_api, monkeypatch):
+    _, session, _ = target_api
+    monkeypatch.setattr("nonebot_plugin_orm.get_session", session)
+    monkeypatch.setattr(target_metadata, "_x_profile_attempts", {})
+    pending = []
+    monkeypatch.setattr(
+        targets, "spawn_background_task", lambda _, coro: pending.append(coro)
+    )
+    return pending
+
+
+@pytest.mark.parametrize("change", ["rename", "edit", "replace", "unchanged"])
+async def test_x_list_profile_fill_only_updates_original_revision(
+    target_api, x_profile_jobs, monkeypatch, change
+):
+    client, session, cfg = target_api
+    lookup = AsyncMock(return_value=XUser("42", "alice", "Alice"))
+    monkeypatch.setattr(target_metadata, "resolve_x_user", lookup)
+
+    async with session() as db, db.begin():
+        db.add(XTarget(username="alice", name="Manual"))
+    (original,) = (await client.get("/x-targets")).json()
+    assert original["x_user_id"] is None
+    url = f"/x-targets/{original['id']}"
+
+    if change == "rename":
+        monkeypatch.setattr(
+            targets, "resolve_x_target_name", AsyncMock(return_value=("Bob", "77"))
+        )
+        result = await client.patch(
+            url, params=_revision(original), json={"username": "bob", "name": "Bob"}
+        )
+        assert result.status_code == 200
+    elif change == "edit":
+        async with session() as db, db.begin():
+            target = await db.get(XTarget, original["id"])
+            target.at_all = True
+    elif change == "replace":
+        # 同一主键和用户名被复用，保留相同更新时间以单独验证创建时间。
+        async with session() as db, db.begin():
+            target = await db.get(XTarget, original["id"])
+            await db.delete(target)
+            await db.flush()
+            db.add(
+                XTarget(
+                    id=target.id,
+                    username=target.username,
+                    name=target.name,
+                    created_at=target.created_at + timedelta(seconds=1),
+                    updated_at=target.updated_at,
+                )
+            )
+
+    before = (await client.get(url)).json()
+    await x_profile_jobs.pop()
+    lookup.assert_awaited_once_with("alice")
+    after = (await client.get(url)).json()
+    if change == "unchanged":
+        assert (after["name"], after["x_user_id"]) == ("Manual", "42")
+        assert after["updated_at"] != original["updated_at"]
+    else:
+        assert after == before
+    if change == "rename":
+        assert (after["username"], after["name"], after["x_user_id"]) == (
+            "bob",
+            "Bob",
+            "77",
+        )
+        assert (await cfg.load()).x_user_ids == {"bob": "77"}
+
+
+async def test_x_list_profile_fill_checks_account_before_filling_missing_name(
+    target_api, x_profile_jobs, monkeypatch
+):
+    client, session, _ = target_api
+    profiles = {
+        "alice": XUser("42", "Alice", "Alice Smith"),
+        "bob": XUser("77", "other", "Other account"),
+        "eve": XUser("99", "eve", "New holder"),
+    }
+    monkeypatch.setattr(
+        target_metadata, "resolve_x_user", AsyncMock(side_effect=profiles.get)
+    )
+    async with session() as db, db.begin():
+        db.add_all(
+            [
+                XTarget(username="alice", user_id="42"),
+                XTarget(username="bob", user_id="77"),
+                XTarget(username="eve", user_id="88"),
+            ]
+        )
+    await client.get("/x-targets")
+    await x_profile_jobs.pop()
+    async with session() as db:
+        rows = await db.scalars(select(XTarget))
+        assert {row.username: (row.name, row.user_id) for row in rows} == {
+            "alice": ("Alice Smith", "42"),
+            "bob": (None, "77"),
+            "eve": (None, "88"),
+        }
 
 
 async def _pending(store, room, *groups):

@@ -894,9 +894,7 @@ async def list_x_targets(_: AdminUser):
             )
             targets = (await session.scalars(stmt)).all()
             response = [_x_to_response(t) for t in targets]
-            missing = [
-                (t.id, t.username) for t in targets if not t.name or not t.user_id
-            ]
+            missing = [t for t in response if not t.name or not t.x_user_id]
 
     if missing:
         spawn_background_task(
