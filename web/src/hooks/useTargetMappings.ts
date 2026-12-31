@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   createDynamicTarget,
   createLiveTarget,
@@ -21,7 +21,6 @@ import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
 import { useLoadingOnKeyChange } from './useLoadingOnKeyChange'
 import { useMountAsync } from './useMountAsync'
-import { createRetryHandler } from '../utils/retryLoad'
 import {
   emptyForm,
   formFromTarget,
@@ -67,9 +66,12 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const { idLabel, targetLabel, nameSource } = targetTypeMeta(type)
 
+  const latestLoad = useRef(0)
   const load = useCallback(async () => {
+    const request = ++latestLoad.current
     try {
       const [g, f, items] = await Promise.all([getGroups(), getFriends(), fetchTargets(type)])
+      if (request !== latestLoad.current) return
       setGroups(g)
       setFriends(f)
       setTargets(items)
@@ -79,13 +81,16 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
       })
       setError('')
     } catch (err) {
-      setError(formatApiError(err, '加载失败'))
+      if (request === latestLoad.current) setError(formatApiError(err, '加载失败'))
     } finally {
-      setLoading(false)
+      if (request === latestLoad.current) setLoading(false)
     }
   }, [type, setLoading])
 
-  const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load, setLoading])
+  const retryLoad = useCallback(() => {
+    setLoading(true)
+    void load()
+  }, [load, setLoading])
 
   const notifyTargetsChanged = useCallback(async () => {
     if (onTargetsChanged) {
@@ -95,8 +100,10 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   useMountAsync(load)
 
-  const selectedTarget =
-    selectedId !== null ? targets.find((t) => t.id === selectedId) ?? null : null
+  const selectedTarget = useMemo(
+    () => selectedId !== null ? targets.find((t) => t.id === selectedId) ?? null : null,
+    [selectedId, targets],
+  )
 
   const resetForm = useCallback(() => {
     setShowForm(false)
@@ -241,7 +248,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : '更新失败')
     } finally {
-      setTogglingId(null)
+      setTogglingId((id) => id === target.id ? null : id)
     }
   }
 
@@ -260,7 +267,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : '更新失败')
     } finally {
-      setTogglingId(null)
+      setTogglingId((id) => id === target.id ? null : id)
     }
   }
 
@@ -275,7 +282,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     } catch (err) {
       showToast('error', formatApiError(err, '更新用户资料失败'))
     } finally {
-      setRefreshingId(null)
+      setRefreshingId((id) => id === target.id ? null : id)
     }
   }
 

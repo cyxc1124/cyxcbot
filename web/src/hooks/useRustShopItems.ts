@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useRef, useState, type FormEvent } from 'react'
 import {
   createRustShopItem,
   deleteRustShopItem,
@@ -8,7 +8,6 @@ import {
 import type { RustShopItem } from '../api/types'
 import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
-import { createRetryHandler } from '../utils/retryLoad'
 import { useMountAsync } from './useMountAsync'
 
 export interface RustShopFormState {
@@ -52,19 +51,25 @@ export function useRustShopItems() {
   const [deleteTarget, setDeleteTarget] = useState<RustShopItem | null>(null)
   const [deleting, setDeleting] = useState(false)
 
+  const latestLoad = useRef(0)
   const load = useCallback(async () => {
+    const request = ++latestLoad.current
     try {
       const data = await getRustShopItems()
+      if (request !== latestLoad.current) return
       setItems(data.items)
       setError('')
     } catch (err) {
-      setError(formatApiError(err, '加载失败'))
+      if (request === latestLoad.current) setError(formatApiError(err, '加载失败'))
     } finally {
-      setLoading(false)
+      if (request === latestLoad.current) setLoading(false)
     }
   }, [])
 
-  const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load])
+  const retryLoad = useCallback(() => {
+    setLoading(true)
+    void load()
+  }, [load])
 
   useMountAsync(load)
 
@@ -149,7 +154,7 @@ export function useRustShopItems() {
       } catch (err) {
         showToast('error', formatApiError(err, '更新失败'))
       } finally {
-        setTogglingId(null)
+        setTogglingId((id) => id === item.id ? null : id)
       }
     },
     [load, showToast],
