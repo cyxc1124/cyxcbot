@@ -108,7 +108,7 @@ describe('logsDisplay', () => {
     expect(merged.map((item) => item.entry_id)).toEqual([1, 2, 3])
   })
 
-  it('mergeLogs keeps order when websocket replays REST history', () => {
+  it('mergeLogs keeps order when SSE replays REST history', () => {
     const prev = Array.from({ length: DISPLAY_MAX }, (_, i) => entry(i + 1))
     const replay = Array.from({ length: DISPLAY_MAX }, (_, i) => entry(i + 1))
     const merged = mergeLogs(prev, replay)
@@ -166,10 +166,30 @@ describe('logsDisplay', () => {
     expect(buffer).toEqual([entry(0)])
   })
 
-  it('keeps buffered replays for the existing resume deduplication', () => {
-    const displayed = [entry(1), entry(2)]
-    const buffer = appendToLogBuffer([entry(2)], [entry(3)])
-    expect(mergeLogs(displayed, buffer).map((item) => item.entry_id)).toEqual([1, 2, 3])
+  it('shows and exports a paused row only once when SSE replays it on reconnect', () => {
+    const displayed = [entry(1)]
+    let buffer = appendToLogBuffer([], [entry(2)])
+    for (const item of [entry(1), entry(2), entry(3)]) {
+      buffer = appendToLogBuffer(buffer, [item])
+    }
+    const resumed = mergeLogs(displayed, buffer)
+    expect(resumed).toEqual([entry(1), entry(2), entry(3)])
+    expect(serializeLogs(resumed).match(/message-2/g)).toHaveLength(1)
+  })
+
+  it('deduplicates the pending batch before trimming paused history', () => {
+    const full = Array.from({ length: DISPLAY_MAX }, (_, i) => entry(i))
+    const next = entry(DISPLAY_MAX)
+    const buffer = appendToLogBuffer(full, [entry(0), next, next, entry(1)])
+    expect(buffer).toEqual([...full.slice(1), next])
+    expect(appendToLogBuffer(buffer, [entry(1)])).toBe(buffer)
+  })
+
+  it('keeps only the new session when the server restarts during a pause', () => {
+    const next = entry(1, 'new-session')
+    const buffer = appendToLogBuffer([entry(2)], [entry(3), next, next])
+    expect(buffer).toEqual([next])
+    expect(mergeLogs([entry(1)], buffer)).toEqual([next])
   })
 
   it('starts a fresh buffer after clearing paused logs', () => {
