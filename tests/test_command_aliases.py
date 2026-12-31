@@ -276,6 +276,14 @@ def test_match_plain_bare_trigger_still_matches_when_prefix_overlaps_it(
     assert match_plain("sstatus", "status", config)
 
 
+@pytest.mark.parametrize("mentioned", [False, True])
+def test_ai_alias_casefold_keeps_other_commands_case_sensitive(mentioned) -> None:
+    config = normalize_command_aliases({"ai_image_detect": {"triggers": ["Ai吗"]}})
+    assert match_plain("!AI吗", "ai_image_detect", config, is_tome=mentioned)
+    assert not match_plain("!STATUS", "status", config, is_tome=mentioned)
+    assert config["ai_image_detect"].triggers == ["Ai吗"]
+
+
 def test_match_plain_at_bot_fuzzy_prefix_suffix() -> None:
     config = default_config()
     assert match_plain("最新动态呀", "dynamic_query_latest", config, is_tome=True)

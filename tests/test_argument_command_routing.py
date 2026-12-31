@@ -72,13 +72,7 @@ async def test_rcon_prefix_remainder_collisions_use_concrete_group_inputs(
     from shared.config.rust_rcon import RustRconBindingRecord
     from shared.config.rust_rcon_custom import RustRconCustomCommandRecord
 
-    aliases = normalize_command_aliases(
-        {
-            cid: {"enabled": cid == "status", "triggers": ["status"]}
-            for cid in COMMAND_DEFAULTS
-        }
-    )
-    snap = _command_snapshot(aliases)
+    snap = _command_snapshot(normalize_command_aliases({}))
     snap.rust_rcon_bindings = [
         RustRconBindingRecord(
             id=1,
@@ -166,11 +160,119 @@ async def test_rcon_prefix_remainder_collisions_use_concrete_group_inputs(
             event,
         )
         await _run(rcon_plugin.handle_rust_rcon, bot, event)
-        assert status_finish.await_count == (index if edit_alias else 1)
+        assert status_finish.await_count == int(not expected)
         assert rcon_finish.await_count == int(expected)
         assert execute.await_count == int(expected and (custom or " " in text))
         if execute.await_count:
             assert execute.await_args.args[-1] == "status"
+
+
+@pytest.mark.parametrize("scope", ["onebot-group", "onebot-private"])
+@pytest.mark.parametrize(
+    "text,expected_command",
+    [("!status", None), ("!.status", ""), ("!.status !status", "!status")],
+)
+async def test_distinct_prefixed_rcon_and_status_aliases(scope, text, expected_command):
+    from shared.config.command_aliases import command_aliases_for_event, match_plain
+    from shared.config.rust_rcon import RustRconBindingRecord
+    from shared.config.rust_rcon_policy import (
+        RustRconUserPolicyRecord,
+        match_rcon_invocation,
+    )
+
+    snap = _command_snapshot(
+        normalize_command_aliases({"status": {"triggers": ["!status"]}})
+    )
+    snap.command_extra_prefixes = ["!", "."]
+    snap.rust_rcon_user_policies = {"123": RustRconUserPolicyRecord("123", True)}
+    binding = RustRconBindingRecord(
+        id=1,
+        alias=".status",
+        host="localhost",
+        port=28016,
+        password="",
+        allowed_qq_ids=("123",),
+    )
+    snap.rust_rcon_bindings = [binding]
+    event = _event(text, scope)
+    scoped = await command_aliases_for_event(snap, _actor(), event)
+    assert match_plain(text, "status", scoped, is_tome=scope == "onebot-group") == (
+        expected_command is None
+    )
+    assert match_rcon_invocation(snap, event) == (
+        None if expected_command is None else (binding, expected_command)
+    )
+
+
+@pytest.mark.parametrize("custom", [False, True], ids=["binding", "custom"])
+@pytest.mark.parametrize(
+    "mode,builtin,executed",
+    [
+        ("allowed", False, True),
+        ("denied", False, False),
+        ("group_disabled", True, False),
+        ("binding_disabled", True, False),
+        ("no_mention", False, False),
+        ("private", False, True),
+        ("private_disabled", False, False),
+    ],
+)
+async def test_rcon_status_tail_respects_scope_and_allowlist(
+    monkeypatch, custom, mode, builtin, executed
+):
+    import plugins.rust_rcon as rcon_plugin
+    from plugins.status_check import status_checker
+    from shared.config.rust_rcon import RustRconBindingRecord
+    from shared.config.rust_rcon_custom import RustRconCustomCommandRecord
+    from shared.config.rust_rcon_policy import RustRconUserPolicyRecord
+
+    snap = _command_snapshot(normalize_command_aliases({}))
+    if mode == "group_disabled":
+        snap.rust_rcon_group_policies = {}
+    if mode == "private":
+        snap.rust_rcon_user_policies = {"123": RustRconUserPolicyRecord("123", True)}
+    allowed = () if mode == "denied" else ("123",)
+    snap.rust_rcon_bindings = [
+        RustRconBindingRecord(
+            id=1,
+            alias="rcon1",
+            host="localhost",
+            port=28016,
+            password="",
+            enabled=mode != "binding_disabled",
+            allowed_qq_ids=("999",) if custom else allowed,
+        )
+    ]
+    if custom:
+        snap.rust_rcon_custom_commands = [
+            RustRconCustomCommandRecord(
+                id=1,
+                name="查服",
+                template="status",
+                binding_id=1,
+                allowed_qq_ids=allowed,
+            )
+        ]
+    service = SimpleNamespace(get_snapshot=lambda: snap)
+    for module in (rcon_plugin, status_checker):
+        monkeypatch.setattr(module, "get_config_service", lambda: service)
+    status = AsyncMock(return_value="机器人状态")
+    execute = AsyncMock(return_value="RCON 状态")
+    monkeypatch.setattr(status_checker, "get_bot_status", status)
+    monkeypatch.setattr(rcon_plugin, "execute_rcon_command", execute)
+    for matcher in (status_checker.status_cmd, rcon_plugin.rust_rcon_cmd):
+        monkeypatch.setattr(matcher, "finish", AsyncMock(side_effect=FinishedException))
+    private = mode.startswith("private")
+    event = _event(
+        "查服 status" if custom else "rcon1 status",
+        "onebot-private" if private else "onebot-group",
+    )
+    event.is_tome.return_value = mode != "no_mention"
+    bot = _actor()
+    await _run(status_checker.handle_status_command, bot, event)
+    await _run(rcon_plugin.handle_rust_rcon, bot, event)
+    assert status.await_count == int(builtin)
+    assert execute.await_count == int(executed and not (custom and private))
 
 
 @pytest.mark.asyncio

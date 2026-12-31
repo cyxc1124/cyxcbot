@@ -14,7 +14,6 @@ from shared.adapter.inbound import is_group_event, is_tome, plaintext_of
 from shared.adapter.outbound import send_event_message
 from shared.config.ai_image import VisionProviderRecord, detection_fingerprint
 from shared.config.command_aliases import (
-    CommandAliasEntry,
     command_aliases_for_event,
     match_plain,
     resolve_entry,
@@ -57,18 +56,11 @@ async def is_ai_image_command(bot: Bot, event: MessageEvent) -> bool:
     entry = aliases.get(COMMAND_ID)
     if entry is None or not entry.enabled:
         return False
-    # 触发词不区分英文大小写，保留 ai吗 / AI吗 / Ai吗 都能触发的习惯。
-    folded = {
-        **aliases,
-        COMMAND_ID: CommandAliasEntry(
-            enabled=True, triggers=[trigger.casefold() for trigger in entry.triggers]
-        ),
-    }
     # 只在引用消息时放宽为开头/结尾匹配；「ai吗」是常见句尾，「@机器人 你是ai吗」不应触发。
     return match_plain(
-        plaintext_of(event).casefold(),
+        plaintext_of(event),
         COMMAND_ID,
-        folded,
+        aliases,
         is_tome=event.reply is not None and is_group_event(event) and is_tome(event),
     )
 

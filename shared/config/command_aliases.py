@@ -207,7 +207,10 @@ async def _scope_command_aliases(
         plaintext_of,
         user_id_of,
     )
-    from shared.config.rust_rcon_policy import is_rust_rcon_enabled
+    from shared.config.rust_rcon_policy import (
+        is_rust_rcon_enabled,
+        match_rcon_invocation,
+    )
     from shared.dynamic_subscription import (
         is_group_dynamic_subscribed,
         is_user_dynamic_subscribed,
@@ -219,6 +222,9 @@ async def _scope_command_aliases(
     from shared.status_check_policy import is_status_check_allowed
 
     config = snapshot.command_aliases
+    if match_rcon_invocation(snapshot, event) is not None:
+        # 即使发送者不在 RCON 白名单内，也不能把参数当成群命令再次处理。
+        return {cid: CommandAliasEntry(enabled=False) for cid in COMMAND_DEFAULTS}
     allowed = set()
     if await is_status_check_allowed(bot, event, snapshot):
         allowed.add("status")
@@ -655,6 +661,10 @@ def match_plain(
     if not entry.enabled or not entry.triggers:
         return False
     text = text.strip()
+    if command_id == "ai_image_detect":
+        # 保存 RCON 名称时也按检测插件的大小写规则匹配，避免修改共享快照。
+        text = text.casefold()
+        entry = CommandAliasEntry(triggers=[t.casefold() for t in entry.triggers])
     if is_tome:
         own_best = _best_own_match_length(text, entry)
         if own_best is None:

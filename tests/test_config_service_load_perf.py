@@ -1414,7 +1414,9 @@ async def test_settings_rejects_reverse_prefix_required_argument_overlap(
         ("status", "!!status", ["!"], ["!", "!!"], True),
         ("!rcon1 status", "rcon1", [], ["!"], True),
         ("con1 status", "rcon1", [], ["r"], True),
-        ("!status", ".status", [], ["!", "."], True),
+        # 只剥一层前缀。`!.status !status` 里的 `!status` 是参数，整句 `!.status` 才会与绑定重叠。
+        ("!status", ".status", [], ["!", "."], False),
+        ("!.status", ".status", [], ["!", "."], True),
         ("status", "!status", [], ["!", "!sta"], True),
         ("status", "!status", ["!"], [], False),
         ("status", "status", [], ["~"], True),
@@ -1556,8 +1558,13 @@ async def test_prefix_only_patch_preserves_legacy_group_only_custom_collision(
 @pytest.mark.parametrize(
     "cid,trigger,name,old_prefixes,new_prefixes,enabled,parent_enabled,rejected",
     [
-        ("status", "status", "server", [], ["$"], True, True, True),
-        ("live_monitor_list", "list", "server", [], ["$"], True, True, True),
+        # $server status 和 $server list 的参数只由 RCON 处理。
+        ("status", "status", "server", [], ["$"], True, True, False),
+        ("live_monitor_list", "list", "server", [], ["$"], True, True, False),
+        ("status", "$server status", "server", [], ["$"], True, True, True),
+        ("ai_image_detect", "!Ai吗", "AI吗", [], ["!"], True, True, True),
+        ("ai_image_detect", "!Ai吗", "AI吗", [], ["!"], False, True, False),
+        ("status", "!status", "STATUS", [], ["!"], True, True, False),
         ("status", "status", "server", ["$"], [], True, True, False),
         ("status", "status", "server", ["$"], ["$"], True, True, False),
         ("rust_player_bind", "!bind", "bind", ["!"], ["!", "$"], True, True, False),
@@ -2141,6 +2148,71 @@ async def test_rcon_crud_rejects_only_new_builtin_grammar_collisions(
         reload.assert_awaited_once()
         if operation == "delete":
             assert await rows() == []
+
+
+@pytest.mark.asyncio
+async def test_rcon_crud_with_default_builtin_commands(db_context, monkeypatch):
+    from fastapi import HTTPException
+
+    from admin.api.v1 import rust_rcon as bindings
+    from admin.api.v1 import rust_rcon_custom as custom
+    from admin.schemas.rust_rcon import RustRconBindingCreate, RustRconBindingUpdate
+    from admin.schemas.rust_rcon_custom import (
+        RustRconCustomCommandCreateRequest,
+        RustRconCustomCommandUpdateRequest,
+    )
+    from shared.config.command_aliases import default_config
+
+    _, factory, ConfigService, *_ = db_context
+    service = ConfigService()
+    monkeypatch.setattr("shared.config.service.get_session", lambda: factory())
+    for module in (bindings, custom):
+        monkeypatch.setattr(module, "get_session", lambda: factory())
+        monkeypatch.setattr(module, "get_config_service", lambda: service)
+    monkeypatch.setattr(bindings, "encrypt_value", lambda value: "")
+    await service.load()
+    assert service.get_snapshot().command_aliases == default_config()
+    server = await bindings.create_rust_rcon_binding(
+        RustRconBindingCreate(
+            alias="rcon1",
+            host="localhost",
+            password="test-only",
+            allowed_qq_ids=["123"],
+        ),
+        None,
+    )
+    command = await custom.create_rust_rcon_custom_command(
+        RustRconCustomCommandCreateRequest(
+            name="查服", template="status", binding_id=server.id, allowed_qq_ids=["123"]
+        ),
+        None,
+    )
+    assert server.enabled and command.enabled
+    for change in (
+        {"alias": "east"},
+        {"enabled": False},
+        {"enabled": True},
+        {"host": "127.0.0.1"},
+    ):
+        server = await bindings.update_rust_rcon_binding(
+            server.id, RustRconBindingUpdate(**change), None
+        )
+    assert server.enabled and server.alias == "east" and server.host == "127.0.0.1"
+    for change in ({"name": "查在线"}, {"enabled": False}, {"enabled": True}):
+        command = await custom.update_rust_rcon_custom_command(
+            command.id, RustRconCustomCommandUpdateRequest(**change), None
+        )
+    assert command.enabled and command.name == "查在线"
+    for alias in ("status", "AI吗"):
+        with pytest.raises(HTTPException, match="冲突"):
+            await bindings.update_rust_rcon_binding(
+                server.id, RustRconBindingUpdate(alias=alias), None
+            )
+    for name in ("监控列表", "Ai吗？"):
+        with pytest.raises(HTTPException, match="冲突"):
+            await custom.update_rust_rcon_custom_command(
+                command.id, RustRconCustomCommandUpdateRequest(name=name), None
+            )
 
 
 @pytest.mark.asyncio

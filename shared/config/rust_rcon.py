@@ -187,7 +187,7 @@ def warn_rust_rcon_command_alias_conflicts(
     ]
     logger.warning(
         "检测到 {} 处 RCON 绑定与命令触发词冲突（{}）；"
-        "同一条 @机器人 消息可能同时触发 RCON 与群管命令，"
+        "会话启用远控时，匹配 RCON 的消息会优先交给远控处理，"
         "请在 Web Admin 修改 RCON 绑定触发词或相应命令触发词",
         len(conflicts),
         "；".join(parts),
