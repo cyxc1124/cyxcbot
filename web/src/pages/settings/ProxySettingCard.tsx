@@ -20,6 +20,7 @@ export function ProxySettingCard({ field, title, description, value, onChange }:
   const saved = settings?.[field] ?? ''
   const current = proxies.find((proxy) => proxy.id === saved)
   const selected = value ?? saved
+  const pending = field === 'x_proxy_id' && settings?.x_monitor_session_pending
 
   return (
     <div className="card space-y-4">
@@ -28,9 +29,9 @@ export function ProxySettingCard({ field, title, description, value, onChange }:
         <p className="mt-1 text-xs leading-5 text-muted-foreground">{description}</p>
       </div>
       <div className="rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
-        <span className="text-muted-foreground">当前：</span>
+        <span className="text-muted-foreground">{pending ? '已保存：' : '当前：'}</span>
         {current ? (
-          <span className="font-medium text-[var(--status-success-fg)]">
+          <span className={pending ? 'font-medium' : 'font-medium text-[var(--status-success-fg)]'}>
             经代理「{current.name}」（{proxyAddress(current)}）连接
           </span>
         ) : (
@@ -38,6 +39,19 @@ export function ProxySettingCard({ field, title, description, value, onChange }:
         )}
         {selected !== saved && (
           <span className="ml-2 font-medium text-[var(--status-warning-fg)]">（修改尚未保存）</span>
+        )}
+        {pending && (
+          <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-[var(--status-warning-fg)]">
+            X 监控设置已保存，会话尚未生效。请检查代理后重试。
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              disabled={formDisabled || saving}
+              onClick={() => void savePartial({ x_proxy_id: saved })}
+            >
+              重新应用
+            </button>
+          </div>
         )}
       </div>
       <div>

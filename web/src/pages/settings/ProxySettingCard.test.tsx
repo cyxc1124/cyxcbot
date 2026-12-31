@@ -54,6 +54,18 @@ describe('choosing a proxy for a feature', () => {
     expect(onChange).toHaveBeenCalledWith('px')
     expect(savePartial).not.toHaveBeenCalled()
   })
+
+  it('offers to reapply the saved X proxy only while the monitor session is pending', () => {
+    settings = { ...settings, x_proxy_id: 'px', x_monitor_session_pending: true }
+    const html = renderToStaticMarkup(<MemoryRouter>{render()}</MemoryRouter>)
+    expect(html).toContain('设置已保存，会话尚未生效')
+    const retry = elements(render()).find((props) => props.children === '重新应用')!
+    ;(retry.onClick as () => void)()
+    expect(savePartial).toHaveBeenCalledWith({ x_proxy_id: 'px' })
+    expect(elements(render({ field: 'ai_image_openai_proxy_id' })).some((p) => p.role === 'alert')).toBe(false)
+    settings.x_monitor_session_pending = false
+    expect(elements(render()).some((p) => p.role === 'alert')).toBe(false)
+  })
 })
 
 describe('proxy picker guidance', () => {

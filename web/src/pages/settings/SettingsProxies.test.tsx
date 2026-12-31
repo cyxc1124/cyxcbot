@@ -99,4 +99,11 @@ describe('shared proxies page', () => {
     expect(output).toContain('还没有添加代理，所有功能都直接连接')
     expect(output).toContain('代理本身不会自动生效')
   })
+
+  it('distinguishes a saved proxy from an applied X monitor session', () => {
+    cards()[0].onProxiesChange({ id: 'p1', proxies: [hk], x_monitor_session_pending: true })
+    expect(html()).toContain('X 监控设置已保存，会话尚未生效')
+    cards()[0].onProxiesChange({ id: 'p1', proxies: [hk], x_monitor_session_pending: false })
+    expect(html()).not.toContain('会话尚未生效')
+  })
 })

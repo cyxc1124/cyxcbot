@@ -17,6 +17,7 @@ from admin.services.connection_status import (
     bilibili_status_message,
     get_bilibili_connection_status,
 )
+from admin.services.monitor_bridge import x_monitor_session_pending
 from admin.services.push.settings import get_push_settings, update_push_settings
 from shared.adapter.ids import is_qq_user_id
 from shared.config.command_aliases import (
@@ -39,11 +40,18 @@ router = APIRouter(
 )
 
 
+def _settings_response(svc, push: dict) -> SettingsResponse:
+    return SettingsResponse(
+        **{**svc.settings_for_api(), **push},
+        x_monitor_session_pending=x_monitor_session_pending(svc.get_snapshot()),
+    )
+
+
 @router.get("", response_model=SettingsResponse)
 async def get_settings(_: AdminUser):
     svc = get_config_service()
     push = await get_push_settings(svc)
-    return SettingsResponse(**{**svc.settings_for_api(), **push})
+    return _settings_response(svc, push)
 
 
 @router.patch("", response_model=SettingsResponse)
@@ -56,7 +64,7 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
                 status_code=422, detail="请将推送设置与其他设置分开保存"
             )
         push = await update_push_settings(svc, body, admin.username)
-        return SettingsResponse(**{**svc.settings_for_api(), **push})
+        return _settings_response(svc, push)
     updates: dict[str, str] = {}
 
     for key in ("log_level", "log_file_level"):

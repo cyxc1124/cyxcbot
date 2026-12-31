@@ -4,7 +4,7 @@ import asyncio
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select
@@ -57,7 +57,8 @@ async def start_x(feed, plugin, groups=("10001",), users=(), baseline=True):
         ),
         dispatcher=feed.d,
     )
-    m.client = XApiClient(object(), "test")
+    m.session = SimpleNamespace(closed=False, close=AsyncMock())
+    m.client = XApiClient(m.session, "test")
     m.client.fetch_user_tweets = AsyncMock(return_value=[tweet(100)])
     m.sender = mod.XSender()
     m.is_running = True
@@ -411,6 +412,50 @@ async def setup_monitor(feed, plugin, monkeypatch, user_id):
 
     feed.env["cfg"].register_reload_callback(reload_monitor)
     return pk, m
+
+
+async def test_x_proxy_save_reports_pending_then_retries_same_config(
+    feed, plugin, monkeypatch
+):
+    from admin.api.v1 import proxies, settings
+    from admin.schemas.proxies import ProxyCreate, ProxyPatch
+    from admin.schemas.settings import SettingsUpdateRequest
+    from admin.services import monitor_bridge
+
+    mod = plugin("x_monitor", "x_monitor")
+    _, m = await setup_monitor(feed, plugin, monkeypatch, "42")
+    monkeypatch.setattr(monitor_bridge, "get_x_monitor_instance", lambda: m)
+    saved = await proxies.create_proxy(
+        ProxyCreate(name="test", scheme="http", host="proxy.test", port=8080), None
+    )
+    old = m.session
+    ready = SimpleNamespace(closed=False, close=AsyncMock())
+    replacement = SimpleNamespace(closed=False, close=AsyncMock())
+    create = Mock(side_effect=[ValueError("unavailable"), ready, replacement])
+    monkeypatch.setattr(mod, "create_session", create)
+    choice = SettingsUpdateRequest(x_proxy_id=saved.id, x_api_bearer="test")
+    first = await settings.update_settings(choice, None)
+    assert first.x_proxy_id == saved.id and first.x_monitor_session_pending
+    assert (await settings.get_settings(None)).x_monitor_session_pending
+    old.close.assert_awaited_once()
+    assert m.client is None and m.session is None and m._target_ids() == []
+    assert await m._check_user_tweets("alice") is False
+
+    second = await settings.update_settings(
+        SettingsUpdateRequest(x_proxy_id=saved.id), None
+    )
+    assert not second.x_monitor_session_pending
+    assert m.client.session is ready and m._target_ids() == ["alice"]
+    assert create.call_count == 2
+    await m.reload_config()
+    assert create.call_count == 2
+
+    ready.closed = True
+    assert m._target_ids() == []
+    refreshed = await proxies.update_proxy(ProxyPatch(name="renamed"), None, saved.id)
+    assert not refreshed.x_monitor_session_pending
+    assert m.client.session is replacement
+    assert create.call_count == 3
 
 
 @pytest.mark.parametrize("restart", [False, True])

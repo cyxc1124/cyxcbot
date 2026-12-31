@@ -31,6 +31,20 @@ def get_x_monitor_instance():
     return x_monitor_instance
 
 
+def x_monitor_session_pending(snapshot) -> bool:
+    """没有启用的订阅时无需建立轮询会话。"""
+    if not snapshot.x_monitor_mapping:
+        return False
+    monitor = get_x_monitor_instance()
+    return (
+        monitor is None
+        or not monitor.is_running
+        or not monitor.session_ready
+        or monitor.config.x_proxy != snapshot.x_proxy
+        or monitor.config.x_api_bearer != snapshot.x_api_bearer
+    )
+
+
 async def reload_dynamic_monitor() -> bool:
     from plugins.dynamic_monitor import dynamic_monitor as dynamic_monitor_mod
 
@@ -230,7 +244,7 @@ def get_monitor_status() -> Dict[str, Any]:
     snap = get_config_service().get_snapshot()
     dynamic_running = bool(dynamic and dynamic.is_running)
     live_running = bool(live and live.is_running)
-    x_running = bool(x_monitor and x_monitor.is_running)
+    x_running = bool(x_monitor and x_monitor.is_running and x_monitor.session_ready)
     return {
         "running": True,
         "uptime_seconds": get_uptime_seconds(),
@@ -370,7 +384,9 @@ def build_x_monitor_status() -> Dict[str, Any]:
         "target_count": target_count,
         "poll_schedule": poll_schedule,
         "last_check_at": instance.last_check_at if instance else None,
-        "last_error": None,
+        "last_error": "X 监控设置已保存，会话尚未生效，请检查代理后重试"
+        if x_monitor_session_pending(snap)
+        else None,
         "checks_total": instance.checks_total if instance else 0,
         "new_tweets_total": instance.new_tweets_total if instance else 0,
         "targets": get_x_monitor_details(),

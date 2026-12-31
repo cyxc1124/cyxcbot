@@ -240,6 +240,8 @@ class XPushHandler:
                 # A queued archive may have been released or ignored meanwhile.
                 return None
             data = json.loads(saved.payload_json)
+            if not self.m.session_ready:
+                raise ValueError("X 监控会话暂不可用，请重新加载设置后再试")
             if data.get("snapshot_kind") == "x_legacy_pending":
                 tweet = await self.m.client.get_tweet_by_id(saved.event_id)
                 if (
