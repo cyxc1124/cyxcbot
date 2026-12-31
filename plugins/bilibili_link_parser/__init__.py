@@ -49,6 +49,14 @@ from utils.bilibili_api import (
     video_api_manager,
 )
 from utils.bilibili_api import api_manager as live_api_manager
+from utils.bilibili_api.link_parser import (
+    AV_PATTERN,
+    BILIBILI_SHORT_URL_PATTERN,
+    BILIBILI_VIDEO_URL_PATTERN,
+    BV_PATTERN,
+    DYNAMIC_URL_PATTERN,
+    LIVE_URL_PATTERN,
+)
 from utils.screenshot import get_dynamic_screenshot
 
 from .config import Config, get_config, reload_config
@@ -88,6 +96,16 @@ _PIPELINE_LIMIT = 2
 _PIPELINE_SEM = asyncio.Semaphore(_PIPELINE_LIMIT)
 _ENCODE_SEND_SEM = asyncio.Semaphore(1)
 _PAGE_SELECTION_CLEANUP_JOB_ID = "bilibili_link_parser_page_selection_cleanup"
+
+# 复用 extract_bilibili_refs 的匹配规则，普通聊天不排队、不初始化接口。
+_LINK_PATTERNS = (
+    BV_PATTERN,
+    AV_PATTERN,
+    BILIBILI_VIDEO_URL_PATTERN,
+    LIVE_URL_PATTERN,
+    DYNAMIC_URL_PATTERN,
+    BILIBILI_SHORT_URL_PATTERN,
+)
 
 
 @dataclass
@@ -187,16 +205,14 @@ async def _resolve_reply(
     pending_key: SelectionKey | None = None,
 ) -> _ResolvedReply:
     cookie = config.bilibili_cookie or None
-    if not cookie:
-        logger.warning("B 站链接解析：未配置 Cookie，直播接口可能返回 -352 或解析失败")
-
     await video_api_manager.init(cookie)
     await live_api_manager.init(cookie)
     session = video_api_manager.api.session
     refs = await extract_bilibili_refs(message_text, session, cookie=cookie)
     if not refs:
-        logger.debug("B 站链接解析：未识别到链接，text={!r}", message_text[:120])
         return _ResolvedReply()
+    if not cookie:
+        logger.warning("B 站链接解析：未配置 Cookie，直播接口可能返回 -352 或解析失败")
 
     fetcher = DynamicFetcher(session, cookie)
     for ref in refs:
@@ -324,19 +340,10 @@ async def _handle_link_message(bot: Bot, event: Event) -> None:
         return
 
     if not scope.video_enabled and not scope.live_enabled and not scope.dynamic_enabled:
-        logger.info(
-            "B 站链接解析: 策略未启用 user={} video={} live={} dynamic={} send_video={}",
-            user_id,
-            scope.video_enabled,
-            scope.live_enabled,
-            scope.dynamic_enabled,
-            scope.send_video_enabled,
-        )
         return
 
     message_text = collect_message_text(event)
     if not message_text:
-        logger.debug("B 站链接解析：未提取到文本/链接 user={}", user_id)
         return
 
     key = selection_key(bot, event)
@@ -358,11 +365,11 @@ async def _handle_link_message(bot: Bot, event: Event) -> None:
             # 接收时消费并绑定选择，后续排队和清理不再影响这次请求。
             forget_video(key)
             selection = _ResolvedReply(video=video)
+    elif not any(pattern.search(message_text) for pattern in _LINK_PATTERNS):
+        return
 
-    logger.info(
-        "B 站链接解析：收到消息 user={} text={!r}",
-        user_id,
-        message_text[:120],
+    logger.debug(
+        "B 站链接解析：{} user={}", "选择分 P" if selection else "匹配链接", user_id
     )
 
     # 先按用户串行，再占下载名额，避免旧请求恢复已被新链接替换的选择。

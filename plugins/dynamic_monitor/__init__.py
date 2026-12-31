@@ -73,9 +73,6 @@ async def handle_dynamic_commands(bot: Bot, event: Event):
     """处理动态查询命令"""
     if not is_group_event(event):
         return
-    message_text = plaintext_of(event)
-    logger.debug("收到群消息: {}", message_text)
-
     config = Config.from_service()
 
     group_id = group_id_of(event)
@@ -85,26 +82,10 @@ async def handle_dynamic_commands(bot: Bot, event: Event):
     # 查找该群对应的UP主
     uids = config.get_uids_by_group_id(group_id)
     if not uids:
-        logger.debug("群组 {} 未配置任何UP主动态监控", group_id)
-        # 不回复，让其他处理器处理
         return
 
-    # 检查动态监控实例是否运行 - 动态导入以获取最新的实例状态
-    from .dynamic_monitor import dynamic_monitor_instance
-
-    logger.debug(
-        "检查动态监控实例: instance={}, is_running={}",
-        dynamic_monitor_instance is not None,
-        dynamic_monitor_instance.is_running if dynamic_monitor_instance else "N/A",
-    )
-
-    # 注释掉 is_running 检查，因为后台任务可能在运行但标志位有问题
-    # if not dynamic_monitor_instance.is_running:
-    #     logger.debug("动态监控服务未运行")
-    #     # 不回复，让其他处理器处理
-    #     return
-
     # 检查是否是动态查询命令（触发词可在 Web Admin 设置 → 命令 中自定义）
+    message_text = plaintext_of(event)
     command_aliases = await command_aliases_for_event(
         get_config_service().get_snapshot(), bot, event
     )
@@ -117,16 +98,21 @@ async def handle_dynamic_commands(bot: Bot, event: Event):
     )
 
     if not (is_latest or is_pinned):
-        logger.debug("消息 '{}' 不是动态查询命令", message_text)
-        # 不是我们的命令，让其他处理器处理
         return
+
+    from .dynamic_monitor import dynamic_monitor_instance
 
     if not dynamic_monitor_instance:
         await send_event_text(bot, event, "动态查询服务暂不可用，请稍后重试")
         return
 
     try:
-        logger.info("处理动态查询命令: {} in group {}", message_text, group_id)
+        logger.info(
+            "动态查询: group={} type={} targets={}",
+            group_id,
+            "latest" if is_latest else "pinned",
+            len(uids),
+        )
 
         if is_latest:
             # 为每个UP主获取最新动态

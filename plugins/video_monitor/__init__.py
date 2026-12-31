@@ -82,9 +82,6 @@ async def handle_video_commands(bot: Bot, event: Event):
     """处理视频查询命令"""
     if not is_group_event(event):
         return
-    message_text = plaintext_of(event)
-    logger.debug("收到群消息: {}", message_text)
-
     config = get_cached_config()
 
     group_id = group_id_of(event)
@@ -94,7 +91,6 @@ async def handle_video_commands(bot: Bot, event: Event):
     # 查找该群对应的UP主
     uids = config.get_uids_by_group_id(group_id)
     if not uids:
-        logger.debug("群组 {} 未配置任何UP主监控", group_id)
         return
 
     # 检查是否是视频查询命令（触发词可在 Web Admin 设置 → 命令 中自定义）
@@ -102,14 +98,13 @@ async def handle_video_commands(bot: Bot, event: Event):
         get_config_service().get_snapshot(), bot, event
     )
     is_command = match_plain(
-        message_text,
+        plaintext_of(event),
         "video_query_latest",
         command_aliases,
         is_tome=is_tome(event),
     )
 
     if not is_command:
-        logger.debug("消息 '{}' 不是视频查询命令", message_text)
         return
 
     official = is_official_qq_bot(bot)
@@ -117,7 +112,7 @@ async def handle_video_commands(bot: Bot, event: Event):
         return
 
     try:
-        logger.info("处理视频查询命令: {} in group {}", message_text, group_id)
+        logger.info("最新视频查询: group={} targets={}", group_id, len(uids))
 
         from shared.monitor.concurrency import run_with_concurrency
         from utils.bilibili_api import video_api_manager

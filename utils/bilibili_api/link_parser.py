@@ -181,8 +181,9 @@ async def resolve_short_url(
             timeout=aiohttp.ClientTimeout(total=10),
         ) as response:
             return str(response.url)
-    except Exception:
-        logger.opt(exception=True).warning("解析短链失败: {}", url)
+    except Exception as exc:
+        # 网络异常本身也可能携带完整分享地址。
+        logger.warning("B 站短链解析失败: {}", type(exc).__name__)
         return None
 
 

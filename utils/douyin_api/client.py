@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 from typing import Any, Optional
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode
 
 import aiohttp
 from nonebot.log import logger
@@ -67,22 +67,6 @@ class LoginRequiredError(Exception):
         super().__init__(
             f"login required (status_code={status_code}) at {path}: {status_msg}"
         )
-
-
-def safe_log_url(value: object) -> str:
-    text = str(value or "").strip()
-    try:
-        parsed = urlsplit(text)
-        netloc = parsed.netloc.rsplit("@", 1)[-1]
-        clean = urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
-        query_keys = sorted(
-            {key for key, _value in parse_qsl(parsed.query, keep_blank_values=True)}
-        )
-    except TypeError, ValueError:
-        return text.split("?", 1)[0].split("#", 1)[0]
-    if not query_keys:
-        return clean
-    return f"{clean}?[query_keys={','.join(query_keys)}]"
 
 
 def _is_login_required(data: object) -> bool:
@@ -472,25 +456,12 @@ class DouyinAPIClient:
                 self._merge_response_cookies(response)
                 final_url = str(response.url)
                 if response.status >= 400:
-                    logger.warning(
-                        "短链解析 HTTP {}：{} -> {}",
-                        response.status,
-                        safe_log_url(short_url),
-                        safe_log_url(final_url),
-                    )
+                    logger.warning("抖音短链解析失败: HTTP {}", response.status)
                     return None
                 return final_url
         except TimeoutError:
-            logger.error(
-                "短链解析超时 {:.1f}s: {}",
-                timeout_seconds,
-                safe_log_url(short_url),
-            )
+            logger.error("抖音短链解析超时 {:.1f}s", timeout_seconds)
             return None
         except Exception as exc:
-            logger.error(
-                "短链解析失败: {} error={}",
-                safe_log_url(short_url),
-                exc,
-            )
+            logger.error("抖音短链解析失败: {}", type(exc).__name__)
             return None

@@ -92,21 +92,21 @@ async def handle_live_status(bot: Bot, event: Event):
     if room_id_arg is None:
         return
     room_id = room_id_arg.strip()
-    logger.info(
-        f"直播状态查询: group={group_id_of(event)} room={room_id or '(未指定)'}"
-    )
 
     if not room_id:
         await send_matcher_reply(
             live_status_cmd, bot, event, "请指定房间号，例如：直播状态 12345"
         )
+        return
 
     # 验证房间号格式
     if not room_id.isdigit():
         await send_matcher_reply(
             live_status_cmd, bot, event, "房间号格式错误，请输入数字"
         )
+        return
 
+    logger.info("直播状态查询: group={} room={}", group_id_of(event), room_id)
     await send_matcher_reply(
         live_status_cmd,
         bot,

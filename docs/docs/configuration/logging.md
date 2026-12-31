@@ -130,6 +130,7 @@ SSE 接口为 `GET /api/v1/logs/stream`，与 OneBot 的 HTTP / WebSocket 接入
 - 业务代码使用 `from nonebot.log import logger`，不要用 `print` 或 stdlib `logging`。
 - 高频路径（轮询、单次检查）优先 `logger.debug`；周期性监控用 `CheckCycleLogger` 汇总，避免逐条 `info`。
 - Cookie、Token 等敏感信息只记「是否配置」，不记值。
+- 命令和链接匹配日志省略聊天正文。动态、视频查询及链接解析跳过普通聊天，命中后使用操作类型、目标数等信息排查。B 站和抖音短链失败时仅记录平台与故障类别等诊断信息，省略 URL 和异常原文。
 
 高频日志优先使用占位符（如 `logger.debug("房间 {} 轮询完成", room_id)`），避免 f-string 无谓求值。异常栈交给 loguru，不要手写 `traceback.format_exc()`：
 
