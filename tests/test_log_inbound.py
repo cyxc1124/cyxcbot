@@ -11,6 +11,7 @@ from nonebot.adapters.qq import Adapter as QQAdapter
 from nonebot.log import LoguruHandler, default_filter, logger
 from nonebot.matcher import Matcher
 from nonebot.utils import logger_wrapper
+from uvicorn.protocols.utils import get_path_with_query_string
 from websockets.client import ClientProtocol
 from websockets.server import ServerProtocol
 from websockets.uri import parse_uri
@@ -28,7 +29,12 @@ def inbound_policy(monkeypatch):
 
     monkeypatch.setattr(logger._core, "patcher", previous)
     monkeypatch.setattr(logger._core, "extra", {})
-    for name in ("websockets.client", "websockets.server", "uvicorn.error"):
+    for name in (
+        "websockets.client",
+        "websockets.server",
+        "uvicorn.error",
+        "uvicorn.asgi",
+    ):
         monkeypatch.setattr(logging.getLogger(name), "filters", [])
     install_inbound_log_policy()
 
@@ -158,3 +164,72 @@ def test_websocket_handshake_and_frames_not_logged(inbound_policy, monkeypatch, 
     assert "sample-header" not in lines
     assert "sample-frame" not in lines
     assert "service debug" in lines and "service warning" in lines
+
+
+@pytest.mark.parametrize("adapter", ["OneBot V11", "QQ"])
+def test_forward_ws_connection_omits_url_and_exception_input(inbound_policy, adapter):
+    output = []
+    handler = logger.add(output.append, level=0, colorize=True)
+    url = "wss://example.invalid/ws?token=sample-query"
+    log = logger_wrapper(adapter)
+    try:
+        with logger.contextualize(nonebot_log_level="CRITICAL"):
+            log("DEBUG", f"WebSocket Connection to {url} established")
+            log(
+                "ERROR",
+                f"Error while setup websocket to {url}. Trying to reconnect...",
+                ValueError(url),
+            )
+            if adapter == "OneBot V11":
+                log(
+                    "ERROR",
+                    f"Bad url {url} in onebot forward websocket config",
+                    ValueError(url),
+                )
+    finally:
+        logger.remove(handler)
+    assert "sample-query" not in "".join(output)
+    assert (
+        output[0].record["message"] == f"{adapter} | WebSocket Connection established"
+    )
+    assert (
+        output[1].record["message"]
+        == f"{adapter} | Error while setup websocket (ValueError)"
+    )
+
+
+def test_reverse_ws_logs_keep_path_and_status_but_not_query(
+    inbound_policy, monkeypatch, caplog
+):
+    output = []
+    handler = logger.add(output.append, level=0)
+    scope = {
+        "type": "websocket",
+        "path": "/onebot/v11/ws",
+        "raw_path": b"/onebot/v11/ws",
+        "query_string": b"token=sample-query",
+    }
+    path = get_path_with_query_string(scope)
+    try:
+        for name in ("uvicorn.error", "uvicorn.asgi"):
+            source = logging.getLogger(name)
+            monkeypatch.setattr(source, "handlers", [LoguruHandler()])
+            monkeypatch.setattr(source, "propagate", False)
+            caplog.set_level(5, logger=name)
+        service = logging.getLogger("uvicorn.error")
+        service.info('%s - "WebSocket %s" [accepted]', "client", path)
+        service.info('%s - "WebSocket %s" 403', "client", path)
+        service.info('%s - "WebSocket %s" %d', "client", path, 400)
+        logging.getLogger("uvicorn.asgi").log(
+            5, "%s [%d] Started scope=%s", "ASGI", 1, scope
+        )
+        service.info("service %s", "status?unchanged")
+    finally:
+        logger.remove(handler)
+    lines = "".join(output)
+    assert "sample-query" not in lines
+    assert scope["query_string"] == b"token=sample-query"
+    for status in ("[accepted]", "403", "400"):
+        assert f'client - "WebSocket /onebot/v11/ws" {status}' in lines
+    assert "ASGI [1] Started scope=" in lines
+    assert "service status?unchanged" in lines
