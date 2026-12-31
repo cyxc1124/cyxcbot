@@ -7,6 +7,7 @@ import json
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from time import monotonic
 from typing import Optional
 from uuid import uuid4
 
@@ -91,6 +92,7 @@ from .subscriptions import capture_subscriptions
 from .tasks import finish_handoff, retry_transaction, sqlite_contention
 
 _STAGED_AUTO = "push.staged_auto"
+_SWEEP_WARNING_INTERVAL = 60
 
 
 @dataclass(frozen=True, eq=False)
@@ -343,11 +345,32 @@ class PushDispatcher:
             self._sweeper = asyncio.create_task(self._sweep(), name="push-reconcile")
 
     async def _sweep(self) -> None:
+        failures = 0
+        first_failure = last_warning = 0.0
         while not self._closing:
             try:
                 await self.reconcile()
-            except Exception:
-                logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
+            except Exception as exc:
+                failures += 1
+                now = monotonic()
+                if failures == 1:
+                    first_failure = last_warning = now
+                    logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
+                elif now - last_warning >= _SWEEP_WARNING_INTERVAL:
+                    last_warning = now
+                    logger.warning(
+                        "未结推送任务巡检连续失败 {} 次，最近异常为 {}",
+                        failures,
+                        type(exc).__name__,
+                    )
+            else:
+                if failures:
+                    logger.info(
+                        "未结推送任务巡检已恢复，此前连续失败 {} 次，持续 {:.0f} 秒",
+                        failures,
+                        monotonic() - first_failure,
+                    )
+                    failures = 0
             await asyncio.sleep(3)
 
     async def restore_deadlines(self, session: AsyncSession) -> None:
