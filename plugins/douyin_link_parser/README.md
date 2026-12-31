@@ -33,6 +33,8 @@
 | 抖音 → 账号 | 扫码登录（Playwright，对齐 douyin_parse）或粘贴 Cookie |
 | 系统 → 高级配置 → 链接解析共享媒体目录 | 与协议端同路径可见；空则平台默认 |
 
+扫码浏览器直连抖音，不修改进程的代理环境变量。
+
 ## 实现
 
 下载链路见 `utils/douyin_api/`（视频路径自 douyin-downloader；图集/Live 判定对齐 douyin_parse）。

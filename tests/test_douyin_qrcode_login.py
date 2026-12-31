@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 import shared.douyin.qrcode_login as qr_mod
@@ -140,6 +141,63 @@ async def test_qr_start_cleanup_failure_preserves_api_error_and_closes_driver(
         await qr_mod.start_qrcode_login()
     qr_runtime.browser.close.assert_awaited_once()
     qr_runtime.playwright.stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+async def test_qr_start_keeps_other_clients_proxy_routes(
+    qr_runtime, monkeypatch, outcome
+):
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(key.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://environment.invalid:8080")
+
+    # 保留 HTTPX 的代理选择，仅替换最终传输，避免发送网络请求。
+    def transport(*, proxy=None, **kwargs):
+        route = proxy.url.host if proxy else "direct"
+        return httpx.MockTransport(lambda request: httpx.Response(200, text=route))
+
+    monkeypatch.setattr("httpx._client.AsyncHTTPTransport", transport)
+
+    async def check_routes():
+        async with (
+            httpx.AsyncClient() as default,
+            httpx.AsyncClient(proxy="http://explicit.invalid:8081") as explicit,
+        ):
+            url = "https://vision.invalid/"
+            assert (await default.get(url)).text == "environment.invalid"
+            assert (await explicit.get(url)).text == "explicit.invalid"
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def navigate(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        if outcome == "failure":
+            raise RuntimeError("navigation failed")
+
+    qr_runtime.page.goto.side_effect = navigate
+    await check_routes()
+    task = asyncio.create_task(qr_mod.start_qrcode_login())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        launch = qr_runtime.playwright.chromium.launch_persistent_context
+        assert "--no-proxy-server" in launch.await_args.kwargs["args"]
+        await check_routes()
+        if outcome == "cancel":
+            task.cancel()
+        resume.set()
+        if outcome == "success":
+            await close_qr_session((await task)["session_id"])
+        else:
+            error = asyncio.CancelledError if outcome == "cancel" else DouyinQrcodeError
+            with pytest.raises(error):
+                await task
+        await check_routes()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("stage", ["verify", "navigation"])
