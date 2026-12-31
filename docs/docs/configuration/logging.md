@@ -146,7 +146,9 @@ except Exception:
 
 第三方库使用 stdlib `logging` 时，在入口通过 `LoguruHandler` 桥接到 NoneBot/loguru 管道（见 [NoneBot 日志文档](https://nonebot.dev/docs/appendices/log)），不要另起一套 handler。`bot.py` 的 `configure_logging()` 仅调节第三方库噪声；已有的第三方日志源级别限制不会被输出级别设置解除。
 
-Uvicorn 启动时使用 `log_config=None`、`access_log=False`，并调用 `bridge_uvicorn_loggers()`，只桥接 `uvicorn`、`uvicorn.error`、`uvicorn.asgi`；`uvicorn.access` 不进入 Web `/logs`。勿在 `broadcast.py` 重复挂载 Uvicorn handler。
+APScheduler、SQLAlchemy、Alembic 与 Uvicorn 如果已有可处理当前记录的 Loguru 转发器，根处理器会跳过重复转发。主服务的 FastAPI 和 Quart 驱动关闭 HTTP 访问日志。
+
+Web Admin 的 Uvicorn 启动时使用 `log_config=None`、`access_log=False`，并调用 `bridge_uvicorn_loggers()`，只桥接 `uvicorn`、`uvicorn.error`、`uvicorn.asgi`；`uvicorn.access` 不进入 Web `/logs`。勿在 `broadcast.py` 重复挂载 Uvicorn handler。
 
 新增启动/诊断日志时，沿用 `shared/security/database_url.py` 的 `mask_database_url()` 与 `bot.py` 的 `_format_env_value()` 脱敏规则。周期性监控汇总器位于 `shared/monitor/check_cycle.py`。
 
