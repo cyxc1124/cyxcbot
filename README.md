@@ -88,7 +88,7 @@ docker compose up -d
 2. 接入 QQ，二选一或同时使用：
    - **OneBot**：在协议端配置反向 WebSocket `ws://<主机>:8080/onebot/v11/ws`。
    - **官方 QQ Bot**：在「系统 → 机器人接入」保存凭证，将公网 HTTPS 的 `/qq/webhook` 转发到 **8080** 端口（不是 8081）。
-3. 在「B 站 → 账号」扫码登录并添加订阅；在「会话 → 群组 / 好友」中启用需要响应命令和链接解析的会话。
+3. 在「B 站 → 账号」扫码登录并添加订阅。在「会话 → 群组 / 好友」中启用需要响应命令和链接解析的会话。列表完整时，逐项开启当前列表中所有会话会切换到「全部启用」，之后新增的会话也会自动启用。
 
 详细步骤见 [快速开始](docs/docs/getting-started/quick-start.md) 和 [Web Admin 初始化与机器人接入](docs/docs/configuration/web-admin-setup.md)。
 
