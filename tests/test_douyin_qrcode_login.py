@@ -131,6 +131,52 @@ async def test_start_and_close_qr_releases_private_browser_and_driver(qr_runtime
     qr_runtime.playwright.stop.assert_awaited_once()
 
 
+@pytest.mark.parametrize("outcome", ["late", "failure", "cancel"])
+async def test_only_latest_start_can_register_its_browser(
+    qr_runtime, monkeypatch, outcome
+):
+    started, finish = asyncio.Event(), asyncio.Event()
+    old_browser = SimpleNamespace(close=AsyncMock())
+    old_context = SimpleNamespace(
+        browser=old_browser,
+        close=AsyncMock(),
+        new_page=AsyncMock(return_value=qr_runtime.page),
+        add_init_script=AsyncMock(),
+    )
+    qr_runtime.playwright.chromium.launch_persistent_context.side_effect = [
+        old_context,
+        qr_runtime.context,
+    ]
+
+    async def find_code(page):
+        if not started.is_set():
+            started.set()
+            await finish.wait()
+            if outcome == "failure":
+                raise DouyinQrcodeError("已中断")
+        return SimpleNamespace(screenshot=AsyncMock(return_value=b"code"))
+
+    monkeypatch.setattr(qr_mod, "_wait_for_qr_element", find_code)
+    first = asyncio.create_task(qr_mod.start_qrcode_login())
+    await asyncio.wait_for(started.wait(), 2)
+    current = await qr_mod.start_qrcode_login()
+    if outcome == "cancel":
+        first.cancel()
+    finish.set()
+    with pytest.raises(
+        asyncio.CancelledError if outcome == "cancel" else DouyinQrcodeError
+    ):
+        await first
+    sid = current["session_id"]
+    assert list(qr_mod._sessions) == [sid]
+    assert qr_mod._sessions[sid].context is qr_runtime.context
+    old_context.close.assert_awaited_once()
+    old_browser.close.assert_awaited_once()
+    qr_runtime.context.close.assert_not_awaited()
+    await close_qr_session(sid)
+    qr_runtime.context.close.assert_awaited_once()
+
+
 async def test_qr_start_cleanup_failure_preserves_api_error_and_closes_driver(
     qr_runtime,
 ):
