@@ -61,10 +61,6 @@ export function isNearBottom(
   return el.scrollHeight - el.scrollTop - el.clientHeight <= thresholdPx
 }
 
-export function logDedupeKey(entry: RuntimeLogEntry): string {
-  return `${entry.session_id}:${entry.entry_id}`
-}
-
 export function trimLogs(items: RuntimeLogEntry[]): RuntimeLogEntry[] {
   if (items.length <= DISPLAY_MAX) return items
   return items.slice(items.length - DISPLAY_MAX)
@@ -74,7 +70,14 @@ export function appendToLogBuffer(
   buffer: RuntimeLogEntry[],
   incoming: RuntimeLogEntry[],
 ): RuntimeLogEntry[] {
-  return trimLogs([...buffer, ...incoming])
+  // Paused SSE normally appends one row at a time. Avoid rebuilding the ID map for each row.
+  const last = buffer.at(-1)
+  if (incoming.length === 1 && last && last.session_id === incoming[0].session_id) {
+    const entry = incoming[0]
+    if (entry.entry_id > last.entry_id) return trimLogs([...buffer, entry])
+    if (buffer.some((item) => item.entry_id === entry.entry_id)) return buffer
+  }
+  return mergeLogs(buffer, incoming)
 }
 
 export function mergeLogs(
@@ -83,18 +86,13 @@ export function mergeLogs(
 ): RuntimeLogEntry[] {
   if (!incoming.length) return prev
 
-  const incomingSession = incoming[0]?.session_id
-  const prevSession = prev[0]?.session_id
-  if (
-    incomingSession &&
-    prevSession &&
-    incomingSession !== prevSession
-  ) {
-    return trimLogs(incoming)
+  // A reconnect can replay older IDs or cross a server restart within the same batch.
+  const session = incoming.at(-1)!.session_id
+  const current = prev[0]?.session_id === session ? prev : []
+  const byId = new Map(current.map((item) => [item.entry_id, item]))
+  for (const item of incoming) {
+    if (item.session_id === session) byId.set(item.entry_id, item)
   }
-
-  const seen = new Set(prev.map(logDedupeKey))
-  const novel = incoming.filter((item) => !seen.has(logDedupeKey(item)))
-  if (!novel.length) return prev
-  return trimLogs([...prev, ...novel])
+  if (byId.size === current.length) return current
+  return trimLogs([...byId.values()].sort((a, b) => a.entry_id - b.entry_id))
 }
