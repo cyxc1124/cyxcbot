@@ -15,6 +15,7 @@ import type {
 import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
 import { createRetryHandler } from '../utils/retryLoad'
+import { fieldsChanged } from '../utils/formChanges'
 import { useMountAsync } from './useMountAsync'
 
 const MAX_RUST_PLAYER_POINTS = 1_000_000
@@ -31,6 +32,16 @@ function pointsValidationError(value: number): string | null {
 
 function rowKey(item: RustPlayerOverviewItem): string {
   return `${item.group_id ?? ''}:${item.user_id}`
+}
+
+function configValues(config: RustCheckInConfig) {
+  return {
+    min_points: String(config.min_points),
+    max_points: String(config.max_points),
+    online_bonus_points: String(config.online_bonus_points),
+    steam_bind_bonus_points: String(config.steam_bind_bonus_points),
+    rcon_binding_id: String(config.rcon_binding_id),
+  }
 }
 
 export function useRustPlayers() {
@@ -62,13 +73,7 @@ export function useRustPlayers() {
       setItems(overview.items)
       setCheckInConfig(config)
       setRconBindings(bindings)
-      setConfigForm({
-        min_points: String(config.min_points),
-        max_points: String(config.max_points),
-        online_bonus_points: String(config.online_bonus_points),
-        steam_bind_bonus_points: String(config.steam_bind_bonus_points),
-        rcon_binding_id: String(config.rcon_binding_id),
-      })
+      setConfigForm(configValues(config))
       setDraftPoints(
         Object.fromEntries(
           overview.items.map((item) => [rowKey(item), String(item.points)]),
@@ -131,6 +136,7 @@ export function useRustPlayers() {
         rcon_binding_id: rconBindingId,
       })
       setCheckInConfig(config)
+      setConfigForm(configValues(config))
       showToast('success', '签到积分范围已保存')
     } catch (err) {
       showToast('error', formatApiError(err, '保存失败'))
@@ -165,6 +171,7 @@ export function useRustPlayers() {
             rowKey(row) === key ? { ...row, points: updated.points } : row,
           ),
         )
+        setDraftPoints((prev) => ({ ...prev, [key]: String(updated.points) }))
         showToast('success', '积分已更新')
       } catch (err) {
         showToast('error', formatApiError(err, '保存失败'))
@@ -201,7 +208,11 @@ export function useRustPlayers() {
     [showToast],
   )
 
+  const dirty = (!!checkInConfig && fieldsChanged(configForm, configValues(checkInConfig))) ||
+    items.some((item) => draftPoints[rowKey(item)] !== undefined && draftPoints[rowKey(item)] !== String(item.points))
+
   return {
+    dirty,
     items,
     checkInConfig,
     rconBindings,

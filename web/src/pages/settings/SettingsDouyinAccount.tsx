@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { DouyinQrLogin } from '../../components/DouyinQrLogin'
 import { clearDouyinCookie, logoutDouyin, saveDouyinCookie } from '../../api/client'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
@@ -53,6 +54,7 @@ export function SettingsDouyinAccountPage() {
 
   return (
     <div className="space-y-4">
+      <UnsavedChanges when={cookieText.trim() !== ''} />
       <div className="card space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3.5">
           <div>

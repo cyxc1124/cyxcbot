@@ -47,6 +47,7 @@ function makeHookState(overrides: Partial<ReturnType<typeof useTargetMappings>> 
     selectedId: null,
     selectedTarget: null,
     showForm: false,
+    dirty: false,
     editingId: null,
     form: { id: '', name: '', enabled: true, at_all: false, group_ids: [], user_ids: [] },
     setForm: vi.fn(),

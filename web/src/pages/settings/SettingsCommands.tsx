@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { Link } from 'react-router-dom'
 import { patchSettings } from '../../api/client'
 import type { Settings } from '../../api/types'
@@ -14,6 +15,7 @@ import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import {
   buildExtraPrefixesText,
+  commandsChanged,
   buildForm,
   parseLines,
   type CommandForm,
@@ -133,6 +135,9 @@ export function SettingsCommandsPage() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
+      <UnsavedChanges when={
+        extraPrefixesText !== buildExtraPrefixesText(settings) || commandsChanged(form, buildForm(settings))
+      } />
       <div className="space-y-1.5 text-xs leading-5 text-muted-foreground">
         <p>
           自定义每条命令的触发词，保存后立即生效，无需重启。关闭后该命令不再响应；已填写的触发词会保留，方便随时重新启用。Rust 群管相关命令请在{' '}

@@ -1,4 +1,7 @@
 import { useCallback, useId, useMemo, useState, type FormEvent } from 'react'
+import { fieldsChanged } from '../../utils/formChanges'
+import type { Settings, SettingsUpdate } from '../../api/types'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { ChoiceCardGroup } from '../../components/ChoiceCardGroup'
 import { Icon } from '../../components/Icon'
 import { MonitorPollScheduleCard } from '../../components/MonitorPollScheduleCard'
@@ -38,25 +41,34 @@ function SettingToggleRow({
   )
 }
 
+// 两个平台共用设置上下文，但编辑中的参数只属于当前页面。
+function useMonitorDraft<T extends SettingsUpdate>(select: (settings: Settings) => T) {
+  const { settings: saved, formDisabled, saving, savePartial } = useSettingsForm()
+  const [draft, setDraft] = useState<Partial<T>>({})
+  const original = saved && select(saved)
+  const settings = original && { ...original, ...draft }
+  const dirty = !!settings && !!original && fieldsChanged(settings, original)
+  const update = (patch: Partial<T>) => setDraft((current) => ({ ...current, ...patch }))
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (settings && await savePartial(settings)) setDraft({})
+  }
+  return { settings, update, dirty, formDisabled, saving, handleSubmit }
+}
+
 export function SettingsBilibiliMonitorPage() {
-  const { settings, setSettings, formDisabled, saving, savePartial } = useSettingsForm()
+  const { settings, update, dirty, formDisabled, saving, handleSubmit } = useMonitorDraft((s) => ({
+    dynamic_monitor_interval: s.dynamic_monitor_interval,
+    dynamic_monitor_use_stagger: s.dynamic_monitor_use_stagger,
+    dynamic_enable_screenshot: s.dynamic_enable_screenshot,
+    dynamic_image_mode: s.dynamic_image_mode ?? 'screenshot',
+    dynamic_card_color_source: s.dynamic_card_color_source ?? 'avatar',
+    live_monitor_interval: s.live_monitor_interval,
+    live_monitor_use_websocket: s.live_monitor_use_websocket,
+    live_monitor_include_info: s.live_monitor_include_info,
+  }))
   const [dynamicTargetCount, setDynamicTargetCount] = useState(0)
   const [liveTargetCount, setLiveTargetCount] = useState(0)
-
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault()
-    if (!settings) return
-    void savePartial({
-      dynamic_monitor_interval: settings.dynamic_monitor_interval,
-      dynamic_monitor_use_stagger: settings.dynamic_monitor_use_stagger,
-      dynamic_enable_screenshot: settings.dynamic_enable_screenshot,
-      dynamic_image_mode: settings.dynamic_image_mode ?? 'screenshot',
-      dynamic_card_color_source: settings.dynamic_card_color_source ?? 'avatar',
-      live_monitor_interval: settings.live_monitor_interval,
-      live_monitor_include_info: settings.live_monitor_include_info,
-      live_monitor_use_websocket: settings.live_monitor_use_websocket,
-    })
-  }
 
   const loadTargetCounts = useCallback(async () => {
     const [dynamicStatus, liveStatus] = await Promise.all([
@@ -99,6 +111,7 @@ export function SettingsBilibiliMonitorPage() {
 
   return (
     <ValidatedForm id="monitor-settings" onSubmit={handleSubmit} className="space-y-5">
+      <UnsavedChanges when={dirty} />
       <section className="card space-y-5" aria-labelledby="dynamic-heading">
         <div className="flex items-start gap-2.5 border-b border-border pb-3.5">
           <Icon name="rss" className="mt-0.5 size-4 shrink-0 text-[var(--chart-orange)]" />
@@ -119,7 +132,7 @@ export function SettingsBilibiliMonitorPage() {
               className="setting-input tabular-nums"
               value={settings?.dynamic_monitor_interval ?? ''}
               disabled={formDisabled || saving}
-              onChange={(e) => setSettings((s) => s ? { ...s, dynamic_monitor_interval: Number(e.target.value) } : s)}
+              onChange={(e) => update({ dynamic_monitor_interval: Number(e.target.value) })}
             />
             <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
               {settings?.dynamic_monitor_use_stagger ?? true
@@ -134,13 +147,13 @@ export function SettingsBilibiliMonitorPage() {
             label="启用分散检查（推荐）"
             checked={settings?.dynamic_monitor_use_stagger ?? true}
             disabled={formDisabled || saving}
-            onChange={(checked) => setSettings((s) => s ? { ...s, dynamic_monitor_use_stagger: checked } : s)}
+            onChange={(checked) => update({ dynamic_monitor_use_stagger: checked })}
           />
           <SettingToggleRow
             label="启用动态图片"
             checked={settings?.dynamic_enable_screenshot ?? false}
             disabled={formDisabled || saving}
-            onChange={(checked) => setSettings((s) => s ? { ...s, dynamic_enable_screenshot: checked } : s)}
+            onChange={(checked) => update({ dynamic_enable_screenshot: checked })}
           />
         </div>
 
@@ -150,7 +163,7 @@ export function SettingsBilibiliMonitorPage() {
               label="动态图片模式"
               value={settings?.dynamic_image_mode ?? 'screenshot'}
               disabled={formDisabled || saving}
-              onChange={(value) => setSettings((s) => s ? { ...s, dynamic_image_mode: value } : s)}
+              onChange={(value) => update({ dynamic_image_mode: value })}
               options={[
                 { value: 'screenshot', label: '网页截图', description: '保留动态网页原貌，通过浏览器截图。', icon: <Icon name="desktop" className="size-4" /> },
                 { value: 'card', label: '莫奈卡片', description: '直接绘制动态内容，无需访问网页。', icon: <Icon name="paint" className="size-4" /> },
@@ -165,7 +178,7 @@ export function SettingsBilibiliMonitorPage() {
               label="卡片取色来源"
               value={settings?.dynamic_card_color_source ?? 'avatar'}
               disabled={formDisabled || saving}
-              onChange={(value) => setSettings((s) => s ? { ...s, dynamic_card_color_source: value } : s)}
+              onChange={(value) => update({ dynamic_card_color_source: value })}
               options={[
                 { value: 'avatar', label: '作者头像', description: '始终使用作者头像生成配色。', icon: <Icon name="user" className="size-4" /> },
                 { value: 'image', label: '动态配图', description: '优先第一张配图，无配图时使用头像。', icon: <Icon name="photo" className="size-4" /> },
@@ -198,7 +211,7 @@ export function SettingsBilibiliMonitorPage() {
               className="setting-input tabular-nums"
               value={settings?.live_monitor_interval ?? ''}
               disabled={formDisabled || saving}
-              onChange={(e) => setSettings((s) => s ? { ...s, live_monitor_interval: Number(e.target.value) } : s)}
+              onChange={(e) => update({ live_monitor_interval: Number(e.target.value) })}
             />
             <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
               启用 WebSocket 时此间隔影响 API 备用轮询；未启用时为批量轮询周期。
@@ -211,13 +224,13 @@ export function SettingsBilibiliMonitorPage() {
             label="WebSocket 实时监控"
             checked={settings?.live_monitor_use_websocket ?? false}
             disabled={formDisabled || saving}
-            onChange={(checked) => setSettings((s) => s ? { ...s, live_monitor_use_websocket: checked } : s)}
+            onChange={(checked) => update({ live_monitor_use_websocket: checked })}
           />
           <SettingToggleRow
             label="通知包含房间信息"
             checked={settings?.live_monitor_include_info ?? false}
             disabled={formDisabled || saving}
-            onChange={(checked) => setSettings((s) => s ? { ...s, live_monitor_include_info: checked } : s)}
+            onChange={(checked) => update({ live_monitor_include_info: checked })}
           />
         </div>
 
@@ -232,17 +245,11 @@ export function SettingsBilibiliMonitorPage() {
 }
 
 export function SettingsXMonitorPage() {
-  const { settings, setSettings, formDisabled, saving, savePartial } = useSettingsForm()
+  const { settings, update, dirty, formDisabled, saving, handleSubmit } = useMonitorDraft((s) => ({
+    x_monitor_interval: s.x_monitor_interval,
+    x_monitor_use_stagger: s.x_monitor_use_stagger,
+  }))
   const [xTargetCount, setXTargetCount] = useState(0)
-
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault()
-    if (!settings) return
-    void savePartial({
-      x_monitor_interval: settings.x_monitor_interval,
-      x_monitor_use_stagger: settings.x_monitor_use_stagger,
-    })
-  }
 
   const loadTargetCounts = useCallback(async () => {
     const xStatus = await getXMonitorStatus()
@@ -263,6 +270,7 @@ export function SettingsXMonitorPage() {
 
   return (
     <ValidatedForm id="monitor-settings" onSubmit={handleSubmit} className="space-y-5">
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-5">
         <div className="flex items-start gap-2.5 border-b border-border pb-3.5">
           <Icon name="at-symbol" className="mt-0.5 size-4 shrink-0 text-foreground" />
@@ -282,12 +290,8 @@ export function SettingsXMonitorPage() {
               max={3600}
               className="setting-input tabular-nums"
               value={settings?.x_monitor_interval ?? ''}
-              disabled={formDisabled}
-              onChange={(e) =>
-                setSettings((s) =>
-                  s ? { ...s, x_monitor_interval: Number(e.target.value) } : s,
-                )
-              }
+              disabled={formDisabled || saving}
+              onChange={(e) => update({ x_monitor_interval: Number(e.target.value) })}
             />
             <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
               {settings?.x_monitor_use_stagger ?? true
@@ -306,11 +310,7 @@ export function SettingsXMonitorPage() {
             label="启用分散检查（推荐）"
             checked={settings?.x_monitor_use_stagger ?? true}
             disabled={formDisabled || saving}
-            onChange={(checked) =>
-              setSettings((s) =>
-                s ? { ...s, x_monitor_use_stagger: checked } : s,
-              )
-            }
+            onChange={(checked) => update({ x_monitor_use_stagger: checked })}
           />
         </div>
       </div>

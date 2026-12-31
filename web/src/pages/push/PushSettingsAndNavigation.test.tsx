@@ -151,6 +151,25 @@ function page() {
   return renderToStaticMarkup(<PushSettingsPage />)
 }
 
+it('guards unsubmitted edits without trapping a recoverable pending command', async () => {
+  expect(Form().dirty).toBe(false)
+  Form().setTimeout('0')
+  expect(Form().dirty).toBe(true)
+  Form().setTimeout('90')
+  expect(Form().dirty).toBe(false)
+  Form().setTimeout('0')
+  write.mockRejectedValueOnce(new Error('504'))
+  await Form().save()
+  expect(Form().pending).toBeDefined()
+  expect(Form().dirty).toBe(false)
+  Form().setInterval('8')
+  expect(Form().dirty).toBe(true)
+  Form().setInterval('2')
+  expect(Form().dirty).toBe(false)
+  Form().setTimeout('')
+  expect(Form().dirty).toBe(true)
+})
+
 it('does not offer default values when reading fails', async () => {
   hooks.data = undefined
   hooks.error = new Error('加载失败')
