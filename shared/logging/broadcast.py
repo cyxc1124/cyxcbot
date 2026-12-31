@@ -67,8 +67,39 @@ class LogEntry:
             ts=ts,
             level=str(record["level"].name),
             logger=str(record["name"]),
-            message=str(record["message"]),
+            message=_web_message(record),
         )
+
+
+_EXCEPTION_REASONS = {
+    TimeoutError: "操作超时",
+    ConnectionError: "连接失败",
+    PermissionError: "权限不足",
+    FileNotFoundError: "文件不存在",
+    ValueError: "数据无效",
+    KeyError: "缺少所需字段",
+    TypeError: "类型不匹配",
+}
+
+
+def _web_message(record: dict[str, Any]) -> str:
+    message = str(record["message"])
+    exc_type = getattr(record.get("exception"), "type", None)
+    if exc_type is None:
+        return message
+
+    # Queued records lose the traceback. Use the logging site and static
+    # descriptions only, as exception values can contain credentials or SQL.
+    name = exc_type.__name__
+    details = [name if name.isidentifier() and len(name) <= 80 else "Exception"]
+    for base in exc_type.__mro__:
+        if base in _EXCEPTION_REASONS:
+            details.append(_EXCEPTION_REASONS[base])
+            break
+    filename = _source_path(record).rsplit("/", 1)[-1]
+    if filename and record.get("line"):
+        details.append(f"{filename}:{record['line']}")
+    return f"{message} [{' · '.join(details)}]"
 
 
 def _level_rank(level: str) -> int:
@@ -296,6 +327,7 @@ def install_log_broadcast() -> None:
         format="{message}",
         level="DEBUG",
         filter=web_broadcast_filter,
+        diagnose=False,
         enqueue=True,
         catch=True,
     )
