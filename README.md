@@ -65,6 +65,8 @@ OneBot 心跳明确报告账号离线或不可用时，该实例暂停推送。�
 
 OneBot V11 与官方 QQ Bot 可以同时在线：数字 QQ 号 / 群号走 OneBot，官方群聊和私聊（openid）走官方 Bot。
 
+切换或清除官方 QQ 凭证后，旧账号尚未完成的首次 Webhook 回调不会使其重新上线。使用 Webhook 时，新账号收到首个有效事件后才可参与推送。详见[接入配置](docs/docs/configuration/web-admin-setup.md)。
+
 | | OneBot V11 | 官方 QQ Bot |
 |---|---|---|
 | 接入方式 | 协议端（如 NapCat）反向 WebSocket | Webhook（公网 HTTPS） |
