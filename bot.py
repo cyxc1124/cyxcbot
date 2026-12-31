@@ -103,10 +103,27 @@ def log_startup_config() -> None:
     logger.info("业务配置（监控、Cookie、模板、权限等）由 Web Admin / 数据库管理")
 
 
-def _install_stdlib_log_bridge() -> None:
+def _install_stdlib_log_bridge(*plugin_bridges: type[logging.Handler]) -> None:
     """Bridge stdlib logging into the NoneBot/loguru pipeline."""
+    bridge_types = (LoguruHandler, *plugin_bridges)
     root = logging.getLogger()
-    root.handlers = [LoguruHandler()]
+
+    def needs_bridge(record: logging.LogRecord) -> bool:
+        # APScheduler 和 Uvicorn 会在启动期间增删自己的桥接，按当前传播链判断。
+        source = logging.getLogger(record.name)
+        while source is not None and source is not root:
+            for handler in source.handlers:
+                if (
+                    isinstance(handler, bridge_types)
+                    and record.levelno >= handler.level
+                ):
+                    return False
+            source = source.parent
+        return True
+
+    bridge = LoguruHandler()
+    bridge.addFilter(needs_bridge)
+    root.handlers = [bridge]
     root.setLevel(logging.DEBUG)
 
 
@@ -197,10 +214,12 @@ nonebot.init(
 )
 
 nonebot.load_plugin("nonebot_plugin_orm")
+from nonebot_plugin_orm.utils import LoguruHandler as ORMLoguruHandler
+
 import admin.startup  # noqa: F401
 import shared.db.models  # noqa: F401
 
-_install_stdlib_log_bridge()
+_install_stdlib_log_bridge(ORMLoguruHandler)
 configure_logging()
 logger.info("日志级别: {}", os.getenv("LOG_LEVEL", "INFO").upper())
 
@@ -240,4 +259,7 @@ except Exception:
     raise
 
 if __name__ == "__main__":
-    nonebot.run()
+    if driver.type.partition("+")[0] in ("fastapi", "quart"):
+        nonebot.run(access_log=False)
+    else:
+        nonebot.run()
