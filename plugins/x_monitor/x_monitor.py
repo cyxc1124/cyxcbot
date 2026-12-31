@@ -21,7 +21,7 @@ from shared.config.shared_media import chmod_shared_media_file, ensure_shared_me
 from shared.db.models import XTarget
 from shared.monitor.background_task import spawn_background_task
 from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
-from shared.monitor.check_cycle import CheckCycleLogger
+from shared.monitor.check_cycle import CheckCycleLogger, CheckFailure
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
 from shared.notify.delivery import (
@@ -36,7 +36,7 @@ from shared.notify.x_delivery import (
 )
 from shared.push import PLUGIN_X_MONITOR, get_push_dispatcher
 from utils.x_api import TweetItem, XApiClient, XUser, create_session
-from utils.x_api.client import TimelineCatchup
+from utils.x_api.client import TimelineCatchup, collect_poll_failures
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
 from utils.x_api.models import TweetMediaItem, tweet_id_as_int
 
@@ -141,8 +141,12 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             return []
         return self._username_list()
 
-    async def _check_target(self, target_id: str) -> bool:
-        return await self._check_user_tweets(target_id)
+    async def _check_target(self, target_id: str) -> bool | None:
+        with collect_poll_failures() as poll:
+            result = await self._check_user_tweets(target_id)
+        if result is False and poll.reason:
+            raise CheckFailure(poll.reason)
+        return result
 
     def _remove_username(self, username: str) -> None:
         self._bump_check_generation(username)
@@ -188,12 +192,24 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return True
 
     async def _init_new_usernames(self, usernames: List[str]) -> None:
-        results = await run_with_concurrency(usernames, self._check_user_tweets)
+        if not self.client or not self.client.bearer:
+            return
+        cycle = CheckCycleLogger("X 监控初始化")
+        deferred = 0
+        results = await run_with_concurrency(usernames, self._check_target)
         for username, result in zip(usernames, results):
             if isinstance(result, BaseException):
-                logger.opt(exception=result).error(
-                    "初始化 X 博主 {} 监控失败", username
-                )
+                cycle.record_error(username, result)
+            elif result is False:
+                cycle.record_failure(username)
+            elif result is None:
+                deferred += 1
+            else:
+                cycle.record_success()
+        if deferred:
+            logger.debug("X 监控初始化：{} 个目标已合并，待补查", deferred)
+        if not deferred or cycle.failure_ids:
+            cycle.emit_summary()
 
     async def drain_reload_tasks(self) -> None:
         """等待热重载触发的后台初始化完成。"""
