@@ -93,8 +93,8 @@ TLS 代理应保留浏览器原始 Host。若代理改写 Host，请设置启动
 | `/bilibili/dynamic` | B 站动态订阅，按 UP 主 UID 识别 |
 | `/bilibili/live` | B 站直播订阅，按直播间房间号识别 |
 | `/x/subscriptions` | X 推文订阅，按用户名识别，详情中可点击「更新用户信息」刷新资料 |
-| `/groups` | 群组（守卫、状态查询、B 站/抖音/X 链接等） |
-| `/friends` | 好友（同上） |
+| `/groups` | 群组（守卫、状态查询、B 站/抖音/X 链接等）。状态回复内容按字段保存，不会覆盖查询权限 |
+| `/friends` | 好友。状态回复内容与群组共用，两份权限各自校验版本，冲突时提示核对最新名单 |
 | `/bilibili/templates` | B 站消息模板 |
 | `/x/templates` | X 消息模板 |
 | `/douyin/templates` | 抖音消息模板 |

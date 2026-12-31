@@ -161,6 +161,40 @@ async def db_context():
 
 
 @pytest.mark.asyncio
+async def test_status_revisions_are_checked_in_the_write_transaction(
+    db_context, monkeypatch
+):
+    from shared.status_check_policy import StatusPolicyConflict
+
+    _, factory, ConfigService, *_ = db_context
+    monkeypatch.setattr("shared.config.service.get_session", lambda: factory())
+    first, stale = ConfigService(), ConfigService()
+    await first.set_settings(
+        {"status_check_enabled_group_ids": '["1002"]'},
+        status_revision=("group", 0),
+    )
+    with pytest.raises(StatusPolicyConflict):
+        await stale.set_settings(
+            {
+                "status_check_enabled_group_ids": '["1001","1002"]',
+                "status_check_group_restrict": "false",
+            },
+            status_revision=("group", 0),
+        )
+    await stale.set_settings(
+        {"status_check_private_restrict": "false"}, status_revision=("private", 0)
+    )
+    await stale.set_settings({"status_check_show_memory": "false"})
+    restored = await ConfigService().load()
+    assert restored.status_check_group_revision == 1
+    assert restored.status_check_private_revision == 1
+    assert restored.status_check_group_restrict is True
+    assert restored.status_check_enabled_group_ids == ["1002"]
+    assert restored.status_check_private_restrict is False
+    assert restored.status_check_show_memory is False
+
+
+@pytest.mark.asyncio
 async def test_logging_settings_persist_and_restore(db_context, monkeypatch):
     from nonebot.log import logger
 

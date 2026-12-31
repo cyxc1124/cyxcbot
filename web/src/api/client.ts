@@ -567,14 +567,13 @@ export const updateMessagePolicy = (payload: {
 
 export const getGroupStatusPolicy = () => request<GroupStatusPolicy>('/groups/status-policy')
 
-export const updateGroupStatusPolicy = (payload: {
-  restrict: boolean
-  enabled_group_ids: string[]
-  display?: StatusCheckDisplayOptions
-}) =>
+export const updateGroupStatusPolicy = (payload:
+  | Pick<GroupStatusPolicy, 'restrict' | 'enabled_group_ids' | 'revision'>
+  | { display: Partial<StatusCheckDisplayOptions> },
+) =>
   request<GroupStatusPolicy>('/groups/status-policy', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
+    method: 'display' in payload ? 'PATCH' : 'PUT',
+    body: JSON.stringify('display' in payload ? payload.display : payload),
   })
 
 export const getGroupSpecialTitlePolicy = () =>
@@ -607,14 +606,13 @@ export const updatePrivateMessagePolicy = (payload: {
 
 export const getPrivateStatusPolicy = () => request<PrivateStatusPolicy>('/private/status-policy')
 
-export const updatePrivateStatusPolicy = (payload: {
-  restrict: boolean
-  enabled_user_ids: string[]
-  display?: StatusCheckDisplayOptions
-}) =>
+export const updatePrivateStatusPolicy = (payload:
+  | Pick<PrivateStatusPolicy, 'restrict' | 'enabled_user_ids' | 'revision'>
+  | { display: Partial<StatusCheckDisplayOptions> },
+) =>
   request<PrivateStatusPolicy>('/private/status-policy', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
+    method: 'display' in payload ? 'PATCH' : 'PUT',
+    body: JSON.stringify('display' in payload ? payload.display : payload),
   })
 
 export const getLinkParserGroupPolicies = () =>

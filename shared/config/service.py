@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Awaitable, Callable, List, Optional, TypeAlias
+from typing import Awaitable, Callable, List, Literal, Optional, TypeAlias
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
@@ -105,11 +105,13 @@ from shared.db.models import (
     XTarget,
     XTimelineCapture,
 )
+from shared.db.setting_lock import lock_setting
 from shared.logging.levels import default_log_levels, normalize_log_level
 from shared.push import policy
 from shared.push.after_commit import on_commit
 from shared.push.command_store import PolicyCommand
 from shared.security.crypto import decrypt_value, encrypt_value
+from shared.status_check_policy import StatusPolicyConflict
 
 ReloadCallback = Callable[[AppConfigSnapshot], Awaitable[None]]
 UnregisterReloadCallback: TypeAlias = Callable[[], None]
@@ -133,8 +135,10 @@ SETTING_KEYS = {
     "message_private_restrict": ("true", bool),
     "message_enabled_user_ids": ("[]", "json_list"),
     "status_check_group_restrict": ("true", bool),
+    "status_check_group_revision": ("0", int),
     "status_check_enabled_group_ids": ("[]", "json_list"),
     "status_check_private_restrict": ("true", bool),
+    "status_check_private_revision": ("0", int),
     "status_check_enabled_user_ids": ("[]", "json_list"),
     "status_check_show_detailed": ("true", bool),
     "status_check_show_uptime": ("true", bool),
@@ -426,11 +430,15 @@ class ConfigService:
             status_check_group_restrict=settings.get(
                 "status_check_group_restrict", True
             ),
+            status_check_group_revision=settings.get("status_check_group_revision", 0),
             status_check_enabled_group_ids=settings.get(
                 "status_check_enabled_group_ids", []
             ),
             status_check_private_restrict=settings.get(
                 "status_check_private_restrict", True
+            ),
+            status_check_private_revision=settings.get(
+                "status_check_private_revision", 0
             ),
             status_check_enabled_user_ids=settings.get(
                 "status_check_enabled_user_ids", []
@@ -639,7 +647,11 @@ class ConfigService:
             return await policy.read_policy(session)
 
     async def set_settings(
-        self, values: dict[str, str], *, push_command: PolicyCommand | None = None
+        self,
+        values: dict[str, str],
+        *,
+        push_command: PolicyCommand | None = None,
+        status_revision: tuple[Literal["group", "private"], int] | None = None,
     ) -> tuple[dict, bool] | None:
         decision = None
         if push_command and (not values or values.keys() - set(policy.FIELDS)):
@@ -648,6 +660,14 @@ class ConfigService:
             raise ValueError("推送设置版本由系统维护")
         async with get_session() as session:
             async with session.begin():
+                if status_revision is not None:
+                    scope, expected = status_revision
+                    key = f"status_check_{scope}_revision"
+                    await lock_setting(session, key, "0")
+                    revision = await session.get(SystemSetting, key)
+                    if revision is None or revision.value != str(expected):
+                        raise StatusPolicyConflict
+                    revision.value = str(expected + 1)
                 if values.keys() & policy.FIELDS:
                     current = await policy.read_policy(session, lock=True)
                     self.observe_push_policy(current)
@@ -799,7 +819,11 @@ class ConfigService:
                     or key == "rust_steam_bind_bonus_points"
                 ):
                     result[key] = max(0, min(MAX_RUST_PLAYER_POINTS, parsed))
-                elif key == "rust_checkin_rcon_binding_id":
+                elif key in (
+                    "rust_checkin_rcon_binding_id",
+                    "status_check_group_revision",
+                    "status_check_private_revision",
+                ):
                     result[key] = max(0, parsed)
                 elif key == "ai_image_cache_max_entries":
                     result[key] = max(1, min(CACHE_MAX_ENTRIES_LIMIT, parsed))

@@ -415,6 +415,7 @@ export interface StatusCheckDisplayOptions {
 }
 
 export interface GroupStatusPolicy {
+  revision: number
   restrict: boolean
   enabled_group_ids: string[]
   groups: Group[]
@@ -432,6 +433,7 @@ export interface GroupSpecialTitlePolicy {
 }
 
 export interface PrivateStatusPolicy {
+  revision: number
   restrict: boolean
   enabled_user_ids: string[]
   users: Friend[]
