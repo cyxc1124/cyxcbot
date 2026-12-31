@@ -14,6 +14,7 @@ from admin.schemas.ai_image_cache import (
     AiImageCacheListResponse,
     AiImageCacheUpdate,
 )
+from shared import ai_image_cache as cache_state
 from shared.config.ai_image import detection_fingerprint
 from shared.config.service import get_config_service
 from shared.db.defaults import utcnow
@@ -135,7 +136,9 @@ async def delete_cache_entry(_: AdminUser, entry_id: int = EntryId) -> None:
 
 @router.delete("", response_model=AiImageCacheClearResponse)
 async def clear_cache(_: AdminUser):
-    async with get_session() as session:
-        async with session.begin():
+    async with cache_state.write_lock:
+        async with get_session() as session, session.begin():
             deleted = await session.execute(delete(AiImageCache))
-            return AiImageCacheClearResponse(deleted=deleted.rowcount or 0)
+        # 即使表已空，也要阻止清空前启动的检测回填结果。
+        cache_state.invalidate_pending_writes()
+        return AiImageCacheClearResponse(deleted=deleted.rowcount or 0)

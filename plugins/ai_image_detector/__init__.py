@@ -10,6 +10,7 @@ from nonebot.log import logger
 from nonebot.plugin import PluginMetadata
 from nonebot.rule import Rule
 
+from shared import ai_image_cache as cache_state
 from shared.adapter.inbound import is_group_event, is_tome, plaintext_of
 from shared.adapter.outbound import send_event_message
 from shared.config.ai_image import VisionProviderRecord, detection_fingerprint
@@ -146,10 +147,12 @@ async def _remember(
     media_type: str,
     report: str,
     fingerprint: str,
-    max_entries: int,
+    generation: int,
 ) -> None:
     try:
-        await store_result(digest, data, media_type, report, fingerprint, max_entries)
+        await store_result(
+            digest, data, media_type, report, fingerprint, generation=generation
+        )
     except Exception:
         logger.opt(exception=True).warning("保存 AI 图片检测缓存失败")
 
@@ -157,7 +160,10 @@ async def _remember(
 async def _apply_cache_limit(snapshot: AppConfigSnapshot) -> None:
     # 调低上限后立即清理，不必等下一次保存新结果。
     try:
-        await prune(snapshot.ai_image_cache_max_entries)
+        async with cache_state.write_lock:
+            if not snapshot.ai_image_cache_enabled:
+                cache_state.invalidate_pending_writes()
+            await prune(snapshot.ai_image_cache_max_entries)
     except Exception:
         logger.opt(exception=True).warning("按上限清理 AI 图片检测缓存失败")
 
@@ -174,6 +180,7 @@ _register_config_reload()
 
 async def detect_quoted_image(bot: Bot, event: MessageEvent) -> str:
     snapshot = get_config_service().get_snapshot()
+    generation = cache_state.generation
     openai_kinds = frozenset(
         kind
         for kind, enabled in (
@@ -212,7 +219,11 @@ async def detect_quoted_image(bot: Bot, event: MessageEvent) -> str:
     media_type = await asyncio.to_thread(image_media_type, data)
     digest = hashlib.sha256(data).hexdigest()
     fingerprint = detection_fingerprint(snapshot)
-    use_cache = snapshot.ai_image_cache_enabled
+    use_cache = (
+        snapshot.ai_image_cache_enabled
+        and generation == cache_state.generation
+        and get_config_service().get_snapshot().ai_image_cache_enabled
+    )
     cached = await _cached_reply(digest, fingerprint) if use_cache else None
     if cached is not None:
         return cached
@@ -229,15 +240,13 @@ async def detect_quoted_image(bot: Bot, event: MessageEvent) -> str:
         local, remote, remote_error, openai_kinds=openai_kinds, vision=vision
     )
     # 只缓存完整结果，超时、限流等临时失败下次重新检测。
-    if use_cache and not remote_error and all(result.verdict for result in vision):
-        await _remember(
-            digest,
-            data,
-            media_type,
-            report,
-            fingerprint,
-            snapshot.ai_image_cache_max_entries,
-        )
+    if (
+        use_cache
+        and generation == cache_state.generation
+        and not remote_error
+        and all(result.verdict for result in vision)
+    ):
+        await _remember(digest, data, media_type, report, fingerprint, generation)
     return report
 
 
