@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import List, Literal
 
@@ -14,6 +15,34 @@ from shared.adapter.sessions import (
     session_rows_as_friends,
     session_rows_as_groups,
 )
+
+
+def _validated_roster(
+    result: object, id_key: Literal["group_id", "user_id"]
+) -> list[dict]:
+    """Validate the whole response before merging any row from this bot."""
+    if not isinstance(result, list):
+        raise ValueError("OneBot 名单不是列表")
+    labels = ("group_name",) if id_key == "group_id" else ("nickname", "remark")
+    for item in result:
+        if not isinstance(item, dict):
+            raise ValueError("OneBot 名单条目不是对象")
+        identifier = str(item.get(id_key, "")).strip()
+        if not re.fullmatch(r"[1-9][0-9]*", identifier):
+            raise ValueError(f"OneBot 名单缺少有效的 {id_key}")
+        if any(
+            item.get(key) is not None and not isinstance(item[key], str)
+            for key in labels
+        ):
+            raise ValueError("OneBot 名单名称格式错误")
+        count = item.get("member_count")
+        if (
+            id_key == "group_id"
+            and count is not None
+            and not re.fullmatch(r"[0-9]+", str(count))
+        ):
+            raise ValueError("OneBot 群成员数格式错误")
+    return result
 
 
 def _onebot_bots() -> dict:
@@ -79,15 +108,15 @@ async def get_group_list_with_status() -> tuple[List[dict], OneBotListFetchStatu
     for bot in bots.values():
         try:
             result = await bot.call_api("get_group_list")
-            success_count += 1
-            for item in result:
+            for item in _validated_roster(result, "group_id"):
                 groups.append(
                     {
-                        "group_id": str(item.get("group_id", "")),
+                        "group_id": str(item["group_id"]).strip(),
                         "group_name": item.get("group_name"),
                         "member_count": item.get("member_count"),
                     }
                 )
+            success_count += 1
         except Exception as exc:
             logger.error("从机器人 {} 获取群列表失败: {}", bot.self_id, exc)
 
@@ -192,12 +221,10 @@ async def get_friend_list_with_availability() -> tuple[
     for bot in bot_list:
         try:
             result = await bot.call_api("get_friend_list")
-            success_count += 1
-            for item in result:
+            for item in _validated_roster(result, "user_id"):
                 nickname = item.get("remark") or item.get("nickname")
-                _merge_user(
-                    users, str(item.get("user_id", "")), nickname, self_ids=self_ids
-                )
+                _merge_user(users, str(item["user_id"]), nickname, self_ids=self_ids)
+            success_count += 1
         except Exception as exc:
             logger.error("从机器人 {} 获取好友列表失败: {}", bot.self_id, exc)
 

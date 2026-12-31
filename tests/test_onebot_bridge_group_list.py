@@ -11,6 +11,54 @@ from admin.services import onebot_bridge
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "id_key,fetch",
+    [
+        ("group_id", onebot_bridge.get_group_list_with_status),
+        ("user_id", onebot_bridge.get_friend_list_with_availability),
+    ],
+)
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        None,
+        {},
+        "",
+        [None],
+        [{}],
+        [{"group_id": None, "user_id": None}],
+        [{"group_id": "bad", "user_id": "bad"}],
+        [{"group_id": False, "user_id": False}],
+        [{"group_id": 12, "user_id": 12, "group_name": [], "nickname": []}],
+        [{"group_id": 12, "user_id": 12, "member_count": "bad", "remark": 1}],
+    ],
+)
+async def test_invalid_roster_discards_only_the_failed_bot(
+    monkeypatch, id_key, fetch, malformed
+):
+    if isinstance(malformed, list):
+        malformed = [{id_key: 2001}, *malformed, {id_key: 2002}]
+
+    good_bot = SimpleNamespace(
+        self_id="1", call_api=AsyncMock(return_value=[{id_key: "1001"}])
+    )
+    other_bot = SimpleNamespace(
+        self_id="2", call_api=AsyncMock(side_effect=[malformed, []])
+    )
+    monkeypatch.setattr(
+        onebot_bridge, "get_bots", lambda: {"1": good_bot, "2": other_bot}
+    )
+
+    rows, status = await fetch()
+    assert status == "incomplete"
+    assert [row[id_key] for row in rows] == ["1001"]
+    rows, status = await fetch()
+    assert status == "ok"
+    assert [row[id_key] for row in rows] == ["1001"]
+    assert other_bot.call_api.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_group_list_unavailable_when_any_bot_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
