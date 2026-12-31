@@ -597,6 +597,33 @@ async def test_page_menu_and_numeric_choice(page_client, mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("select_page", [False, True])
+async def test_video_directory_unavailable_replies_with_cover_and_link(
+    page_client, select_page
+):
+    c = page_client
+    # A regular file at the configured path prevents mkdir even when running as root.
+    c.snapshot.link_parser_shared_media_dir = str(c.path)
+    if select_page:
+        await c.handler(c.bot, c.event(c.video.bvid))
+        c.api.assert_awaited_once()
+        c.api.reset_mock()
+        await c.handler(c.bot, c.event("2"))
+    else:
+        c.video.pages = c.video.pages[:1]
+        await c.handler(c.bot, c.event(c.video.bvid))
+
+    c.download.assert_not_awaited()
+    assert c.path.read_bytes() == b"video"
+    messages = [call.kwargs["message"] for call in c.api.await_args_list]
+    assert any(seg.type in {"image", "file_image"} for msg in messages for seg in msg)
+    caption = messages[-1].extract_plain_text()
+    assert "视频标题" in caption and c.video.get_video_url() in caption
+    if select_page:
+        assert "P2 正式内容" in caption and "?p=2" in caption
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "choice", ["0", "4", "9" * 5000], ids=["zero", "out-of-range", "huge"]
 )
