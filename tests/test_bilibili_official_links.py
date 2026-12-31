@@ -276,6 +276,45 @@ async def test_actual_native_handler_policy_resolution_and_reply(
 
 
 @pytest.mark.asyncio
+async def test_card_mode_link_screenshot_follows_first_account(pipeline, monkeypatch):
+    from contextlib import AsyncExitStack
+
+    import utils.screenshot.screenshot as ss
+
+    plugin, snapshot, _ = pipeline
+    snapshot.dynamic_image_mode = "card"
+    snapshot.dynamic_enable_screenshot = True
+    bot = QQBot(MagicMock(), "app", _bot_info("app", "secret", False))
+    monkeypatch.setattr(bot, "send_to_group", AsyncMock())
+    monkeypatch.setattr(plugin, "get_dynamic_screenshot", ss.get_dynamic_screenshot)
+    shot = ss.DynamicScreenshot()
+    monkeypatch.setattr(ss, "dynamic_screenshot", shot)
+    monkeypatch.setattr(ss, "PLAYWRIGHT_AVAILABLE", True)
+    opened, captured = [], []
+
+    async def init(*, cookie_str):
+        opened.append(cookie_str)
+        return SimpleNamespace(cookie=cookie_str), AsyncExitStack()
+
+    async def capture(*args, **kwargs):
+        captured.append(shot.browser_context.cookie)
+        return b"png", None, None
+
+    monkeypatch.setattr(ss, "_init_browser", init)
+    monkeypatch.setattr(shot, "get_dynamic_screenshot", capture)
+    cookies = ["first", "first", "second", ""]
+    for cookie in cookies:
+        snapshot.bilibili_cookie = cookie
+        await plugin._on_config_reload(snapshot)
+        await plugin.handle_group_link(
+            bot, _event("group", "https://t.bilibili.com/123456789")
+        )
+    assert opened == ["first", "second", ""]
+    assert captured == cookies
+    await shot.close_browser()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["group", "c2c"])
 async def test_native_default_parser_off_and_master_guard_off(
     scope, pipeline, monkeypatch
