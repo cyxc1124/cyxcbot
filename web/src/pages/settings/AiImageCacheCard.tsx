@@ -10,8 +10,6 @@ import { formatDateTime, formatStorageSize } from '../../utils/format'
 /** 需与 admin/api/v1/ai_image_cache.py 的 MAX_RESULT_LENGTH 保持一致 */
 const MAX_RESULT_LENGTH = 4000
 
-const BADGE = 'rounded bg-amber-500/15 px-1.5 py-px text-[10px] font-medium text-amber-600 dark:text-amber-400'
-
 /** 收起时用回复中的「结论：」一行作为标题。 */
 function conclusionOf(result: string): string {
   const lines = result.split('\n').map((line) => line.trim()).filter(Boolean)
@@ -44,6 +42,7 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
   onDeleted: () => void
 }) {
   const { showToast } = useToast()
+  // 保持以下 5 个 useState（含 usePreview）顺序，与 AiImageCacheCard.test.tsx 索引一致
   const [expanded, setExpanded] = useState(false)
   const [draft, setDraft] = useState(entry.result)
   const [busy, setBusy] = useState<'save' | 'delete' | null>(null)
@@ -86,27 +85,35 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
   }
 
   const image = (className: string) => preview
-    ? <img src={preview} alt="检测过的图片" className={`${className} rounded-md border border-border bg-muted object-contain`} />
+    ? <img src={preview} alt="检测过的图片" className={`${className} rounded-lg border border-border bg-muted object-contain`} />
     : (
-      <span className={`${className} flex items-center justify-center rounded-md border border-dashed border-border text-[10px] text-muted-foreground`}>
+      <span className={`${className} flex items-center justify-center rounded-lg border border-dashed border-border bg-surface-subtle text-[10px] text-muted-foreground`}>
         {entry.has_preview ? '加载中' : '无预览'}
       </span>
     )
 
   return (
     <div className="card">
-      <button type="button" className="flex w-full min-w-0 items-center gap-3 rounded-lg text-left"
-        aria-expanded={expanded} aria-controls={id('body')} onClick={() => setExpanded(!expanded)}>
-        <Icon name="chevron-down" className={`size-4 shrink-0 text-muted-foreground transition-transform ${expanded ? '' : '-rotate-90'}`} />
+      <button
+        type="button"
+        className="flex w-full min-w-0 items-center gap-3 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-ring"
+        aria-expanded={expanded}
+        aria-controls={id('body')}
+        onClick={() => setExpanded(!expanded)}
+      >
+        <Icon
+          name="chevron-down"
+          className={`size-4 shrink-0 text-icon-muted transition-transform duration-150 ${expanded ? '' : '-rotate-90'}`}
+        />
         {image('size-12 shrink-0')}
         <span className="min-w-0 flex-1">
-          <span className="flex flex-wrap items-center gap-2">
-            <span className="truncate font-medium text-foreground">{conclusionOf(entry.result)}</span>
-            {entry.edited && <span className={BADGE}>已修改</span>}
-            {entry.stale && <span className={BADGE}>配置已变更</span>}
-            {dirty && <span className={BADGE}>有未保存修改</span>}
+          <span className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-sm font-medium text-foreground">{conclusionOf(entry.result)}</span>
+            {entry.edited && <span className="badge-info text-[11px]">已修改</span>}
+            {entry.stale && <span className="badge-warning text-[11px]">配置已变更</span>}
+            {dirty && <span className="badge-warning text-[11px]">有未保存修改</span>}
           </span>
-          <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+          <span className="mt-0.5 block truncate font-mono text-xs text-muted-foreground tabular-nums">
             {entry.sha256.slice(0, 12)} · {formatDateTime(entry.created_at)} 检测 · 复用 {entry.hit_count} 次
           </span>
         </span>
@@ -116,32 +123,50 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
         <div id={id('body')} className="mt-4 grid gap-4 border-t border-border pt-4 md:grid-cols-[minmax(0,320px)_1fr]">
           <div className="space-y-3">
             {image('max-h-80 min-h-32 w-full')}
-            <dl className="space-y-1 text-xs text-muted-foreground">
-              <div><dt className="inline">SHA-256：</dt><dd className="inline break-all font-mono">{entry.sha256}</dd></div>
-              <div><dt className="inline">原图：</dt><dd className="inline">{entry.media_type} · {formatStorageSize(entry.size_bytes / 1024 / 1024)}</dd></div>
-              <div><dt className="inline">检测时间：</dt><dd className="inline">{formatDateTime(entry.created_at)}</dd></div>
-              <div><dt className="inline">最近询问：</dt><dd className="inline">{formatDateTime(entry.used_at)}（复用 {entry.hit_count} 次）</dd></div>
-              {entry.edited_at && <div><dt className="inline">修改时间：</dt><dd className="inline">{formatDateTime(entry.edited_at)}</dd></div>}
+            <dl className="space-y-1.5 rounded-[9px] border border-border bg-surface-subtle p-3 text-xs text-muted-foreground tabular-nums">
+              <div><dt className="inline font-medium text-body">SHA-256：</dt><dd className="inline break-all font-mono">{entry.sha256}</dd></div>
+              <div><dt className="inline font-medium text-body">原图：</dt><dd className="inline">{entry.media_type} · {formatStorageSize(entry.size_bytes / 1024 / 1024)}</dd></div>
+              <div><dt className="inline font-medium text-body">检测时间：</dt><dd className="inline">{formatDateTime(entry.created_at)}</dd></div>
+              <div><dt className="inline font-medium text-body">最近询问：</dt><dd className="inline">{formatDateTime(entry.used_at)}（复用 {entry.hit_count} 次）</dd></div>
+              {entry.edited_at && <div><dt className="inline font-medium text-body">修改时间：</dt><dd className="inline">{formatDateTime(entry.edited_at)}</dd></div>}
             </dl>
             {entry.stale && (
-              <p className="text-xs text-amber-600 dark:text-amber-400">检测配置已变更，下次有人询问这张图片时会重新检测并覆盖此结果。</p>
+              <p className="rounded-[8px] bg-[var(--status-warning-bg)] px-2.5 py-2 text-xs text-[var(--status-warning-fg)]">
+                检测配置已变更，下次有人询问这张图片时会重新检测并覆盖此结果。
+              </p>
             )}
           </div>
           <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void save() }}>
             <label className="label" htmlFor={id('result')}>回复内容</label>
-            <textarea id={id('result')} className="input min-h-64 text-sm" value={draft} maxLength={MAX_RESULT_LENGTH}
-              disabled={busy !== null} onChange={(event) => setDraft(event.target.value)} />
-            <p className="text-xs text-muted-foreground">
+            <textarea
+              id={id('result')}
+              className="input min-h-64 text-sm leading-relaxed"
+              value={draft}
+              maxLength={MAX_RESULT_LENGTH}
+              disabled={busy !== null}
+              onChange={(event) => setDraft(event.target.value)}
+            />
+            <p className="text-xs leading-5 text-muted-foreground">
               保存后，再次询问这张图片会回复这里的内容，并注明为管理员复核后的结果；修改过的结果不会因检测配置变化而重新检测，也不会被自动清理。
             </p>
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <button type="submit" className="btn-primary" disabled={busy !== null || !dirty}>
                 {busy === 'save' ? '保存中…' : '保存修改'}
               </button>
-              <button type="button" className="btn-secondary" disabled={busy !== null || !dirty} onClick={() => setDraft(entry.result)}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy !== null || !dirty}
+                onClick={() => setDraft(entry.result)}
+              >
                 放弃修改
               </button>
-              <button type="button" className="btn-danger ml-auto" disabled={busy !== null} onClick={() => setConfirmDelete(true)}>
+              <button
+                type="button"
+                className="btn-danger ml-auto"
+                disabled={busy !== null}
+                onClick={() => setConfirmDelete(true)}
+              >
                 删除
               </button>
             </div>

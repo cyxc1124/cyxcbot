@@ -49,30 +49,50 @@ export function LogLevelSettings() {
   }
 
   return (
-    <section aria-label="日志输出级别" className="flex flex-col gap-3 border-t border-border/70 pt-4">
+    <section aria-label="日志输出级别" className="flex flex-col gap-3 border-t border-border pt-4">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <h3 className="text-sm font-medium text-foreground">输出级别</h3>
+        <h3 className="text-sm font-semibold text-foreground">输出级别</h3>
         <span className="text-xs text-muted-foreground">
           {saved ? `终端 ${saved.log_level} · 文件 ${saved.log_file_level}` : loading ? '加载中…' : '未加载'}
         </span>
       </div>
       <div className="flex flex-col items-start gap-3" aria-busy={loading}>
-        <p id="log-output-help" className="text-xs text-muted-foreground">点击级别即保存并立即生效，终端、文件与 Web 显示筛选各自独立。</p>
+        <p id="log-output-help" className="text-xs text-muted-foreground">
+          点击级别即保存并立即生效，终端、文件与 Web 显示筛选各自独立。
+        </p>
         {error && <LoadErrorBanner message={error} onRetry={saved ? undefined : () => void load()} />}
         <div className="grid w-full gap-3 xl:grid-cols-2">
           {(['log_level', 'log_file_level'] as const).map((key) => (
-            <fieldset key={key} disabled={!saved || loading || Boolean(pending[key])} className="min-w-0 max-w-full" aria-describedby="log-output-help" aria-busy={Boolean(pending[key])}>
-              <legend className="mb-2 text-xs font-medium text-foreground">{key === 'log_level' ? '终端日志级别' : '文件日志级别'}</legend>
+            <fieldset
+              key={key}
+              disabled={!saved || loading || Boolean(pending[key])}
+              className="min-w-0 max-w-full"
+              aria-describedby="log-output-help"
+              aria-busy={Boolean(pending[key])}
+            >
+              <legend className="mb-2 text-xs font-medium text-foreground">
+                {key === 'log_level' ? '终端日志级别' : '文件日志级别'}
+              </legend>
               <div className="log-level-group">
                 {OUTPUT_LOG_LEVELS.map((level) => (
                   <label key={level} className={`log-level-chip ${LOG_LEVEL_CLASS[level]}`}>
-                    <input type="radio" name={key} value={level} checked={(pending[key] ?? saved?.[key] ?? 'INFO') === level} onChange={() => handleChange(key, level)} className="peer sr-only" />
-                    <span className="log-level-choice"><span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />{level}</span>
+                    <input
+                      type="radio"
+                      name={key}
+                      value={level}
+                      checked={(pending[key] ?? saved?.[key] ?? 'INFO') === level}
+                      onChange={() => handleChange(key, level)}
+                      className="peer sr-only"
+                    />
+                    <span className="log-level-choice">
+                      <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
+                      {level}
+                    </span>
                   </label>
                 ))}
               </div>
               {pending[key] && <p role="status" className="mt-2 text-xs text-muted-foreground">保存中…</p>}
-              {saveErrors[key] && <p role="alert" className="mt-2 text-xs text-destructive">{saveErrors[key]}</p>}
+              {saveErrors[key] && <p role="alert" className="mt-2 text-xs text-[var(--status-danger-fg)]">{saveErrors[key]}</p>}
             </fieldset>
           ))}
         </div>

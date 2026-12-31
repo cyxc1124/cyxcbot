@@ -10,6 +10,7 @@ import { GroupSpecialTitlePolicyTab } from '../components/GroupSpecialTitlePolic
 import { DouyinLinkParserGroupPolicyTab } from '../components/DouyinLinkParserPolicyTabs'
 import { LinkParserGroupPolicyTab } from '../components/LinkParserPolicyTabs'
 import { XLinkParserGroupPolicyTab } from '../components/XLinkParserPolicyTabs'
+import { Icon } from '../components/Icon'
 import { LoadErrorBanner } from '../components/LoadErrorBanner'
 import { PageLoading } from '../components/LoadingSpinner'
 import { SubPageTabs } from '../components/SubPageTabs'
@@ -49,6 +50,7 @@ export function GroupsPage() {
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [groupListAvailable, setGroupListAvailable] = useState(true)
   const [onebotListStatus, setOnebotListStatus] = useState<OneBotListStatus>('ok')
+  const [query, setQuery] = useState('')
 
   const load = useCallback(async () => {
     if (tab !== 'message') return
@@ -72,6 +74,14 @@ export function GroupsPage() {
   useMountAsync(load)
 
   const allGroupIds = useMemo(() => groups.map((g) => g.group_id), [groups])
+
+  const filteredGroups = useMemo(() => {
+    const keyword = query.trim().toLowerCase()
+    if (!keyword) return groups
+    return groups.filter((g) =>
+      (g.group_name ?? '').toLowerCase().includes(keyword) || g.group_id.toLowerCase().includes(keyword),
+    )
+  }, [groups, query])
 
   const handleToggle = async (groupId: string, enabled: boolean) => {
     const nextPolicy = computePolicyAfterToggle(
@@ -147,19 +157,19 @@ export function GroupsPage() {
   const policyEditable = groupListAvailable
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold text-foreground">群组</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="page-title">群组</h2>
+          <p className="page-subtitle">
             管理群消息响应范围、状态查询与群头衔权限，以及链接解析的群级开关
           </p>
         </div>
         {tab === 'message' && groups.length > 0 && (
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || allEnabled}
               onClick={() => void handleToggleAll(true)}
             >
@@ -167,7 +177,7 @@ export function GroupsPage() {
             </button>
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
               onClick={() => void handleToggleAll(false)}
             >
@@ -177,88 +187,124 @@ export function GroupsPage() {
         )}
       </div>
 
-      <SubPageTabs tabs={tabLabels} value={tab} onChange={(value) => setSearchParams((current) => { current.set('tab', value); return current })} />
+      <SubPageTabs
+        tabs={tabLabels}
+        value={tab}
+        onChange={(value) => setSearchParams((current) => { current.set('tab', value); return current })}
+      />
 
       {tab === 'message' && (
-      <>
-      {onebotListStatus === 'incomplete' && (
-        <p className="text-sm text-amber-700 dark:text-amber-300">
-          OneBot 群列表获取失败，暂不可批量调整或修改 OneBot 会话；白名单模式下，仍可单独调整已发现的官方会话。
-        </p>
-      )}
-      {onebotListStatus === 'offline' && (
-        <p className="text-sm text-muted-foreground">
-          使用官方 Bot 无需连接 OneBot。官方群通过收到群事件发现；
-          {restrict ? '可单独调整下方已发现的官方群，允许名单中其他会话保持不变。' : '当前为全部启用模式，官方消息已允许处理。'}
-        </p>
-      )}
-      {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
+        <div className="space-y-4">
+          {onebotListStatus === 'incomplete' && (
+            <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-xs text-[var(--status-warning-fg)]">
+              OneBot 群列表获取失败，暂不可批量调整或修改 OneBot 会话；白名单模式下，仍可单独调整已发现的官方会话。
+            </p>
+          )}
+          {onebotListStatus === 'offline' && (
+            <p className="rounded-[9px] bg-surface-subtle px-3.5 py-2.5 text-xs text-muted-foreground">
+              使用官方 Bot 无需连接 OneBot。官方群通过收到群事件发现；
+              {restrict ? '可单独调整下方已发现的官方群，允许名单中其他会话保持不变。' : '当前为全部启用模式，官方消息已允许处理。'}
+            </p>
+          )}
+          {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
-      <div className="card">
-        {groups.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            {error
-              ? '数据暂时无法加载'
-              : onebotListStatus === 'offline'
-                ? '尚未发现官方会话，请先在官方群中 @机器人后刷新。使用 OneBot 时请检查协议端连接。'
-                : groupListAvailable
-                ? '暂无群组数据。请连接 OneBot，或在官方群中 @机器人后刷新。'
-                : '暂无群组数据。请连接 OneBot，或先在官方群中 @机器人后刷新。'}
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[560px] text-left text-sm">
-              <thead>
-                <tr className="border-b border-border text-muted-foreground border-border">
-                  <th className="pb-3 pr-4 font-medium">群名称</th>
-                  <th className="pb-3 pr-4 font-medium">群号 / OpenID</th>
-                  <th className="pb-3 pr-4 font-medium">成员数</th>
-                  <th id="group-message-heading" className="pb-3 font-medium text-right">处理群消息</th>
-                </tr>
-              </thead>
-              <tbody>
-                {groups.map((group) => {
-                  const enabled = isItemEnabled(group.group_id, restrict, enabledIds)
-                  const rowEditable = policyEditable || (restrict && group.source === 'official')
-                  return (
-                    <tr
-                      key={group.group_id}
-                      className="border-b border-border last:border-0 border-border"
-                    >
-                      <td id={`group-name-${group.group_id}`} className="py-3.5 pr-4 font-medium text-foreground">
-                        {group.group_name ?? '—'}
-                        {group.source === 'official' && <span className="ml-2 text-xs text-muted-foreground">官方</span>}
-                      </td>
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">
-                        {group.group_id}
-                      </td>
-                      <td className="py-3.5 pr-4 text-muted-foreground">
-                        {group.member_count ?? '—'}
-                      </td>
-                      <td className="py-3.5 text-right">
-                        <div className="inline-flex items-center justify-end gap-2">
-                          <span
-                            className={`text-xs ${enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}
-                          >
-                            {enabled ? '已启用' : '已关闭'}
-                          </span>
-                          <ToggleSwitch
-                            checked={enabled}
-                            disabled={busy || !rowEditable}
-                            ariaLabelledBy={`group-message-heading group-name-${group.group_id}`}
-                            onChange={(checked) => void handleToggle(group.group_id, checked)}
-                          />
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-      </>
+          {groups.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <h3 className="section-title">全部群组</h3>
+                <span className="count-chip">
+                  {filteredGroups.length === groups.length
+                    ? groups.length
+                    : `${filteredGroups.length} / ${groups.length}`}
+                </span>
+                <span className="badge-neutral text-[11px]">
+                  {restrict ? '白名单模式' : '全部允许'}
+                </span>
+              </div>
+              <div className="relative w-full sm:w-64">
+                <Icon name="search" className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-icon-muted" />
+                <input
+                  type="search"
+                  className="input min-h-8 py-1.5 pl-8 text-xs"
+                  placeholder="搜索群名或群号"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+            </div>
+          )}
+
+          {groups.length === 0 ? (
+            <div className="card py-10 text-center text-sm text-muted-foreground">
+              {error
+                ? '数据暂时无法加载'
+                : onebotListStatus === 'offline'
+                  ? '尚未发现官方会话，请先在官方群中 @机器人后刷新。使用 OneBot 时请检查协议端连接。'
+                  : groupListAvailable
+                    ? '暂无群组数据。请连接 OneBot，或在官方群中 @机器人后刷新。'
+                    : '暂无群组数据。请连接 OneBot，或先在官方群中 @机器人后刷新。'}
+            </div>
+          ) : filteredGroups.length === 0 ? (
+            <div className="card flex flex-col items-center gap-2 py-10 text-center">
+              <p className="text-sm text-muted-foreground">没有匹配的群组</p>
+              <button type="button" className="btn-secondary btn-compact" onClick={() => setQuery('')}>
+                清除搜索
+              </button>
+            </div>
+          ) : (
+            <div className="data-table-wrap">
+              <table className="data-table min-w-[560px]">
+                <thead className="data-table-head">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">群名称</th>
+                    <th className="px-3 py-2.5 font-medium">群号 / OpenID</th>
+                    <th className="px-3 py-2.5 font-medium">成员数</th>
+                    <th id="group-message-heading" className="px-4 py-2.5 text-right font-medium">处理群消息</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {filteredGroups.map((group) => {
+                    const enabled = isItemEnabled(group.group_id, restrict, enabledIds)
+                    const rowEditable = policyEditable || (restrict && group.source === 'official')
+                    return (
+                      <tr key={group.group_id} className="transition-colors hover:bg-hover">
+                        <td id={`group-name-${group.group_id}`} className="px-4 py-3 font-medium text-foreground">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span>{group.group_name ?? '—'}</span>
+                            {group.source === 'official' && (
+                              <span className="badge-neutral text-[10px]">官方</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 font-mono text-xs text-muted-foreground">
+                          {group.group_id}
+                        </td>
+                        <td className="px-3 py-3 text-muted-foreground tabular-nums">
+                          {group.member_count ?? '—'}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <span
+                              className={`text-xs font-medium ${enabled ? 'text-[var(--status-success-fg)]' : 'text-muted-foreground'}`}
+                            >
+                              {enabled ? '已启用' : '已关闭'}
+                            </span>
+                            <ToggleSwitch
+                              checked={enabled}
+                              disabled={busy || !rowEditable}
+                              ariaLabelledBy={`group-message-heading group-name-${group.group_id}`}
+                              onChange={(checked) => void handleToggle(group.group_id, checked)}
+                            />
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       )}
 
       {tab === 'link-groups' && (

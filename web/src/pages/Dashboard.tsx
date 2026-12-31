@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
-import { createRetryHandler } from '../utils/retryLoad'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   getConnectionsStatus,
@@ -12,107 +10,49 @@ import {
   getXMonitorStatus,
 } from '../api/client'
 import type {
-  BilibiliConnectionStatus,
   ConnectionsStatus,
   DynamicMonitorStatus,
   LiveMonitorStatus,
-  OfficialQqConnectionStatus,
-  QqConnectionStatus,
   SystemMonitorStatus,
   XMonitorStatus,
 } from '../api/types'
+import { Icon } from '../components/Icon'
 import { LoadErrorBanner } from '../components/LoadErrorBanner'
 import { PageLoading } from '../components/LoadingSpinner'
 import { PushBacklogModal } from '../components/PushBacklogModal'
-import { ResourceUsageCard } from '../components/ResourceUsageCard'
-import { StatCard } from '../components/StatCard'
+import { useAuth } from '../contexts/AuthContext'
 import { useLiveUptime } from '../hooks/useLiveUptime'
-import { useMountAsync } from '../hooks/useMountAsync'
+import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
+import { formatApiError } from '../utils/apiError'
+import {
+  appendDashboardSample,
+  buildDashboardSampleScope,
+  computeCheckSlots,
+  extractSparklineSegments,
+  getDashboardSampleEpoch,
+  pruneDashboardSamplesStorage,
+  readDashboardSamples,
+  type DashboardSample,
+} from '../utils/dashboardSamples'
+import { formatMemoryMb, formatUptime } from '../utils/format'
+import { DashboardOverviewSection } from './DashboardOverviewSection'
+import {
+  DashboardResourcesPanel,
+  DashboardStatusBoard,
+  type BoardView,
+} from './DashboardStatusBoard'
 import {
   applyBacklogCount,
   createBacklogModalState,
   dismissBacklogModal,
   handleBacklogQueryError,
 } from './push/pushHelpers'
-import { useAuth } from '../contexts/AuthContext'
-import { formatApiError } from '../utils/apiError'
-import { formatDateTime, formatMemoryMb, formatMemoryUsage, formatStorageSize, formatUptime } from '../utils/format'
 
-function formatCount(value: number | undefined | null): string {
-  if (value == null) return '—'
-  return value.toLocaleString('zh-CN')
-}
+type DetailTab = 'board' | 'resources'
 
-function monitorRunningLabel(enabled: boolean | undefined): string {
-  if (enabled == null) return '—'
-  return enabled ? '运行中' : '已停止'
-}
-
-function bilibiliCardValue(b: BilibiliConnectionStatus | undefined): string {
-  if (!b) return '—'
-  if (b.logged_in) return b.username || '已登录'
-  return '未登录'
-}
-
-function bilibiliSettingsLink(action = '登录') {
-  return (
-    <>
-      前往
-      <Link to="/bilibili/account" className="font-medium text-primary hover:opacity-80 hover:underline">
-      B 站账号
-      </Link>
-      {action}
-    </>
-  )
-}
-
-function bilibiliCardSubtitle(b: BilibiliConnectionStatus | undefined) {
-  if (!b) return undefined
-
-  if (b.status === 'logged_in') {
-    return b.uid ? `UID ${b.uid}` : undefined
-  }
-
-  switch (b.status) {
-    case 'not_configured':
-      return bilibiliSettingsLink()
-    case 'session_expired':
-      return <>登录已失效 · {bilibiliSettingsLink('重新登录')}</>
-    case 'verify_failed':
-      return <>无法验证登录状态 · {bilibiliSettingsLink('重新登录')}</>
-  }
-}
-
-function qqCardValue(q: QqConnectionStatus | undefined): string {
-  if (!q) return '—'
-  if (!q.connected) return '未连接'
-  if (q.bot_count === 1 && q.bots[0]) {
-    return q.bots[0].nickname || q.bots[0].qq
-  }
-  return `${q.bot_count} 个账号`
-}
-
-function officialQqCardValue(q: OfficialQqConnectionStatus | undefined): string {
-  if (!q) return '—'
-  if (q.connected) return '已连接'
-  if (q.configured) return '未连接'
-  return '未配置'
-}
-
-function officialQqSubtitle(q: OfficialQqConnectionStatus | undefined) {
-  if (!q) return undefined
-  if (!q.configured) {
-    return (
-      <>
-        前往
-        <Link to="/system/connections" className="font-medium text-primary hover:opacity-80 hover:underline">
-          官方 Bot
-        </Link>
-        配置
-      </>
-    )
-  }
-  return q.message
+function formatClock(date: Date | null): string | null {
+  if (!date) return null
+  return date.toLocaleTimeString('zh-CN', { hour12: false })
 }
 
 export function DashboardPage() {
@@ -162,20 +102,40 @@ export function DashboardPage() {
   )
 }
 
-function DashboardOverview() {
+export function DashboardOverview() {
+  const { user } = useAuth()
+  const sampleScope = useMemo(() => buildDashboardSampleScope(user), [user])
+
   const [loading, setLoading] = useLoadingOnKeyChange('dashboard')
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   const [connectionError, setConnectionError] = useState('')
-  const loadingConnections = useRef(false)
+  const loadingConnectionsGenRef = useRef<number | null>(null)
+  const activeGenerationRef = useRef(0)
   const [running, setRunning] = useState(false)
   const [uptime, setUptime] = useState(0)
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
   const [system, setSystem] = useState<SystemMonitorStatus | null>(null)
   const [connections, setConnections] = useState<ConnectionsStatus | null>(null)
   const [dynamicMonitor, setDynamicMonitor] = useState<DynamicMonitorStatus | null>(null)
   const [liveMonitor, setLiveMonitor] = useState<LiveMonitorStatus | null>(null)
   const [xMonitor, setXMonitor] = useState<XMonitorStatus | null>(null)
+  const [sampleState, setSampleState] = useState<{ scope: string; items: DashboardSample[] }>(() => ({
+    scope: sampleScope,
+    items: readDashboardSamples(sampleScope),
+  }))
+  const [detailTab, setDetailTab] = useState<DetailTab>('board')
+  const [boardView, setBoardView] = useState<BoardView>('columns')
 
-  const load = useCallback(async () => {
+  // readDashboardSamples 为纯只读函数，渲染期不会修改 sessionStorage
+  const samples = useMemo(
+    () => (sampleState.scope === sampleScope ? sampleState.items : readDashboardSamples(sampleScope)),
+    [sampleScope, sampleState],
+  )
+
+  const load = useCallback(async (expectedGen?: number) => {
+    const gen = expectedGen ?? activeGenerationRef.current
+    const sessionEpoch = getDashboardSampleEpoch()
     try {
       const [status, sys, dynamic, live, x] = await Promise.all([
         getMonitorStatus(),
@@ -184,237 +144,300 @@ function DashboardOverview() {
         getLiveMonitorStatus(),
         getXMonitorStatus(),
       ])
+      // 卸载、切换账号或登出后丢弃在途响应，避免写回旧会话
+      if (gen !== activeGenerationRef.current || sessionEpoch !== getDashboardSampleEpoch()) {
+        return
+      }
       setRunning(status.running)
       setUptime(status.uptime_seconds)
       setSystem(sys)
       setDynamicMonitor(dynamic)
       setLiveMonitor(live)
       setXMonitor(x)
+      setLastUpdated(new Date())
+      if (sampleScope) {
+        const nextItems = appendDashboardSample(
+          sampleScope,
+          {
+            ts: Date.now(),
+            dynamicChecks: dynamic.checks_total,
+            liveChecks: live.checks_total,
+            xChecks: x.checks_total,
+            processCpuPercent: sys.process_cpu_percent,
+            processMemoryMb: sys.process_memory_mb,
+            diskPercent: sys.disk_percent,
+          },
+          undefined,
+          sessionEpoch,
+        )
+        setSampleState({ scope: sampleScope, items: nextItems })
+      }
       setError('')
     } catch (err) {
+      if (gen !== activeGenerationRef.current || sessionEpoch !== getDashboardSampleEpoch()) {
+        return
+      }
       setError(formatApiError(err, '加载失败'))
     } finally {
-      setLoading(false)
+      if (gen === activeGenerationRef.current) {
+        setLoading(false)
+      }
     }
-  }, [setLoading])
+  }, [sampleScope, setLoading])
 
-  const loadConnections = useCallback(async () => {
-    if (loadingConnections.current) return
-    loadingConnections.current = true
+  const loadConnections = useCallback(async (expectedGen?: number) => {
+    const gen = expectedGen ?? activeGenerationRef.current
+    if (gen !== activeGenerationRef.current) return
+    if (loadingConnectionsGenRef.current === gen) return
+    loadingConnectionsGenRef.current = gen
     try {
-      setConnections(await getConnectionsStatus())
+      const next = await getConnectionsStatus()
+      if (gen !== activeGenerationRef.current) return
+      setConnections(next)
       setConnectionError('')
     } catch (err) {
+      if (gen !== activeGenerationRef.current) return
       setConnectionError(formatApiError(err, '加载账号与连接状态失败'))
     } finally {
-      loadingConnections.current = false
+      if (loadingConnectionsGenRef.current === gen) {
+        loadingConnectionsGenRef.current = null
+      }
     }
   }, [])
 
-  const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load, setLoading])
+  const handleManualRefresh = async () => {
+    if (refreshing) return
+    const gen = activeGenerationRef.current
+    setRefreshing(true)
+    try {
+      await Promise.all([load(gen), loadConnections(gen)])
+    } finally {
+      if (gen === activeGenerationRef.current) {
+        setRefreshing(false)
+      }
+    }
+  }
 
-  useMountAsync(load)
-  useMountAsync(loadConnections)
+  const retryLoad = useCallback(() => {
+    setLoading(true)
+    void load(activeGenerationRef.current)
+  }, [load, setLoading])
 
   useEffect(() => {
+    const gen = ++activeGenerationRef.current
+    pruneDashboardSamplesStorage(sampleScope)
+    void load(gen)
+    void loadConnections(gen)
     const timer = setInterval(() => {
-      void load()
-      void loadConnections()
+      void load(gen)
+      void loadConnections(gen)
     }, 30000)
-    return () => clearInterval(timer)
-  }, [load, loadConnections])
+    return () => {
+      clearInterval(timer)
+      activeGenerationRef.current += 1
+    }
+  }, [load, loadConnections, sampleScope])
 
   const liveUptime = useLiveUptime(uptime, running)
 
+  const dynamicSlots = useMemo(() => computeCheckSlots(samples, 'dynamicChecks'), [samples])
+  const liveSlots = useMemo(() => computeCheckSlots(samples, 'liveChecks'), [samples])
+  const xSlots = useMemo(() => computeCheckSlots(samples, 'xChecks'), [samples])
+
+  const cpuSeries = useMemo(() => extractSparklineSegments(samples, 'processCpuPercent'), [samples])
+  const memSeries = useMemo(() => extractSparklineSegments(samples, 'processMemoryMb'), [samples])
+  const diskSeries = useMemo(() => extractSparklineSegments(samples, 'diskPercent'), [samples])
+
   if (loading && !system && !error) return <PageLoading />
 
+  const processCpuNormalized =
+    system && system.cpu_count > 0
+      ? Math.min(100, Math.max(0, system.process_cpu_percent / system.cpu_count))
+      : null
+  const memDenominator = system ? (system.memory_limit_mb || system.memory_total_mb) : 0
+  const processMemPercent =
+    system && memDenominator > 0
+      ? Math.min(100, Math.max(0, (system.process_memory_mb / memDenominator) * 100))
+      : null
+  const memLimitLabel = system
+    ? system.memory_limit_mb
+      ? `限额 ${formatMemoryMb(system.memory_limit_mb)}`
+      : `整机 ${formatMemoryMb(system.memory_total_mb)}`
+    : '—'
+  const updatedClock = formatClock(lastUpdated)
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-4">
+      {/* Header Row: keep refresh button right-aligned on title line even at 320px */}
       <div>
-        <h2 className="text-2xl font-bold text-foreground">仪表盘</h2>
-        <p className="mt-1 text-sm text-muted-foreground">系统运行状态总览</p>
+        <div className="flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+            <h2 className="page-title shrink-0">运行概览</h2>
+            <span
+              className={`inline-flex shrink-0 items-center gap-1.5 text-xs font-medium ${
+                running ? 'text-[var(--status-success-fg)]' : 'text-muted-foreground'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`size-1.5 rounded-full ${running ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+              />
+              {running ? '机器草运行中' : '机器草已停止'}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="hidden text-xs text-muted-foreground sm:inline">每 30 秒自动刷新</span>
+            <button
+              type="button"
+              onClick={() => void handleManualRefresh()}
+              disabled={refreshing}
+              aria-label="立即刷新"
+              title="立即刷新"
+              className="inline-flex size-8 items-center justify-center rounded-lg border border-input bg-background text-body shadow-[var(--control-shadow)] transition-colors duration-150 hover:bg-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-50 sm:size-9"
+            >
+              <Icon name="refresh" className={`size-4 ${refreshing ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        <p className="page-subtitle tabular-nums">
+          已连续运行 {formatUptime(liveUptime)}
+          {updatedClock ? ` · 上次更新 ${updatedClock}` : ''}
+        </p>
       </div>
 
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
-      {connectionError && <LoadErrorBanner message={connectionError} onRetry={() => void loadConnections()} />}
+      {connectionError && (
+        <LoadErrorBanner
+          message={connectionError}
+          onRetry={() => void loadConnections(activeGenerationRef.current)}
+        />
+      )}
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard
-          title="机器草状态"
-          value={running ? '运行中' : '已停止'}
-          subtitle={`已运行 ${formatUptime(liveUptime)}`}
-        />
-        <StatCard
-          title="B 站账号"
-          value={bilibiliCardValue(connections?.bilibili)}
-          subtitle={bilibiliCardSubtitle(connections?.bilibili)}
-        />
-        <StatCard
-          title="QQ 登录"
-          value={qqCardValue(connections?.qq)}
-          subtitle={connections?.qq.message}
-        />
-        <StatCard
-          title="官方 Bot"
-          value={officialQqCardValue(connections?.official_qq)}
-          subtitle={officialQqSubtitle(connections?.official_qq)}
-        />
+      <DashboardOverviewSection
+        dynamicMonitor={dynamicMonitor}
+        liveMonitor={liveMonitor}
+        xMonitor={xMonitor}
+        dynamicSlots={dynamicSlots}
+        liveSlots={liveSlots}
+        xSlots={xSlots}
+      />
+
+      {/* Running Details Strip */}
+      <div className="flex flex-col gap-2.5 border-y border-border py-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+          <h3 className="text-[17px] leading-6 font-semibold tracking-[-0.01em] text-foreground">
+            运行详情
+          </h3>
+          <span aria-hidden="true" className="hidden h-4 w-px bg-border sm:block" />
+          <div className="flex w-full items-center gap-1 sm:w-auto">
+            <div
+              role="tablist"
+              aria-label="运行详情视图"
+              className="grid min-w-0 flex-[2] grid-cols-2 gap-1 sm:flex sm:flex-initial sm:items-center"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === 'board'}
+                onClick={() => setDetailTab('board')}
+                className={`inline-flex min-h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] px-2 py-1 text-xs transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:w-auto sm:justify-start sm:px-2.5 sm:text-[13px] ${
+                  detailTab === 'board'
+                    ? 'bg-muted font-semibold text-foreground'
+                    : 'font-medium text-muted-foreground hover:bg-hover hover:text-foreground'
+                }`}
+              >
+                <Icon name="grid" className="size-3.5 shrink-0" />
+                <span>状态看板</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === 'resources'}
+                onClick={() => setDetailTab('resources')}
+                className={`inline-flex min-h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] px-2 py-1 text-xs transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:w-auto sm:justify-start sm:px-2.5 sm:text-[13px] ${
+                  detailTab === 'resources'
+                    ? 'bg-muted font-semibold text-foreground'
+                    : 'font-medium text-muted-foreground hover:bg-hover hover:text-foreground'
+                }`}
+              >
+                <Icon name="chart" className="size-3.5 shrink-0" />
+                <span>资源用量</span>
+              </button>
+            </div>
+            <Link
+              to="/logs"
+              className="inline-flex min-h-8 min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] px-2 py-1 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:flex-initial sm:justify-start sm:px-2.5 sm:text-[13px]"
+            >
+              <Icon name="document" className="size-3.5 shrink-0" />
+              <span>运行日志</span>
+            </Link>
+          </div>
+        </div>
+
+        {detailTab === 'board' && (
+          <div
+            role="group"
+            aria-label="看板布局"
+            className="hidden items-center gap-0.5 rounded-lg border border-input bg-surface-subtle p-0.5 md:inline-flex"
+          >
+            <button
+              type="button"
+              aria-label="三栏看板视图"
+              title="三栏看板视图"
+              aria-pressed={boardView === 'columns'}
+              onClick={() => setBoardView('columns')}
+              className={`inline-flex size-7 items-center justify-center rounded-[6px] transition-colors ${
+                boardView === 'columns'
+                  ? 'bg-background text-foreground shadow-[var(--control-shadow)]'
+                  : 'text-icon-muted hover:text-foreground'
+              }`}
+            >
+              <Icon name="columns" className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="分组列表视图"
+              title="分组列表视图"
+              aria-pressed={boardView === 'list'}
+              onClick={() => setBoardView('list')}
+              className={`inline-flex size-7 items-center justify-center rounded-[6px] transition-colors ${
+                boardView === 'list'
+                  ? 'bg-background text-foreground shadow-[var(--control-shadow)]'
+                  : 'text-icon-muted hover:text-foreground'
+              }`}
+            >
+              <Icon name="list" className="size-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
-      <section>
-        <div className="mb-4">
-          <h3 className="font-semibold text-foreground">监控统计</h3>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            自本次启动累计 · 每 30 秒自动刷新
-          </p>
-        </div>
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <StatCard
-            title="动态监控"
-            value={monitorRunningLabel(dynamicMonitor?.enabled)}
-            subtitle={[
-              dynamicMonitor ? `${dynamicMonitor.target_count} 个 UP 主` : undefined,
-              dynamicMonitor?.last_check_at
-                ? `最近检查 ${formatDateTime(dynamicMonitor.last_check_at)}`
-                : undefined,
-              <>
-                管理订阅见
-                <Link to="/bilibili/dynamic" className="font-medium text-primary hover:opacity-80 hover:underline">
-                  动态监控
-                </Link>
-              </>,
-            ].filter(Boolean)}
-          />
-          <StatCard
-            title="动态检查次数"
-            value={formatCount(dynamicMonitor?.checks_total)}
-            subtitle="每个 UP 主每次轮询计 1 次"
-          />
-          <StatCard
-            title="新动态发现"
-            value={formatCount(dynamicMonitor?.new_dynamics_total)}
-            subtitle="不含首次基准初始化"
-          />
-          <StatCard
-            title="直播监控"
-            value={monitorRunningLabel(liveMonitor?.enabled)}
-            subtitle={[
-              liveMonitor ? `${liveMonitor.target_count} 个直播间` : undefined,
-              liveMonitor?.last_check_at
-                ? `最近检查 ${formatDateTime(liveMonitor.last_check_at)}`
-                : undefined,
-              <>
-                管理订阅见
-                <Link to="/bilibili/live" className="font-medium text-primary hover:opacity-80 hover:underline">
-                  直播监控
-                </Link>
-              </>,
-            ].filter(Boolean)}
-          />
-          <StatCard
-            title="直播检查次数"
-            value={formatCount(liveMonitor?.checks_total)}
-            subtitle="每个直播间每次轮询计 1 次"
-          />
-          <StatCard
-            title="当前开播"
-            value={formatCount(liveMonitor?.live_rooms)}
-            subtitle="正在直播的房间数"
-          />
-          <StatCard
-            title="X 监控"
-            value={monitorRunningLabel(xMonitor?.enabled)}
-            subtitle={[
-              xMonitor ? `${xMonitor.target_count} 个博主` : undefined,
-              xMonitor?.last_check_at
-                ? `最近检查 ${formatDateTime(xMonitor.last_check_at)}`
-                : undefined,
-              <>
-                管理订阅见
-                <Link to="/x/subscriptions" className="font-medium text-primary hover:opacity-80 hover:underline">
-                  推文订阅
-                </Link>
-              </>,
-            ].filter(Boolean)}
-          />
-          <StatCard
-            title="X 检查次数"
-            value={formatCount(xMonitor?.checks_total)}
-            subtitle="每个博主每次轮询计 1 次"
-          />
-          <StatCard
-            title="新推文发现"
-            value={formatCount(xMonitor?.new_tweets_total)}
-            subtitle="不含首次基准初始化"
-          />
-        </div>
-      </section>
-
-      <section>
-        <div className="mb-4">
-          <h3 className="font-semibold text-foreground">进程资源</h3>
-          <p className="mt-0.5 text-xs text-muted-foreground">本进程实际消耗 · 每 30 秒自动刷新</p>
-        </div>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <ResourceUsageCard
-            label="进程 CPU"
-            percent={
-              system && system.cpu_count > 0
-                ? system.process_cpu_percent / system.cpu_count
-                : null
-            }
-            displayValue={
-              system ? `${system.process_cpu_percent.toFixed(1)}%` : undefined
-            }
-            detail={
-              system ? `${system.cpu_count} 核` : undefined
-            }
-          />
-          <ResourceUsageCard
-            label="进程内存 (RSS)"
-            percent={
-              system && (system.memory_limit_mb || system.memory_total_mb) > 0
-                ? (system.process_memory_mb / (system.memory_limit_mb || system.memory_total_mb)) * 100
-                : null
-            }
-            detail={
-              system
-                ? `常驻集 ${formatMemoryMb(system.process_memory_mb)}`
-                : undefined
-            }
-          />
-          <ResourceUsageCard
-            label="数据库"
-            percent={null}
-            detail={system ? formatStorageSize(system.db_size_mb) : undefined}
-          />
-          <ResourceUsageCard
-            label="日志"
-            percent={null}
-            detail={system ? formatStorageSize(system.log_size_mb) : undefined}
-          />
-        </div>
-      </section>
-
-      <section>
-        <div className="mb-4">
-          <h3 className="font-semibold text-foreground">系统资源</h3>
-          <p className="mt-0.5 text-xs text-muted-foreground">整机参考指标</p>
-        </div>
-        <div className="grid gap-4 sm:grid-cols-3">
-          <ResourceUsageCard label="系统 CPU" percent={system?.cpu_percent} detail="整机处理器占用" />
-          <ResourceUsageCard
-            label="系统内存"
-            percent={system?.memory_percent}
-            detail={
-              system
-                ? formatMemoryUsage(system.memory_used_mb, system.memory_total_mb)
-                : undefined
-            }
-          />
-          <ResourceUsageCard label="磁盘" percent={system?.disk_percent} detail="根分区占用" />
-        </div>
-      </section>
+      {detailTab === 'board' ? (
+        <DashboardStatusBoard
+          boardView={boardView}
+          connections={connections}
+          dynamicMonitor={dynamicMonitor}
+          liveMonitor={liveMonitor}
+          xMonitor={xMonitor}
+          system={system}
+          cpuSeries={cpuSeries}
+          memSeries={memSeries}
+          diskSeries={diskSeries}
+          processCpuNormalized={processCpuNormalized}
+          processMemPercent={processMemPercent}
+          memLimitLabel={memLimitLabel}
+          onOpenResources={() => setDetailTab('resources')}
+        />
+      ) : (
+        <DashboardResourcesPanel
+          system={system}
+          processCpuNormalized={processCpuNormalized}
+          processMemPercent={processMemPercent}
+          memLimitLabel={memLimitLabel}
+        />
+      )}
     </div>
   )
 }

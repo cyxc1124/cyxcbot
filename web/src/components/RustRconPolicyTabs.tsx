@@ -75,7 +75,7 @@ export function RustRconGroupPolicyTab() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <RustRconPolicyHint scope="group" />
         </div>
@@ -83,7 +83,7 @@ export function RustRconGroupPolicyTab() {
           <div className="flex shrink-0 gap-2">
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || allEnabled}
               onClick={() => void handleToggleAll(true)}
             >
@@ -91,7 +91,7 @@ export function RustRconGroupPolicyTab() {
             </button>
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
               onClick={() => void handleToggleAll(false)}
             >
@@ -101,14 +101,14 @@ export function RustRconGroupPolicyTab() {
         )}
       </div>
       {!groupListAvailable && groups.length > 0 && (
-        <p className="text-sm text-amber-700 dark:text-amber-300">
+        <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3.5 py-2 text-xs text-[var(--status-warning-fg)]">
           群列表尚未完整同步（例如部分机器人离线），当前展示可能不完整，暂不可修改远控开关；待连接恢复后再调整。
         </p>
       )}
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
       {groups.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
+        <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
           {groupListAvailable
             ? '暂无已启用群消息的群组。请先在「群消息」Tab 中启用对应群组，或确保机器人已连接 OneBot。'
             : '暂无群组数据。请确保机器人已连接 OneBot，或等待群列表同步完成。'}
@@ -175,7 +175,7 @@ export function RustRconUserPolicyTab() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <RustRconPolicyHint scope="user" />
         </div>
@@ -183,7 +183,7 @@ export function RustRconUserPolicyTab() {
           <div className="flex shrink-0 gap-2">
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || allEnabled}
               onClick={() => void handleToggleAll(true)}
             >
@@ -191,7 +191,7 @@ export function RustRconUserPolicyTab() {
             </button>
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
               onClick={() => void handleToggleAll(false)}
             >
@@ -201,14 +201,14 @@ export function RustRconUserPolicyTab() {
         )}
       </div>
       {!friendListAvailable && users.length > 0 && (
-        <p className="text-sm text-amber-700 dark:text-amber-300">
+        <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3.5 py-2 text-xs text-[var(--status-warning-fg)]">
           好友列表尚未完整同步（例如部分机器人离线），当前展示可能不完整，暂不可修改远控开关；待连接恢复后再调整。
         </p>
       )}
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
       {users.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
+        <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
           {friendListAvailable
             ? '暂无已启用好友消息的好友。请先在「好友消息」Tab 中启用对应好友，或确保机器人已连接 OneBot。'
             : '暂无好友数据。请确保机器人已连接 OneBot，或等待好友列表同步完成。'}

@@ -25,10 +25,8 @@ import {
 const SCHEME_OPTIONS = (['http', 'https', 'socks5'] as const).map((scheme) => ({
   value: scheme,
   label: PROXY_SCHEME_LABELS[scheme],
-  icon: <Icon name="globe" className="size-5" />,
+  icon: <Icon name="globe" className="size-4" />,
 }))
-
-const BADGE = 'rounded bg-amber-500/15 px-1.5 py-px text-[10px] font-medium text-amber-600 dark:text-amber-400'
 
 type Busy = 'save' | 'test' | 'delete'
 type Outcome = { success: boolean; lines: string[] }
@@ -45,6 +43,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
   onDiscardNew?: () => void
 }) {
   const { showToast } = useToast()
+  // 保持以下 5 个 useState 顺序，与 ProxyCard.test.tsx 索引一致
   const [draft, setDraft] = useState(() => (proxy ? proxyDraftFrom(proxy) : initialDraft ?? newProxyDraft()))
   const [expanded, setExpanded] = useState(!proxy)
   const [busy, setBusy] = useState<Busy | null>(null)
@@ -115,63 +114,118 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
 
   return (
     <div className="card">
-      <button type="button" className="flex w-full min-w-0 items-center gap-3 rounded-lg text-left"
-        aria-expanded={expanded} aria-controls={id('body')} onClick={() => setExpanded(!expanded)}>
-        <Icon name="chevron-down" className={`size-4 shrink-0 text-muted-foreground transition-transform ${expanded ? '' : '-rotate-90'}`} />
+      <button
+        type="button"
+        className="flex w-full min-w-0 items-center gap-3 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-ring"
+        aria-expanded={expanded}
+        aria-controls={id('body')}
+        onClick={() => setExpanded(!expanded)}
+      >
+        <Icon
+          name="chevron-down"
+          className={`size-4 shrink-0 text-icon-muted transition-transform duration-150 ${expanded ? '' : '-rotate-90'}`}
+        />
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-2">
-            <span className="truncate font-semibold text-foreground">{title}</span>
-            {!proxy && <span className={BADGE}>新建，未保存</span>}
-            {proxy && dirty && <span className={BADGE}>有未保存修改</span>}
+            <span className="truncate text-sm font-semibold text-foreground">{title}</span>
+            {!proxy && <span className="badge-warning text-[11px]">新建，未保存</span>}
+            {proxy && dirty && <span className="badge-warning text-[11px]">有未保存修改</span>}
           </span>
-          <span className="mt-0.5 block truncate text-xs text-muted-foreground">{summary}</span>
+          <span className="mt-0.5 block truncate font-mono text-xs text-muted-foreground">{summary}</span>
         </span>
         {proxy && (
-          <span className={`shrink-0 text-xs ${usages.length > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}>
+          <span className={usages.length > 0 ? 'badge-success shrink-0 text-[11px]' : 'badge-neutral shrink-0 text-[11px]'}>
             {usageText}
           </span>
         )}
       </button>
 
       {expanded && (
-        <form id={id('body')} className="mt-4 space-y-4 border-t border-border pt-4"
-          onSubmit={(event) => { event.preventDefault(); void save() }}>
-          <ChoiceCardGroup<ProxyScheme> label="协议" value={draft.scheme} options={SCHEME_OPTIONS} disabled={disabled}
-            onChange={(scheme) => update({ scheme })} />
+        <form
+          id={id('body')}
+          className="mt-4 space-y-4 border-t border-border pt-4"
+          onSubmit={(event) => { event.preventDefault(); void save() }}
+        >
+          <ChoiceCardGroup<ProxyScheme>
+            label="协议"
+            value={draft.scheme}
+            options={SCHEME_OPTIONS}
+            disabled={disabled}
+            onChange={(scheme) => update({ scheme })}
+          />
 
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <label className="label" htmlFor={id('name')}>名称</label>
-              <input id={id('name')} className="input" maxLength={32} value={draft.name} placeholder="如 香港节点"
-                disabled={disabled} onChange={(event) => update({ name: event.target.value })} />
+              <input
+                id={id('name')}
+                className="input"
+                maxLength={32}
+                value={draft.name}
+                placeholder="如 香港节点"
+                disabled={disabled}
+                onChange={(event) => update({ name: event.target.value })}
+              />
             </div>
             <div>
               <label className="label" htmlFor={id('host')}>主机</label>
-              <input id={id('host')} className="input font-mono text-sm" maxLength={255} value={draft.host}
-                placeholder="127.0.0.1" disabled={disabled} onChange={(event) => update({ host: event.target.value })} />
+              <input
+                id={id('host')}
+                className="input font-mono text-sm"
+                maxLength={255}
+                value={draft.host}
+                placeholder="127.0.0.1"
+                disabled={disabled}
+                onChange={(event) => update({ host: event.target.value })}
+              />
             </div>
             <div>
               <label className="label" htmlFor={id('port')}>端口</label>
-              <input id={id('port')} type="number" min={1} max={65535} className="input" value={draft.port}
-                disabled={disabled} onChange={(event) => update({ port: Number(event.target.value) })} />
+              <input
+                id={id('port')}
+                type="number"
+                min={1}
+                max={65535}
+                className="input font-mono tabular-nums"
+                value={draft.port}
+                disabled={disabled}
+                onChange={(event) => update({ port: Number(event.target.value) })}
+              />
             </div>
             <div>
               <label className="label" htmlFor={id('username')}>用户名（可选）</label>
-              <input id={id('username')} className="input" maxLength={128} value={draft.username} autoComplete="off"
-                disabled={disabled} onChange={(event) => update({ username: event.target.value })} />
+              <input
+                id={id('username')}
+                className="input"
+                maxLength={128}
+                value={draft.username}
+                autoComplete="off"
+                disabled={disabled}
+                onChange={(event) => update({ username: event.target.value })}
+              />
             </div>
             <div>
               <label className="label" htmlFor={id('password')}>密码（可选）</label>
-              <input id={id('password')} type="password" autoComplete="new-password" className="input" value={draft.password}
+              <input
+                id={id('password')}
+                type="password"
+                autoComplete="new-password"
+                className="input"
+                value={draft.password}
                 disabled={disabled}
                 placeholder={draft.clear_password ? '保存后清除密码' : draft.password_configured ? '已配置，留空保留原密码' : '未配置'}
-                onChange={(event) => update({ password: event.target.value })} />
+                onChange={(event) => update({ password: event.target.value })}
+              />
               {reentry && (
-                <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">已修改主机，请重新填写密码。</p>
+                <p className="mt-1.5 text-xs text-[var(--status-warning-fg)]">已修改主机，请重新填写密码。</p>
               )}
               {draft.password_configured && (
-                <button type="button" className="mt-2 text-xs text-primary hover:underline disabled:opacity-50" disabled={disabled}
-                  onClick={() => update({ password: '', clear_password: !draft.clear_password })}>
+                <button
+                  type="button"
+                  className="link-inline mt-1.5 text-xs disabled:opacity-50"
+                  disabled={disabled}
+                  onClick={() => update({ password: '', clear_password: !draft.clear_password })}
+                >
                   {draft.clear_password ? '撤销清除密码' : '清除密码'}
                 </button>
               )}
@@ -179,14 +233,14 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
           </div>
 
           {proxy && (
-            <div className="text-xs text-muted-foreground">
+            <div className="rounded-[9px] bg-surface-subtle px-3 py-2 text-xs text-muted-foreground">
               {usages.length > 0 ? (
                 <>
                   正在使用此代理：
                   {usages.map((usage, usageIndex) => (
                     <span key={usage.label}>
                       {usageIndex > 0 && '、'}
-                      <Link to={usage.to} className="text-primary hover:underline">{usage.label}</Link>
+                      <Link to={usage.to} className="link-inline">{usage.label}</Link>
                     </span>
                   ))}
                 </>
@@ -198,40 +252,61 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
             <button type="button" className="btn-secondary" disabled={locked} onClick={() => void test()}>
               {busy === 'test' ? '测试中…' : '测试连接'}
             </button>
-            <span className="text-xs text-muted-foreground">经此代理访问 X、OpenAI 与 Anthropic 接口，使用当前填写的内容，无需先保存。</span>
+            <span className="text-xs text-muted-foreground">
+              经此代理访问 X、OpenAI 与 Anthropic 接口，使用当前填写的内容，无需先保存。
+            </span>
           </div>
 
           {outcome && (
-            <div className={`space-y-1 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs ${outcome.success ? 'text-foreground' : 'text-destructive'}`}
-              aria-live="polite">
+            <div
+              className={`space-y-1 rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs ${
+                outcome.success ? 'text-foreground' : 'text-[var(--status-danger-fg)]'
+              }`}
+              aria-live="polite"
+            >
               {outcome.lines.map((line, lineIndex) => <p key={lineIndex} className="break-words">{line}</p>)}
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-3 border-t border-border pt-4">
+          <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
             <button type="submit" className="btn-primary" disabled={locked || !dirty}>
               {busy === 'save' ? '保存中…' : proxy ? '保存此代理' : '创建此代理'}
             </button>
             {proxy ? (
-              <button type="button" className="btn-secondary" disabled={locked || !dirty}
-                onClick={() => setDraft(proxyDraftFrom(proxy))}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={locked || !dirty}
+                onClick={() => setDraft(proxyDraftFrom(proxy))}
+              >
                 放弃修改
               </button>
             ) : (
-              <button type="button" className="btn-secondary" disabled={busy !== null} onClick={onDiscardNew}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy !== null}
+                onClick={onDiscardNew}
+              >
                 取消添加
               </button>
             )}
             {proxy && (
-              <button type="button" className="btn-danger ml-auto" disabled={locked || usages.length > 0}
+              <button
+                type="button"
+                className="btn-danger ml-auto"
+                disabled={locked || usages.length > 0}
                 title={usages.length > 0 ? '仍有功能在使用，先在对应功能中改选其他代理或直接连接' : undefined}
-                onClick={() => setConfirmDelete(true)}>
+                onClick={() => setConfirmDelete(true)}
+              >
                 删除
               </button>
             )}
           </div>
           {proxy && usages.length > 0 && (
-            <p className="text-xs text-muted-foreground">仍有功能在使用此代理，先在上面列出的功能中改选其他代理或直接连接，才能删除。</p>
+            <p className="text-xs text-muted-foreground">
+              仍有功能在使用此代理，先在上面列出的功能中改选其他代理或直接连接，才能删除。
+            </p>
           )}
         </form>
       )}

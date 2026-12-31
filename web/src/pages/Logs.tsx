@@ -31,12 +31,29 @@ type ConnectionState = 'connecting' | 'connected' | 'disconnected' | 'failed'
 const LOG_LINE_ESTIMATE_PX = 34
 const LOG_TABLE_HEADER_PX = 32
 
+const LOG_BADGE_CLASS: Record<string, string> = {
+  TRACE: 'badge-neutral',
+  DEBUG: 'badge-neutral',
+  INFO: 'badge-info',
+  SUCCESS: 'badge-success',
+  WARNING: 'badge-warning',
+  ERROR: 'badge-danger',
+  CRITICAL: 'badge-danger',
+}
+
 function LogLine({ entry }: { entry: RuntimeLogEntry }) {
-  const levelClass = LOG_LEVEL_CLASS[entry.level.toUpperCase()] ?? LOG_LEVEL_CLASS.INFO
+  const levelKey = entry.level.toUpperCase()
+  const badgeStyle = LOG_BADGE_CLASS[levelKey] ?? 'badge-neutral'
   return (
     <div className="log-table-row">
-      <span className="text-muted-foreground" title={entry.ts}>{entry.ts.split(/[ T]/).at(-1)?.slice(0, 8)}</span>
-      <span className={`flex items-center gap-1.5 font-semibold ${levelClass}`}><span className="size-1 shrink-0 rounded-full bg-current" aria-hidden="true" />{entry.level}</span>
+      <span className="text-muted-foreground tabular-nums" title={entry.ts}>
+        {entry.ts.split(/[ T]/).at(-1)?.slice(0, 8)}
+      </span>
+      <span className="flex items-center">
+        <span className={`${badgeStyle} px-1.5 py-0 text-[10px] leading-[18px] font-semibold`}>
+          {entry.level}
+        </span>
+      </span>
       <span className="truncate text-muted-foreground" title={entry.logger}>{entry.logger}</span>
       <span className="log-message text-foreground">{entry.message}</span>
     </div>
@@ -251,7 +268,7 @@ export function LogsPage() {
   }
 
   const connectionLabel =
-    paused ? '已暂停显示' : connection === 'connected' ? '实时'
+    paused ? '已暂停显示' : connection === 'connected' ? '实时连接'
       : connection === 'connecting' ? '连接中…'
         : connection === 'failed' ? '连接失败' : '已断开，重试中'
 
@@ -262,68 +279,142 @@ export function LogsPage() {
         ? 'badge-warning'
         : 'badge-danger'
 
+  const connectionDotClass =
+    paused ? 'bg-icon-muted' : connection === 'connected'
+      ? 'bg-[var(--status-success-fg)]'
+      : connection === 'connecting'
+        ? 'bg-[var(--status-warning-fg)]'
+        : 'bg-[var(--status-danger-fg)]'
+
   return (
-    <section aria-label="运行日志" className="card flex min-h-[calc(100dvh-9rem)] flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">运行日志</h2>
-            <span className={`badge ${connectionClass}`}>{connectionLabel}</span>
+    <section aria-label="运行日志" className="flex min-h-[calc(100dvh-9rem)] flex-col gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="page-title">运行日志</h2>
+            <span className={connectionClass}>
+              <span aria-hidden="true" className={`size-1.5 rounded-full ${connectionDotClass}`} />
+              {connectionLabel}
+            </span>
           </div>
-          <p className="mt-1.5 text-xs text-muted-foreground" title={`服务端缓冲约 ${buffered} 条`}>
-            {visibleLogs.length} / {logs.length} 条 · SSE 实时推送 · 最多 {view.limit.toLocaleString()} 行
+          <p className="page-subtitle tabular-nums" title={`服务端缓冲约 ${buffered} 条`}>
+            查看机器人及插件实时输出 · 显示 {visibleLogs.length} / {logs.length} 条 · 最多 {view.limit.toLocaleString()} 行
           </p>
         </div>
-        <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
-          <div className="relative w-full sm:w-56">
-            <MagnifyingGlassIcon className="pointer-events-none absolute top-2 left-2.5 size-4 text-muted-foreground" aria-hidden="true" />
-            <input type="search" aria-label="搜索日志" placeholder="搜索消息 / 模块 / 级别" className="input min-h-8 rounded-full py-1 pl-8 text-xs" value={query} onChange={(event) => setQuery(event.target.value)} />
-          </div>
-          <div className="flex flex-wrap items-center gap-0.5">
-            <button type="button" className="log-tool-button" aria-label="跟随最新" aria-pressed={autoScroll} onClick={() => handleFollowChecked(!autoScroll)}><ArrowDownIcon aria-hidden="true" /></button>
-            <button type="button" className="log-tool-button" aria-label={paused ? '继续显示' : '暂停显示'} aria-pressed={paused} onClick={handleTogglePause}>{paused ? <PlayIcon aria-hidden="true" /> : <PauseIcon aria-hidden="true" />}</button>
-            <button type="button" className="log-tool-button" aria-label="自动换行" aria-pressed={view.wrap} onClick={() => setView((current) => ({ ...current, wrap: !current.wrap }))}><ArrowUturnLeftIcon aria-hidden="true" /></button>
-            <button type="button" className="log-tool-button" aria-label="显示选项" aria-expanded={showOptions} aria-controls="logs-options" aria-pressed={showOptions} onClick={() => setShowOptions((current) => !current)}><AdjustmentsHorizontalIcon aria-hidden="true" /></button>
-            <button type="button" className="log-tool-button" aria-label="刷新日志" onClick={() => setReloadKey((current) => current + 1)}><ArrowPathIcon aria-hidden="true" /></button>
-            <button type="button" className="log-tool-button" aria-label="导出当前视图" disabled={!visibleLogs.length} onClick={handleExport}><ArrowDownTrayIcon aria-hidden="true" /></button>
-            <button type="button" className="log-tool-button" aria-label="清空视图" onClick={handleClear}><TrashIcon aria-hidden="true" /></button>
-          </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="btn-secondary btn-compact"
+            aria-pressed={paused}
+            onClick={handleTogglePause}
+          >
+            {paused ? <PlayIcon className="size-3.5" aria-hidden="true" /> : <PauseIcon className="size-3.5" aria-hidden="true" />}
+            {paused ? '继续显示' : '暂停显示'}
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-compact"
+            disabled={!visibleLogs.length}
+            onClick={handleExport}
+          >
+            <ArrowDownTrayIcon className="size-3.5" aria-hidden="true" />
+            导出视图
+          </button>
         </div>
       </div>
 
       {error && <LoadErrorBanner message={error} onRetry={() => setReloadKey((current) => current + 1)} />}
 
-      <fieldset className="grid min-w-0 grid-cols-[1rem_minmax(0,1fr)] items-center gap-2 sm:flex sm:flex-wrap">
-        <legend className="sr-only">Web 显示级别</legend>
-        <FunnelIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-        <div className="log-level-group">
-          {WEB_LOG_LEVELS.map((level) => (
-            <label key={level} className={`log-level-chip ${LOG_LEVEL_CLASS[level]}`}>
-              <input type="checkbox" checked={view.levels.includes(level)} onChange={() => setView((current) => ({ ...current, levels: WEB_LOG_LEVELS.filter((item) => item === level ? !current.levels.includes(item) : current.levels.includes(item)) }))} className="peer sr-only" />
-              <span className="log-level-choice"><span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />{level}</span>
-            </label>
-          ))}
+      <div className="flex flex-wrap items-center gap-2.5">
+        <div className="relative w-full sm:w-56 md:w-64">
+          <MagnifyingGlassIcon className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-icon-muted" aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="搜索日志"
+            placeholder="搜索消息、模块或级别"
+            className="input min-h-8 py-1.5 pl-8 text-xs"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
         </div>
-        <span className="col-start-2 text-xs text-muted-foreground">仅筛选 Web 显示</span>
-      </fieldset>
 
-      <div id="logs-options" hidden={!showOptions} className="shrink-0 rounded-2xl border border-border bg-secondary/20 p-4">
+        <fieldset className="flex min-w-0 max-w-full items-center gap-1.5">
+          <legend className="sr-only">Web 显示级别</legend>
+          <FunnelIcon className="hidden size-3.5 shrink-0 text-icon-muted sm:block" aria-hidden="true" />
+          <div className="log-level-group">
+            {WEB_LOG_LEVELS.map((level) => (
+              <label key={level} className={`log-level-chip ${LOG_LEVEL_CLASS[level]}`}>
+                <input
+                  type="checkbox"
+                  checked={view.levels.includes(level)}
+                  onChange={() =>
+                    setView((current) => ({
+                      ...current,
+                      levels: WEB_LOG_LEVELS.filter((item) =>
+                        item === level ? !current.levels.includes(item) : current.levels.includes(item),
+                      ),
+                    }))
+                  }
+                  className="peer sr-only"
+                />
+                <span className="log-level-choice">
+                  <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
+                  {level}
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5 sm:ml-auto">
+          <button type="button" className="log-tool-button" aria-label="跟随最新" aria-pressed={autoScroll} onClick={() => handleFollowChecked(!autoScroll)}>
+            <ArrowDownIcon aria-hidden="true" />
+          </button>
+          <button type="button" className="log-tool-button" aria-label="自动换行" aria-pressed={view.wrap} onClick={() => setView((current) => ({ ...current, wrap: !current.wrap }))}>
+            <ArrowUturnLeftIcon aria-hidden="true" />
+          </button>
+          <button type="button" className="log-tool-button" aria-label="显示选项" aria-expanded={showOptions} aria-controls="logs-options" aria-pressed={showOptions} onClick={() => setShowOptions((current) => !current)}>
+            <AdjustmentsHorizontalIcon aria-hidden="true" />
+          </button>
+          <button type="button" className="log-tool-button" aria-label="刷新日志" onClick={() => setReloadKey((current) => current + 1)}>
+            <ArrowPathIcon aria-hidden="true" />
+          </button>
+          <button type="button" className="log-tool-button" aria-label="清空视图" onClick={handleClear}>
+            <TrashIcon aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      <div id="logs-options" hidden={!showOptions} className="shrink-0 rounded-[13px] border border-border bg-surface-subtle p-4">
         <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
           <fieldset>
             <legend className="mb-2 text-xs font-medium text-foreground">视图预设</legend>
             <div className="log-level-group">
               {Object.entries(LOG_VIEW_PRESETS).map(([name, options]) => (
                 <label key={name} className="log-level-chip text-foreground" title={`${options.limit} 行 · ${options.wrap ? '自动换行' : '不换行'}`}>
-                  <input type="radio" name="log-view-preset" value={name} checked={preset === name} onChange={() => setView(options)} className="peer sr-only" />
+                  <input
+                    type="radio"
+                    name="log-view-preset"
+                    value={name}
+                    checked={preset === name}
+                    onChange={() => setView(options)}
+                    className="peer sr-only"
+                  />
                   <span className="log-level-choice">{name}</span>
                 </label>
               ))}
-              {preset === '自定义' && <span className="px-2 py-1.5 text-xs text-muted-foreground">自定义</span>}
+              {preset === '自定义' && <span className="px-2 py-1 text-[11px] text-muted-foreground">自定义</span>}
             </div>
           </fieldset>
           <div>
-            <label htmlFor="log-view-limit" className="mb-1.5 block text-xs text-muted-foreground">显示行数</label>
-            <select id="log-view-limit" className="input min-h-8 w-auto py-1 text-xs" value={view.limit} onChange={(event) => setView((current) => ({ ...current, limit: Number(event.target.value) }))}>
+            <label htmlFor="log-view-limit" className="mb-1.5 block text-xs font-medium text-muted-foreground">显示行数</label>
+            <select
+              id="log-view-limit"
+              className="input min-h-8 w-auto py-1 text-xs tabular-nums"
+              value={view.limit}
+              onChange={(event) => setView((current) => ({ ...current, limit: Number(event.target.value) }))}
+            >
               {[500, 1000, 2000].map((limit) => <option key={limit} value={limit}>{limit.toLocaleString()} 行</option>)}
             </select>
           </div>
@@ -333,7 +424,7 @@ export function LogsPage() {
 
       <div
         ref={containerRef}
-        className="log-panel h-80 flex-none focus-visible:outline-2 focus-visible:outline-ring lg:h-0 lg:min-h-40 lg:flex-1 lg:basis-0"
+        className="log-panel h-80 flex-none focus-visible:outline-2 focus-visible:outline-ring lg:h-0 lg:min-h-48 lg:flex-1 lg:basis-0"
         data-wrap={view.wrap}
         role="region"
         aria-label="日志内容"
@@ -343,9 +434,16 @@ export function LogsPage() {
         onKeyDown={(event) => { if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) setAutoScroll(false) }}
         onPointerDown={stopFollowing}
       >
-        <div className="log-table-head" aria-hidden="true"><span>时间</span><span>级别</span><span>模块</span><span className="log-message">消息</span></div>
+        <div className="log-table-head" aria-hidden="true">
+          <span>时间</span>
+          <span>级别</span>
+          <span>模块</span>
+          <span className="log-message">消息</span>
+        </div>
         {visibleLogs.length === 0 ? (
-          <p className="p-4 text-xs text-muted-foreground">{logs.length ? '没有匹配的日志，请调整筛选条件。' : '暂无日志，等待输出…'}</p>
+          <p className="p-6 text-center text-xs text-muted-foreground">
+            {logs.length ? '没有匹配的日志，请调整筛选条件。' : '暂无日志，等待输出…'}
+          </p>
         ) : (
           <div
             className="relative w-full"

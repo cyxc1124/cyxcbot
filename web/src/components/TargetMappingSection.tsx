@@ -1,13 +1,17 @@
+import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import type { MonitorPollSchedule } from '../api/types'
+import type { MonitorPollSchedule, XTarget } from '../api/types'
 import { useTargetMappings } from '../hooks/useTargetMappings'
+import { formatDateTime } from '../utils/format'
+import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
+import { MonitorPollScheduleCard } from './MonitorPollScheduleCard'
 import { TargetDetail } from './TargetDetail'
 import { TargetForm } from './TargetForm'
-import { MonitorPollScheduleCard } from './MonitorPollScheduleCard'
 import {
   getTargetDisplayName,
   getTargetId,
+  type SubscriptionTarget,
   type TargetType,
 } from './targetMapping/types'
 
@@ -21,7 +25,17 @@ interface TargetMappingSectionProps {
   onTargetsChanged?: () => void | Promise<void>
 }
 
-export function TargetMappingSection({ type, title, description, pollSchedule, checking, onCheck, onTargetsChanged }: TargetMappingSectionProps) {
+type StatusFilter = 'all' | 'enabled' | 'disabled'
+
+export function TargetMappingSection({
+  type,
+  title,
+  description,
+  pollSchedule,
+  checking,
+  onCheck,
+  onTargetsChanged,
+}: TargetMappingSectionProps) {
   const {
     groups,
     friends,
@@ -54,153 +68,491 @@ export function TargetMappingSection({ type, title, description, pollSchedule, c
     refreshProfile,
   } = useTargetMappings({ type, onTargetsChanged })
 
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [query, setQuery] = useState('')
+
+  const enabledCount = useMemo(() => targets.filter((item) => item.enabled).length, [targets])
+  const disabledCount = targets.length - enabledCount
+  const destinationCount = useMemo(
+    () => targets.reduce((sum, item) => sum + item.group_ids.length + item.user_ids.length, 0),
+    [targets],
+  )
+
+  const filteredTargets = useMemo(() => {
+    const keyword = query.trim().toLowerCase()
+    return targets.filter((target) => {
+      if (statusFilter === 'enabled' && !target.enabled) return false
+      if (statusFilter === 'disabled' && target.enabled) return false
+      if (!keyword) return true
+      const id = getTargetId(target, type).toLowerCase()
+      const name = getTargetDisplayName(target, type, targetLabel).toLowerCase()
+      return id.includes(keyword) || name.includes(keyword)
+    })
+  }, [query, statusFilter, targetLabel, targets, type])
+
   const showSplit = selectedId !== null || showForm
   const listHiddenOnMobile = showSplit
+  const settingsPath = type === 'x' ? '/x/settings' : '/bilibili/settings'
+
+  const resetFilters = () => {
+    setQuery('')
+    setStatusFilter('all')
+  }
+
+  const renderCompactListItems = (items: SubscriptionTarget[]) => (
+    <ul className="flex-1 divide-y divide-border/70 overflow-y-auto p-1.5">
+      {items.map((target) => {
+        const targetId = getTargetId(target, type)
+        const displayName = getTargetDisplayName(target, type, targetLabel)
+        const isSelected = selectedId === target.id
+        return (
+          <li key={target.id} className="py-0.5 first:pt-0 last:pb-0">
+            <button
+              type="button"
+              onClick={() => selectTarget(target)}
+              className={`w-full rounded-[9px] px-3 py-2.5 text-left transition-colors duration-150 ${
+                isSelected ? 'bg-sidebar-accent text-foreground' : 'hover:bg-hover'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium text-foreground">{displayName}</p>
+                  <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">{targetId}</p>
+                </div>
+                <span
+                  className={target.enabled ? 'badge-success text-[11px]' : 'badge-neutral text-[11px]'}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`size-1.5 rounded-full ${target.enabled ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+                  />
+                  {target.enabled ? '已启用' : '已禁用'}
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
+                <span>
+                  {target.group_ids.length} 个群 · {target.user_ids.length} 个好友
+                </span>
+                {target.at_all && <span className="text-[11px] text-body">@全体</span>}
+              </div>
+            </button>
+          </li>
+        )
+      })}
+    </ul>
+  )
+
   const subscriptionStatus = (
-    <div className="flex flex-wrap items-start gap-x-3 gap-y-2 text-xs">
-      <details className="min-w-0 text-muted-foreground">
-        <summary className="cursor-pointer">
-          {pollSchedule
-            ? `${pollSchedule.target_count} 个目标 · ${pollSchedule.strategy === 'websocket_primary' ? 'WebSocket 实时检测' : `每 ${Math.round(pollSchedule.per_target_cycle_seconds)} 秒检查`}`
-            : '监控状态与检查'}
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
+      <details className="min-w-0 flex-1 text-muted-foreground">
+        <summary className="cursor-pointer list-none font-medium text-body hover:text-foreground [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-1.5">
+            <Icon name="clock" className="size-3.5 text-icon-muted" />
+            {pollSchedule
+              ? `${pollSchedule.target_count} 个启用目标 · ${
+                  pollSchedule.strategy === 'websocket_primary'
+                    ? 'WebSocket 实时检测'
+                    : `约每 ${Math.round(pollSchedule.per_target_cycle_seconds)} 秒轮询`
+                }`
+              : '查看当前检查频率与调度详情'}
+          </span>
         </summary>
-        <div className="mt-3 space-y-3">
-          {pollSchedule && <MonitorPollScheduleCard title="当前 API 请求频率" schedule={pollSchedule} />}
-          <button type="button" className="btn-secondary text-xs" disabled={checking} onClick={onCheck}>
-            {checking ? '检查中…' : '立即检查'}
-          </button>
-        </div>
+        {pollSchedule && (
+          <div className="mt-3">
+            <MonitorPollScheduleCard title="当前 API 请求频率" schedule={pollSchedule} />
+          </div>
+        )}
       </details>
-      <Link to={type === 'x' ? '/x/settings' : '/bilibili/settings'} className="shrink-0 rounded-md bg-sidebar-accent px-2 py-0.5 font-medium text-primary hover:underline">
-        查看订阅参数
+      <Link to={settingsPath} className="link-inline shrink-0 text-xs">
+        订阅参数
       </Link>
     </div>
   )
 
+  const countLabel =
+    filteredTargets.length === targets.length
+      ? `${targets.length}`
+      : `${filteredTargets.length} / ${targets.length}`
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h2 className="text-2xl font-bold text-foreground">{title}</h2>
-          <p className="mt-1 text-sm text-muted-foreground">{description}</p>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="page-title">{title}</h2>
+          <p className="page-subtitle">{description}</p>
         </div>
-        <button type="button" className="btn-primary" onClick={openCreate}>
-          添加订阅
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={checking}
+            onClick={onCheck}
+          >
+            <Icon name="refresh" className={`size-4 ${checking ? 'animate-spin' : ''}`} />
+            {checking ? '检查中…' : '立即检查'}
+          </button>
+          <button type="button" className="btn-primary" onClick={openCreate}>
+            <Icon name="plus" className="size-4" />
+            添加订阅
+          </button>
+        </div>
       </div>
 
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
+
+      {targets.length > 0 && (
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3">
+          <div className="metric-card py-3.5">
+            <p className="text-xs font-medium text-muted-foreground">订阅{targetLabel}</p>
+            <p className="mt-1.5 text-[28px] leading-8 font-semibold tracking-[-0.03em] tabular-nums text-foreground">
+              {targets.length}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+              已启用 {enabledCount} · 已禁用 {disabledCount}
+            </p>
+          </div>
+          <div className="metric-card py-3.5">
+            <p className="text-xs font-medium text-muted-foreground">投递目标总数</p>
+            <p className="mt-1.5 text-[28px] leading-8 font-semibold tracking-[-0.03em] tabular-nums text-foreground">
+              {destinationCount}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              含 QQ 群与好友推送映射
+            </p>
+          </div>
+          <div className="metric-card col-span-2 py-3.5 sm:col-span-1">
+            <p className="text-xs font-medium text-muted-foreground">检查节奏</p>
+            <p className="mt-1.5 text-[28px] leading-8 font-semibold tracking-[-0.03em] tabular-nums text-foreground">
+              {pollSchedule
+                ? pollSchedule.strategy === 'websocket_primary'
+                  ? '实时'
+                  : `${Math.round(pollSchedule.per_target_cycle_seconds)}s`
+                : '—'}
+            </p>
+            <p className="mt-1 truncate text-xs text-muted-foreground">
+              {pollSchedule
+                ? pollSchedule.strategy === 'websocket_primary'
+                  ? 'WebSocket 实时监听为主'
+                  : `单目标约每 ${Math.round(pollSchedule.per_target_cycle_seconds)} 秒`
+                : '等待读取调度状态'}
+            </p>
+          </div>
+        </div>
+      )}
 
       {loading && targets.length === 0 && !error ? (
         <p className="card py-12 text-center text-sm text-muted-foreground">加载中…</p>
       ) : !loading && error && targets.length === 0 ? (
         <p className="card py-12 text-center text-sm text-muted-foreground">数据暂时无法加载</p>
       ) : !loading && targets.length === 0 && !showForm ? (
-        <p className="card py-12 text-center text-sm text-muted-foreground">暂无订阅，点击上方按钮添加</p>
+        <div className="card flex flex-col items-center justify-center gap-3 py-12 text-center">
+          <p className="text-sm font-medium text-foreground">暂无{targetLabel}订阅</p>
+          <p className="text-xs text-muted-foreground">添加订阅对象后，系统将按设定策略推送更新到指定 QQ 群或好友。</p>
+          <button type="button" className="btn-primary mt-1" onClick={openCreate}>
+            <Icon name="plus" className="size-4" />
+            添加首个订阅
+          </button>
+        </div>
       ) : (
-        <div
-          className={`flex min-h-112 overflow-hidden rounded-2xl border border-border bg-card lg:min-h-[calc(100dvh-14rem)] ${
-            showSplit ? 'lg:divide-x lg:divide-border' : ''
-          }`}
-        >
-          <aside
-            className={`shrink-0 bg-card ${
-              listHiddenOnMobile ? 'hidden lg:block' : ''
-            } ${showSplit ? 'w-full lg:w-64 xl:w-72' : 'w-full'}`}
-          >
-            <div className="flex h-full max-h-128 flex-col lg:max-h-[calc(100dvh-14rem)]">
-              <div className="border-b border-border px-3 py-2.5 border-border">
-                <p className="text-xs font-medium text-muted-foreground">
-                  {targetLabel}列表
-                  <span className="ml-1">({targets.length})</span>
-                </p>
-              </div>
-              <ul className="flex-1 overflow-y-auto p-2">
-                {targets.map((target) => {
-                  const targetId = getTargetId(target, type)
-                  const displayName = getTargetDisplayName(target, type, targetLabel)
-                  const isSelected = selectedId === target.id
+        <div className="space-y-3">
+          {targets.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div role="group" aria-label="状态筛选" className="inline-flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    ['all', '全部', targets.length],
+                    ['enabled', '已启用', enabledCount],
+                    ['disabled', '已禁用', disabledCount],
+                  ] as const
+                ).map(([key, label, count]) => {
+                  const active = statusFilter === key
                   return (
-                    <li key={target.id}>
-                      <button
-                        type="button"
-                        onClick={() => selectTarget(target)}
-                        className={`mb-1 w-full rounded-lg px-3 py-2.5 text-left transition-colors ${
-                          isSelected
-                            ? 'bg-sidebar-accent text-sidebar-primary'
-                            : 'hover:bg-accent'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-sm font-medium">{displayName}</p>
-                            <p className="mt-0.5 font-mono text-xs text-muted-foreground">{targetId}</p>
-                          </div>
-                          <span
-                            className={`mt-1 h-2 w-2 shrink-0 rounded-full ${
-                              target.enabled ? 'bg-emerald-500' : 'bg-input'
-                            }`}
-                            title={target.enabled ? '已启用' : '已禁用'}
-                          />
-                        </div>
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          {target.group_ids.length} 个群 · {target.user_ids.length} 个好友
-                        </p>
-                      </button>
-                    </li>
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setStatusFilter(key)}
+                      className={`inline-flex h-8 items-center gap-1.5 rounded-[7px] px-2.5 text-xs font-medium transition-colors ${
+                        active
+                          ? 'bg-primary text-primary-foreground'
+                          : 'border border-border bg-background text-muted-foreground hover:bg-hover hover:text-foreground'
+                      }`}
+                    >
+                      {key === 'enabled' && (
+                        <span
+                          aria-hidden="true"
+                          className={`size-1.5 rounded-full ${active ? 'bg-primary-foreground' : 'bg-[var(--status-success-fg)]'}`}
+                        />
+                      )}
+                      {key === 'disabled' && (
+                        <span
+                          aria-hidden="true"
+                          className={`size-1.5 rounded-full ${active ? 'bg-primary-foreground/70' : 'bg-icon-muted'}`}
+                        />
+                      )}
+                      <span>{label}</span>
+                      <span className={`tabular-nums ${active ? 'opacity-80' : 'text-muted-foreground'}`}>
+                        {count}
+                      </span>
+                    </button>
                   )
                 })}
-              </ul>
-            </div>
-          </aside>
+              </div>
 
-          {(showSplit || showForm) && (
-            <main
-              className={`min-w-0 flex-1 bg-card p-4 sm:p-5 ${
-                showForm || selectedTarget ? 'block' : 'hidden lg:block'
+              <div className="relative w-full sm:w-64">
+                <Icon name="search" className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-icon-muted" />
+                <input
+                  type="search"
+                  aria-label={`搜索名称或 ${idLabel}`}
+                  className="input min-h-8 py-1.5 pl-8 text-xs"
+                  placeholder={`搜索名称或 ${idLabel}`}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+            </div>
+          )}
+
+          {!showSplit ? (
+            <>
+              {/* Desktop unselected view: read-only compact table; single-target writes remain in TargetDetail */}
+              <div className="hidden md:block">
+                {filteredTargets.length === 0 ? (
+                  <div className="card flex flex-col items-center justify-center gap-2 py-12 text-center">
+                    <p className="text-sm text-muted-foreground">没有匹配的{targetLabel}</p>
+                    {(query.trim() || statusFilter !== 'all') && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-compact"
+                        onClick={resetFilters}
+                      >
+                        清除筛选
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="data-table-wrap">
+                    <table className="data-table">
+                      <thead className="data-table-head">
+                        <tr>
+                          <th scope="col" className="px-4 py-2.5 font-medium">
+                            <span className="inline-flex items-center gap-2">
+                              <span>{targetLabel}</span>
+                              <span className="count-chip">{countLabel}</span>
+                            </span>
+                          </th>
+                          <th scope="col" className="px-4 py-2.5 font-medium whitespace-nowrap">
+                            推送目标
+                          </th>
+                          <th scope="col" className="px-4 py-2.5 font-medium whitespace-nowrap">
+                            @全体
+                          </th>
+                          <th scope="col" className="px-4 py-2.5 font-medium whitespace-nowrap">
+                            状态
+                          </th>
+                          <th scope="col" className="hidden px-4 py-2.5 font-medium whitespace-nowrap xl:table-cell">
+                            创建时间
+                          </th>
+                          <th scope="col" className="px-4 py-2.5 text-right font-medium whitespace-nowrap">
+                            操作
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border/70">
+                        {filteredTargets.map((target) => {
+                          const targetId = getTargetId(target, type)
+                          const displayName = getTargetDisplayName(target, type, targetLabel)
+                          const xUserId = type === 'x' ? (target as XTarget).x_user_id : null
+
+                          return (
+                            <tr
+                              key={target.id}
+                              className="transition-colors hover:bg-hover"
+                            >
+                              <td className="max-w-[280px] px-4 py-3 align-middle">
+                                <button
+                                  type="button"
+                                  onClick={() => selectTarget(target)}
+                                  className="group block w-full text-left focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                                >
+                                  <p className="truncate text-sm font-medium text-foreground group-hover:underline">
+                                    {displayName}
+                                  </p>
+                                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-xs text-muted-foreground">
+                                    <span className="truncate">{targetId}</span>
+                                    {type === 'x' && xUserId && (
+                                      <span className="text-[11px] text-muted-foreground/80">
+                                        · ID {xUserId}
+                                      </span>
+                                    )}
+                                  </div>
+                                </button>
+                              </td>
+                              <td className="px-4 py-3 align-middle whitespace-nowrap text-xs text-body tabular-nums">
+                                <span>{target.group_ids.length} 个群</span>
+                                <span className="mx-1.5 text-muted-foreground">·</span>
+                                <span>{target.user_ids.length} 个好友</span>
+                              </td>
+                              <td className="px-4 py-3 align-middle whitespace-nowrap">
+                                {target.at_all ? (
+                                  <span className="badge-info text-[11px]">@全体</span>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">不@全体</span>
+                                )}
+                              </td>
+                              <td className="px-4 py-3 align-middle whitespace-nowrap">
+                                <span
+                                  className={target.enabled ? 'badge-success text-[11px]' : 'badge-neutral text-[11px]'}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={`size-1.5 rounded-full ${target.enabled ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+                                  />
+                                  {target.enabled ? '已启用' : '已禁用'}
+                                </span>
+                              </td>
+                              <td className="hidden px-4 py-3 align-middle whitespace-nowrap text-xs text-muted-foreground tabular-nums xl:table-cell">
+                                {formatDateTime(target.created_at)}
+                              </td>
+                              <td className="px-4 py-3 text-right align-middle whitespace-nowrap">
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    className="btn-ghost btn-compact"
+                                    onClick={() => selectTarget(target)}
+                                  >
+                                    详情
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-secondary btn-compact"
+                                    onClick={() => openEdit(target)}
+                                  >
+                                    编辑
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Mobile unselected view: compact stacked card list */}
+              <div className="overflow-hidden rounded-[14px] border border-border bg-card md:hidden">
+                <div className="flex items-center justify-between border-b border-border bg-surface-subtle px-3.5 py-2.5">
+                  <p className="text-xs font-medium text-muted-foreground">{targetLabel}列表</p>
+                  <span className="count-chip">{countLabel}</span>
+                </div>
+                {filteredTargets.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-2 px-4 py-10 text-center">
+                    <p className="text-sm text-muted-foreground">没有匹配的{targetLabel}</p>
+                    {(query.trim() || statusFilter !== 'all') && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-compact"
+                        onClick={resetFilters}
+                      >
+                        清除筛选
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  renderCompactListItems(filteredTargets)
+                )}
+              </div>
+            </>
+          ) : (
+            <div
+              className={`flex min-h-112 overflow-hidden rounded-[14px] border border-border bg-card lg:min-h-[calc(100dvh-18rem)] ${
+                targets.length > 0 ? 'lg:divide-x lg:divide-border' : ''
               }`}
             >
-              {showForm ? (
-                <TargetForm
-                  editingId={editingId}
-                  form={form}
-                  setForm={setForm}
-                  editOriginalId={editOriginalId}
-                  idLabel={idLabel}
-                  type={type}
-                  nameSource={nameSource}
-                  groups={groups}
-                  friends={friends}
-                  saving={saving}
-                  onSubmit={(e) => void handleSubmit(e)}
-                  onCancel={resetForm}
-                />
-              ) : selectedTarget ? (
-                <TargetDetail
-                  target={selectedTarget}
-                  type={type}
-                  targetLabel={targetLabel}
-                  groups={groups}
-                  friends={friends}
-                  rowBusy={togglingId === selectedTarget.id}
-                  refreshing={refreshingId === selectedTarget.id}
-                  subscriptionStatus={subscriptionStatus}
-                  onClearSelection={clearSelection}
-                  onToggleEnabled={toggleEnabled}
-                  onToggleAtAll={toggleAtAll}
-                  onEdit={openEdit}
-                  onDelete={handleDelete}
-                  onRefreshProfile={type === 'x' ? refreshProfile : undefined}
-                />
-              ) : (
-                <div className="flex h-full min-h-80 items-center justify-center text-sm text-muted-foreground">
-                  请从左侧选择一个{targetLabel}
-                </div>
+              {targets.length > 0 && (
+                <aside
+                  className={`w-full shrink-0 bg-card lg:w-72 xl:w-80 ${
+                    listHiddenOnMobile ? 'hidden lg:block' : ''
+                  }`}
+                >
+                  <div className="flex h-full max-h-128 flex-col lg:max-h-[calc(100dvh-18rem)]">
+                    <div className="flex items-center justify-between border-b border-border bg-surface-subtle px-3.5 py-2.5">
+                      <p className="text-xs font-medium text-muted-foreground">
+                        {targetLabel}列表
+                      </p>
+                      <span className="count-chip">{countLabel}</span>
+                    </div>
+                    {filteredTargets.length === 0 ? (
+                      <div className="flex flex-1 flex-col items-center justify-center gap-2 px-4 py-10 text-center">
+                        <p className="text-sm text-muted-foreground">没有匹配的{targetLabel}</p>
+                        {(query.trim() || statusFilter !== 'all') && (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-compact"
+                            onClick={resetFilters}
+                          >
+                            清除筛选
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      renderCompactListItems(filteredTargets)
+                    )}
+                  </div>
+                </aside>
               )}
-            </main>
+
+              <section
+                aria-label={showForm ? '订阅表单' : '订阅详情'}
+                className={`min-w-0 flex-1 bg-card p-4 sm:p-5 ${
+                  showForm || selectedTarget ? 'block' : 'hidden lg:block'
+                }`}
+              >
+                {showForm ? (
+                  <TargetForm
+                    editingId={editingId}
+                    form={form}
+                    setForm={setForm}
+                    editOriginalId={editOriginalId}
+                    idLabel={idLabel}
+                    type={type}
+                    nameSource={nameSource}
+                    groups={groups}
+                    friends={friends}
+                    saving={saving}
+                    onSubmit={(e) => void handleSubmit(e)}
+                    onCancel={resetForm}
+                  />
+                ) : selectedTarget ? (
+                  <TargetDetail
+                    target={selectedTarget}
+                    type={type}
+                    targetLabel={targetLabel}
+                    groups={groups}
+                    friends={friends}
+                    rowBusy={togglingId === selectedTarget.id}
+                    refreshing={refreshingId === selectedTarget.id}
+                    subscriptionStatus={subscriptionStatus}
+                    onClearSelection={clearSelection}
+                    onToggleEnabled={toggleEnabled}
+                    onToggleAtAll={toggleAtAll}
+                    onEdit={openEdit}
+                    onDelete={handleDelete}
+                    onRefreshProfile={type === 'x' ? refreshProfile : undefined}
+                  />
+                ) : (
+                  <div className="flex h-full min-h-80 items-center justify-center text-sm text-muted-foreground">
+                    请从左侧选择一个{targetLabel}
+                  </div>
+                )}
+              </section>
+            </div>
           )}
         </div>
       )}
+
       {(!selectedTarget || showForm) && subscriptionStatus}
     </div>
   )

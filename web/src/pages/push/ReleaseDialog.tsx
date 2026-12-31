@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
+import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { getPushQueueItem } from '../../api/client'
 import type { PushQueueItem } from '../../api/types'
-import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { PushCommandMessages } from './PushCommandMessages'
 import { channelLabel, mediaStatusMeta, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
 
@@ -47,6 +47,12 @@ export function ReleaseDialog({
   const disabled = !canRelease || media.some(item => item.release_blocked_reason) ||
     selection.some((item) => item.handler_available === false || !!item.release_blocked_reason) ||
     (originalAllowUncertain === true && !confirmed)
+  const loading = submitting || checking
+
+  function handleClose() {
+    request.current?.abort()
+    onCancel()
+  }
 
   async function confirm() {
     if (disabled || submitting || request.current) return
@@ -90,17 +96,36 @@ export function ReleaseDialog({
       open
       title={retry ? '确认再次放行该消息' : '确认放行待发送消息'}
       message={
-        <div className="space-y-3">
-          {notice && <p role="status">{notice}</p>}
-          {mediaNotice && <p role="alert" className="font-medium text-amber-800 dark:text-amber-300">{mediaNotice}</p>}
+        <div className="space-y-3 leading-6 text-body">
+          {notice && (
+            <p
+              role="status"
+              className="rounded-[9px] border border-[var(--status-warning-fg)]/20 bg-[var(--status-warning-bg)] px-3 py-2 text-xs leading-5 text-[var(--status-warning-fg)]"
+            >
+              {notice}
+            </p>
+          )}
+          {mediaNotice && (
+            <p
+              role="alert"
+              className="rounded-[9px] border border-[var(--status-warning-fg)]/25 bg-[var(--status-warning-bg)] px-3 py-2 text-xs leading-5 font-medium text-[var(--status-warning-fg)]"
+            >
+              {mediaNotice}
+            </p>
+          )}
           {warnings.length > 0 && (
-            <div role="alert" className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
+            <div
+              role="alert"
+              className="space-y-2 rounded-[10px] border border-[var(--status-warning-fg)]/25 bg-[var(--status-warning-bg)] p-3 text-xs leading-5 text-[var(--status-warning-fg)]"
+            >
               <p className="font-medium">媒体不完整，放行后可能仅发送文字或剩余内容。</p>
-              <ul className="max-h-36 space-y-1 overflow-auto">
+              <ul className="max-h-36 space-y-1.5 overflow-y-auto">
                 {warnings.map(item => (
                   <li key={item.id} className="break-words">
-                    {`消息 #${item.id} · ${mediaStatusMeta(item.media_status).label}`}
-                    {selection.length > 1 && <p className="line-clamp-2">{summaries.get(item.id)}</p>}
+                    <span className="font-medium tabular-nums">
+                      {`消息 #${item.id} · ${mediaStatusMeta(item.media_status).label}`}
+                    </span>
+                    {selection.length > 1 && <p className="line-clamp-2 opacity-90">{summaries.get(item.id)}</p>}
                     <p>{item.release_blocked_reason || item.media_note}</p>
                   </li>
                 ))}
@@ -108,38 +133,44 @@ export function ReleaseDialog({
             </div>
           )}
           {error ? <PushCommandMessages items={selection} /> : (
-            retry && <p className="line-clamp-3 break-words">{selection[0]?.summary || selection[0]?.event_id}</p>
+            retry && (
+              <p className="line-clamp-3 rounded-[9px] border border-border bg-surface-subtle px-3 py-2 text-xs leading-5 text-body break-words">
+                {selection[0]?.summary || selection[0]?.event_id}
+              </p>
+            )
           )}
-          <p>
-            {uncertain.length ? (error ? '原命令选择' : '已选') : '按原始时间从早到晚补发'} <strong className="text-foreground">{itemCount}</strong> 条消息，
-            涉及 <strong className="text-foreground">{uniqueTargetCount}</strong> 个群或好友，共 <strong className="text-foreground">{recipients.length}</strong> 次待投递。
+          <p className="tabular-nums">
+            {uncertain.length ? (error ? '原命令选择' : '已选') : '按原始时间从早到晚补发'} <strong className="font-semibold text-foreground">{itemCount}</strong> 条消息，
+            涉及 <strong className="font-semibold text-foreground">{uniqueTargetCount}</strong> 个群或好友，共 <strong className="font-semibold text-foreground">{recipients.length}</strong> 次待投递。
           </p>
-          <p>{uncertain.length > 0 && '按原始时间从早到晚补发。'}同一目标跨插件发送间隔为 {intervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。</p>
+          <p className="text-xs leading-5 text-muted-foreground tabular-nums">
+            {uncertain.length > 0 && '按原始时间从早到晚补发。'}同一目标跨插件发送间隔为 {intervalSeconds} 秒，关闭 @全体。仅向原计划中仍订阅且在线的目标投递，离线目标继续等待。
+          </p>
           {offline.length > 0 && (
-            <p className="text-amber-700 dark:text-amber-300">
+            <p className="rounded-[9px] border border-[var(--status-warning-fg)]/20 bg-[var(--status-warning-bg)] px-3 py-2 text-xs leading-5 text-[var(--status-warning-fg)]">
               {offline.length === recipients.length
                 ? '当前目标均离线，请在通道恢复后刷新列表，再决定是否放行。'
                 : `其中 ${offline.length} 次投递的目标当前离线，提交时仍离线的目标将继续等待。`}
             </p>
           )}
           {(retry || error || uncertain.length > 0 || offline.length > 0) && (
-            <div className="space-y-1">
+            <div className="space-y-1.5 text-xs">
               <p className="font-medium text-foreground">{error ? '原命令的待决目标' : '待决目标'}</p>
-              <ul className="max-h-32 divide-y divide-border overflow-auto rounded-lg border border-border px-3">
+              <ul className="max-h-36 divide-y divide-border/70 overflow-y-auto rounded-[9px] border border-border bg-surface-subtle px-3">
                 {recipients.map(({ item, target }) => (
-                  <li key={`${item.id}-${target.id}`} className="break-all py-2">
-                    {itemCount > 1 && <span>消息 #{item.id} · </span>}
+                  <li key={`${item.id}-${target.id}`} className="py-2 font-mono text-foreground break-all">
+                    {itemCount > 1 && <span className="font-sans text-muted-foreground">消息 #{item.id} · </span>}
                     {channelLabel(target.channel)} · {targetTypeLabel(target.target_type)} {target.target_id}
-                    <span className="ml-2 font-medium">{targetStatusMeta(target.status).label}</span>
-                    {target.channel_available === false && <span> · 离线</span>}
-                    {target.status === 'uncertain' && !includeUncertain && <span> · 本次不发</span>}
+                    <span className="ml-2 font-sans font-medium text-body">{targetStatusMeta(target.status).label}</span>
+                    {target.channel_available === false && <span className="font-sans text-[var(--status-warning-fg)]"> · 离线</span>}
+                    {target.status === 'uncertain' && !includeUncertain && <span className="font-sans text-muted-foreground"> · 本次不发</span>}
                   </li>
                 ))}
               </ul>
             </div>
           )}
           {uncertain.length > 0 && (
-            <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
+            <div className="space-y-2 rounded-[10px] border border-[var(--status-warning-fg)]/25 bg-[var(--status-warning-bg)] p-3 text-xs leading-5 text-[var(--status-warning-fg)]">
               <p>有 {uncertain.length} 次投递未获得完整回执，消息可能已送达。请先核实，避免重复发送。</p>
               {error && originalAllowUncertain === false ? (
                 <p>原命令未放行待核实目标，重试时仍会跳过。</p>
@@ -148,28 +179,35 @@ export function ReleaseDialog({
                   {error && originalAllowUncertain === true
                     ? <p>原命令包含待核实目标，重试前须再次确认。</p>
                     : uncertain.length < recipients.length && <p>不勾选时，仅放行待发送和明确失败的目标。</p>}
-                  <label className="flex cursor-pointer items-center gap-2">
-                    <input type="checkbox" checked={submitting ? includeUncertain : confirmed} disabled={submitting || checking}
-                      onChange={(event) => setConfirmed(event.target.checked)} />
+                  <label className="flex cursor-pointer items-center gap-2 font-medium text-foreground">
+                    <input
+                      type="checkbox"
+                      className="size-4 shrink-0 rounded border-input accent-primary"
+                      checked={submitting ? includeUncertain : confirmed}
+                      disabled={submitting || checking}
+                      onChange={(event) => setConfirmed(event.target.checked)}
+                    />
                     我已核实，确认重发这些消息
                   </label>
                 </>
               )}
             </div>
           )}
-          {submitting && <p role="status">返回列表不会撤销请求。可在列表核实进度或中止批次。</p>}
+          {submitting && (
+            <p role="status" className="text-xs text-muted-foreground">
+              返回列表不会撤销请求。可在列表核实进度或中止批次。
+            </p>
+          )}
         </div>
       }
       confirmLabel="确认放行"
       cancelLabel={submitting ? '返回列表' : '取消'}
-      loading={submitting || checking}
+      loading={loading}
       allowCloseWhileLoading
       error={error}
       confirmDisabled={disabled}
-      onCancel={() => {
-        request.current?.abort()
-        onCancel()
-      }}
+      confirmVariant="primary"
+      onCancel={handleClose}
       onConfirm={() => void confirm()}
     />
   )

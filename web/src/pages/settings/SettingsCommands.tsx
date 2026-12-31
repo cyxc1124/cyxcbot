@@ -32,22 +32,22 @@ function ExtraPrefixesCard({
   onReset: () => void
 }) {
   return (
-    <div className="card space-y-3">
-      <div>
-        <h3 className="font-semibold text-foreground">习惯性前缀</h3>
-        <p className="mt-1 text-sm text-muted-foreground">
-          除部署配置的 <code className="font-mono">COMMAND_START</code>{' '}
+    <div className="card space-y-3.5">
+      <div className="border-b border-border pb-3">
+        <h3 className="section-title">习惯性前缀</h3>
+        <p className="mt-1 text-xs leading-5 text-muted-foreground">
+          除部署配置的 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">COMMAND_START</code>{' '}
           外，额外始终生效的命令前缀，留空表示不启用任何习惯性前缀。
         </p>
       </div>
       <div>
-        <div className="flex items-center justify-between">
-          <label className="label" htmlFor="command-extra-prefixes">
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <label className="label mb-0 text-xs text-muted-foreground" htmlFor="command-extra-prefixes">
             前缀（每行一个）
           </label>
           <button
             type="button"
-            className="text-xs text-primary hover:underline disabled:opacity-50"
+            className="link-inline text-xs disabled:opacity-50"
             disabled={disabled}
             onClick={onReset}
           >
@@ -56,7 +56,7 @@ function ExtraPrefixesCard({
         </div>
         <textarea
           id="command-extra-prefixes"
-          className="input mt-1 min-h-20 font-mono text-sm"
+          className="input min-h-20 font-mono text-[13px] leading-6"
           placeholder={DEFAULT_EXTRA_PREFIXES.join('\n')}
           value={text}
           disabled={disabled}
@@ -129,18 +129,25 @@ export function SettingsCommandsPage() {
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-6">
-      <p className="text-sm text-muted-foreground">
-        自定义每条命令的触发词，保存后立即生效，无需重启。关闭后该命令不再响应；已填写的触发词会保留，方便随时重新启用。Rust
-        群管相关命令请在 <Link to="/rust/remote/commands" className="text-primary hover:underline">Rust 管理 → 远控与权限 → 群管命令</Link> 中配置，AI 图片检测的触发词请在{' '}
-        <Link to="/ai-image/command" className="text-primary hover:underline">AI 图片检测 → 触发命令</Link> 中配置。
-      </p>
-      <p className="text-sm text-muted-foreground">启用命令后仍按原有规则检查权限。状态查询的额外用户授权见 <Link to="/system/permissions" className="text-primary hover:underline">系统权限</Link>，会话级授权见 <Link to="/groups?tab=status" className="text-primary hover:underline">群组</Link> / <Link to="/friends?tab=status" className="text-primary hover:underline">好友</Link>。</p>
+    <form onSubmit={handleSubmit} className="space-y-5">
+      <div className="space-y-1.5 text-xs leading-5 text-muted-foreground">
+        <p>
+          自定义每条命令的触发词，保存后立即生效，无需重启。关闭后该命令不再响应；已填写的触发词会保留，方便随时重新启用。Rust 群管相关命令请在{' '}
+          <Link to="/rust/remote/commands" className="link-inline">Rust 管理 → 远控与权限 → 群管命令</Link> 中配置，AI 图片检测的触发词请在{' '}
+          <Link to="/ai-image/command" className="link-inline">AI 图片检测 → 触发命令</Link> 中配置。
+        </p>
+        <p>
+          启用命令后仍按原有规则检查权限。状态查询的额外用户授权见{' '}
+          <Link to="/system/permissions" className="link-inline">系统权限</Link>，会话级授权见{' '}
+          <Link to="/groups?tab=status" className="link-inline">群组</Link> /{' '}
+          <Link to="/friends?tab=status" className="link-inline">好友</Link>。
+        </p>
+      </div>
 
       {settings && settings.command_prefixes.length > 0 && (
-        <p className="text-xs text-muted-foreground">
+        <p className="rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
           当前生效的命令前缀：
-          <code className="mx-1 rounded bg-secondary px-1.5 py-0.5 font-mono">
+          <code className="mx-1 rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
             {settings.command_prefixes.join(' ')}
           </code>
           ，所有命令统一遵循此前缀集合。除「动态图片提取」「群头衔设置」必须带前缀外，其余命令也支持直接发送触发词或 @机器人 触发，无需前缀。前缀来自部署的{' '}
@@ -156,23 +163,25 @@ export function SettingsCommandsPage() {
         onReset={() => setExtraPrefixesText(DEFAULT_EXTRA_PREFIXES.join('\n'))}
       />
 
-      {COMMAND_FIELDS.map((field) => {
-        const value = form[field.id]
-        if (!value) return null
-        return (
-          <CommandAliasCard
-            key={field.id}
-            field={field}
-            value={value}
-            disabled={formDisabled || saving}
-            onToggle={(enabled) => updateField(field.id as CoreCommandId, { enabled })}
-            onTextChange={(text) => updateField(field.id as CoreCommandId, { text })}
-            onReset={() => handleReset(field)}
-          />
-        )
-      })}
+      <div className="space-y-3.5">
+        {COMMAND_FIELDS.map((field) => {
+          const value = form[field.id]
+          if (!value) return null
+          return (
+            <CommandAliasCard
+              key={field.id}
+              field={field}
+              value={value}
+              disabled={formDisabled || saving}
+              onToggle={(enabled) => updateField(field.id as CoreCommandId, { enabled })}
+              onTextChange={(text) => updateField(field.id as CoreCommandId, { text })}
+              onReset={() => handleReset(field)}
+            />
+          )
+        })}
+      </div>
 
-      <button type="submit" className="btn-primary" disabled={saving || formDisabled}>
+      <button type="submit" className="settings-save" disabled={saving || formDisabled}>
         {saving ? '保存中…' : '保存设置'}
       </button>
     </form>

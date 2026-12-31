@@ -47,17 +47,19 @@ export function SetupPage() {
 
   return (
     <AuthShell subtitle="首次使用，创建管理员账户">
-      <form onSubmit={handleSubmit} className="space-y-6" aria-busy={loading}>
+      <form onSubmit={handleSubmit} className="space-y-4" aria-busy={loading}>
         <div>
           <label className="label" htmlFor="username">
             用户名
           </label>
           <div className="relative">
-            <span className="pointer-events-none absolute inset-y-0 left-3.5 flex items-center text-muted-foreground"><Icon name="user" /></span>
+            <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-icon-muted">
+              <Icon name="user" className="size-4" />
+            </span>
             <input
               id="username"
               name="username"
-              className="input h-14 pl-10 text-base"
+              className="input h-11 pl-9 text-sm"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               required
@@ -84,6 +86,7 @@ export function SetupPage() {
             autoComplete="new-password"
             placeholder="请输入密码"
           />
+          <p className="mt-1 text-xs text-muted-foreground">至少 8 个字符，最多 72 个 UTF-8 字节。</p>
         </div>
         <div>
           <label className="label" htmlFor="confirm">
@@ -104,12 +107,14 @@ export function SetupPage() {
         </div>
 
         {error && (
-          <p role="alert" className="rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>
+          <p role="alert" className="rounded-lg bg-[var(--status-danger-bg)] px-3 py-2 text-sm text-[var(--status-danger-fg)]">
+            {error}
+          </p>
         )}
 
-        <button type="submit" className="btn-primary h-14 w-full text-base" disabled={loading}>
+        <button type="submit" className="btn-primary mt-2 h-11 w-full text-sm font-semibold" disabled={loading}>
           {loading ? '创建中…' : '创建管理员账户'}
-          {!loading && <Icon name="arrow-right" />}
+          {!loading && <Icon name="arrow-right" className="size-4" />}
         </button>
       </form>
     </AuthShell>

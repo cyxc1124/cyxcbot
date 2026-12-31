@@ -38,7 +38,12 @@ const fetchMock = vi.fn((path: string, init: RequestInit) => {
     return summary(init.signal!)
   }
   if (path === '/api/v1/monitors/status') return monitor()
-  if (path === '/api/v1/monitors/system') return Response.json({ process_cpu_percent: 10 })
+  if (path === '/api/v1/monitors/system') return Response.json({
+    process_cpu_percent: 10, process_memory_mb: 256, cpu_count: 4, cpu_percent: 25,
+    memory_limit_mb: null, memory_percent: 50, memory_used_mb: 2048, memory_total_mb: 4096,
+    db_size_mb: 4, log_size_mb: 2, disk_percent: 28,
+  })
+  if (path.startsWith('/api/v1/monitors/')) return Response.json({ enabled: true, target_count: 1, checks_total: 3 })
   return Response.json(null)
 })
 const count = (pending_count: number) => Response.json({ pending_count })
@@ -112,7 +117,7 @@ describe('Dashboard backlog reminder', () => {
     expect((await poll(count(3))).html).toContain('还有 3 条消息')
     finish(Response.json({ running: false, uptime_seconds: 0 }))
     const failed = await poll(new Response(null, { status: 503 }))
-    expect(failed.html).toContain('监控统计')
+    expect(failed.html).toContain('运行概览')
     expect(failed.html).toContain('还有 3 条消息')
     expect((await poll(count(0))).dialog).toBeNull()
     expect((await poll(count(1))).html).toContain('还有 1 条消息')
@@ -122,7 +127,7 @@ describe('Dashboard backlog reminder', () => {
     let finish!: (value: Response) => void
     summary.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
     const { html, dialog } = await enter()
-    expect(html).toContain('监控统计')
+    expect(html).toContain('运行概览')
     expect(dialog).toBeNull()
     expect((await poll(count(6))).html).toContain('还有 6 条消息')
     expect(summary.mock.calls[0][0].aborted).toBe(true)

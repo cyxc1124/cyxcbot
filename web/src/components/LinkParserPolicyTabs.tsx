@@ -62,11 +62,11 @@ function BulkToggleButtons({
   onDisable: () => void
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      <span className="text-xs text-muted-foreground">{label}</span>
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="mr-0.5 text-xs font-medium text-muted-foreground">{label}</span>
       <button
         type="button"
-        className={`btn-secondary text-sm${editable && !allEnabled ? ' disabled:opacity-100' : ''}`}
+        className={`btn-secondary btn-compact${editable && !allEnabled ? ' disabled:opacity-100' : ''}`}
         aria-busy={busy || undefined}
         disabled={busy || !editable || allEnabled}
         onClick={onEnable}
@@ -75,7 +75,7 @@ function BulkToggleButtons({
       </button>
       <button
         type="button"
-        className={`btn-secondary text-sm${editable && !noneEnabled ? ' disabled:opacity-100' : ''}`}
+        className={`btn-secondary btn-compact${editable && !noneEnabled ? ' disabled:opacity-100' : ''}`}
         aria-busy={busy || undefined}
         disabled={busy || !editable || noneEnabled}
         onClick={onDisable}
@@ -162,7 +162,7 @@ export function LinkParserGroupPolicyTab() {
         )}
       </div>
       {!groupListAvailable && groups.length > 0 && (
-        <p className={groupListStatus === 'offline' ? 'text-sm text-muted-foreground' : 'text-sm text-amber-700 dark:text-amber-300'}>
+        <p className={`rounded-[9px] px-3 py-2 text-xs ${groupListStatus === 'offline' ? 'bg-surface-subtle text-muted-foreground' : 'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'}`}>
           {groupListStatus === 'offline'
             ? '使用官方 Bot 无需连接 OneBot。当前仅展示已缓存的官方 QQ 群，可单独修改其解析策略。'
             : 'OneBot 群列表尚未完整同步，数字 QQ 群暂为只读；已缓存的官方 QQ 群可编辑。'}
@@ -171,7 +171,7 @@ export function LinkParserGroupPolicyTab() {
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
       {groups.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
+        <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
           {groupListAvailable
             ? '暂无已启用群消息的群组。请先在「群消息」Tab 中启用对应群组，或确保 OneBot / 官方 Bot 已连接。'
             : groupListStatus === 'offline'
@@ -279,7 +279,7 @@ export function LinkParserUserPolicyTab() {
         )}
       </div>
       {!friendListAvailable && users.length > 0 && (
-        <p className={friendListStatus === 'offline' ? 'text-sm text-muted-foreground' : 'text-sm text-amber-700 dark:text-amber-300'}>
+        <p className={`rounded-[9px] px-3 py-2 text-xs ${friendListStatus === 'offline' ? 'bg-surface-subtle text-muted-foreground' : 'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'}`}>
           {friendListStatus === 'offline'
             ? '使用官方 Bot 无需连接 OneBot。当前仅展示已缓存的官方 QQ 用户，可单独修改其解析策略。'
             : 'OneBot 好友列表尚未完整同步，数字 QQ 用户暂为只读；已缓存的官方 QQ 用户可编辑。'}
@@ -288,7 +288,7 @@ export function LinkParserUserPolicyTab() {
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
       {users.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
+        <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
           {friendListAvailable
             ? '暂无已启用好友消息的好友。请先在「好友消息」Tab 中启用对应好友，或确保 OneBot / 官方 Bot 已连接。'
             : friendListStatus === 'offline'

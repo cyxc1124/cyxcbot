@@ -6,11 +6,11 @@ import { Icon } from './Icon'
 
 function StatusDot({ label }: { label: string }) {
   const color = label === '已连接'
-    ? 'bg-green-600 dark:bg-green-400'
+    ? 'bg-[var(--status-success-fg)]'
     : label === '未连接' || label === '等待连接' || label === '状态未知'
-      ? 'bg-amber-500 dark:bg-amber-400'
-      : 'bg-muted-foreground/60'
-  return <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full sm:size-2 ${color}`} />
+      ? 'bg-[var(--status-warning-fg)]'
+      : 'bg-icon-muted'
+  return <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${color}`} />
 }
 
 export function BotConnectionStatus() {
@@ -94,45 +94,70 @@ export function BotConnectionStatus() {
       <summary
         aria-label={`Bot 连接：OneBot ${onebot}，官方 Bot ${official}`}
         aria-controls={panelId}
-        className="inline-flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-full border border-border bg-background px-2.5 text-[13px] text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:gap-3 sm:px-4 [&::-webkit-details-marker]:hidden"
+        className="inline-flex h-8 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-input bg-background px-2 text-xs font-medium text-foreground shadow-[var(--control-shadow)] transition-colors duration-150 hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:h-9 sm:gap-2.5 sm:px-3 [&::-webkit-details-marker]:hidden"
       >
-        <span className="inline-flex items-center gap-1.5 sm:gap-2">
+        <span className="inline-flex items-center gap-1 sm:gap-1.5">
           <StatusDot label={onebot} />
-          <span className="hidden whitespace-nowrap sm:inline">OneBot {onebot}</span>
+          <span className="hidden whitespace-nowrap md:inline">OneBot {onebot}</span>
         </span>
-        <span aria-hidden="true" className="hidden h-4 w-px shrink-0 bg-[var(--border)] sm:block" />
-        <span className="inline-flex items-center gap-1.5 sm:gap-2">
+        <span aria-hidden="true" className="hidden h-3.5 w-px shrink-0 bg-border md:block" />
+        <span className="inline-flex items-center gap-1 sm:gap-1.5">
           <StatusDot label={official} />
-          <span className="hidden whitespace-nowrap sm:inline">官方 Bot {official}</span>
+          <span className="hidden whitespace-nowrap md:inline">官方 Bot {official}</span>
         </span>
-        <span className="sm:hidden">连接</span>
-        <Icon name="chevron-down" className="hidden size-3.5 text-muted-foreground transition-transform group-open:rotate-180 sm:block" />
+        <span className="whitespace-nowrap md:hidden">连接</span>
+        <Icon name="chevron-down" className="hidden size-3 text-icon-muted transition-transform duration-150 group-open:rotate-180 sm:block" />
       </summary>
-      <div id={panelId} role="region" aria-label="Bot 连接详情" className="absolute right-3 top-full mt-2 max-h-[calc(100dvh-5.5rem)] w-80 max-w-[calc(100vw-1.5rem)] overflow-y-auto overscroll-contain rounded-2xl border border-border bg-popover p-4 text-popover-foreground shadow-lg sm:right-0">
-        <h2 className="mb-4 text-sm font-semibold">Bot 连接</h2>
-        {failed && <p role="alert" className="mb-4 text-xs text-amber-700 dark:text-amber-400">无法获取连接状态，稍后自动重试。</p>}
-        <div className="space-y-4 text-sm">
+      <div
+        id={panelId}
+        role="region"
+        aria-label="Bot 连接详情"
+        className="absolute right-3 top-full z-40 mt-2 max-h-[calc(100dvh-5.5rem)] w-80 max-w-[calc(100vw-1.5rem)] overflow-y-auto overscroll-contain rounded-[13px] border border-border bg-popover p-4 text-popover-foreground shadow-[var(--popover-shadow)] sm:right-0"
+      >
+        <h2 className="mb-3.5 text-sm font-semibold text-foreground">Bot 连接</h2>
+        {failed && (
+          <p role="alert" className="mb-3.5 rounded-lg bg-[var(--status-warning-bg)] px-2.5 py-2 text-xs text-[var(--status-warning-fg)]">
+            无法获取连接状态，稍后自动重试。
+          </p>
+        )}
+        <div className="space-y-3.5 text-sm">
           <div>
             <div className="flex items-center justify-between gap-3">
-              <span className="font-medium">OneBot</span>
-              <span className="inline-flex items-center gap-2 text-xs"><StatusDot label={onebot} />{onebot}</span>
+              <span className="font-medium text-foreground">OneBot</span>
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-body">
+                <StatusDot label={onebot} />
+                {onebot}
+              </span>
             </div>
-            <p className="mt-1.5 break-words text-xs text-muted-foreground">{status?.qq.message ?? '等待获取 OneBot 连接状态'}</p>
+            <p className="mt-1 break-words text-xs leading-5 text-muted-foreground">
+              {status?.qq.message ?? '等待获取 OneBot 连接状态'}
+            </p>
           </div>
-          <div className="border-t border-border pt-4">
+          <div className="border-t border-border pt-3.5">
             <div className="flex items-center justify-between gap-3">
-              <span className="font-medium">官方 Bot</span>
-              <span className="inline-flex items-center gap-2 text-xs"><StatusDot label={official} />{official}</span>
+              <span className="font-medium text-foreground">官方 Bot</span>
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-body">
+                <StatusDot label={official} />
+                {official}
+              </span>
             </div>
-            <p className="mt-1.5 break-words text-xs text-muted-foreground">{status?.official_qq.message ?? '等待获取官方 Bot 连接状态'}</p>
+            <p className="mt-1 break-words text-xs leading-5 text-muted-foreground">
+              {status?.official_qq.message ?? '等待获取官方 Bot 连接状态'}
+            </p>
             {status?.official_qq.configured && !status.official_qq.use_websocket && (
-              <p className="mt-1.5 text-xs text-muted-foreground">Webhook 按有效事件识别接入，不代表长连接在线检测。</p>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                Webhook 按有效事件识别接入，不代表长连接在线检测。
+              </p>
             )}
           </div>
         </div>
         <div className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-3 text-xs">
           <span className="text-muted-foreground">每 30 秒更新</span>
-          <Link to="/system/connections" onClick={() => { if (detailsRef.current) detailsRef.current.open = false }} className="inline-flex min-h-9 items-center gap-1 font-medium text-primary hover:underline">
+          <Link
+            to="/system/connections"
+            onClick={() => { if (detailsRef.current) detailsRef.current.open = false }}
+            className="link-inline inline-flex min-h-8 items-center gap-1"
+          >
             官方 Bot 设置 <Icon name="arrow-right" className="size-3.5" />
           </Link>
         </div>
