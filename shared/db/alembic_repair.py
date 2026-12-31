@@ -38,6 +38,7 @@ from shared.db.plan_evidence_schema import (
     evidence_schema,
 )
 from shared.db.plan_failure_schema import has_plan_failure, has_terminal_rejection
+from shared.db.queue_history_schema import has_queue_history_index
 from shared.db.redemption_schema import has_shop_redemption
 from shared.security.database_url import mask_database_url
 
@@ -56,6 +57,8 @@ _ASYNC_URL_PREFIXES = (
 
 
 class SchemaProbe(Protocol):
+    def has_queue_history_index(self) -> bool: ...
+
     def has_shop_redemption(self) -> bool: ...
 
     def has_wide_dynamic_ids(self) -> bool: ...
@@ -78,6 +81,9 @@ class _InspectorProbe:
 
     def has_shop_redemption(self) -> bool:
         return has_shop_redemption(self._inspector)
+
+    def has_queue_history_index(self) -> bool:
+        return has_queue_history_index(self._inspector)
 
     def table_exists(self, table: str) -> bool:
         return table in self._inspector.get_table_names()
@@ -165,7 +171,9 @@ def infer_alembic_revision(probe: SchemaProbe) -> str:
                 return "4bcf829e01d7"
             if not probe.has_wide_dynamic_ids():
                 return "16211a17a54e"
-            return "ab239f12c805" if probe.has_shop_redemption() else "bf23e378ab04"
+            if not probe.has_shop_redemption():
+                return "bf23e378ab04"
+            return "718c49e6f23d" if probe.has_queue_history_index() else "ab239f12c805"
         return "3e7d01b5ac92"
     if probe.column_exists("shared_db_pushdeliveryrecord", "counted_as_aborted"):
         return "c8b41d3a070e"

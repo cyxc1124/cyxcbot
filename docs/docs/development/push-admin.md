@@ -25,6 +25,8 @@ sidebar_position: 4
 
 推文列表与详情的 `tweet_text` 为已保存的纯文本。非推文和缺少正文的旧推文返回 `null`。客户端按文本展示，不需要请求原帖，也不接收原始载荷或媒体文件路径。
 
+启动和定时清理会按队列项查找关联批次，保留未结批次涉及的消息。终态消息清理后仍可通过 `GET /records` 查询投递记录，此时 `queue_item_id` 为空。首次升级会自动为投递历史建索引，历史记录较多时请预留时间和磁盘空间。
+
 ## 处理
 
 `POST /queue/release` 示例。先读取列表版本和 `GET /settings` 的 `release_interval_seconds`，用实际值替换示例。
