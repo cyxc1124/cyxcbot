@@ -6,7 +6,8 @@ from dataclasses import replace
 
 from fastapi import APIRouter, HTTPException, status
 from nonebot_plugin_orm import get_session
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from admin.deps import AdminUser, RequireSetup
@@ -17,6 +18,7 @@ from admin.schemas.rust_rcon import (
     RustRconPasswordStatus,
 )
 from shared.config.command_conflicts import new_rcon_command_conflict
+from shared.config.rust_player import CHECKIN_RCON_BINDING_KEY
 from shared.config.rust_rcon import (
     RustRconBindingRecord,
     normalize_alias,
@@ -25,7 +27,8 @@ from shared.config.rust_rcon import (
 )
 from shared.config.rust_rcon_custom import alias_custom_command_conflict
 from shared.config.service import get_config_service
-from shared.db.models import RustRconBinding, RustRconBindingAllowedUser
+from shared.db.models import RustRconBinding, RustRconBindingAllowedUser, SystemSetting
+from shared.db.setting_lock import lock_setting
 from shared.security.crypto import encrypt_value, mask_secret
 
 router = APIRouter(
@@ -33,6 +36,18 @@ router = APIRouter(
     tags=["rust-rcon"],
     dependencies=[RequireSetup],
 )
+
+_MAX_DELETED_BINDING_ID = "__rust_rcon_max_deleted_binding_id__"
+
+
+async def _lock_checkin_selection(session: AsyncSession) -> int:
+    await lock_setting(session, CHECKIN_RCON_BINDING_KEY, "0")
+    setting = await session.get(SystemSetting, CHECKIN_RCON_BINDING_KEY)
+    assert setting is not None
+    try:
+        return int(setting.value)
+    except ValueError:
+        return 0
 
 
 def _password_status(encrypted: str, decrypted: str = "") -> RustRconPasswordStatus:
@@ -159,6 +174,7 @@ async def create_rust_rcon_binding(body: RustRconBindingCreate, _: AdminUser):
 
     async with get_session() as session:
         async with session.begin():
+            selected = await _lock_checkin_selection(session)
             existing = await session.scalar(
                 select(RustRconBinding).where(RustRconBinding.alias == alias)
             )
@@ -179,8 +195,20 @@ async def create_rust_rcon_binding(body: RustRconBindingCreate, _: AdminUser):
             row.allowed_users = [
                 RustRconBindingAllowedUser(user_id=qq) for qq in allowed_qq_ids
             ]
+            if session.get_bind(mapper=RustRconBinding).dialect.name == "sqlite":
+                # SQLite 会复用删除后的最大行号。旧页面提交这个编号时不能改选新服。
+                deleted = await session.get(SystemSetting, _MAX_DELETED_BINDING_ID)
+                latest = await session.scalar(select(func.max(RustRconBinding.id)))
+                row.id = max(latest or 0, int(deleted.value) if deleted else 0) + 1
+                if row.id == selected:
+                    row.id += 1
             session.add(row)
             await session.flush()
+            if row.id == selected:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="原签到和商城服务器已失效，请先到「积分与绑定」重新选择 RCON 服务器",
+                )
             await session.refresh(row, ["allowed_users"])
             response = _to_response(row, body.password)
 
@@ -194,6 +222,8 @@ async def update_rust_rcon_binding(
 ):
     async with get_session() as session:
         async with session.begin():
+            if body.enabled is not None:
+                await lock_setting(session, CHECKIN_RCON_BINDING_KEY, "0")
             row = await session.scalar(
                 select(RustRconBinding)
                 .where(RustRconBinding.id == binding_id)
@@ -277,11 +307,25 @@ async def update_rust_rcon_binding(
 async def delete_rust_rcon_binding(binding_id: int, _: AdminUser):
     async with get_session() as session:
         async with session.begin():
+            selected = await _lock_checkin_selection(session)
             row = await session.get(RustRconBinding, binding_id)
             if not row:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail="RCON 绑定不存在"
                 )
+            if selected and selected == row.id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="签到和商城正在使用此绑定，请先到「积分与绑定」改选 RCON 服务器并保存",
+                )
+            if session.get_bind(mapper=RustRconBinding).dialect.name == "sqlite":
+                deleted = await session.get(SystemSetting, _MAX_DELETED_BINDING_ID)
+                if deleted is None:
+                    session.add(
+                        SystemSetting(key=_MAX_DELETED_BINDING_ID, value=str(row.id))
+                    )
+                elif int(deleted.value) < row.id:
+                    deleted.value = str(row.id)
             await session.delete(row)
 
     await get_config_service().reload()
