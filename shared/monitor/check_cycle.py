@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import List
 
 from nonebot.log import logger
@@ -9,11 +10,16 @@ from nonebot.log import logger
 SUCCESS_HEARTBEAT_CYCLES = 10
 
 
+class CheckFailure(Exception):
+    """Known polling failure with a short, safe reason for the cycle summary."""
+
+
 class CheckCycleLogger:
     """Accumulate per-target check results and emit one summary per cycle."""
 
     def __init__(self, label: str) -> None:
         self.label = label
+        self._reasons: Counter[str] = Counter()
         self._checked = 0
         self._failures: List[str] = []
         self._success_cycles = 0
@@ -26,9 +32,18 @@ class CheckCycleLogger:
         self._failures.append(target_id)
 
     def record_error(self, target_id: str, exc: Exception) -> None:
-        self._checked += 1
-        self._failures.append(target_id)
+        self.record_failure(target_id)
+        if isinstance(exc, CheckFailure):
+            self._reasons[str(exc)] += 1
+            return
         logger.error(f"{self.label}检查 {target_id} 失败: {exc}")
+
+    def _failure_details(self) -> str:
+        if not self._reasons:
+            return ", ".join(self._failures)
+        reasons = "，".join(f"{reason} × {n}" for reason, n in self._reasons.items())
+        samples = ", ".join(self._failures[:5])
+        return f"{reasons}，失败目标示例 {samples}"
 
     @property
     def checked_count(self) -> int:
@@ -46,7 +61,7 @@ class CheckCycleLogger:
         if self._failures:
             logger.warning(
                 f"{self.label}本轮检查完成: {self._checked} 个目标, "
-                f"{len(self._failures)} 个失败 ({', '.join(self._failures)})"
+                f"{len(self._failures)} 个失败 ({self._failure_details()})"
             )
             self._success_cycles = 0
         else:
@@ -70,5 +85,6 @@ class CheckCycleLogger:
         self.reset()
 
     def reset(self) -> None:
+        self._reasons.clear()
         self._checked = 0
         self._failures.clear()

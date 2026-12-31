@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -23,6 +25,39 @@ from .media import (
 from .models import TweetItem, XUser, tweet_id_as_int
 
 _API_BASE = "https://api.x.com/2"
+
+
+@dataclass
+class _PollDiagnostics:
+    reason: str | None = None
+    closed: bool = False
+
+
+_poll_failures: ContextVar[_PollDiagnostics | None] = ContextVar(
+    "x_poll_failures", default=None
+)
+
+
+@contextmanager
+def collect_poll_failures() -> Iterator[_PollDiagnostics]:
+    """Keep each concurrent target's diagnostics local, including child page tasks."""
+    poll = _PollDiagnostics()
+    with _poll_failures.set(poll):
+        try:
+            yield poll
+        finally:
+            # A deferred check may inherit this context and run after the summary.
+            poll.closed = True
+
+
+def _request_failure(action: str, target: str, reason: str) -> None:
+    poll = _poll_failures.get()
+    if poll is not None and not poll.closed:
+        poll.reason = reason
+        log = logger.debug
+    else:
+        log = logger.warning
+    log("X API {}失败: {} {}", action, target, reason)
 
 
 def create_session(proxy: ProxyConfig | None = None) -> aiohttp.ClientSession:
@@ -117,15 +152,11 @@ class XApiClient:
                 url, params=params, **self._request_kwargs()
             ) as response:
                 if response.status != 200:
-                    logger.warning(
-                        "X API 查询用户失败: username={} HTTP {}",
-                        key,
-                        response.status,
-                    )
+                    _request_failure("查询用户", key, f"HTTP {response.status}")
                     return None
                 payload = await response.json()
-        except Exception:
-            logger.opt(exception=True).error("X API 查询用户异常: username={}", key)
+        except Exception as exc:
+            _request_failure("查询用户", key, type(exc).__name__)
             return None
 
         data = payload.get("data") if isinstance(payload, dict) else None
@@ -189,10 +220,12 @@ class XApiClient:
                 pagination_token=pagination_token,
             )
             payload = await self._get_user_timeline_page(uid, params)
+            if payload is None:
+                return None
             if not _valid_timeline_page(payload) or (
                 on_page and any("text" not in r for r in payload.get("data", []))
             ):
-                logger.warning("X API 时间线分页不完整: user_id={}", uid)
+                _request_failure("拉取推文", uid, "时间线分页不完整")
                 return None
 
             start = len(items)
@@ -240,9 +273,7 @@ class XApiClient:
                         and tweet_id_as_int(oldest) >= tweet_id_as_int(catchup.until_id)
                     )
                 ):
-                    logger.warning(
-                        "X API 推文翻页未完成: user_id={} pages={}", uid, page_limit
-                    )
+                    _request_failure("拉取推文", uid, f"翻页未完成（{page_limit} 页）")
                     return None
                 # 按页落库的调用方自己合并已采集的推文，无需在内存里保留全部积压。
                 if on_page is None:
@@ -272,15 +303,11 @@ class XApiClient:
                 url, params=params, **self._request_kwargs()
             ) as response:
                 if response.status != 200:
-                    logger.warning(
-                        "X API 拉取推文失败: user_id={} HTTP {}",
-                        user_id,
-                        response.status,
-                    )
+                    _request_failure("拉取推文", user_id, f"HTTP {response.status}")
                     return None
                 payload = await response.json()
-        except Exception:
-            logger.opt(exception=True).error("X API 拉取推文异常: user_id={}", user_id)
+        except Exception as exc:
+            _request_failure("拉取推文", user_id, type(exc).__name__)
             return None
         return payload if isinstance(payload, dict) else {}
 
