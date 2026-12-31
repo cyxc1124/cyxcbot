@@ -78,8 +78,6 @@ export function DouyinQrLogin({ onSuccess, onError }: DouyinQrLoginProps) {
 
     try {
       const qr = await getDouyinQrcode()
-      // 取消发生在 qrcode 请求返回前时 sessionRef 仍为空，stopPolling 无法 cancel；
-      // 若此处直接 return，服务端 Playwright Chromium 会一直挂到下次扫码或进程退出。
       if (controller.signal.aborted) {
         void cancelDouyinQrcodeLogin(qr.session_id).catch(() => {
           // best-effort cleanup of Playwright session
@@ -115,7 +113,6 @@ export function DouyinQrLogin({ onSuccess, onError }: DouyinQrLoginProps) {
       return
     }
 
-    // 只中断 poll，不 cancel Playwright；由 refresh API 在同会话换新码
     abortPoll()
     setPhase('loading')
     setRefreshing(true)
@@ -165,12 +162,12 @@ export function DouyinQrLogin({ onSuccess, onError }: DouyinQrLoginProps) {
         : '获取二维码'
 
   return (
-    <div className="space-y-4 rounded-lg border border-border bg-muted p-4 border-border bg-card/40">
+    <div className="card space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <p className="font-medium text-foreground">扫码登录</p>
-          <p className="text-sm text-muted-foreground">
-            使用抖音 App 扫描官网登录二维码（服务端 Playwright 截取），无需手动复制 Cookie
+          <p className="section-title">扫码登录</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            使用抖音 App 扫描官网登录二维码（服务端 Playwright 截取），无需手动复制 Cookie。
           </p>
         </div>
         <div className="flex gap-2">
@@ -194,9 +191,9 @@ export function DouyinQrLogin({ onSuccess, onError }: DouyinQrLoginProps) {
         <p
           className={`text-sm ${
             phase === 'error'
-              ? 'text-red-600'
+              ? 'text-[var(--status-danger-fg)]'
               : phase === 'success'
-                ? 'text-emerald-600'
+                ? 'text-[var(--status-success-fg)]'
                 : 'text-muted-foreground'
           }`}
         >
@@ -207,7 +204,7 @@ export function DouyinQrLogin({ onSuccess, onError }: DouyinQrLoginProps) {
       {imageBase64 && (phase === 'waiting' || phase === 'loading') && (
         <div className="flex justify-center py-2">
           <div
-            className={`rounded-lg bg-white p-4 shadow-xs ${
+            className={`rounded-[12px] border border-border bg-white p-4 shadow-[var(--control-shadow)] ${
               phase === 'loading' ? 'opacity-60' : ''
             }`}
           >
@@ -216,7 +213,7 @@ export function DouyinQrLogin({ onSuccess, onError }: DouyinQrLoginProps) {
               alt="抖音登录二维码"
               width={200}
               height={200}
-              className="h-[200px] w-[200px] object-contain"
+              className="size-[200px] object-contain"
             />
           </div>
         </div>

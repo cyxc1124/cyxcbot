@@ -18,17 +18,17 @@ export function CommandAliasCard({
   onReset: () => void
 }) {
   return (
-    <div className="card space-y-3">
-      <div className="flex items-start justify-between gap-4">
+    <div className="card space-y-3.5">
+      <div className="flex items-start justify-between gap-4 border-b border-border pb-3">
         <div className="min-w-0">
-          <h3 className="font-semibold text-foreground">{field.label}</h3>
-          <p className="mt-1 text-sm text-muted-foreground">{field.description}</p>
+          <h3 className="section-title">{field.label}</h3>
+          <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{field.description}</p>
           {field.hint && <p className="mt-1 text-xs text-muted-foreground">{field.hint}</p>}
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span
-            className={`text-xs ${
-              value.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'
+            className={`text-xs font-medium ${
+              value.enabled ? 'text-[var(--status-success-fg)]' : 'text-muted-foreground'
             }`}
           >
             {value.enabled ? '已启用' : '已关闭'}
@@ -38,13 +38,13 @@ export function CommandAliasCard({
       </div>
 
       <div>
-        <div className="flex items-center justify-between">
-          <label className="label" htmlFor={`command-${field.id}`}>
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <label className="label mb-0 text-xs text-muted-foreground" htmlFor={`command-${field.id}`}>
             触发词（每行一个）
           </label>
           <button
             type="button"
-            className="text-xs text-primary hover:underline disabled:opacity-50"
+            className="link-inline text-xs disabled:opacity-50"
             disabled={disabled}
             onClick={onReset}
           >
@@ -53,7 +53,7 @@ export function CommandAliasCard({
         </div>
         <textarea
           id={`command-${field.id}`}
-          className="input mt-1 min-h-24 font-mono text-sm"
+          className="input min-h-24 font-mono text-[13px] leading-6"
           placeholder={field.defaultTriggers.join('\n')}
           value={value.text}
           disabled={disabled}

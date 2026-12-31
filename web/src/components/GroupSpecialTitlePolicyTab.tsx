@@ -151,11 +151,11 @@ export function GroupSpecialTitlePolicyTab() {
   const policyEditable = groupListAvailable
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="card space-y-4">
-        <div>
-          <h3 className="font-semibold text-foreground">每日使用上限</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
+        <div className="border-b border-border pb-3">
+          <h3 className="section-title">每日使用上限</h3>
+          <p className="mt-1 text-xs leading-5 text-muted-foreground">
             每个群每位成员每天最多可成功设置专属头衔的次数（按北京时间自然日计算，全局统一）。设为{' '}
             <span className="font-medium text-foreground">0</span> 表示不限制。
           </p>
@@ -170,7 +170,7 @@ export function GroupSpecialTitlePolicyTab() {
               type="number"
               min={0}
               max={100}
-              className="input"
+              className="input tabular-nums"
               value={dailyLimitDraft}
               disabled={busy}
               onChange={(e) => setDailyLimitDraft(e.target.value)}
@@ -178,7 +178,7 @@ export function GroupSpecialTitlePolicyTab() {
           </div>
           <button
             type="button"
-            className="btn-primary text-sm"
+            className="btn-primary"
             disabled={busy}
             onClick={() => void handleSaveDailyLimit()}
           >
@@ -187,18 +187,18 @@ export function GroupSpecialTitlePolicyTab() {
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <p className="text-sm text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-xs leading-5 text-muted-foreground">
           配置哪些群可使用{' '}
-          <code className="rounded bg-secondary px-1 py-0.5 text-xs">/头衔</code>、
-          <code className="rounded bg-secondary px-1 py-0.5 text-xs">#头衔</code>{' '}
+          <code className="rounded bg-muted px-1 py-0.5 text-[11px]">/头衔</code>、
+          <code className="rounded bg-muted px-1 py-0.5 text-[11px]">#头衔</code>{' '}
           自助设置 QQ 专属头衔。仅显示已启用「群消息」的群；需机器人为群主且协议端支持设置头衔。成功或失败均不在群内回复。
         </p>
         {items.length > 0 && (
-          <div className="flex gap-2">
+          <div className="flex shrink-0 gap-2">
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || allEnabled}
               onClick={() => void handleToggleAll(true)}
             >
@@ -206,7 +206,7 @@ export function GroupSpecialTitlePolicyTab() {
             </button>
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
               onClick={() => void handleToggleAll(false)}
             >
@@ -217,66 +217,61 @@ export function GroupSpecialTitlePolicyTab() {
       </div>
 
       {!groupListAvailable && items.length > 0 && (
-        <p className="text-sm text-amber-700 dark:text-amber-300">
+        <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-xs text-[var(--status-warning-fg)]">
           群列表尚未完整同步（例如部分机器人离线），暂不可修改群头衔白名单；可先调整每日上限，待连接恢复后再改群组开关。
         </p>
       )}
 
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
-      <div className="card">
-        {items.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            {error
-              ? '数据暂时无法加载'
-              : '暂无已启用群消息的群组。请先在「群消息」Tab 中启用对应群组，或确保机器人已连接 OneBot。'}
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[480px] text-left text-sm">
-              <thead>
-                <tr className="border-b border-border text-muted-foreground border-border">
-                  <th className="pb-3 pr-4 font-medium">群名称</th>
-                  <th className="pb-3 pr-4 font-medium">群号</th>
-                  <th className="pb-3 pr-4 font-medium">成员数</th>
-                  <th className="pb-3 font-medium text-right">允许群头衔</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((item) => {
-                  const enabled = isItemEnabled(item.id, restrict, enabledIds)
-                  return (
-                    <tr
-                      key={item.id}
-                      className="border-b border-border last:border-0 border-border"
-                    >
-                      <td className="py-3.5 pr-4 font-medium text-foreground">
-                        {item.name ?? '—'}
-                      </td>
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">{item.id}</td>
-                      <td className="py-3.5 pr-4 text-muted-foreground">{item.extra ?? '—'}</td>
-                      <td className="py-3.5 text-right">
-                        <div className="inline-flex items-center justify-end gap-2">
-                          <span
-                            className={`text-xs ${enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}
-                          >
-                            {enabled ? '已启用' : '已关闭'}
-                          </span>
-                          <ToggleSwitch
-                            checked={enabled}
-                            disabled={busy || !policyEditable}
-                            onChange={(checked) => void handleToggle(item.id, checked)}
-                          />
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+      {items.length === 0 ? (
+        <div className="card py-10 text-center text-sm text-muted-foreground">
+          {error
+            ? '数据暂时无法加载'
+            : '暂无已启用群消息的群组。请先在「群消息」Tab 中启用对应群组，或确保机器人已连接 OneBot。'}
+        </div>
+      ) : (
+        <div className="data-table-wrap">
+          <table className="data-table min-w-[480px]">
+            <thead className="data-table-head">
+              <tr>
+                <th className="px-4 py-2.5 font-medium">群名称</th>
+                <th className="px-3 py-2.5 font-medium">群号</th>
+                <th className="px-3 py-2.5 font-medium">成员数</th>
+                <th className="px-4 py-2.5 text-right font-medium">允许群头衔</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {items.map((item) => {
+                const enabled = isItemEnabled(item.id, restrict, enabledIds)
+                return (
+                  <tr key={item.id} className="transition-colors hover:bg-hover">
+                    <td className="px-4 py-3 font-medium text-foreground">
+                      {item.name ?? '—'}
+                    </td>
+                    <td className="px-3 py-3 font-mono text-xs text-muted-foreground">{item.id}</td>
+                    <td className="px-3 py-3 text-muted-foreground tabular-nums">{item.extra ?? '—'}</td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center justify-end gap-2">
+                        <span
+                          className={`text-xs font-medium ${enabled ? 'text-[var(--status-success-fg)]' : 'text-muted-foreground'}`}
+                        >
+                          {enabled ? '已启用' : '已关闭'}
+                        </span>
+                        <ToggleSwitch
+                          checked={enabled}
+                          disabled={busy || !policyEditable}
+                          onChange={(checked) => void handleToggle(item.id, checked)}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }

@@ -65,11 +65,11 @@ export function BilibiliQrLogin({ onSuccess, onError }: BilibiliQrLoginProps) {
   useEffect(() => () => stopPolling(), [stopPolling])
 
   return (
-    <div className="space-y-4 rounded-lg border border-border bg-muted p-4 border-border bg-card/40">
+    <div className="card space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <p className="font-medium text-foreground">扫码登录</p>
-          <p className="text-sm text-muted-foreground">使用 B 站 App 扫描 TV 登录二维码，无需手动复制 Cookie</p>
+          <p className="section-title">扫码登录</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">使用 B 站 App 扫描 TV 登录二维码，无需手动复制 Cookie。</p>
         </div>
         <div className="flex gap-2">
           {(phase === 'waiting' || phase === 'loading') && (
@@ -92,9 +92,9 @@ export function BilibiliQrLogin({ onSuccess, onError }: BilibiliQrLoginProps) {
         <p
           className={`text-sm ${
             phase === 'error'
-              ? 'text-red-600'
+              ? 'text-[var(--status-danger-fg)]'
               : phase === 'success'
-                ? 'text-emerald-600'
+                ? 'text-[var(--status-success-fg)]'
                 : 'text-muted-foreground'
           }`}
         >
@@ -104,7 +104,7 @@ export function BilibiliQrLogin({ onSuccess, onError }: BilibiliQrLoginProps) {
 
       {url && phase === 'waiting' && (
         <div className="flex justify-center py-2">
-          <div className="rounded-lg bg-white p-4 shadow-xs">
+          <div className="rounded-[12px] border border-border bg-white p-4 shadow-[var(--control-shadow)]">
             <QRCodeSVG value={url} size={200} />
           </div>
         </div>

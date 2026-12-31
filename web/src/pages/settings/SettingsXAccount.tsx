@@ -69,16 +69,26 @@ export function SettingsXAccountPage() {
   return (
     <div className="space-y-4">
       <div className="card space-y-4">
-        <h3 className="font-semibold text-foreground">X API Bearer Token</h3>
-        <p className="text-sm text-muted-foreground">
-          用于调用 X API v2 查询用户与拉取推文。请在 X Developer Portal 创建 App 并复制
-          Bearer Token。
-        </p>
+        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3.5">
+          <div>
+            <h3 className="section-title">X API Bearer Token</h3>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              用于调用 X API v2 查询用户与拉取推文。请在 X Developer Portal 创建 App 并复制 Bearer Token。
+            </p>
+          </div>
+          <span className={configured ? 'badge-success' : 'badge-neutral'}>
+            <span
+              aria-hidden="true"
+              className={`size-1.5 rounded-full ${configured ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+            />
+            {configured ? '已配置' : '未配置'}
+          </span>
+        </div>
 
-        <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm">
-          <span className="text-muted-foreground">状态：</span>
+        <div className="rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
+          <span className="text-muted-foreground">当前状态：</span>
           {configured ? (
-            <span className="text-emerald-600 dark:text-emerald-400">
+            <span className="font-medium text-[var(--status-success-fg)]">
               已配置
               {settings?.x_api_bearer?.preview
                 ? `（${settings.x_api_bearer.preview}）`
@@ -89,8 +99,8 @@ export function SettingsXAccountPage() {
           )}
         </div>
 
-        <div className="space-y-2">
-          <label className="text-sm font-medium text-foreground" htmlFor="x-bearer">
+        <div className="space-y-1.5">
+          <label className="label mb-0" htmlFor="x-bearer">
             Bearer Token
           </label>
           <textarea
@@ -103,10 +113,10 @@ export function SettingsXAccountPage() {
           />
         </div>
 
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            className="btn-secondary"
+            className="btn-primary"
             disabled={formDisabled || savingBearer || !bearerText.trim()}
             onClick={() => void handleSaveBearer()}
           >
@@ -123,7 +133,7 @@ export function SettingsXAccountPage() {
           {configured && (
             <button
               type="button"
-              className="btn-danger"
+              className="btn-secondary text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
               disabled={formDisabled || clearingBearer}
               onClick={() => setShowClearConfirm(true)}
             >

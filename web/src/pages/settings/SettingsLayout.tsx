@@ -1,4 +1,4 @@
-import { useLocation } from 'react-router-dom'
+import { NavLink, useLocation } from 'react-router-dom'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { LazyRouteOutlet } from '../../components/LazyRouteOutlet'
@@ -6,20 +6,48 @@ import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { findNavigation } from '../../constants/navigation'
 import { SettingsProvider, useSettingsForm } from './SettingsContext'
 
+const AI_IMAGE_TABS = [
+  { to: '/ai-image/sources', label: '检测来源' },
+  { to: '/ai-image/vision', label: '视觉模型' },
+  { to: '/ai-image/command', label: '触发命令' },
+  { to: '/ai-image/cache', label: '检测缓存' },
+]
+
 function SettingsLayoutContent() {
   const { loading, error, retryLoad, settings, loggingOut, showLogoutConfirm, setShowLogoutConfirm, handleLogout } = useSettingsForm()
-  const current = findNavigation(useLocation().pathname)
+  const { pathname } = useLocation()
+  const current = findNavigation(pathname)
+  const isAiImageSection = pathname.startsWith('/ai-image/')
 
   if (loading && !settings && !error) return <PageLoading />
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div>
-        <h2 className="text-2xl font-bold text-foreground">
+        <h2 className="page-title">
           {current?.item.title ?? (current?.section === '系统' ? current.item.label : `${current?.section ?? ''}${current?.item.label ?? '设置'}`)}
         </h2>
-        <p className="mt-1 text-sm text-muted-foreground">{current?.item.description}</p>
+        <p className="page-subtitle">{current?.item.description}</p>
       </div>
+      {isAiImageSection && (
+        <nav aria-label="AI 图片检测子页面" className="flex flex-wrap items-center gap-1 border-b border-border pb-3">
+          {AI_IMAGE_TABS.map((entry) => (
+            <NavLink
+              key={entry.to}
+              to={entry.to}
+              className={({ isActive }) =>
+                `inline-flex min-h-9 items-center rounded-[7px] px-3 py-1.5 text-[13.5px] leading-5 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${
+                  isActive
+                    ? 'bg-muted font-semibold text-foreground'
+                    : 'font-medium text-muted-foreground hover:bg-hover hover:text-foreground'
+                }`
+              }
+            >
+              {entry.label}
+            </NavLink>
+          ))}
+        </nav>
+      )}
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
       <LazyRouteOutlet />
       <ConfirmDialog

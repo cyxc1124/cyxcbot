@@ -20,7 +20,7 @@ function PolicyToggleRow({
     <div className="relative inline-flex items-center gap-2">
       <span id={labelId} className="sr-only">{label}</span>
       <span
-        className={`text-xs ${checked ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}
+        className={`text-xs font-medium ${checked ? 'text-[var(--status-success-fg)]' : 'text-muted-foreground'}`}
       >
         {checked ? '已启用' : '已关闭'}
       </span>
@@ -31,17 +31,17 @@ function PolicyToggleRow({
 
 export function GlobalPolicyHint({ scope }: { scope: 'group' | 'user' }) {
   return (
-    <div className="space-y-1">
-      <p className="text-sm text-muted-foreground">
+    <div className="space-y-1 text-xs leading-5 text-muted-foreground">
+      <p>
         在下方为每个{scope === 'group' ? '群' : '好友'}单独开启视频、直播或动态链接解析；均可关闭。开启「发送视频」时会额外下载并回传视频文件（需同时开启视频链接）。文案可在「消息模板」中配置。
       </p>
       {scope === 'group' && (
-        <p className="text-sm text-muted-foreground">
+        <p>
           仅显示已启用「群消息」的群；关闭群消息的群不会响应任何消息，也无法配置链接解析。
         </p>
       )}
       {scope === 'user' && (
-        <p className="text-sm text-muted-foreground">
+        <p>
           仅显示已启用「好友消息」的好友；关闭好友消息的用户不会响应任何指令，也无法配置链接解析。
         </p>
       )}
@@ -80,35 +80,37 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
   onReset,
 }: LinkParserPolicyTableProps<T>) {
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full min-w-[780px] text-left text-sm">
-        <thead>
-          <tr className="border-b border-border text-muted-foreground border-border">
-            <th className="pb-3 pr-4 font-medium">{nameColumnLabel}</th>
-            <th className="pb-3 pr-4 font-medium">{idColumnLabel}</th>
-            <th className="pb-3 pr-4 font-medium">视频链接</th>
-            <th className="pb-3 pr-4 font-medium">发送视频</th>
-            <th className="pb-3 pr-4 font-medium">直播链接</th>
-            <th className="pb-3 pr-4 font-medium">动态链接</th>
-            <th className="pb-3 font-medium text-right">操作</th>
+    <div className="data-table-wrap">
+      <table className="data-table min-w-[780px]">
+        <thead className="data-table-head">
+          <tr>
+            <th className="px-4 py-2.5 font-medium">{nameColumnLabel}</th>
+            <th className="px-3 py-2.5 font-medium">{idColumnLabel}</th>
+            <th className="px-3 py-2.5 font-medium">视频链接</th>
+            <th className="px-3 py-2.5 font-medium">发送视频</th>
+            <th className="px-3 py-2.5 font-medium">直播链接</th>
+            <th className="px-3 py-2.5 font-medium">动态链接</th>
+            <th className="px-4 py-2.5 text-right font-medium">操作</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody className="divide-y divide-border">
           {items.map((item) => {
             const itemId = getItemId(item)
             const saving = savingIds.has(itemId) || togglingAll
             const disabled = !(item.editable ?? editable)
             return (
-              <tr key={itemId} className="border-b border-border last:border-0 border-border">
-                <td className="py-3.5 pr-4 font-medium text-foreground">
-                  {getDisplayName(item) ?? '—'}
-                  <span className="ml-2 text-[10px] text-muted-foreground">
-                    {item.source === 'official' ? '官方 QQ' : 'OneBot'}
-                    {disabled ? ' · 只读' : ''}
-                  </span>
+              <tr key={itemId} className="transition-colors hover:bg-hover">
+                <td className="px-4 py-3 font-medium text-foreground">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span>{getDisplayName(item) ?? '—'}</span>
+                    <span className="badge-neutral text-[10px]">
+                      {item.source === 'official' ? '官方 QQ' : 'OneBot'}
+                      {disabled ? ' · 只读' : ''}
+                    </span>
+                  </div>
                 </td>
-                <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">{itemId}</td>
-                <td className="py-3.5 pr-4">
+                <td className="px-3 py-3 font-mono text-xs text-muted-foreground">{itemId}</td>
+                <td className="px-3 py-3">
                   <PolicyToggleRow
                     label={`${itemId} 视频链接`}
                     checked={item.video_enabled}
@@ -124,7 +126,7 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
                     }
                   />
                 </td>
-                <td className="py-3.5 pr-4">
+                <td className="px-3 py-3">
                   <PolicyToggleRow
                     label={`${itemId} 发送视频`}
                     checked={item.send_video_enabled}
@@ -140,7 +142,7 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
                     }
                   />
                 </td>
-                <td className="py-3.5 pr-4">
+                <td className="px-3 py-3">
                   <PolicyToggleRow
                     label={`${itemId} 直播链接`}
                     checked={item.live_enabled}
@@ -149,7 +151,7 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
                     onChange={(checked) => void onPatch(itemId, { live_enabled: checked })}
                   />
                 </td>
-                <td className="py-3.5 pr-4">
+                <td className="px-3 py-3">
                   <PolicyToggleRow
                     label={`${itemId} 动态链接`}
                     checked={item.dynamic_enabled}
@@ -160,10 +162,10 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
                     }
                   />
                 </td>
-                <td className="py-3.5 text-right">
+                <td className="px-4 py-3 text-right">
                   <button
                     type="button"
-                    className={`btn-secondary whitespace-nowrap text-xs${item.customized ? '' : ' invisible'}${!disabled && item.customized ? ' disabled:opacity-100' : ''}`}
+                    className={`btn-secondary btn-compact whitespace-nowrap${item.customized ? '' : ' invisible'}${!disabled && item.customized ? ' disabled:opacity-100' : ''}`}
                     aria-hidden={!item.customized}
                     aria-busy={saving || undefined}
                     disabled={saving || disabled || !item.customized}

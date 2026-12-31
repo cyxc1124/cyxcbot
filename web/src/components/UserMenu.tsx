@@ -49,28 +49,51 @@ export function UserMenu() {
         <summary
           aria-label={`账户：${user?.username ?? ''}`}
           aria-controls={panelId}
-          className="inline-flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-full border border-border bg-background px-3 text-sm text-foreground hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden"
+          className="inline-flex h-8 cursor-pointer list-none items-center gap-1 rounded-lg border border-input bg-background px-1.5 text-xs font-medium text-foreground shadow-[var(--control-shadow)] transition-colors duration-150 hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:h-9 sm:gap-1.5 sm:px-2.5 [&::-webkit-details-marker]:hidden"
         >
-          <Icon name="user" className="size-4 shrink-0" />
-          <span className="max-w-32 truncate">{user?.username}</span>
-          <Icon name="chevron-down" className="size-3 text-muted-foreground group-open:rotate-180" />
+          <span className="flex size-5 items-center justify-center rounded-full bg-muted text-muted-foreground">
+            <Icon name="user" className="size-3.5 shrink-0" />
+          </span>
+          <span className="hidden max-w-28 truncate sm:inline">{user?.username}</span>
+          <Icon name="chevron-down" className="size-3 text-icon-muted transition-transform duration-150 group-open:rotate-180" />
         </summary>
-        <div id={panelId} className="absolute right-0 top-full mt-2 w-56 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-border bg-popover p-2 text-popover-foreground shadow-lg">
-          <div className="mb-1 border-b border-border px-3 py-2">
-            <p className="break-all text-sm font-medium">{user?.username}</p>
+        <div
+          id={panelId}
+          className="absolute right-0 top-full z-40 mt-2 w-56 max-w-[calc(100vw-1.5rem)] rounded-[13px] border border-border bg-popover p-1.5 text-popover-foreground shadow-[var(--popover-shadow)]"
+        >
+          <div className="mb-1 border-b border-border px-2.5 py-2">
+            <p className="break-all text-sm font-medium text-foreground">{user?.username}</p>
             <p className="text-xs text-muted-foreground">{user?.is_admin ? '管理员' : '用户'}</p>
           </div>
-          <button type="button" className="btn-ghost min-h-11 w-full justify-start text-sm" onClick={() => {
-            if (detailsRef.current) detailsRef.current.open = false
-            setChangingPassword(true)
-          }}>修改密码</button>
-          <button type="button" onClick={() => void handleLogout()} disabled={loggingOut} className="btn-ghost min-h-11 w-full justify-start text-sm text-destructive">{loggingOut ? '正在退出…' : '退出登录'}</button>
+          <button
+            type="button"
+            className="btn-ghost min-h-9 w-full justify-start rounded-[7px] px-2.5 text-[13px] text-foreground"
+            onClick={() => {
+              if (detailsRef.current) detailsRef.current.open = false
+              setChangingPassword(true)
+            }}
+          >
+            修改密码
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            disabled={loggingOut}
+            className="btn-ghost min-h-9 w-full justify-start rounded-[7px] px-2.5 text-[13px] text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+          >
+            {loggingOut ? '正在退出…' : '退出登录'}
+          </button>
         </div>
       </details>
-      {changingPassword && <ChangePasswordDialog username={user?.username ?? ''} onClose={() => {
-        setChangingPassword(false)
-        detailsRef.current?.querySelector('summary')?.focus()
-      }} />}
+      {changingPassword && (
+        <ChangePasswordDialog
+          username={user?.username ?? ''}
+          onClose={() => {
+            setChangingPassword(false)
+            detailsRef.current?.querySelector('summary')?.focus()
+          }}
+        />
+      )}
     </>
   )
 }

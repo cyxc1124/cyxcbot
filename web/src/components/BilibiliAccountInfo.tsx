@@ -33,17 +33,17 @@ export function BilibiliAccountInfo({ account }: BilibiliAccountInfoProps) {
   const meta = STATUS_META[account.status]
 
   return (
-    <div className="rounded-lg border border-border bg-muted p-4 border-border bg-card/40">
+    <div className="rounded-[9px] border border-border bg-surface-subtle px-3.5 py-3">
       {account.logged_in ? (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            <p className="truncate text-lg font-semibold text-foreground">
+            <p className="truncate text-sm font-semibold text-foreground">
               {account.username || '未知用户'}
             </p>
-            <span className={`badge shrink-0 ${meta.badge}`}>{meta.label}</span>
+            <span className={`shrink-0 ${meta.badge}`}>{meta.label}</span>
           </div>
           {account.uid && (
-            <p className="mt-1 text-sm text-muted-foreground">
+            <p className="mt-1 text-xs text-muted-foreground">
               UID{' '}
               <span className="font-mono text-foreground">{account.uid}</span>
             </p>
@@ -52,10 +52,10 @@ export function BilibiliAccountInfo({ account }: BilibiliAccountInfoProps) {
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            <p className="font-medium text-foreground">{meta.title}</p>
-            <span className={`badge shrink-0 ${meta.badge}`}>{meta.label}</span>
+            <p className="text-sm font-medium text-foreground">{meta.title}</p>
+            <span className={`shrink-0 ${meta.badge}`}>{meta.label}</span>
           </div>
-          {meta.hint && <p className="mt-1 text-sm text-muted-foreground">{meta.hint}</p>}
+          {meta.hint && <p className="mt-1 text-xs text-muted-foreground">{meta.hint}</p>}
         </>
       )}
     </div>

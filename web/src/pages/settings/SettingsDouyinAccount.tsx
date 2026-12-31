@@ -54,38 +54,47 @@ export function SettingsDouyinAccountPage() {
   return (
     <div className="space-y-4">
       <div className="card space-y-4">
-        <h3 className="font-semibold text-foreground">抖音账号</h3>
-        <p className="text-sm text-muted-foreground">
-          用于解析抖音分享链接并下载视频。未配置时仍会尝试游客态解析；建议扫码登录或粘贴完整
-          Cookie（需含 UIFID）以提高成功率。详情接口缺 UIFID 会被拦截。
-        </p>
-
-        <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm">
-          <span className="text-muted-foreground">状态：</span>
-          {configured ? (
-            <span className="text-emerald-600 dark:text-emerald-400">
-              已配置
-              {settings?.douyin_cookie?.preview
-                ? `（${settings.douyin_cookie.preview}）`
-                : ''}
-            </span>
-          ) : (
-            <span className="text-muted-foreground">未配置</span>
-          )}
+        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3.5">
+          <div>
+            <h3 className="section-title">抖音账号</h3>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              用于解析抖音分享链接并下载视频。未配置时仍会尝试游客态解析；建议扫码登录或粘贴完整 Cookie（需含 UIFID）以提高成功率。详情接口缺 UIFID 会被拦截。
+            </p>
+          </div>
+          <span className={configured ? 'badge-success' : 'badge-neutral'}>
+            <span
+              aria-hidden="true"
+              className={`size-1.5 rounded-full ${configured ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+            />
+            {configured ? '已配置' : '未配置'}
+          </span>
         </div>
 
-        {configured && (
-          <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
+          <div>
+            <span className="text-muted-foreground">当前状态：</span>
+            {configured ? (
+              <span className="font-medium text-[var(--status-success-fg)]">
+                已配置
+                {settings?.douyin_cookie?.preview
+                  ? `（${settings.douyin_cookie.preview}）`
+                  : ''}
+              </span>
+            ) : (
+              <span className="text-muted-foreground">未配置（当前回退游客态）</span>
+            )}
+          </div>
+          {configured && (
             <button
               type="button"
-              className="btn-danger"
+              className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
               disabled={formDisabled || clearing}
               onClick={() => setShowLogoutConfirm(true)}
             >
               {clearing ? '退出中…' : '退出抖音登录'}
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {!formDisabled && (
@@ -99,12 +108,14 @@ export function SettingsDouyinAccountPage() {
       )}
 
       <div className="card space-y-4">
-        <h3 className="font-semibold text-foreground">手动粘贴 Cookie</h3>
-        <p className="text-sm text-muted-foreground">
-          扫码失败时可从浏览器开发者工具复制 Cookie 字符串作为兜底。
-        </p>
-        <div className="space-y-2">
-          <label className="text-sm font-medium text-foreground" htmlFor="douyin-cookie">
+        <div className="border-b border-border pb-3">
+          <h3 className="section-title">手动粘贴 Cookie</h3>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            扫码失败时可从浏览器开发者工具复制 Cookie 字符串作为兜底，保存后不回显明文。
+          </p>
+        </div>
+        <div className="space-y-1.5">
+          <label className="label mb-0" htmlFor="douyin-cookie">
             Cookie
           </label>
           <textarea
@@ -116,13 +127,12 @@ export function SettingsDouyinAccountPage() {
             onChange={(e) => setCookieText(e.target.value)}
           />
           <p className="text-xs text-muted-foreground">
-            建议字段：ttwid、odin_tt、passport_csrf_token、sessionid；可选 sid_guard。msToken
-            可缺，将自动生成。
+            建议字段：ttwid、odin_tt、passport_csrf_token、sessionid；可选 sid_guard。msToken 可缺，将自动生成。
           </p>
         </div>
         <button
           type="button"
-          className="btn-secondary"
+          className="btn-primary"
           disabled={formDisabled || saving || !cookieText.trim()}
           onClick={() => void handleSave()}
         >

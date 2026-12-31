@@ -7,7 +7,7 @@ interface SubPageTabsProps<T extends string> {
 export function SubPageTabs<T extends string>({ tabs, value, onChange }: SubPageTabsProps<T>) {
   return (
     <div
-      className="flex flex-wrap gap-1 border-b border-border"
+      className="flex flex-wrap items-center gap-1 border-b border-border pb-3"
       role="tablist"
     >
       {(Object.keys(tabs) as T[]).map((key) => {
@@ -19,11 +19,11 @@ export function SubPageTabs<T extends string>({ tabs, value, onChange }: SubPage
             role="tab"
             aria-selected={active}
             onClick={() => onChange(key)}
-            className={
+            className={`inline-flex min-h-9 items-center rounded-[7px] px-3 py-1.5 text-[13.5px] leading-5 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${
               active
-                ? 'relative -mb-px rounded-t-lg border border-b-0 border-primary bg-sidebar-accent px-4 py-2.5 text-sm font-semibold text-sidebar-primary shadow-xs'
-                : 'rounded-t-lg px-4 py-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground'
-            }
+                ? 'bg-muted font-semibold text-foreground'
+                : 'font-medium text-muted-foreground hover:bg-hover hover:text-foreground'
+            }`}
           >
             {tabs[key]}
           </button>

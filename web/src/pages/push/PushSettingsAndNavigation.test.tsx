@@ -485,7 +485,11 @@ it('closes the mobile menu when the dashboard navigates to the queue without a s
     hooks.beginRender()
     const [overlay, , content] = Layout().props.children
     const header = content.props.children[0]
-    return { overlay, menu: header.props.children[0].props.children[1].props }
+    const menu = header.props.children[0].props.children.find(
+      (item: { props?: { 'aria-controls'?: string } }) => item?.props?.['aria-controls'] === 'app-navigation',
+    )
+    expect(menu.props['aria-label']).toBe('菜单')
+    return { overlay, menu: menu.props }
   }
   layout().menu.onClick()
   expect(layout().overlay.props['aria-label']).toBe('关闭侧边栏')

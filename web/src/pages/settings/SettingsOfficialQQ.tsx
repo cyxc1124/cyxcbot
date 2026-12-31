@@ -76,34 +76,48 @@ export function SettingsOfficialQQPage() {
   }
 
   return (
-    <div className="space-y-4">
-      <div className="card space-y-4">
-        <h3 className="font-semibold text-foreground">官方 QQ 机器人</h3>
-        <p className="text-sm text-muted-foreground">
-          在{' '}
-          <a
-            href="https://q.qq.com"
-            target="_blank"
-            rel="noreferrer"
-            className="font-medium text-primary hover:underline"
-          >
-            QQ 开放平台
-          </a>{' '}
-          创建机器人后填写 AppID 与 AppSecret。凭证加密存库，保存后立即生效，无需重启。与
-          OneBot 可同时在线：官方 Bot 支持群聊和私聊的命令、链接解析回复。动态、直播和 X 可配置官方目标，主动发送能力以平台策略和回执为准。
-        </p>
+    <div className="space-y-5">
+      <div className="card space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
+          <div>
+            <h3 className="section-title">官方 QQ 机器人</h3>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              在{' '}
+              <a
+                href="https://q.qq.com"
+                target="_blank"
+                rel="noreferrer"
+                className="link-inline"
+              >
+                QQ 开放平台
+              </a>{' '}
+              创建机器人后填写 AppID 与 AppSecret。凭证加密存库，保存后立即生效，无需重启。与 OneBot 可同时在线：官方 Bot 支持群聊和私聊的命令、链接解析回复。动态、直播和 X 可配置官方目标，主动发送能力以平台策略和回执为准。
+            </p>
+          </div>
+          <span className={configured ? 'badge-success' : 'badge-neutral'}>
+            <span
+              aria-hidden="true"
+              className={`size-1.5 rounded-full ${configured ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+            />
+            {configured ? '已配置' : '未配置'}
+          </span>
+        </div>
 
-        <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm space-y-2">
-          <p>推荐使用 Webhook：将公网 HTTPS 地址的 <code>/qq/webhook</code> 转发到机器人监听端口（默认 8080），在开放平台完成回调验证、事件订阅和出口 IP 白名单配置。Web Admin 端口 8081 不接收回调。</p>
+        <div className="space-y-1.5 rounded-[10px] border border-border bg-surface-subtle px-3.5 py-3 text-xs leading-5 text-muted-foreground">
+          <p>
+            推荐使用 Webhook：将公网 HTTPS 地址的{' '}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono text-foreground">/qq/webhook</code>{' '}
+            转发到机器人监听端口（默认 8080），在开放平台完成回调验证、事件订阅和出口 IP 白名单配置。Web Admin 端口 8081 不接收回调。
+          </p>
           <p>保存凭证不代表已连接；首次有效事件到达后，可在顶栏或仪表盘查看连接状态。</p>
           <p>官方 QQ 已统一 API，无需切换沙箱环境；测试成员和测试群请在开放平台配置。</p>
           <p>被动回复仍受平台限制：同一条用户消息在群聊最多回复 5 次、私聊最多 4 次，较多图片或视频可能无法一次全部返回。</p>
         </div>
 
-        <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm">
-          <span className="text-muted-foreground">状态：</span>
+        <div className="rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
+          <span className="text-muted-foreground">配置状态：</span>
           {configured ? (
-            <span className="text-emerald-600 dark:text-emerald-400">
+            <span className="font-medium text-[var(--status-success-fg)]">
               已配置
               {currentAppId ? `（AppID ${currentAppId}）` : ''}
             </span>
@@ -112,45 +126,51 @@ export function SettingsOfficialQQPage() {
           )}
         </div>
 
-        <div className="space-y-2">
-          <label className="text-sm font-medium text-foreground" htmlFor="official-qq-app-id">
-            AppID
-          </label>
-          <input
-            id="official-qq-app-id"
-            className="input w-full font-mono text-sm"
-            placeholder={currentAppId || '开放平台 AppID'}
-            value={appId}
-            disabled={formDisabled || saving}
-            onChange={(e) => setAppId(e.target.value)}
-            autoComplete="off"
-          />
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label className="label" htmlFor="official-qq-app-id">
+              AppID
+            </label>
+            <input
+              id="official-qq-app-id"
+              className="input w-full font-mono text-sm"
+              placeholder={currentAppId || '开放平台 AppID'}
+              value={appId}
+              disabled={formDisabled || saving}
+              onChange={(e) => setAppId(e.target.value)}
+              autoComplete="off"
+            />
+          </div>
+
+          <div>
+            <label className="label" htmlFor="official-qq-secret">
+              AppSecret
+            </label>
+            <input
+              id="official-qq-secret"
+              type="password"
+              className="input w-full font-mono text-sm"
+              placeholder={configured ? '已配置，留空则不修改' : '开放平台 AppSecret'}
+              value={secret}
+              disabled={formDisabled || saving}
+              onChange={(e) => setSecret(e.target.value)}
+              autoComplete="new-password"
+            />
+          </div>
         </div>
 
-        <div className="space-y-2">
-          <label className="text-sm font-medium text-foreground" htmlFor="official-qq-secret">
-            AppSecret
-          </label>
-          <input
-            id="official-qq-secret"
-            type="password"
-            className="input w-full font-mono text-sm"
-            placeholder={configured ? '已配置，留空则不修改' : '开放平台 AppSecret'}
-            value={secret}
-            disabled={formDisabled || saving}
-            onChange={(e) => setSecret(e.target.value)}
-            autoComplete="new-password"
-          />
-        </div>
-
-        <ChoiceCardGroup label="事件接入方式" value={useWebsocket ? 'websocket' : 'webhook'}
-          disabled={formDisabled || saving} onChange={(value) => setWebsocketDraft(value === 'websocket')}
+        <ChoiceCardGroup
+          label="事件接入方式"
+          value={useWebsocket ? 'websocket' : 'webhook'}
+          disabled={formDisabled || saving}
+          onChange={(value) => setWebsocketDraft(value === 'websocket')}
           options={[
-            { value: 'webhook', label: 'Webhook（推荐）', description: '通过公网 HTTPS 接收事件回调。', icon: <Icon name="cloud" className="size-5" /> },
-            { value: 'websocket', label: '旧版 WebSocket', description: '官方已停止维护，仅保留仍可使用旧链路的应用。', icon: <Icon name="desktop" className="size-5" /> },
-          ]} />
+            { value: 'webhook', label: 'Webhook（推荐）', description: '通过公网 HTTPS 接收事件回调。', icon: <Icon name="cloud" className="size-4" /> },
+            { value: 'websocket', label: '旧版 WebSocket', description: '官方已停止维护，仅保留仍可使用旧链路的应用。', icon: <Icon name="desktop" className="size-4" /> },
+          ]}
+        />
 
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
           <button
             type="button"
             className="btn-primary"
@@ -173,8 +193,10 @@ export function SettingsOfficialQQPage() {
       </div>
 
       <section className="card space-y-2">
-        <h3 className="font-semibold text-foreground">OneBot 连接说明</h3>
-        <p className="text-sm text-muted-foreground">OneBot 由协议端反向连接机器草监听端口（HOST / PORT，默认 8080）。连接参数仍在部署和协议端配置中管理，可在顶栏查看当前连接状态。</p>
+        <h3 className="section-title">OneBot 连接说明</h3>
+        <p className="text-xs leading-5 text-muted-foreground">
+          OneBot 由协议端反向连接机器草监听端口（HOST / PORT，默认 8080）。连接参数仍在部署和协议端配置中管理，可在顶栏查看当前连接状态。
+        </p>
       </section>
 
       <ConfirmDialog

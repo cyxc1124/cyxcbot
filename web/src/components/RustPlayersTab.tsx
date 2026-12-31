@@ -1,8 +1,9 @@
+import { useMemo, useState } from 'react'
 import { ConfirmDialog } from './ConfirmDialog'
+import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { PageLoading } from './LoadingSpinner'
 import { useRustPlayers } from '../hooks/useRustPlayers'
-import { useState } from 'react'
 
 export function RustPlayersTab() {
   const {
@@ -28,31 +29,68 @@ export function RustPlayersTab() {
   const [unbindTarget, setUnbindTarget] = useState<{ userId: string; steamId: string } | null>(
     null,
   )
+  const [query, setQuery] = useState('')
+
+  const boundCount = useMemo(() => items.filter((item) => Boolean(item.steam_id)).length, [items])
+  const totalPoints = useMemo(() => items.reduce((sum, item) => sum + item.points, 0), [items])
+
+  const filteredItems = useMemo(() => {
+    const keyword = query.trim().toLowerCase()
+    if (!keyword) return items
+    return items.filter((item) =>
+      (item.group_id ?? '').toLowerCase().includes(keyword) ||
+      item.user_id.toLowerCase().includes(keyword) ||
+      (item.steam_id ?? '').toLowerCase().includes(keyword),
+    )
+  }, [items, query])
 
   if (loading && items.length === 0 && !error) {
     return <PageLoading />
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
+      {items.length > 0 && (
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3">
+          <div className="metric-card py-3.5">
+            <p className="text-xs font-medium text-muted-foreground">玩家记录</p>
+            <p className="mt-1.5 text-[28px] leading-8 font-semibold tracking-[-0.03em] tabular-nums text-foreground">
+              {items.length}
+            </p>
+          </div>
+          <div className="metric-card py-3.5">
+            <p className="text-xs font-medium text-muted-foreground">已绑定 SteamID</p>
+            <p className="mt-1.5 text-[28px] leading-8 font-semibold tracking-[-0.03em] tabular-nums text-foreground">
+              {boundCount}
+            </p>
+          </div>
+          <div className="metric-card col-span-2 py-3.5 sm:col-span-1">
+            <p className="text-xs font-medium text-muted-foreground">累计持有积分</p>
+            <p className="mt-1.5 text-[28px] leading-8 font-semibold tracking-[-0.03em] tabular-nums text-foreground">
+              {totalPoints.toLocaleString('zh-CN')}
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="card space-y-4">
-        <div>
-          <h3 className="font-semibold text-foreground">签到积分范围</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
-            群成员发送 <code className="font-mono text-xs">@机器人 签到</code>{' '}
+        <div className="border-b border-border pb-3">
+          <h3 className="section-title">签到与奖励规则</h3>
+          <p className="mt-1 text-xs leading-5 text-muted-foreground">
+            群成员发送 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">@机器人 签到</code>{' '}
             时随机获得基础积分（每日一次）；已绑定 SteamID 且在游戏内在线时可领取在线加成，离线签到后上线可再次签到补领。
             首次绑定 SteamID 可获一次性奖励积分。签到、绑定、查积分、商城等 Rust 群管指令均需本群开启 Rust RCON，未开启时会被静默忽略。
           </p>
         </div>
 
-        <div className="flex flex-wrap items-end gap-4">
-          <label className="space-y-1">
-            <span className="text-xs text-muted-foreground">最小积分</span>
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="space-y-1.5">
+            <span className="block text-xs font-medium text-muted-foreground">最小积分</span>
             <input
               type="number"
               min={0}
               max={1000000}
-              className="input w-28"
+              className="input w-28 tabular-nums"
               value={configForm.min_points}
               disabled={savingConfig}
               onChange={(e) =>
@@ -60,13 +98,13 @@ export function RustPlayersTab() {
               }
             />
           </label>
-          <label className="space-y-1">
-            <span className="text-xs text-muted-foreground">最大积分</span>
+          <label className="space-y-1.5">
+            <span className="block text-xs font-medium text-muted-foreground">最大积分</span>
             <input
               type="number"
               min={0}
               max={1000000}
-              className="input w-28"
+              className="input w-28 tabular-nums"
               value={configForm.max_points}
               disabled={savingConfig}
               onChange={(e) =>
@@ -74,13 +112,13 @@ export function RustPlayersTab() {
               }
             />
           </label>
-          <label className="space-y-1">
-            <span className="text-xs text-muted-foreground">在线加成积分</span>
+          <label className="space-y-1.5">
+            <span className="block text-xs font-medium text-muted-foreground">在线加成积分</span>
             <input
               type="number"
               min={0}
               max={1000000}
-              className="input w-28"
+              className="input w-28 tabular-nums"
               value={configForm.online_bonus_points}
               disabled={savingConfig}
               onChange={(e) =>
@@ -91,13 +129,13 @@ export function RustPlayersTab() {
               }
             />
           </label>
-          <label className="space-y-1">
-            <span className="text-xs text-muted-foreground">首次绑定奖励</span>
+          <label className="space-y-1.5">
+            <span className="block text-xs font-medium text-muted-foreground">首次绑定奖励</span>
             <input
               type="number"
               min={0}
               max={1000000}
-              className="input w-28"
+              className="input w-28 tabular-nums"
               value={configForm.steam_bind_bonus_points}
               disabled={savingConfig}
               onChange={(e) =>
@@ -108,10 +146,10 @@ export function RustPlayersTab() {
               }
             />
           </label>
-          <label className="space-y-1">
-            <span className="text-xs text-muted-foreground">RCON 服务器</span>
+          <label className="space-y-1.5">
+            <span className="block text-xs font-medium text-muted-foreground">RCON 服务器</span>
             <select
-              className="input min-w-40"
+              className="input min-w-44"
               value={configForm.rcon_binding_id}
               disabled={savingConfig}
               onChange={(e) =>
@@ -136,66 +174,97 @@ export function RustPlayersTab() {
           >
             {savingConfig ? '保存中…' : '保存配置'}
           </button>
-          {checkInConfig && (
-            <span className="text-xs text-muted-foreground">
-              当前生效：基础 {checkInConfig.min_points}–{checkInConfig.max_points}，
-              在线加成 {checkInConfig.online_bonus_points}，首次绑定{' '}
-              {checkInConfig.steam_bind_bonus_points}
-            </span>
-          )}
         </div>
+
+        {checkInConfig && (
+          <p className="rounded-[9px] bg-surface-subtle px-3 py-2 text-xs text-muted-foreground tabular-nums">
+            当前生效：基础 {checkInConfig.min_points}–{checkInConfig.max_points}，在线加成{' '}
+            {checkInConfig.online_bonus_points}，首次绑定 {checkInConfig.steam_bind_bonus_points}
+          </p>
+        )}
       </div>
 
       <div className="card space-y-4">
-        <div>
-          <h3 className="font-semibold text-foreground">积分与 SteamID 绑定</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
-            用户通过 <code className="font-mono text-xs">@机器人 绑定 SteamID64</code>{' '}
-            绑定账号（不可自助换绑，首次绑定可获奖励积分）；查询积分：
-            <code className="font-mono text-xs">@机器人 我的积分</code> 或{' '}
-            <code className="font-mono text-xs">@机器人 积分</code>。
-            触发词在「Rust 管理 → 远控与权限 → 群管命令」中配置。
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="section-title">积分与 SteamID 绑定</h3>
+              <span className="count-chip">
+                {filteredItems.length === items.length
+                  ? items.length
+                  : `${filteredItems.length} / ${items.length}`}
+              </span>
+            </div>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              用户通过 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">@机器人 绑定 SteamID64</code>{' '}
+              绑定账号（不可自助换绑，首次绑定可获奖励积分）；查询积分：
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">@机器人 我的积分</code> 或{' '}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">@机器人 积分</code>。
+            </p>
+          </div>
+          {items.length > 0 && (
+            <div className="relative w-full sm:w-64">
+              <Icon name="search" className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-icon-muted" />
+              <input
+                type="search"
+                className="input min-h-8 py-1.5 pl-8 text-xs"
+                placeholder="搜索群号、QQ 或 SteamID"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+          )}
         </div>
 
         {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
         {!error && items.length === 0 && (
-          <p className="text-sm text-muted-foreground">尚无签到或绑定记录。</p>
+          <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
+            尚无签到或绑定记录。
+          </p>
         )}
 
-        {items.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[720px] text-left text-sm">
-              <thead>
-                <tr className="border-b border-border text-muted-foreground">
-                  <th className="pb-3 pr-4 font-medium">群号</th>
-                  <th className="pb-3 pr-4 font-medium">QQ 号</th>
-                  <th className="pb-3 pr-4 font-medium">积分</th>
-                  <th className="pb-3 pr-4 font-medium">SteamID</th>
-                  <th className="pb-3 font-medium text-right">操作</th>
+        {items.length > 0 && filteredItems.length === 0 && (
+          <div className="flex flex-col items-center gap-2 py-8 text-center">
+            <p className="text-sm text-muted-foreground">没有匹配的记录</p>
+            <button type="button" className="btn-secondary btn-compact" onClick={() => setQuery('')}>
+              清除搜索
+            </button>
+          </div>
+        )}
+
+        {filteredItems.length > 0 && (
+          <div className="data-table-wrap">
+            <table className="data-table min-w-[720px]">
+              <thead className="data-table-head">
+                <tr>
+                  <th className="px-4 py-2.5 font-medium">群号</th>
+                  <th className="px-3 py-2.5 font-medium">QQ 号</th>
+                  <th className="px-3 py-2.5 font-medium">积分</th>
+                  <th className="px-3 py-2.5 font-medium">SteamID</th>
+                  <th className="px-4 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
-              <tbody>
-                {items.map((item) => {
+              <tbody className="divide-y divide-border">
+                {filteredItems.map((item) => {
                   const key = rowKey(item)
                   const saving = savingRowKeys.has(key)
                   const unbinding = unbindingUserIds.has(item.user_id)
                   return (
-                    <tr key={key} className="border-b border-border last:border-0">
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">
+                    <tr key={key} className="transition-colors hover:bg-hover">
+                      <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
                         {item.group_id ?? '—'}
                       </td>
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">
+                      <td className="px-3 py-3 font-mono text-xs font-medium text-foreground">
                         {item.user_id}
                       </td>
-                      <td className="py-3.5 pr-4">
+                      <td className="px-3 py-3">
                         <div className="flex items-center gap-2">
                           <input
                             type="number"
                             min={0}
                             max={1000000}
-                            className="input w-24 text-xs"
+                            className="input min-h-8 w-24 py-1 text-xs tabular-nums"
                             disabled={saving || !item.group_id}
                             value={draftPoints[key] ?? String(item.points)}
                             onChange={(e) =>
@@ -204,7 +273,7 @@ export function RustPlayersTab() {
                           />
                           <button
                             type="button"
-                            className="text-xs text-primary hover:underline disabled:opacity-50"
+                            className="btn-secondary btn-compact"
                             disabled={saving || !item.group_id}
                             onClick={() => void handleSavePoints(item)}
                           >
@@ -212,14 +281,14 @@ export function RustPlayersTab() {
                           </button>
                         </div>
                       </td>
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">
+                      <td className="px-3 py-3 font-mono text-xs break-all text-muted-foreground">
                         {item.steam_id ?? '—'}
                       </td>
-                      <td className="py-3.5 text-right">
+                      <td className="px-4 py-3 text-right">
                         {item.steam_id ? (
                           <button
                             type="button"
-                            className="text-xs text-destructive hover:underline disabled:opacity-50"
+                            className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
                             disabled={unbinding}
                             onClick={() =>
                               setUnbindTarget({

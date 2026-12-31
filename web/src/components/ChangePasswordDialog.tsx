@@ -50,14 +50,14 @@ export function ChangePasswordDialog({ username, onClose }: { username: string; 
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      className="card fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md overflow-y-auto text-foreground shadow-xl backdrop:bg-black/40"
+      className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-[14px] border border-border bg-popover p-6 text-popover-foreground shadow-[var(--popover-shadow)] backdrop:bg-black/45"
       onCancel={(event) => { if (loading) event.preventDefault() }}
       onClose={onClose}
     >
       <form onSubmit={handleSubmit} className="space-y-4" aria-busy={loading}>
         <div>
-          <h2 id={titleId} className="text-lg font-semibold">修改密码</h2>
-          <p className="mt-1 text-sm text-muted-foreground">修改后，其他设备需要使用新密码重新登录。</p>
+          <h2 id={titleId} className="text-[17px] leading-6 font-semibold text-foreground">修改密码</h2>
+          <p className="mt-1 text-[13px] text-muted-foreground">修改后，其他设备需要使用新密码重新登录。</p>
         </div>
         <input type="hidden" name="username" autoComplete="username" value={username} />
         <div>
@@ -102,8 +102,12 @@ export function ChangePasswordDialog({ username, onClose }: { username: string; 
             disabled={loading}
           />
         </div>
-        {error && <p role="alert" className="rounded-xl border border-destructive/20 bg-destructive/10 px-3 py-2 text-sm text-destructive">{error}</p>}
-        <div className="flex justify-end gap-3 pt-2">
+        {error && (
+          <p role="alert" className="rounded-lg bg-[var(--status-danger-bg)] px-3 py-2 text-sm text-[var(--status-danger-fg)]">
+            {error}
+          </p>
+        )}
+        <div className="flex justify-end gap-2.5 pt-2">
           <button type="button" className="btn-secondary" disabled={loading} onClick={() => dialogRef.current?.close()}>取消</button>
           <button type="submit" className="btn-primary" disabled={loading}>{loading ? '保存中…' : '保存密码'}</button>
         </div>

@@ -10,6 +10,7 @@ type ConfirmDialogProps = {
   loading?: boolean
   allowCloseWhileLoading?: boolean
   confirmDisabled?: boolean
+  confirmVariant?: 'primary' | 'danger'
   onConfirm: () => void
   onCancel: () => void
 }
@@ -24,6 +25,7 @@ export function ConfirmDialog({
   loading = false,
   allowCloseWhileLoading = false,
   confirmDisabled = false,
+  confirmVariant = 'danger',
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -50,7 +52,7 @@ export function ConfirmDialog({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-md overflow-visible bg-transparent backdrop:bg-background/80 backdrop:backdrop-blur-xs"
+      className="fixed inset-0 m-auto w-[calc(100%-2rem)] max-w-md overflow-visible bg-transparent p-0 text-popover-foreground backdrop:bg-black/45 backdrop:backdrop-blur-[1px]"
       onCancel={(event) => {
         event.preventDefault()
         if (canClose) onCancel()
@@ -59,19 +61,19 @@ export function ConfirmDialog({
         if (canClose && event.target === event.currentTarget) onCancel()
       }}
     >
-      <div className="card max-h-[90dvh] space-y-5 overflow-y-auto shadow-xl">
+      <div className="max-h-[90dvh] space-y-5 overflow-y-auto rounded-[14px] border border-border bg-popover p-4 shadow-[var(--popover-shadow)] sm:p-6">
         <div className="space-y-2">
-          <h3 id={titleId} className="text-lg font-semibold text-foreground">
+          <h3 id={titleId} className="text-[17px] leading-6 font-semibold text-foreground">
             {title}
           </h3>
-          <div className="text-sm text-muted-foreground">{message}</div>
+          <div className="text-sm leading-relaxed text-muted-foreground">{message}</div>
         </div>
-        {error && <p role="alert" className="break-words text-sm text-red-600 dark:text-red-400">{error}</p>}
-        <div className="flex justify-end gap-3">
+        {error && <p role="alert" className="break-words text-sm text-[var(--status-danger-fg)]">{error}</p>}
+        <div className="flex flex-wrap justify-end gap-2.5 border-t border-border pt-4">
           <button type="button" className="btn-secondary" disabled={!canClose} onClick={onCancel}>
             {cancelLabel}
           </button>
-          <button type="button" className="btn-danger" disabled={loading || confirmDisabled} onClick={onConfirm}>
+          <button type="button" className={confirmVariant === 'danger' ? 'btn-danger' : 'btn-primary'} disabled={loading || confirmDisabled} onClick={onConfirm}>
             {loading ? '处理中…' : confirmLabel}
           </button>
         </div>

@@ -10,9 +10,9 @@ interface MonitorPollScheduleCardProps {
 
 function Metric({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg border border-border bg-muted/30 px-3 py-2">
-      <div className="text-xs text-muted-foreground">{label}</div>
-      <div className="mt-1 text-sm font-medium text-foreground">{value}</div>
+    <div className="rounded-[9px] border border-border bg-background px-3 py-2">
+      <div className="text-[11px] text-muted-foreground">{label}</div>
+      <div className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">{value}</div>
     </div>
   )
 }
@@ -25,7 +25,7 @@ export function MonitorPollScheduleCard({
 }: MonitorPollScheduleCardProps) {
   if (schedule.target_count <= 0) {
     return (
-      <div className="rounded-lg border border-dashed border-border bg-muted/20 px-4 py-3 text-sm text-muted-foreground">
+      <div className="rounded-[10px] border border-dashed border-border bg-surface-subtle px-4 py-3 text-xs text-muted-foreground">
         <div className="font-medium text-foreground">{title}</div>
         <p className="mt-1">{emptyHint}</p>
       </div>
@@ -42,40 +42,44 @@ export function MonitorPollScheduleCard({
   if (compact) {
     return (
       <div>
-        <details className="rounded-xl bg-muted/50 px-4 py-3 text-xs text-muted-foreground">
-          <summary className="cursor-pointer leading-relaxed focus-visible:outline-2 focus-visible:outline-ring">
+        <details className="rounded-[10px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs text-muted-foreground">
+          <summary className="cursor-pointer leading-relaxed font-medium text-body focus-visible:outline-2 focus-visible:outline-ring">
             {schedule.target_count} 个监控目标 · {modeDetail} · 平均 {formatRequestsPerSecond(schedule.requests_per_second_avg)}
           </summary>
-          <div className="mt-4 space-y-3">
+          <div className="mt-3 space-y-2.5 border-t border-border pt-3">
             <p className="font-medium text-foreground">{title} · {strategyLabel(schedule.strategy)}</p>
             <div className="grid gap-2 sm:grid-cols-2">
               <Metric label="峰值请求频率" value={formatRequestsPerSecond(schedule.requests_per_second_peak)} />
               <Metric label="每人检查周期" value={`约 ${Math.round(schedule.per_target_cycle_seconds)} 秒`} />
             </div>
-            <p>设置周期：{schedule.configured_interval_seconds} 秒（{schedule.meets_configured_interval ? '可达' : '已放宽'}）。峰值为最密集时的 API 请求速度。</p>
+            <p>
+              设置周期：{schedule.configured_interval_seconds} 秒（{schedule.meets_configured_interval ? '可达' : '已放宽'}）。峰值为最密集时的 API 请求速度（预估）。
+            </p>
           </div>
         </details>
-        {schedule.warning && <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">{schedule.warning}</p>}
+        {schedule.warning && (
+          <p className="mt-2 text-xs text-[var(--status-warning-fg)]">{schedule.warning}</p>
+        )}
       </div>
     )
   }
 
   return (
-    <div className="space-y-3 rounded-lg border border-border bg-muted/20 px-4 py-3">
+    <div className="space-y-3 rounded-[10px] border border-border bg-surface-subtle px-4 py-3.5">
       <div>
-        <div className="text-sm font-medium text-foreground">{title}</div>
-        <p className="mt-1 text-xs text-muted-foreground">
+        <div className="text-sm font-semibold text-foreground">{title}</div>
+        <p className="mt-0.5 text-xs text-muted-foreground">
           {strategyLabel(schedule.strategy)} · {schedule.target_count} 个目标 · {modeDetail}
         </p>
       </div>
 
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
         <Metric
-          label="平均请求频率"
+          label="平均请求频率（预估）"
           value={formatRequestsPerSecond(schedule.requests_per_second_avg)}
         />
         <Metric
-          label="峰值请求频率"
+          label="峰值请求频率（预估）"
           value={formatRequestsPerSecond(schedule.requests_per_second_peak)}
         />
         <Metric
@@ -93,7 +97,7 @@ export function MonitorPollScheduleCard({
       </div>
 
       {schedule.warning ? (
-        <p className="text-xs text-amber-700 dark:text-amber-400">{schedule.warning}</p>
+        <p className="text-xs text-[var(--status-warning-fg)]">{schedule.warning}</p>
       ) : (
         <p className="text-xs text-muted-foreground">
           峰值频率表示最密集时的 API 请求速度；平均频率按完整轮询周期估算。

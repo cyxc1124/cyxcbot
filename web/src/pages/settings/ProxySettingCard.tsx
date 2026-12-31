@@ -23,25 +23,32 @@ export function ProxySettingCard({ field, title, description, value, onChange }:
 
   return (
     <div className="card space-y-4">
-      <div>
-        <h3 className="font-semibold text-foreground">{title}</h3>
-        <p className="mt-1 text-sm text-muted-foreground">{description}</p>
+      <div className="border-b border-border pb-3">
+        <h3 className="section-title">{title}</h3>
+        <p className="mt-1 text-xs leading-5 text-muted-foreground">{description}</p>
       </div>
-      <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-sm">
+      <div className="rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
         <span className="text-muted-foreground">当前：</span>
         {current ? (
-          <span className="text-emerald-600 dark:text-emerald-400">
+          <span className="font-medium text-[var(--status-success-fg)]">
             经代理「{current.name}」（{proxyAddress(current)}）连接
           </span>
         ) : (
-          <span className="text-foreground">直接连接，未使用代理</span>
+          <span className="font-medium text-foreground">直接连接，未使用代理</span>
         )}
-        {selected !== saved && <span className="ml-2 text-xs text-amber-600 dark:text-amber-400">（修改尚未保存）</span>}
+        {selected !== saved && (
+          <span className="ml-2 font-medium text-[var(--status-warning-fg)]">（修改尚未保存）</span>
+        )}
       </div>
       <div>
         <label className="label" htmlFor={`proxy-${field}`}>使用的代理</label>
-        <ProxyPicker id={`proxy-${field}`} value={selected} proxies={proxies} disabled={formDisabled || saving}
-          onChange={onChange ?? ((proxyId) => { void savePartial({ [field]: proxyId }) })} />
+        <ProxyPicker
+          id={`proxy-${field}`}
+          value={selected}
+          proxies={proxies}
+          disabled={formDisabled || saving}
+          onChange={onChange ?? ((proxyId) => { void savePartial({ [field]: proxyId }) })}
+        />
       </div>
     </div>
   )

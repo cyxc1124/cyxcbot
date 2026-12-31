@@ -44,45 +44,6 @@ const EXTRACTION_LABELS: Partial<Record<TemplateKey, string>> = {
   dynamic_template_extract_image_label: '单图标签',
 }
 
-function VariablePanel({
-  field,
-  disabled,
-  onInsert,
-}: {
-  field: TemplateField
-  disabled: boolean
-  onInsert: (token: string) => void
-}) {
-  return (
-    <aside aria-label="可用变量" className="flex w-full shrink-0 flex-col xl:min-h-0 xl:w-52 xl:self-stretch">
-      <div className="shrink-0">
-        <h4 className="text-sm font-medium text-foreground">可用变量</h4>
-        <p className="mt-1 text-xs text-muted-foreground">点击插入到光标位置</p>
-      </div>
-      <ul className="mt-3 min-h-0 max-h-48 flex-1 space-y-2 overflow-y-auto pr-1 xl:max-h-none">
-        {field.variables.map((variable) => (
-          <li key={variable.key}>
-            <button
-              type="button"
-              disabled={disabled}
-              title={`${variable.label}：${variable.description}`}
-              aria-label={`插入 {${variable.key}}：${variable.label}`}
-              onClick={() => onInsert(`{${variable.key}}`)}
-              className="w-full rounded-lg border border-border px-3 py-2 text-left transition-colors hover:border-primary hover:bg-accent disabled:opacity-50"
-            >
-              <code className="text-xs font-semibold text-primary">
-                {'{'}{variable.key}{'}'}
-              </code>
-              <p className="mt-0.5 text-xs text-muted-foreground">{variable.label}</p>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">{variable.description}</p>
-            </button>
-          </li>
-        ))}
-      </ul>
-    </aside>
-  )
-}
-
 function TemplateDetailPanel({
   field,
   value,
@@ -151,49 +112,119 @@ function TemplateDetailPanel({
   }
 
   return (
-    <div className="flex flex-col gap-5 xl:h-full xl:min-h-0 xl:flex-row xl:gap-6">
-      <div className="min-w-0 space-y-5 xl:min-h-0 xl:flex-1 xl:overflow-y-auto xl:pr-1">
-        <button type="button" className="text-sm text-primary hover:underline lg:hidden" onClick={onBack}>
-          ← 返回列表
+    <div className="flex flex-col gap-5 xl:h-full xl:min-h-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+        <div className="min-w-0">
+          <button type="button" className="link-inline mb-1 text-xs lg:hidden" onClick={onBack}>
+            ← 返回列表
+          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-[16px] leading-6 font-semibold text-foreground">{field.label}</h3>
+            {dirty && <span className="badge-warning text-[11px]">未保存</span>}
+          </div>
+          <p className="mt-0.5 text-xs text-muted-foreground">{field.description}</p>
+        </div>
+        <button
+          type="button"
+          className="btn-secondary btn-compact"
+          disabled={disabled || saving}
+          onClick={onReset}
+        >
+          恢复默认
         </button>
-        <div>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="label mb-0" htmlFor={`template-${field.key}`}>模板内容</label>
-            <span className="text-xs text-muted-foreground">{field.label}</span>
-          </div>
-          <textarea
-            id={`template-${field.key}`}
-            ref={textareaRef}
-            className="input mt-2 min-h-36 resize-y font-mono text-sm"
-            rows={6}
-            maxLength={500}
-            value={value}
-            disabled={disabled || saving}
-            onChange={(e) => onChange(e.target.value)}
-          />
-          <p className="mt-1 text-right text-xs text-muted-foreground">{value.length}/500</p>
-        </div>
-        <div>
-          <h4 className="mb-2 text-sm font-medium text-foreground">预览效果</h4>
-          <div className="rounded-xl bg-primary/5 px-4 py-3">
-            <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-foreground">{preview}</pre>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <button type="button" className="btn-primary text-sm" disabled={disabled || saving || !dirty} onClick={onSave}>
-            {saving ? '保存中…' : '保存模板'}
-          </button>
-          <button type="button" className="btn-secondary text-sm" disabled={disabled || saving} onClick={onReset}>
-            恢复默认
-          </button>
-        </div>
-        <details className="text-xs text-muted-foreground">
-          <summary className="cursor-pointer">模板说明</summary>
-          <p className="mt-2">{field.description}</p>
-          <p className="mt-1">预览严格按模板顺序渲染；{'{media}'}、{'{card}'}、{'{cover}'} 在推送时替换为实际图片。</p>
-        </details>
       </div>
-      <VariablePanel field={field} disabled={disabled || saving} onInsert={handleInsert} />
+
+      {/* 55:45 编辑与预览并排（窄屏上下排列，先编辑后预览） */}
+      <div className="grid min-h-0 flex-1 gap-5 xl:grid-cols-[minmax(0,11fr)_minmax(0,9fr)]">
+        <div className="flex min-w-0 flex-col gap-4 xl:min-h-0 xl:overflow-y-auto xl:pr-1">
+          <div>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label className="label mb-0" htmlFor={`template-${field.key}`}>模板内容</label>
+              <span className="text-xs text-muted-foreground tabular-nums">{value.length} / 500</span>
+            </div>
+            <textarea
+              id={`template-${field.key}`}
+              ref={textareaRef}
+              className="input min-h-40 resize-y font-mono text-[13px] leading-6"
+              rows={7}
+              maxLength={500}
+              value={value}
+              disabled={disabled || saving}
+              onChange={(e) => onChange(e.target.value)}
+            />
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold text-foreground">可用变量</h4>
+              <span className="text-[11px] text-muted-foreground">点击插入到光标位置</span>
+            </div>
+            <ul className="grid gap-1.5 sm:grid-cols-2">
+              {field.variables.map((variable) => (
+                <li key={variable.key}>
+                  <button
+                    type="button"
+                    disabled={disabled || saving}
+                    title={`${variable.label}：${variable.description}`}
+                    aria-label={`插入 {${variable.key}}：${variable.label}`}
+                    onClick={() => handleInsert(`{${variable.key}}`)}
+                    className="w-full rounded-[9px] border border-border bg-background px-2.5 py-2 text-left transition-colors duration-150 hover:border-foreground/30 hover:bg-hover disabled:opacity-50"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <code className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-semibold text-link">
+                        {'{'}{variable.key}{'}'}
+                      </code>
+                      <span className="truncate text-xs font-medium text-foreground">{variable.label}</span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-[11px] leading-4 text-muted-foreground">
+                      {variable.description}
+                    </p>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={disabled || saving || !dirty}
+              onClick={onSave}
+            >
+              {saving ? '保存中…' : '保存模板'}
+            </button>
+          </div>
+        </div>
+
+        <aside aria-label="消息预览" className="flex min-w-0 flex-col gap-3">
+          <div className="kanban-column flex-1 p-3.5">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold text-foreground">消息预览</h4>
+              <span className="text-[11px] text-muted-foreground">示例渲染</span>
+            </div>
+            <div className="record-card space-y-2.5">
+              <div className="flex items-center gap-2">
+                <img
+                  src="/brand-avatar.png"
+                  alt=""
+                  aria-hidden="true"
+                  width={22}
+                  height={22}
+                  className="size-[22px] rounded-md border border-border bg-background object-contain"
+                />
+                <span className="text-xs font-semibold text-foreground">机器草</span>
+              </div>
+              <pre className="whitespace-pre-wrap break-words font-sans text-[13.5px] leading-relaxed text-body">
+                {preview}
+              </pre>
+            </div>
+            <p className="mt-3 text-[11px] leading-5 text-muted-foreground">
+              预览严格按模板顺序渲染；<code>{'{media}'}</code>、<code>{'{card}'}</code>、<code>{'{cover}'}</code> 在实际推送时替换为图片。
+            </p>
+          </div>
+        </aside>
+      </div>
     </div>
   )
 }
@@ -342,10 +373,10 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
 
   if (loading && !error) {
     return (
-      <div className="flex min-h-[32rem] flex-col gap-5 lg:h-[calc(100dvh-9rem)]">
+      <div className="flex min-h-[32rem] flex-col gap-4 lg:h-[calc(100dvh-9rem)]">
         <div className="shrink-0">
-          <h2 className="text-2xl font-bold text-foreground">{pageTitle}</h2>
-          <p className="mt-1 text-sm text-muted-foreground">{pageDescription}</p>
+          <h2 className="page-title">{pageTitle}</h2>
+          <p className="page-subtitle">{pageDescription}</p>
         </div>
         <PageLoading />
       </div>
@@ -353,10 +384,10 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
   }
 
   return (
-    <div className="flex min-h-[32rem] flex-col gap-5 lg:h-[calc(100dvh-9rem)]">
+    <div className="flex min-h-[32rem] flex-col gap-4 lg:h-[calc(100dvh-9rem)]">
       <div className="shrink-0">
-        <h2 className="text-2xl font-bold text-foreground">{pageTitle}</h2>
-        <p className="mt-1 text-sm text-muted-foreground">{pageDescription}</p>
+        <h2 className="page-title">{pageTitle}</h2>
+        <p className="page-subtitle">{pageDescription}</p>
       </div>
 
       {error && (
@@ -365,17 +396,16 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
         </div>
       )}
 
-      <div
-        className="flex min-h-0 flex-1 overflow-hidden rounded-2xl border border-border bg-card lg:divide-x lg:divide-border"
-      >
+      <div className="flex min-h-0 flex-1 overflow-hidden rounded-[14px] border border-border bg-card lg:divide-x lg:divide-border">
         <aside
-          className={`flex min-h-0 min-w-0 shrink-0 flex-col bg-card ${
+          className={`flex min-h-0 min-w-0 shrink-0 flex-col bg-surface-subtle ${
             listHiddenOnMobile ? 'hidden lg:flex' : ''
-          } w-full lg:w-64 xl:w-72`}
+          } w-full lg:w-64 xl:w-68`}
         >
           <div className="flex min-h-0 flex-1 flex-col">
-            <div className="shrink-0 border-b border-border px-3 py-2.5">
+            <div className="flex shrink-0 items-center justify-between border-b border-border px-3.5 py-2.5">
               <p className="text-xs font-medium text-muted-foreground">模板列表</p>
+              <span className="count-chip">{platformFields.length}</span>
             </div>
             <nav aria-label="模板列表" className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">
               {templateGroups.map((group) => {
@@ -385,24 +415,24 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
                   const isSelected = selectedKey === field.key
                   const dirty = isDirty(field.key)
                   return (
-                    <li key={field.key}>
+                    <li key={field.key} className="nav-tree-item">
                       <button
                         type="button"
                         aria-label={field.key === 'dynamic_template_extract' ? '动态图片提取（成功）' : field.label}
                         onClick={() => selectTemplate(field.key)}
                         aria-pressed={isSelected}
-                        className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                        className={`flex min-h-[32px] w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left transition-colors duration-150 ${
                           isSelected
-                            ? 'bg-sidebar-accent text-sidebar-primary'
-                            : 'hover:bg-accent'
+                            ? 'bg-sidebar-accent font-semibold text-sidebar-primary'
+                            : 'font-medium text-body hover:bg-sidebar-hover hover:text-foreground'
                         }`}
                       >
-                        <Icon name="document" className="size-3.5 shrink-0" />
+                        <Icon name="document" className="size-3.5 shrink-0 text-icon-muted" />
                         <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
-                          <p className="text-[13px] font-medium">{EXTRACTION_LABELS[field.key] ?? field.label}</p>
+                          <p className="truncate text-[13px]">{EXTRACTION_LABELS[field.key] ?? field.label}</p>
                           {dirty && (
                             <span
-                              className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-amber-500"
+                              className="size-1.5 shrink-0 rounded-full bg-[var(--status-warning-fg)]"
                               title="有未保存的修改"
                             />
                           )}
@@ -411,21 +441,28 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
                     </li>
                   )
                 }
-                return <details key={group.label} open className="group/templates">
-                  <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-2 py-2 text-sm font-semibold hover:bg-accent">
-                    <Icon name="chevron-down" className="size-3 -rotate-90 group-open/templates:rotate-0" />{group.label}
-                  </summary>
-                  <ul className="ml-3 space-y-0.5 border-l border-border pl-1">{regular.map(renderField)}
-                    {extraction.length > 0 && <li>
-                      <details open className="group/extraction">
-                        <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] font-medium hover:bg-accent">
-                          <Icon name="chevron-down" className="size-3 -rotate-90 group-open/extraction:rotate-0" />动态图片提取
-                        </summary>
-                        <ul className="ml-4 border-l border-border pl-1">{extraction.map(renderField)}</ul>
-                      </details>
-                    </li>}
-                  </ul>
-                </details>
+                return (
+                  <details key={group.label} open className="group/templates">
+                    <summary className="flex min-h-[32px] cursor-pointer list-none items-center gap-1.5 rounded-[7px] px-2 py-1.5 text-xs font-semibold text-foreground transition-colors hover:bg-sidebar-hover [&::-webkit-details-marker]:hidden">
+                      <Icon name="chevron-right" className="size-3 shrink-0 text-icon-muted transition-transform duration-150 group-open/templates:rotate-90" />
+                      {group.label}
+                    </summary>
+                    <ul className="nav-tree ml-3 space-y-0.5 pl-3">
+                      {regular.map(renderField)}
+                      {extraction.length > 0 && (
+                        <li>
+                          <details open className="group/extraction">
+                            <summary className="flex min-h-[30px] cursor-pointer list-none items-center gap-1.5 rounded-[7px] px-2 py-1 text-[12.5px] font-medium text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground [&::-webkit-details-marker]:hidden">
+                              <Icon name="chevron-right" className="size-3 shrink-0 text-icon-muted transition-transform duration-150 group-open/extraction:rotate-90" />
+                              动态图片提取
+                            </summary>
+                            <ul className="nav-tree ml-3 space-y-0.5 pl-3">{extraction.map(renderField)}</ul>
+                          </details>
+                        </li>
+                      )}
+                    </ul>
+                  </details>
+                )
               })}
             </nav>
           </div>
@@ -448,8 +485,9 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
         )}
 
         {!showSplit && !error && (
-          <section className="hidden min-h-0 min-w-0 flex-1 items-center justify-center overflow-y-auto bg-card p-6 text-sm text-muted-foreground lg:flex">
-            请从左侧选择一个模板
+          <section className="hidden min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-1.5 overflow-y-auto bg-card p-6 text-center lg:flex">
+            <p className="text-sm font-medium text-foreground">请选择要编辑的消息模板</p>
+            <p className="text-xs text-muted-foreground">从左侧列表任选一项即可编辑内容并查看实时预览。</p>
           </section>
         )}
       </div>

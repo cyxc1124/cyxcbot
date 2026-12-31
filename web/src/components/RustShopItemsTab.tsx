@@ -1,4 +1,6 @@
+import { useMemo, useState } from 'react'
 import { ConfirmDialog } from './ConfirmDialog'
+import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { PageLoading } from './LoadingSpinner'
 import { ToggleSwitch } from './ToggleSwitch'
@@ -27,30 +29,47 @@ export function RustShopItemsTab() {
     handleDelete,
   } = useRustShopItems()
 
+  const [query, setQuery] = useState('')
+  const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid')
+
+  const filteredItems = useMemo(() => {
+    const keyword = query.trim().toLowerCase()
+    if (!keyword) return items
+    return items.filter(
+      (item) =>
+        item.name.toLowerCase().includes(keyword) ||
+        item.item_id.toLowerCase().includes(keyword),
+    )
+  }, [items, query])
+
   if (loading && items.length === 0 && !error) {
     return <PageLoading />
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="card space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
           <div>
-            <h3 className="font-semibold text-foreground">积分商城商品</h3>
-            <p className="mt-1 text-sm text-muted-foreground">
+            <div className="flex items-center gap-2">
+              <h3 className="section-title">积分商城商品</h3>
+              <span className="count-chip">{items.length}</span>
+            </div>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
               配置可用积分兑换的游戏内物品。群成员发送{' '}
-              <code className="font-mono text-xs">@机器人 商品列表</code>{' '}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">@机器人 商品列表</code>{' '}
               查看商品，发送{' '}
-              <code className="font-mono text-xs">@机器人 兑换商品 物品ID</code>{' '}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">@机器人 兑换商品 物品ID</code>{' '}
               或{' '}
-              <code className="font-mono text-xs">@机器人 兑换商品 商品中文名 数量</code>{' '}
-              兑换。兑换成功后将通过 RCON 执行{' '}
-              <code className="font-mono text-xs">giveto SteamID 物品ID 数量</code>
-              （需该群已在「群权限」中开启 Rust RCON；未开启时指令会被静默忽略）。
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">@机器人 兑换商品 商品中文名 数量</code>{' '}
+              兑换。兑换成功后通过 RCON 执行{' '}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">giveto SteamID 物品ID 数量</code>
+              （需该群已在「群权限」中开启 Rust RCON）。
             </p>
           </div>
           {!showForm && (
             <button type="button" className="btn-primary shrink-0" onClick={openCreate}>
+              <Icon name="plus" className="size-4" />
               添加商品
             </button>
           )}
@@ -59,13 +78,13 @@ export function RustShopItemsTab() {
         {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
         {showForm && (
-          <form onSubmit={handleSubmit} className="space-y-4 rounded-lg border border-border p-4">
-            <h4 className="font-medium text-foreground">
+          <form onSubmit={handleSubmit} className="record-card space-y-4">
+            <h4 className="text-sm font-semibold text-foreground">
               {editingId === null ? '添加商品' : '编辑商品'}
             </h4>
             <div className="grid gap-4 sm:grid-cols-2">
-              <label className="space-y-1">
-                <span className="text-xs text-muted-foreground">商品中文名</span>
+              <label className="space-y-1.5">
+                <span className="block text-xs font-medium text-foreground">商品中文名</span>
                 <input
                   className="input w-full"
                   value={form.name}
@@ -73,8 +92,8 @@ export function RustShopItemsTab() {
                   onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="text-xs text-muted-foreground">物品 ID</span>
+              <label className="space-y-1.5">
+                <span className="block text-xs font-medium text-foreground">物品 ID</span>
                 <input
                   className="input w-full font-mono text-xs"
                   value={form.item_id}
@@ -82,13 +101,13 @@ export function RustShopItemsTab() {
                   onChange={(e) => setForm((prev) => ({ ...prev, item_id: e.target.value }))}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="text-xs text-muted-foreground">所需积分</span>
+              <label className="space-y-1.5">
+                <span className="block text-xs font-medium text-foreground">所需积分</span>
                 <input
                   type="number"
                   min={1}
                   max={1000000}
-                  className="input w-full"
+                  className="input w-full tabular-nums"
                   value={form.points_cost}
                   disabled={saving}
                   onChange={(e) =>
@@ -96,11 +115,11 @@ export function RustShopItemsTab() {
                   }
                 />
               </label>
-              <label className="space-y-1">
-                <span className="text-xs text-muted-foreground">排序（越小越靠前）</span>
+              <label className="space-y-1.5">
+                <span className="block text-xs font-medium text-foreground">排序（越小越靠前）</span>
                 <input
                   type="number"
-                  className="input w-full"
+                  className="input w-full tabular-nums"
                   value={form.sort_order}
                   disabled={saving}
                   onChange={(e) =>
@@ -109,15 +128,15 @@ export function RustShopItemsTab() {
                 />
               </label>
             </div>
-            <label className="flex items-center gap-2 text-sm">
+            <label className="flex items-center gap-2.5 text-sm text-foreground">
               <ToggleSwitch
                 checked={form.enabled}
                 disabled={saving}
                 onChange={(enabled) => setForm((prev) => ({ ...prev, enabled }))}
               />
-              启用
+              启用上架
             </label>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-2 border-t border-border pt-3.5">
               <button type="submit" className="btn-primary" disabled={saving}>
                 {saving ? '保存中…' : '保存'}
               </button>
@@ -129,63 +148,179 @@ export function RustShopItemsTab() {
         )}
 
         {!showForm && items.length === 0 && !error && (
-          <p className="text-sm text-muted-foreground">尚未添加任何商品。</p>
+          <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
+            尚未添加任何商品。
+          </p>
         )}
 
         {!showForm && items.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[720px] text-left text-sm">
-              <thead>
-                <tr className="border-b border-border text-muted-foreground">
-                  <th className="pb-3 pr-4 font-medium">商品中文名</th>
-                  <th className="pb-3 pr-4 font-medium">物品 ID</th>
-                  <th className="pb-3 pr-4 font-medium">所需积分</th>
-                  <th className="pb-3 pr-4 font-medium">排序</th>
-                  <th className="pb-3 pr-4 font-medium">启用</th>
-                  <th className="pb-3 font-medium text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((item) => {
+          <div className="space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="relative w-full sm:w-64">
+                <Icon name="search" className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-icon-muted" />
+                <input
+                  type="search"
+                  className="input min-h-8 py-1.5 pl-8 text-xs"
+                  placeholder="搜索商品名称或物品 ID"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+              <div role="group" aria-label="商品视图切换" className="inline-flex items-center gap-0.5 rounded-lg border border-input bg-surface-subtle p-0.5">
+                <button
+                  type="button"
+                  aria-label="卡片网格"
+                  title="卡片网格"
+                  aria-pressed={viewMode === 'grid'}
+                  onClick={() => setViewMode('grid')}
+                  className={`inline-flex size-7 items-center justify-center rounded-[6px] transition-colors ${
+                    viewMode === 'grid'
+                      ? 'bg-background text-foreground shadow-[var(--control-shadow)]'
+                      : 'text-icon-muted hover:text-foreground'
+                  }`}
+                >
+                  <Icon name="grid" className="size-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="紧凑列表"
+                  title="紧凑列表"
+                  aria-pressed={viewMode === 'table'}
+                  onClick={() => setViewMode('table')}
+                  className={`inline-flex size-7 items-center justify-center rounded-[6px] transition-colors ${
+                    viewMode === 'table'
+                      ? 'bg-background text-foreground shadow-[var(--control-shadow)]'
+                      : 'text-icon-muted hover:text-foreground'
+                  }`}
+                >
+                  <Icon name="list" className="size-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {filteredItems.length === 0 ? (
+              <div className="flex flex-col items-center gap-2 py-8 text-center">
+                <p className="text-sm text-muted-foreground">没有匹配的商品</p>
+                <button type="button" className="btn-secondary btn-compact" onClick={() => setQuery('')}>
+                  清除搜索
+                </button>
+              </div>
+            ) : viewMode === 'grid' ? (
+              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                {filteredItems.map((item) => {
                   const toggling = togglingId === item.id
                   return (
-                    <tr key={item.id} className="border-b border-border last:border-0">
-                      <td className="py-3.5 pr-4">{item.name}</td>
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">
-                        {item.item_id}
-                      </td>
-                      <td className="py-3.5 pr-4">{item.points_cost}</td>
-                      <td className="py-3.5 pr-4 text-muted-foreground">{item.sort_order}</td>
-                      <td className="py-3.5 pr-4">
+                    <div key={item.id} className="record-card flex flex-col justify-between gap-3">
+                      <div>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <h4 className="truncate text-[15px] leading-5 font-semibold text-foreground">
+                              {item.name}
+                            </h4>
+                            <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
+                              {item.item_id}
+                            </p>
+                          </div>
+                          <span className={item.enabled ? 'badge-success text-[11px]' : 'badge-neutral text-[11px]'}>
+                            {item.enabled ? '已上架' : '已下架'}
+                          </span>
+                        </div>
+                        <div className="mt-3 flex items-baseline justify-between gap-2">
+                          <p className="flex items-baseline gap-1">
+                            <span className="text-[22px] leading-7 font-semibold tracking-[-0.02em] tabular-nums text-foreground">
+                              {item.points_cost.toLocaleString('zh-CN')}
+                            </span>
+                            <span className="text-xs text-muted-foreground">积分</span>
+                          </p>
+                          <span className="text-xs text-muted-foreground tabular-nums">排序 #{item.sort_order}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-2.5">
                         <ToggleSwitch
                           checked={item.enabled}
                           disabled={toggling}
                           onChange={() => void handleToggleEnabled(item)}
                         />
-                      </td>
-                      <td className="py-3.5 text-right">
-                        <div className="flex justify-end gap-3">
+                        <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            className="text-xs text-primary hover:underline"
+                            className="btn-secondary btn-compact"
                             onClick={() => openEdit(item)}
                           >
                             编辑
                           </button>
                           <button
                             type="button"
-                            className="text-xs text-destructive hover:underline"
+                            className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
                             onClick={() => setDeleteTarget(item)}
                           >
                             删除
                           </button>
                         </div>
-                      </td>
-                    </tr>
+                      </div>
+                    </div>
                   )
                 })}
-              </tbody>
-            </table>
+              </div>
+            ) : (
+              <div className="data-table-wrap">
+                <table className="data-table min-w-[700px]">
+                  <thead className="data-table-head">
+                    <tr>
+                      <th className="px-4 py-2.5 font-medium">商品中文名</th>
+                      <th className="px-3 py-2.5 font-medium">物品 ID</th>
+                      <th className="px-3 py-2.5 font-medium">所需积分</th>
+                      <th className="px-3 py-2.5 font-medium">排序</th>
+                      <th className="px-3 py-2.5 font-medium">启用</th>
+                      <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {filteredItems.map((item) => {
+                      const toggling = togglingId === item.id
+                      return (
+                        <tr key={item.id} className="transition-colors hover:bg-hover">
+                          <td className="px-4 py-3 font-medium text-foreground">{item.name}</td>
+                          <td className="px-3 py-3 font-mono text-xs text-muted-foreground">
+                            {item.item_id}
+                          </td>
+                          <td className="px-3 py-3 font-medium tabular-nums text-foreground">
+                            {item.points_cost.toLocaleString('zh-CN')}
+                          </td>
+                          <td className="px-3 py-3 text-muted-foreground tabular-nums">{item.sort_order}</td>
+                          <td className="px-3 py-3">
+                            <ToggleSwitch
+                              checked={item.enabled}
+                              disabled={toggling}
+                              onChange={() => void handleToggleEnabled(item)}
+                            />
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="inline-flex justify-end gap-1.5">
+                              <button
+                                type="button"
+                                className="btn-secondary btn-compact"
+                                onClick={() => openEdit(item)}
+                              >
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+                                onClick={() => setDeleteTarget(item)}
+                              >
+                                删除
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </div>

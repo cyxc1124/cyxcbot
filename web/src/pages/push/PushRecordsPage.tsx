@@ -1,29 +1,29 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { getPushQueueItem } from '../../api/client'
 import type { PushCategory, PushRecordListResponse, PushSettings } from '../../api/types'
-import { useQueryClient } from '@tanstack/react-query'
-import { keys } from './queries'
-import { PushActionDialog } from './PushActionDialog'
-import { usePushAction } from './usePushAction'
+import { Icon } from '../../components/Icon'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { Pagination } from '../../components/Pagination'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
-import { useRecords } from './usePushQueries'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
+import { PushActionDialog } from './PushActionDialog'
 import {
   CATEGORY_OPTIONS,
   batchStatusMeta,
   channelLabel,
-  eventTypeLabel,
   isRecordExpired,
   outcomeMeta,
-  platformLabel,
+  pushSourceLabel,
   targetStatusMeta,
   targetTypeLabel,
 } from './pushHelpers'
+import { keys } from './queries'
+import { usePushAction } from './usePushAction'
+import { useRecords } from './usePushQueries'
 
 const PAGE_SIZE = 20
 
@@ -76,7 +76,7 @@ export function PushRecordsPage() {
     void refresh()
   }
 
-  const handleSearch = (event: React.FormEvent) => {
+  const handleSearch = (event: FormEvent) => {
     event.preventDefault()
     cancelDetail()
     setAppliedSearch(searchInput.trim())
@@ -133,17 +133,18 @@ export function PushRecordsPage() {
   const records = data?.items ?? []
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold text-foreground">发送记录</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            区分自动推送与人工补发，追踪每条消息的送达、部分完成、失败、中止、忽略及失效原因。
-          </p>
+    <div className="space-y-4">
+      <div>
+        <div className="flex items-center justify-between gap-2 sm:gap-3">
+          <h2 className="page-title shrink-0">发送记录</h2>
+          <button type="button" className="btn-secondary btn-compact shrink-0" onClick={refreshRecords}>
+            <Icon name="refresh" className="size-3.5" />
+            刷新记录
+          </button>
         </div>
-        <button type="button" className="btn-secondary" onClick={refreshRecords}>
-          刷新记录
-        </button>
+        <p className="page-subtitle">
+          区分自动推送与人工补发，追踪每条消息的送达、部分完成、失败、中止、忽略及失效原因。
+        </p>
       </div>
 
       <PushActionDialog action={action} stale={listFailed || !settings ||
@@ -156,15 +157,18 @@ export function PushRecordsPage() {
       />
 
       {batches.length > 0 && (
-        <section className="card space-y-3">
-          <h3 className="text-sm font-semibold text-foreground">最近人工补发批次</h3>
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        <section className="space-y-2.5">
+          <div className="flex items-center gap-2">
+            <h3 className="section-title">最近人工补发批次</h3>
+            <span className="count-chip">{Math.min(batches.length, 6)}</span>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))] xl:grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))]">
             {batches.slice(0, 6).map((batch) => {
               const meta = batchStatusMeta(batch.status, batch.execution_phase)
               return (
                 <div
                   key={batch.id}
-                  className="rounded-xl border border-border bg-background/60 px-3 py-2.5 text-xs space-y-1"
+                  className="record-card space-y-1.5 px-3.5 py-3 text-xs tabular-nums"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-foreground">批次 #{batch.id}</span>
@@ -173,11 +177,11 @@ export function PushRecordsPage() {
                   <p className="text-muted-foreground">
                     共 {batch.total_items} 条 · 完成 {batch.completed_items} · 失败/待续 {batch.failed_items} · 中止 {batch.aborted_items}
                   </p>
-                  <p className="text-muted-foreground">
+                  <p className="text-muted-foreground wrap-anywhere">
                     {formatDateTime(batch.created_at)} · {batch.created_by || '管理员'}
                   </p>
                   {batch.error && (
-                    <p className="text-amber-700 dark:text-amber-300 break-words">{batch.error}</p>
+                    <p className="text-[var(--status-warning-fg)] wrap-anywhere">{batch.error}</p>
                   )}
                 </div>
               )
@@ -188,14 +192,17 @@ export function PushRecordsPage() {
 
       {error && <LoadErrorBanner message={error} onRetry={refreshRecords} />}
 
-      <form onSubmit={handleSearch} className="card grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        <div>
-          <label htmlFor="rec-trigger" className="label text-xs">
+      <form
+        onSubmit={handleSearch}
+        className="card grid grid-cols-2 gap-2.5 p-3 sm:grid-cols-3 sm:p-4 lg:grid-cols-[repeat(3,minmax(0,1fr))_minmax(0,1.25fr)_auto]"
+      >
+        <div className="min-w-0">
+          <label htmlFor="rec-trigger" className="mb-1 block text-xs font-medium text-muted-foreground">
             触发方式
           </label>
           <select
             id="rec-trigger"
-            className="input"
+            className="input min-h-9 px-2 py-1.5 text-xs dark:scheme-dark sm:px-3"
             value={triggerMode}
             onChange={(e) => {
               setTriggerMode(e.target.value)
@@ -208,13 +215,13 @@ export function PushRecordsPage() {
           </select>
         </div>
 
-        <div>
-          <label htmlFor="rec-outcome" className="label text-xs">
+        <div className="min-w-0">
+          <label htmlFor="rec-outcome" className="mb-1 block text-xs font-medium text-muted-foreground">
             处理结果
           </label>
           <select
             id="rec-outcome"
-            className="input"
+            className="input min-h-9 px-2 py-1.5 text-xs dark:scheme-dark sm:px-3"
             value={outcome}
             onChange={(e) => {
               setOutcome(e.target.value)
@@ -231,13 +238,13 @@ export function PushRecordsPage() {
           </select>
         </div>
 
-        <div>
-          <label htmlFor="rec-category" className="label text-xs">
+        <div className="min-w-0">
+          <label htmlFor="rec-category" className="mb-1 block text-xs font-medium text-muted-foreground">
             分类
           </label>
           <select
             id="rec-category"
-            className="input"
+            className="input min-h-9 px-2 py-1.5 text-xs dark:scheme-dark sm:px-3"
             value={category}
             onChange={(e) => {
               setCategory(e.target.value as PushCategory)
@@ -252,22 +259,25 @@ export function PushRecordsPage() {
           </select>
         </div>
 
-        <div>
-          <label htmlFor="rec-search" className="label text-xs">
+        <div className="min-w-0 sm:col-span-2 lg:col-span-1">
+          <label htmlFor="rec-search" className="mb-1 block text-xs font-medium text-muted-foreground">
             作者 / 房间 / 摘要
           </label>
-          <input
-            id="rec-search"
-            type="text"
-            className="input"
-            placeholder="关键词筛选"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-          />
+          <div className="relative">
+            <Icon name="search" className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-icon-muted" />
+            <input
+              id="rec-search"
+              type="text"
+              className="input min-h-9 py-1.5 pl-8 text-xs"
+              placeholder="关键词筛选"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+            />
+          </div>
         </div>
 
-        <div className="flex items-end">
-          <button type="submit" className="btn-primary w-full">
+        <div className="col-span-2 flex items-end sm:col-span-1">
+          <button type="submit" className="btn-primary min-h-9 w-full px-4 py-1.5 text-xs lg:w-auto">
             筛选
           </button>
         </div>
@@ -276,7 +286,7 @@ export function PushRecordsPage() {
       {loading && <PageLoading />}
 
       {data && !listFailed && records.length === 0 ? (
-        <div className="card py-10 text-center text-sm text-muted-foreground">
+        <div className="card py-12 text-center text-sm text-muted-foreground">
           暂无匹配的发送记录。
         </div>
       ) : (
@@ -286,26 +296,29 @@ export function PushRecordsPage() {
             const ignored = rec.action === 'ignore'
             const isExpired = !ignored && isRecordExpired(rec.outcome, rec.queue_item_status)
             return (
-              <article key={rec.id} className="card space-y-3">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
+              <article key={rec.id} className="card space-y-3 p-4">
+                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className={rec.trigger_mode === 'manual' ? 'badge-info' : 'badge-neutral'}>
                         {rec.trigger_mode === 'manual' ? '人工处理' : '自动推送'}
                       </span>
                       <span className={outMeta.className}>{outMeta.label}</span>
-                      <span className="badge-neutral">{platformLabel(rec.platform)}</span>
-                      <span className="badge-neutral">{eventTypeLabel(rec.event_type)}</span>
+                      <span className="badge-neutral max-w-full whitespace-normal wrap-anywhere">
+                        {pushSourceLabel(rec.platform, rec.event_type)}
+                      </span>
                       {rec.batch_id && (
-                        <span className="text-xs text-muted-foreground">批次 #{rec.batch_id}</span>
+                        <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                          批次 #{rec.batch_id}
+                        </span>
                       )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                      <span className="font-semibold text-foreground">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums">
+                      <span className="text-sm font-semibold text-foreground wrap-anywhere">
                         {rec.source_name || rec.source_key}
                       </span>
                       <span>时间：{formatDateTime(rec.created_at)}</span>
-                      <span>操作者：{rec.actor || 'system'}</span>
+                      <span className="wrap-anywhere">操作者：{rec.actor || 'system'}</span>
                       {ignored ? (
                         <span>本次忽略 {rec.target_total} 个目标</span>
                       ) : (
@@ -320,7 +333,7 @@ export function PushRecordsPage() {
                           href={rec.source_url}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="font-medium text-primary hover:underline"
+                          className="link-inline"
                         >
                           查看原文
                         </a>
@@ -328,11 +341,11 @@ export function PushRecordsPage() {
                     </div>
                   </div>
 
-                  <div className="shrink-0">
+                  <div className="min-w-0 empty:hidden sm:max-w-[40%]">
                     {rec.can_re_release && !isExpired ? (
                       <button
                         type="button"
-                        className="btn-primary min-h-9 px-3 py-1.5 text-xs"
+                        className="btn-primary btn-compact"
                         disabled={listFailed || !settings || !!action.pending || loadingRecordId === rec.id}
                         aria-busy={loadingRecordId === rec.id}
                         onClick={() => void openReRelease(rec.id, rec.queue_item_id)}
@@ -340,7 +353,9 @@ export function PushRecordsPage() {
                         {loadingRecordId === rec.id ? '读取中…' : '再次放行'}
                       </button>
                     ) : rec.re_release_blocked_reason ? (
-                      <span className="badge-neutral">{rec.re_release_blocked_reason}</span>
+                      <span className="badge-neutral max-w-full whitespace-normal wrap-anywhere">
+                        {rec.re_release_blocked_reason}
+                      </span>
                     ) : isExpired ? (
                       <span className="badge-neutral">已失效，不可放行</span>
                     ) : null}
@@ -348,38 +363,40 @@ export function PushRecordsPage() {
                 </div>
 
                 {rec.targets_incomplete && (
-                  <p className="text-xs text-amber-700 dark:text-amber-300">
+                  <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3 py-2 text-xs leading-5 text-[var(--status-warning-fg)]">
                     部分目标明细缺失或无法解析。统计保留原值，请先核实实际送达情况。
                   </p>
                 )}
                 {rec.summary && (
-                  <p className="text-sm text-foreground break-words whitespace-pre-wrap">{rec.summary}</p>
+                  <p className="text-sm leading-6 text-body wrap-anywhere whitespace-pre-wrap">{rec.summary}</p>
                 )}
 
                 {rec.reason && (
-                  <p className="rounded-xl bg-secondary/60 px-3 py-2 text-xs text-muted-foreground break-words">
+                  <p className="rounded-[9px] border border-border bg-surface-subtle px-3 py-2 text-xs leading-5 text-muted-foreground wrap-anywhere">
                     原因：{rec.reason}
                   </p>
                 )}
 
                 {rec.targets.length > 0 && (
-                  <div className="flex flex-wrap gap-2 pt-1">
+                  <div className="flex flex-wrap gap-2 border-t border-border/70 pt-2.5">
                     {rec.targets.map((target, index) => {
                       const tMeta = targetStatusMeta(target.status)
                       return (
                         <span
                           key={`${target.target_type}-${target.target_id}-${index}`}
-                          className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-border px-2.5 py-1 text-xs"
+                          className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-[8px] border border-border bg-surface-subtle px-2.5 py-1 text-xs"
                         >
                           <span className="font-mono text-foreground break-all">
                             [{channelLabel(target.channel)}] {targetTypeLabel(target.target_type)} {target.target_id}
                           </span>
                           <span className={tMeta.className}>{ignored && '忽略前'}{tMeta.label}</span>
                           {(target.total_parts || target.part_progress > 0) && (
-                            <span>分段进度：{target.part_progress}{target.total_parts ? ` / ${target.total_parts}` : ''}</span>
+                            <span className="text-muted-foreground tabular-nums">
+                              分段进度：{target.part_progress}{target.total_parts ? ` / ${target.total_parts}` : ''}
+                            </span>
                           )}
                           {target.error && (
-                            <span className="text-red-600 dark:text-red-400 break-words">({target.error})</span>
+                            <span className="text-[var(--status-danger-fg)] wrap-anywhere">({target.error})</span>
                           )}
                         </span>
                       )

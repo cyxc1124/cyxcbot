@@ -30,8 +30,8 @@ export function GroupTags({
         return (
           <span
             key={groupId}
-            className={`inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted text-foreground border-input bg-secondary text-foreground ${
-              compact ? 'px-2 py-0.5 text-xs' : 'px-2.5 py-1 text-xs'
+            className={`inline-flex max-w-full items-center gap-1 rounded-[5px] border border-border bg-muted text-foreground ${
+              compact ? 'px-1.5 py-0.5 text-xs' : 'px-2 py-0.5 text-xs'
             }`}
             title={hasName ? `群号 ${groupId}` : undefined}
           >

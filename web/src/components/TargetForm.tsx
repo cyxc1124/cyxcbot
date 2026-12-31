@@ -35,16 +35,18 @@ export function TargetForm({
   onCancel,
 }: TargetFormProps) {
   return (
-    <div className="space-y-4">
-      <h3 className="text-lg font-semibold text-foreground">
-        {editingId ? '编辑订阅' : '新建订阅'}
-      </h3>
-      <form onSubmit={onSubmit} className="space-y-4">
+    <div className="space-y-5">
+      <div className="border-b border-border pb-3">
+        <h3 className="text-[17px] leading-6 font-semibold text-foreground">
+          {editingId ? '编辑订阅' : '新建订阅'}
+        </h3>
+      </div>
+      <form onSubmit={onSubmit} className="space-y-5">
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
             <label className="label">{idLabel}</label>
             <input
-              className="input"
+              className="input font-mono"
               value={form.id}
               onChange={(e) => {
                 const id = e.target.value
@@ -67,7 +69,7 @@ export function TargetForm({
               placeholder={`留空将自动从 ${nameSource} 获取`}
             />
             {!editingId ? (
-              <p className="mt-1 text-xs text-muted-foreground">
+              <p className="mt-1.5 text-xs text-muted-foreground">
                 {type === 'dynamic'
                   ? 'UID 无效且未填写名称时无法保存'
                   : type === 'x'
@@ -75,7 +77,7 @@ export function TargetForm({
                     : '房间号无效且未填写名称时无法保存'}
               </p>
             ) : (
-              <p className="mt-1 text-xs text-muted-foreground">
+              <p className="mt-1.5 text-xs text-muted-foreground">
                 修改 {idLabel} 后将清空名称并重新从 {nameSource} 获取
               </p>
             )}
@@ -102,29 +104,31 @@ export function TargetForm({
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-6">
-          <div className="inline-flex items-center gap-2">
-            <span className="text-sm text-muted-foreground">启用订阅</span>
-            <ToggleSwitch
-              checked={form.enabled}
-              disabled={saving}
-              onChange={(checked) => setForm((f) => ({ ...f, enabled: checked }))}
-            />
+        <div className="rounded-[10px] border border-border bg-surface-subtle p-3.5">
+          <div className="flex flex-wrap items-center gap-6">
+            <div className="inline-flex items-center gap-2.5">
+              <span className="text-sm font-medium text-foreground">启用订阅</span>
+              <ToggleSwitch
+                checked={form.enabled}
+                disabled={saving}
+                onChange={(checked) => setForm((f) => ({ ...f, enabled: checked }))}
+              />
+            </div>
+            <div className="inline-flex items-center gap-2.5">
+              <span className="text-sm font-medium text-foreground">@全体成员</span>
+              <ToggleSwitch
+                checked={form.at_all}
+                disabled={saving}
+                onChange={(checked) => setForm((f) => ({ ...f, at_all: checked }))}
+              />
+            </div>
           </div>
-          <div className="inline-flex items-center gap-2">
-            <span className="text-sm text-muted-foreground">@全体成员</span>
-            <ToggleSwitch
-              checked={form.at_all}
-              disabled={saving}
-              onChange={(checked) => setForm((f) => ({ ...f, at_all: checked }))}
-            />
-          </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            @全体成员仅对群组生效；好友推送不支持 @全体，需机器人为群管理员时群组 @ 才生效。
+          </p>
         </div>
-        <p className="text-xs text-muted-foreground">
-          @全体成员仅对群组生效；好友推送不支持 @全体，需机器人为群管理员时群组 @ 才生效
-        </p>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
           <button type="submit" className="btn-primary" disabled={saving}>
             {saving ? '保存中…' : '保存'}
           </button>

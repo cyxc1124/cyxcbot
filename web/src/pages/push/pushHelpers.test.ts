@@ -10,6 +10,7 @@ import {
   ignoreFeedback,
   isRecordExpired,
   outcomeMeta,
+  pushSourceLabel,
   reconcileSelection,
   removedSelectionCount,
   releaseFeedback,
@@ -18,6 +19,16 @@ import {
   toggleSelectedItem,
   validatePushSettingsInput,
 } from './pushHelpers'
+
+it.each([
+  ['bilibili', 'dynamic', 'B 站动态'],
+  ['x', 'tweet', 'X 推文'],
+  ['bilibili', 'pinned', 'B 站 · 置顶变更'],
+  ['bilibili', 'live_end', 'B 站 · 直播下播'],
+  ['other', 'new_event', 'other · new_event'],
+])('shows the platform once for %s / %s', (platform, type, text) => {
+  expect(pushSourceLabel(platform, type)).toBe(text)
+})
 
 function replay(status: string): PushReleaseResponse {
   return {

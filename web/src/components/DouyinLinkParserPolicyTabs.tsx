@@ -24,20 +24,16 @@ import { ToggleSwitch } from './ToggleSwitch'
 
 function Hint({ scope }: { scope: 'group' | 'user' }) {
   return (
-    <div className="space-y-1">
-      <p className="text-sm text-muted-foreground">
+    <div className="space-y-1 text-xs leading-5 text-muted-foreground">
+      <p>
         在下方为每个{scope === 'group' ? '群' : '好友'}单独开启抖音链接解析；关闭时不解析。
         未配置 Cookie 时仍会尝试游客态解析；建议在「抖音 → 账号」配置以提高成功率。
       </p>
       {scope === 'group' && (
-        <p className="text-sm text-muted-foreground">
-          仅显示已启用「群消息」的群；关闭群消息的群不会响应任何消息，也无法配置。
-        </p>
+        <p>仅显示已启用「群消息」的群；关闭群消息的群不会响应任何消息，也无法配置。</p>
       )}
       {scope === 'user' && (
-        <p className="text-sm text-muted-foreground">
-          仅显示已启用「好友消息」的好友；关闭好友消息的用户不会响应任何指令，也无法配置。
-        </p>
+        <p>仅显示已启用「好友消息」的好友；关闭好友消息的用户不会响应任何指令，也无法配置。</p>
       )}
     </div>
   )
@@ -103,60 +99,65 @@ export function DouyinLinkParserGroupPolicyTab() {
       <Hint scope="group" />
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
       {listStatus !== 'ok' && !error && (
-        <p className={`text-sm ${listStatus === 'offline' ? 'text-muted-foreground' : 'text-amber-600 dark:text-amber-400'}`}>
+        <p className={`rounded-[9px] px-3 py-2 text-xs ${listStatus === 'offline' ? 'bg-surface-subtle text-muted-foreground' : 'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'}`}>
           {listStatus === 'offline'
             ? '当前未连接 OneBot；已缓存的官方群可直接配置，官方 QQ 无需连接 OneBot。'
             : 'OneBot 群列表不完整，OneBot 策略只读；已缓存的官方群仍可配置。'}
         </p>
       )}
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[480px] text-left text-sm">
-          <thead>
-            <tr className="border-b border-border text-muted-foreground">
-              <th className="pb-3 pr-4 font-medium">群名称</th>
-              <th className="pb-3 pr-4 font-medium">群号 / OpenID</th>
-              <th className="pb-3 pr-4 font-medium">来源</th>
-              <th className="pb-3 font-medium">抖音链接</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((item) => {
-              const saving = savingIds.has(item.group_id)
-              return (
-                <tr key={item.group_id} className="border-b border-border last:border-0">
-                  <td className="py-3.5 pr-4 font-medium text-foreground">
-                    {item.group_name ?? '—'}
-                  </td>
-                  <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">
-                    {item.group_id}
-                  </td>
-                  <td className="py-3.5 pr-4 text-xs text-muted-foreground">
-                    {item.source === 'official' ? '官方 QQ' : 'OneBot'}
-                  </td>
-                  <td className="py-3.5">
-                    <div className="inline-flex items-center gap-2">
-                      <span
-                        className={`text-xs ${item.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}
-                      >
-                        {item.enabled ? '已启用' : '已关闭'}
+      {items.length === 0 && !error ? (
+        <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
+          暂无可配置的群
+        </p>
+      ) : (
+        <div className="data-table-wrap">
+          <table className="data-table min-w-[480px]">
+            <thead className="data-table-head">
+              <tr>
+                <th className="px-4 py-2.5 font-medium">群名称</th>
+                <th className="px-3 py-2.5 font-medium">群号 / OpenID</th>
+                <th className="px-3 py-2.5 font-medium">来源</th>
+                <th className="px-4 py-2.5 text-right font-medium">抖音链接</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {items.map((item) => {
+                const saving = savingIds.has(item.group_id)
+                return (
+                  <tr key={item.group_id} className="transition-colors hover:bg-hover">
+                    <td className="px-4 py-3 font-medium text-foreground">
+                      {item.group_name ?? '—'}
+                    </td>
+                    <td className="px-3 py-3 font-mono text-xs text-muted-foreground">
+                      {item.group_id}
+                    </td>
+                    <td className="px-3 py-3">
+                      <span className="badge-neutral text-[10px]">
+                        {item.source === 'official' ? '官方 QQ' : 'OneBot'}
                       </span>
-                      <ToggleSwitch
-                        checked={item.enabled}
-                        disabled={!(item.editable ?? listAvailable)}
-                        busy={saving}
-                        onChange={(checked) => void handleToggle(item.group_id, checked)}
-                      />
-                    </div>
-                  </td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
-        {items.length === 0 && !error && (
-          <p className="py-6 text-sm text-muted-foreground">暂无可配置的群</p>
-        )}
-      </div>
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center gap-2">
+                        <span
+                          className={`text-xs font-medium ${item.enabled ? 'text-[var(--status-success-fg)]' : 'text-muted-foreground'}`}
+                        >
+                          {item.enabled ? '已启用' : '已关闭'}
+                        </span>
+                        <ToggleSwitch
+                          checked={item.enabled}
+                          disabled={!(item.editable ?? listAvailable)}
+                          busy={saving}
+                          onChange={(checked) => void handleToggle(item.group_id, checked)}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }
@@ -221,60 +222,65 @@ export function DouyinLinkParserUserPolicyTab() {
       <Hint scope="user" />
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
       {listStatus !== 'ok' && !error && (
-        <p className={`text-sm ${listStatus === 'offline' ? 'text-muted-foreground' : 'text-amber-600 dark:text-amber-400'}`}>
+        <p className={`rounded-[9px] px-3 py-2 text-xs ${listStatus === 'offline' ? 'bg-surface-subtle text-muted-foreground' : 'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'}`}>
           {listStatus === 'offline'
             ? '当前未连接 OneBot；已缓存的官方用户可直接配置，官方 QQ 无需连接 OneBot。'
             : 'OneBot 好友列表不完整，OneBot 策略只读；已缓存的官方用户仍可配置。'}
         </p>
       )}
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[480px] text-left text-sm">
-          <thead>
-            <tr className="border-b border-border text-muted-foreground">
-              <th className="pb-3 pr-4 font-medium">昵称</th>
-              <th className="pb-3 pr-4 font-medium">QQ / OpenID</th>
-              <th className="pb-3 pr-4 font-medium">来源</th>
-              <th className="pb-3 font-medium">抖音链接</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((item) => {
-              const saving = savingIds.has(item.user_id)
-              return (
-                <tr key={item.user_id} className="border-b border-border last:border-0">
-                  <td className="py-3.5 pr-4 font-medium text-foreground">
-                    {item.nickname ?? item.name ?? '—'}
-                  </td>
-                  <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">
-                    {item.user_id}
-                  </td>
-                  <td className="py-3.5 pr-4 text-xs text-muted-foreground">
-                    {item.source === 'official' ? '官方 QQ' : 'OneBot'}
-                  </td>
-                  <td className="py-3.5">
-                    <div className="inline-flex items-center gap-2">
-                      <span
-                        className={`text-xs ${item.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}
-                      >
-                        {item.enabled ? '已启用' : '已关闭'}
+      {items.length === 0 && !error ? (
+        <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
+          暂无可配置的好友
+        </p>
+      ) : (
+        <div className="data-table-wrap">
+          <table className="data-table min-w-[480px]">
+            <thead className="data-table-head">
+              <tr>
+                <th className="px-4 py-2.5 font-medium">昵称</th>
+                <th className="px-3 py-2.5 font-medium">QQ / OpenID</th>
+                <th className="px-3 py-2.5 font-medium">来源</th>
+                <th className="px-4 py-2.5 text-right font-medium">抖音链接</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {items.map((item) => {
+                const saving = savingIds.has(item.user_id)
+                return (
+                  <tr key={item.user_id} className="transition-colors hover:bg-hover">
+                    <td className="px-4 py-3 font-medium text-foreground">
+                      {item.nickname ?? item.name ?? '—'}
+                    </td>
+                    <td className="px-3 py-3 font-mono text-xs text-muted-foreground">
+                      {item.user_id}
+                    </td>
+                    <td className="px-3 py-3">
+                      <span className="badge-neutral text-[10px]">
+                        {item.source === 'official' ? '官方 QQ' : 'OneBot'}
                       </span>
-                      <ToggleSwitch
-                        checked={item.enabled}
-                        disabled={!(item.editable ?? listAvailable)}
-                        busy={saving}
-                        onChange={(checked) => void handleToggle(item.user_id, checked)}
-                      />
-                    </div>
-                  </td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
-        {items.length === 0 && !error && (
-          <p className="py-6 text-sm text-muted-foreground">暂无可配置的好友</p>
-        )}
-      </div>
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center gap-2">
+                        <span
+                          className={`text-xs font-medium ${item.enabled ? 'text-[var(--status-success-fg)]' : 'text-muted-foreground'}`}
+                        >
+                          {item.enabled ? '已启用' : '已关闭'}
+                        </span>
+                        <ToggleSwitch
+                          checked={item.enabled}
+                          disabled={!(item.editable ?? listAvailable)}
+                          busy={saving}
+                          onChange={(checked) => void handleToggle(item.user_id, checked)}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }

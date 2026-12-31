@@ -4,40 +4,52 @@ import { useMountAsync } from '../hooks/useMountAsync'
 import { createRetryHandler } from '../utils/retryLoad'
 import { getAbout } from '../api/client'
 import type { AboutInfo } from '../api/types'
+import { Icon } from '../components/Icon'
 import { LoadErrorBanner } from '../components/LoadErrorBanner'
 import { PageLoading } from '../components/LoadingSpinner'
 import { formatApiError } from '../utils/apiError'
 
 const WEB_BUILD_TIME = import.meta.env.VITE_BUILD_TIME
 
-type BadgeColor = 'amber' | 'emerald' | 'slate'
+const PROJECT_LINKS = [
+  { label: 'GitHub 仓库', href: 'https://github.com/cyxc1124/cyxcbot', icon: 'globe' as const },
+  { label: '使用文档', href: 'https://cyxc1124.github.io/cyxcbot/', icon: 'document' as const },
+  { label: '反馈问题', href: 'https://github.com/cyxc1124/cyxcbot/issues', icon: 'messages' as const },
+]
 
-const BADGE_COLORS: Record<BadgeColor, string> = {
-  amber: 'bg-amber-500/15 text-amber-600 dark:text-amber-400',
-  emerald: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400',
-  slate: 'bg-slate-500/15 text-slate-600 dark:text-slate-400',
+type BadgeTone = 'warning' | 'success' | 'neutral'
+
+const BADGE_CLASS: Record<BadgeTone, string> = {
+  warning: 'badge-warning',
+  success: 'badge-success',
+  neutral: 'badge-neutral',
 }
 
-interface InfoRowProps {
+function InfoRow({
+  label,
+  value,
+  hint,
+  badge,
+}: {
   label: string
   value: string
   hint?: string
-  badge?: { label: string; color: BadgeColor }
-}
-
-function InfoRow({ label, value, hint, badge }: InfoRowProps) {
+  badge?: { label: string; tone: BadgeTone }
+}) {
   return (
-    <div className="border-b border-border py-4 last:border-0 border-border">
-      <dt className="text-sm font-medium text-muted-foreground">{label}</dt>
-      <dd className="mt-1 flex flex-wrap items-center gap-2">
-        <span className="text-base font-medium text-foreground">{value}</span>
-        {badge && (
-          <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${BADGE_COLORS[badge.color]}`}>
-            {badge.label}
-          </span>
-        )}
+    <div className="flex flex-col gap-1 border-b border-border py-3 last:border-0 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
+      <dt className="shrink-0 text-xs font-medium text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 text-left sm:text-right">
+        <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
+          <span className="break-words text-sm font-medium text-foreground">{value}</span>
+          {badge && (
+            <span className={`${BADGE_CLASS[badge.tone]} text-[11px]`}>
+              {badge.label}
+            </span>
+          )}
+        </div>
+        {hint && <p className="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">{hint}</p>}
       </dd>
-      {hint && <p className="mt-1 text-xs text-muted-foreground">{hint}</p>}
     </div>
   )
 }
@@ -49,11 +61,11 @@ function formatBuildTime(iso: string | null | undefined): string | null {
   return date.toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
 }
 
-function getVersionBadge(about: AboutInfo | null): { label: string; color: BadgeColor } | undefined {
+function getVersionBadge(about: AboutInfo | null): { label: string; tone: BadgeTone } | undefined {
   if (!about) return undefined
-  if (about.git_branch === 'develop') return { label: '开发版', color: 'amber' }
-  if (about.git_tag) return { label: '正式版', color: 'emerald' }
-  if (about.build_version === 'dev') return { label: '本地开发', color: 'slate' }
+  if (about.git_branch === 'develop') return { label: '开发版', tone: 'warning' }
+  if (about.git_tag) return { label: '正式版', tone: 'success' }
+  if (about.build_version === 'dev') return { label: '本地开发', tone: 'neutral' }
   return undefined
 }
 
@@ -83,7 +95,7 @@ export function AboutPage() {
 
   useMountAsync(load)
 
-  // ponytail: refetch once after 3s to pick up async update check result
+  // refetch once after 3s to pick up async update check result
   useEffect(() => {
     const timer = setTimeout(() => {
       getAbout().then(setAbout).catch(() => {})
@@ -111,54 +123,94 @@ export function AboutPage() {
     return parts.join(' · ') || undefined
   })()
 
+  const versionBadge = getVersionBadge(about)
+
   return (
-    <div className="mx-auto max-w-2xl space-y-6">
+    <div className="max-w-4xl space-y-5">
       <div>
-        <h2 className="text-2xl font-bold text-foreground">关于</h2>
-        <p className="mt-1 text-sm text-muted-foreground">机器草 Web 管理面板</p>
+        <h2 className="page-title">关于机器草</h2>
+        <p className="page-subtitle">机器草 Web 管理面板与运行环境信息</p>
       </div>
 
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
-      <div className="card">
-        <div className="mb-6 flex items-center gap-4">
-          <img src="/brand-avatar.png" alt="机器草头像" className="size-14 shrink-0 rounded-2xl border border-border" width={56} height={56} />
-          <div>
-            <h3 className="flex items-center gap-2 text-lg font-semibold text-foreground">
-              <span>{about?.app_name ?? '机器草'}</span>
-              {about?.update_available && about?.update_url && (
+      <div className="card flex flex-wrap items-center gap-4">
+        <img
+          src="/brand-avatar.png"
+          alt="机器草头像"
+          className="size-16 shrink-0 rounded-2xl border border-border bg-background object-contain"
+          width={64}
+          height={64}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-[20px] leading-6 font-semibold tracking-[-0.02em] text-foreground">
+              {about?.app_name ?? '机器草'}
+            </h3>
+            {versionBadge && (
+              <span className={BADGE_CLASS[versionBadge.tone]}>{versionBadge.label}</span>
+            )}
+            {about?.update_available && about?.update_url && (
+              <a
+                href={about.update_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="badge-warning hover:underline"
+              >
+                有新版本
+              </a>
+            )}
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">
+            cyxcbot Web Admin · 多平台监控与机器人管理控制台
+          </p>
+        </div>
+      </div>
+
+      <div className="grid gap-4 md:grid-cols-2">
+        <section className="card space-y-3" aria-labelledby="about-links-heading">
+          <h3 id="about-links-heading" className="section-title">项目链接</h3>
+          <ul className="divide-y divide-border">
+            {PROJECT_LINKS.map((item) => (
+              <li key={item.href}>
                 <a
-                  href={about.update_url}
+                  href={item.href}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="rounded bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-600 hover:underline dark:text-amber-400"
+                  className="group flex min-h-11 items-center justify-between gap-3 py-2.5 text-sm font-medium text-foreground transition-colors hover:text-link"
                 >
-                  有新版本
+                  <span className="inline-flex items-center gap-2.5">
+                    <Icon name={item.icon} className="size-4 text-icon-muted group-hover:text-link" />
+                    {item.label}
+                  </span>
+                  <Icon name="arrow-up-right" className="size-3.5 text-icon-muted transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-link" />
                 </a>
-              )}
-            </h3>
-            <p className="text-sm text-muted-foreground">多平台监控管理界面</p>
-          </div>
-        </div>
+              </li>
+            ))}
+          </ul>
+        </section>
 
-        <dl>
-          <InfoRow
-            label="前端"
-            value={frontendLabel}
-            hint={webBuildTime ? `构建时间 ${webBuildTime}` : undefined}
-          />
-          <InfoRow
-            label="后端"
-            value={about?.backend_framework ?? '—'}
-            hint={about ? `Python ${about.python_version}` : undefined}
-          />
-          <InfoRow
-            label="版本信息"
-            value={about?.build_version ?? '—'}
-            badge={getVersionBadge(about)}
-            hint={versionHint}
-          />
-        </dl>
+        <section className="card space-y-2" aria-labelledby="about-env-heading">
+          <h3 id="about-env-heading" className="section-title">运行环境</h3>
+          <dl>
+            <InfoRow
+              label="版本信息"
+              value={about?.build_version ?? '—'}
+              badge={versionBadge}
+              hint={versionHint}
+            />
+            <InfoRow
+              label="后端"
+              value={about?.backend_framework ?? '—'}
+              hint={about ? `Python ${about.python_version}` : undefined}
+            />
+            <InfoRow
+              label="前端"
+              value={frontendLabel}
+              hint={webBuildTime ? `构建时间 ${webBuildTime}` : undefined}
+            />
+          </dl>
+        </section>
       </div>
     </div>
   )

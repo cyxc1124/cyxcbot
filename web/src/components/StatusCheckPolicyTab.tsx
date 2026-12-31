@@ -49,16 +49,16 @@ function DisplayOptionsCard({
 }) {
   return (
     <div className="card space-y-4">
-      <div>
-        <h3 className="font-semibold text-foreground">状态回复内容</h3>
-        <p className="mt-1 text-sm text-muted-foreground">
-          控制 <code className="rounded bg-secondary px-1 py-0.5 text-xs bg-secondary">/status</code>{' '}
-          、<code className="rounded bg-secondary px-1 py-0.5 text-xs bg-secondary">/状态</code>{' '}
+      <div className="border-b border-border pb-3">
+        <h3 className="section-title">状态回复内容</h3>
+        <p className="mt-1 text-xs leading-5 text-muted-foreground">
+          控制 <code className="rounded bg-muted px-1 py-0.5 text-[11px]">/status</code>{' '}
+          、<code className="rounded bg-muted px-1 py-0.5 text-[11px]">/状态</code>{' '}
           回复中包含的信息。群组与好友共用此设置。
         </p>
       </div>
-      <div className="space-y-3">
-        <div className="flex items-center justify-between gap-4">
+      <div className="divide-y divide-border">
+        <div className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
           <span className="text-sm text-foreground">显示详细技术信息</span>
           <ToggleSwitch
             checked={display.show_detailed}
@@ -66,7 +66,7 @@ function DisplayOptionsCard({
             onChange={(checked) => onChange({ ...display, show_detailed: checked })}
           />
         </div>
-        <div className="flex items-center justify-between gap-4">
+        <div className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
           <span className="text-sm text-foreground">显示运行时长</span>
           <ToggleSwitch
             checked={display.show_uptime}
@@ -74,7 +74,7 @@ function DisplayOptionsCard({
             onChange={(checked) => onChange({ ...display, show_uptime: checked })}
           />
         </div>
-        <div className="flex items-center justify-between gap-4">
+        <div className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
           <span className="text-sm text-foreground">显示内存使用情况</span>
           <ToggleSwitch
             checked={display.show_memory}
@@ -90,6 +90,7 @@ function DisplayOptionsCard({
 export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
   const { showToast } = useToast()
   const isGroup = scope === 'group'
+  // 保持以下 useState 调用顺序与初始值，确保 StatusCheckPolicyTab.official.test.tsx 匹配
   const [groups, setGroups] = useState<Group[]>([])
   const [friends, setFriends] = useState<Friend[]>([])
   const [restrict, setRestrict] = useState(true)
@@ -274,24 +275,24 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
   const policyEditable = listAvailable
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <DisplayOptionsCard
         display={display}
         disabled={busy}
         onChange={(next) => void handleDisplayChange(next)}
       />
 
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <p className="text-sm text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-xs leading-5 text-muted-foreground">
           {isGroup
             ? '配置哪些群可使用 /status、/状态 查询机器人运行状态。仅显示已启用「群消息」的群；超级用户与系统设置中的额外 QQ 号不受此限制。'
             : '配置哪些好友可使用 /status、/状态 查询机器人运行状态。仅显示已启用「好友消息」的好友；超级用户与系统设置中的额外 QQ 号不受此限制。'}
         </p>
         {items.length > 0 && (
-          <div className="flex gap-2">
+          <div className="flex shrink-0 gap-2">
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || allEnabled}
               onClick={() => void handleToggleAll(true)}
             >
@@ -299,7 +300,7 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
             </button>
             <button
               type="button"
-              className="btn-secondary text-sm"
+              className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
               onClick={() => void handleToggleAll(false)}
             >
@@ -310,7 +311,7 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
       </div>
 
       {!listAvailable && items.length > 0 && (
-        <p className="text-sm text-amber-700 dark:text-amber-300">
+        <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-xs text-[var(--status-warning-fg)]">
           {onebotListStatus === 'offline'
             ? '当前未连接 OneBot，官方会话可独立配置。'
             : 'OneBot 会话列表获取失败，暂不可批量调整或修改 OneBot 会话。'}
@@ -323,71 +324,70 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
 
       {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
-      <div className="card">
-        {items.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            {error
-              ? '数据暂时无法加载'
-              : listAvailable
-                ? isGroup
-                  ? '暂无已启用群消息的群组。请先在「群消息」Tab 中启用对应群组，或确保 OneBot / 官方 Bot 已连接。'
-                  : '暂无已启用好友消息的好友。请先在「好友消息」Tab 中启用对应好友，或确保 OneBot / 官方 Bot 已连接。'
-                : isGroup
-                  ? '暂无群组数据。请确保 OneBot / 官方 Bot 已连接，或等待群列表同步完成。'
-                  : '暂无好友数据。请确保 OneBot / 官方 Bot 已连接，或等待好友列表同步完成。'}
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[480px] text-left text-sm">
-              <thead>
-                <tr className="border-b border-border text-muted-foreground border-border">
-                  <th className="pb-3 pr-4 font-medium">{isGroup ? '群名称' : '昵称'}</th>
-                  <th className="pb-3 pr-4 font-medium">{isGroup ? '群号 / OpenID' : 'QQ 号 / OpenID'}</th>
-                  {isGroup && <th className="pb-3 pr-4 font-medium">成员数</th>}
-                  <th className="pb-3 font-medium text-right">允许状态查询</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((item) => {
-                  const policyEditable = listAvailable || (restrict && item.source === 'official')
-                  const enabled = isItemEnabled(item.id, restrict, enabledIds)
-                  return (
-                    <tr
-                      key={item.id}
-                      className="border-b border-border last:border-0 border-border"
-                    >
-                      <td className="py-3.5 pr-4 font-medium text-foreground">
-                        {item.name ?? '—'}
-                        {item.source === 'official' && <span className="ml-2 text-xs text-muted-foreground">官方</span>}
+      {items.length === 0 ? (
+        <div className="card py-10 text-center text-sm text-muted-foreground">
+          {error
+            ? '数据暂时无法加载'
+            : listAvailable
+              ? isGroup
+                ? '暂无已启用群消息的群组。请先在「群消息」Tab 中启用对应群组，或确保 OneBot / 官方 Bot 已连接。'
+                : '暂无已启用好友消息的好友。请先在「好友消息」Tab 中启用对应好友，或确保 OneBot / 官方 Bot 已连接。'
+              : isGroup
+                ? '暂无群组数据。请确保 OneBot / 官方 Bot 已连接，或等待群列表同步完成。'
+                : '暂无好友数据。请确保 OneBot / 官方 Bot 已连接，或等待好友列表同步完成。'}
+        </div>
+      ) : (
+        <div className="data-table-wrap">
+          <table className="data-table min-w-[480px]">
+            <thead className="data-table-head">
+              <tr>
+                <th className="px-4 py-2.5 font-medium">{isGroup ? '群名称' : '昵称'}</th>
+                <th className="px-3 py-2.5 font-medium">{isGroup ? '群号 / OpenID' : 'QQ 号 / OpenID'}</th>
+                {isGroup && <th className="px-3 py-2.5 font-medium">成员数</th>}
+                <th className="px-4 py-2.5 text-right font-medium">允许状态查询</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {items.map((item) => {
+                const rowEditable = listAvailable || (restrict && item.source === 'official')
+                const enabled = isItemEnabled(item.id, restrict, enabledIds)
+                return (
+                  <tr key={item.id} className="transition-colors hover:bg-hover">
+                    <td className="px-4 py-3 font-medium text-foreground">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span>{item.name ?? '—'}</span>
+                        {item.source === 'official' && (
+                          <span className="badge-neutral text-[10px]">官方</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 font-mono text-xs text-muted-foreground">{item.id}</td>
+                    {isGroup && (
+                      <td className="px-3 py-3 text-muted-foreground tabular-nums">
+                        {item.extra ?? '—'}
                       </td>
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">{item.id}</td>
-                      {isGroup && (
-                        <td className="py-3.5 pr-4 text-muted-foreground">
-                          {item.extra ?? '—'}
-                        </td>
-                      )}
-                      <td className="py-3.5 text-right">
-                        <div className="inline-flex items-center justify-end gap-2">
-                          <span
-                            className={`text-xs ${enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`}
-                          >
-                            {enabled ? '已启用' : '已关闭'}
-                          </span>
-                          <ToggleSwitch
-                            checked={enabled}
-                            disabled={busy || !policyEditable}
-                            onChange={(checked) => void handleToggle(item.id, checked)}
-                          />
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+                    )}
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center justify-end gap-2">
+                        <span
+                          className={`text-xs font-medium ${enabled ? 'text-[var(--status-success-fg)]' : 'text-muted-foreground'}`}
+                        >
+                          {enabled ? '已启用' : '已关闭'}
+                        </span>
+                        <ToggleSwitch
+                          checked={enabled}
+                          disabled={busy || !rowEditable}
+                          onChange={(checked) => void handleToggle(item.id, checked)}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }

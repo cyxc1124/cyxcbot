@@ -1,4 +1,5 @@
 import { ConfirmDialog } from '../../components/ConfirmDialog'
+import { Icon } from '../../components/Icon'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
@@ -32,29 +33,29 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
   }
 
   return (
-    <div className="space-y-6">
-      <div className={`card space-y-5 ${embedded && !showForm ? 'min-h-112 lg:min-h-[calc(100dvh-14rem)]' : ''}`}>
-        <div className="flex flex-wrap items-start justify-between gap-3">
+    <div className="space-y-5">
+      <div className="card space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
           <div>
-            {!embedded && (
+            {!embedded ? (
               <>
-                <h3 className="font-semibold text-foreground">Rust 远控</h3>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  配置 Rust 服务器远控连接，并为每个服务器定义触发词。在已开启远控
-                  的群/好友中发送{' '}
-                  <code className="font-mono text-xs">@机器人 触发词 命令</code>{' '}
+                <h3 className="section-title">Rust 远控</h3>
+                <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                  配置 Rust 服务器远控连接，并为每个服务器定义触发词。在已开启远控的群/好友中发送{' '}
+                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">@机器人 触发词 命令</code>{' '}
                   （私聊无需 @）即可向对应服务器发送远控指令。
                 </p>
-                <p className="mt-2 text-xs text-muted-foreground">
-                  协议为 Rust WebRCON（WebSocket，默认端口 28016）。示例：
-                  <code className="font-mono">@机器人 rcon1 status</code>、
-                  <code className="font-mono">@机器人 rcon2 say 大家好</code>
-                </p>
               </>
+            ) : (
+              <div className="flex items-center gap-2">
+                <h3 className="section-title">服务器绑定</h3>
+                <span className="count-chip">{bindings.length}</span>
+              </div>
             )}
           </div>
           {!showForm && (
             <button type="button" className="btn-primary shrink-0" onClick={openCreate}>
+              <Icon name="plus" className="size-4" />
               添加绑定
             </button>
           )}
@@ -63,60 +64,55 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
         {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
         {!showForm && bindings.length === 0 && !error && (
-          <p className="text-sm text-muted-foreground">尚未配置任何远控绑定。</p>
+          <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
+            尚未配置任何远控绑定。
+          </p>
         )}
 
         {!showForm && bindings.length > 0 && (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[720px] text-left text-sm">
-              <thead>
-                <tr className="border-b border-border text-muted-foreground">
-                  <th className="pb-3 pr-4 font-medium">触发词</th>
-                  <th className="pb-3 pr-4 font-medium">名称</th>
-                  <th className="pb-3 pr-4 font-medium">地址</th>
-                  <th className="pb-3 pr-4 font-medium">端口</th>
-                  <th className="pb-3 pr-4 font-medium">密码</th>
-                  <th className="pb-3 pr-4 font-medium">允许 QQ</th>
-                  <th className="pb-3 pr-4 font-medium">启用</th>
-                  <th className="pb-3 font-medium text-right">操作</th>
+          <div className="data-table-wrap">
+            <table className="data-table min-w-[740px]">
+              <thead className="data-table-head">
+                <tr>
+                  <th className="px-4 py-2.5 font-medium">触发词</th>
+                  <th className="px-3 py-2.5 font-medium">名称</th>
+                  <th className="px-3 py-2.5 font-medium">服务器地址</th>
+                  <th className="px-3 py-2.5 font-medium">密码</th>
+                  <th className="px-3 py-2.5 font-medium">允许 QQ</th>
+                  <th className="px-3 py-2.5 font-medium">启用</th>
+                  <th className="px-4 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-border">
                 {bindings.map((binding) => {
                   const toggling = togglingId === binding.id
                   return (
-                    <tr
-                      key={binding.id}
-                      className="border-b border-border last:border-0"
-                    >
-                      <td className="py-3.5 pr-4 font-mono text-foreground">
+                    <tr key={binding.id} className="transition-colors hover:bg-hover">
+                      <td className="px-4 py-3 font-mono font-medium text-foreground">
                         {binding.alias}
                       </td>
-                      <td className="py-3.5 pr-4 text-foreground">
+                      <td className="px-3 py-3 text-foreground">
                         {binding.name ?? '—'}
                       </td>
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">
-                        {binding.host}
+                      <td className="px-3 py-3 font-mono text-xs text-muted-foreground tabular-nums">
+                        {binding.host}:{binding.port}
                       </td>
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground">
-                        {binding.port}
-                      </td>
-                      <td className="py-3.5 pr-4 text-xs text-muted-foreground">
+                      <td className="px-3 py-3 text-xs text-muted-foreground">
                         {binding.password.configured
                           ? binding.password.preview ?? '已配置'
                           : '未配置'}
                       </td>
-                      <td className="py-3.5 pr-4 font-mono text-xs text-muted-foreground whitespace-pre-line">
+                      <td className="px-3 py-3 font-mono text-xs whitespace-pre-line text-muted-foreground">
                         {binding.allowed_qq_ids.length > 0
                           ? binding.allowed_qq_ids.join('\n')
                           : '—'}
                       </td>
-                      <td className="py-3.5 pr-4">
+                      <td className="px-3 py-3">
                         <div className="inline-flex items-center gap-2">
                           <span
-                            className={`text-xs ${
+                            className={`text-xs font-medium ${
                               binding.enabled
-                                ? 'text-emerald-600 dark:text-emerald-400'
+                                ? 'text-[var(--status-success-fg)]'
                                 : 'text-muted-foreground'
                             }`}
                           >
@@ -129,18 +125,18 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
                           />
                         </div>
                       </td>
-                      <td className="py-3.5 text-right">
-                        <div className="inline-flex gap-2">
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex gap-1.5">
                           <button
                             type="button"
-                            className="btn-secondary text-xs"
+                            className="btn-secondary btn-compact"
                             onClick={() => openEdit(binding)}
                           >
                             编辑
                           </button>
                           <button
                             type="button"
-                            className="btn-danger text-xs"
+                            className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
                             onClick={() => setDeleteTarget(binding)}
                           >
                             删除
@@ -157,12 +153,12 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
       </div>
 
       {showForm && (
-        <form className="card space-y-4" onSubmit={(e) => void handleSubmit(e)}>
-          <div className="flex items-center justify-between gap-3">
-            <h3 className="font-semibold text-foreground">
+        <form className="card space-y-5" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="flex items-center justify-between gap-3 border-b border-border pb-3">
+            <h3 className="section-title">
               {editingId ? '编辑远控绑定' : '添加远控绑定'}
             </h3>
-            <button type="button" className="btn-secondary text-sm" onClick={resetForm}>
+            <button type="button" className="btn-secondary btn-compact" onClick={resetForm}>
               取消
             </button>
           </div>
@@ -174,7 +170,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
               </label>
               <input
                 id="rcon-alias"
-                className="input mt-1 font-mono"
+                className="input font-mono"
                 placeholder="例如 rcon1"
                 value={form.alias}
                 disabled={saving}
@@ -191,7 +187,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
               </label>
               <input
                 id="rcon-name"
-                className="input mt-1"
+                className="input"
                 placeholder="例如 主服 / 测试服"
                 value={form.name}
                 disabled={saving}
@@ -205,7 +201,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
               </label>
               <input
                 id="rcon-host"
-                className="input mt-1 font-mono"
+                className="input font-mono"
                 placeholder="例如 192.168.1.10"
                 value={form.host}
                 disabled={saving}
@@ -222,7 +218,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
                 type="number"
                 min={1}
                 max={65535}
-                className="input mt-1 font-mono"
+                className="input font-mono tabular-nums"
                 value={form.port}
                 disabled={saving}
                 onChange={(e) => setForm((prev) => ({ ...prev, port: e.target.value }))}
@@ -235,7 +231,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
               </label>
               <textarea
                 id="rcon-allowed-qq"
-                className="input mt-1 min-h-24 font-mono text-sm"
+                className="input min-h-24 font-mono text-sm"
                 placeholder="每行一个 QQ 号"
                 value={form.allowedQqText}
                 disabled={saving}
@@ -255,7 +251,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
               <input
                 id="rcon-password"
                 type="password"
-                className="input mt-1 font-mono"
+                className="input font-mono"
                 placeholder={editingId ? '留空表示不修改' : '必填'}
                 value={form.password}
                 disabled={saving}
@@ -265,7 +261,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5">
             <ToggleSwitch
               checked={form.enabled}
               disabled={saving}
@@ -276,9 +272,14 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
             </span>
           </div>
 
-          <button type="submit" className="btn-primary" disabled={saving}>
-            {saving ? '保存中…' : editingId ? '保存更改' : '创建绑定'}
-          </button>
+          <div className="flex flex-wrap gap-2.5 border-t border-border pt-4">
+            <button type="submit" className="btn-primary" disabled={saving}>
+              {saving ? '保存中…' : editingId ? '保存更改' : '创建绑定'}
+            </button>
+            <button type="button" className="btn-secondary" disabled={saving} onClick={resetForm}>
+              取消
+            </button>
+          </div>
         </form>
       )}
 

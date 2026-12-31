@@ -15,6 +15,7 @@ const PAGE_SIZE = 20
 
 export function SettingsAiImageCachePage() {
   const { showToast } = useToast()
+  // 保持以下 5 个 useState 顺序，与 SettingsAiImageCache.test.tsx 索引一致
   const [page, setPage] = useState(1)
   const [data, setData] = useState<AiImageCachePage | null>(null)
   const [error, setError] = useState('')
@@ -62,8 +63,8 @@ export function SettingsAiImageCachePage() {
   const total = data?.total ?? 0
 
   return (
-    <div className="space-y-6">
-      <div className="space-y-2 text-sm text-muted-foreground">
+    <div className="space-y-5">
+      <div className="space-y-1.5 text-xs leading-5 text-muted-foreground">
         <p>
           同一张图片（按原始文件的 SHA-256 判断）再次被询问时，机器人直接回复这里保存的结果并注明来自此前的检测，不再调用 OpenAI
           或视觉模型，避免重复计费。只有所有检测都完成时才保存；有来源或模型失败、超时时，下次仍会重新检测。
@@ -82,9 +83,27 @@ export function SettingsAiImageCachePage() {
       {error && <LoadErrorBanner message={error} onRetry={() => void load()} />}
 
       {data && data.items.length === 0 ? (
-        <div className="card text-sm text-muted-foreground">还没有缓存的检测结果。有人引用图片发送触发词并完成检测后，结果会出现在这里。</div>
+        <div className="card py-8 text-center text-sm text-muted-foreground">
+          还没有缓存的检测结果。有人引用图片发送触发词并完成检测后，结果会出现在这里。
+        </div>
       ) : (
         <div className="space-y-3">
+          {total > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h3 className="section-title">缓存记录</h3>
+                <span className="count-chip">{total}</span>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+                disabled={clearing}
+                onClick={() => setConfirmClear(true)}
+              >
+                清空全部缓存
+              </button>
+            </div>
+          )}
           {data?.items.map((entry) => (
             <AiImageCacheCard key={entry.id} entry={entry} onSaved={replace} onDeleted={() => void load()} />
           ))}
@@ -92,14 +111,7 @@ export function SettingsAiImageCachePage() {
       )}
 
       {total > 0 && (
-        <>
-          <Pagination page={page} pageSize={PAGE_SIZE} total={total} onPageChange={setPage} />
-          <div>
-            <button type="button" className="btn-danger" disabled={clearing} onClick={() => setConfirmClear(true)}>
-              清空全部缓存
-            </button>
-          </div>
-        </>
+        <Pagination page={page} pageSize={PAGE_SIZE} total={total} onPageChange={setPage} />
       )}
 
       <ConfirmDialog

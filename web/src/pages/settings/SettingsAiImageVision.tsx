@@ -21,10 +21,10 @@ export function SettingsAiImageVisionPage() {
   const dropNew = (key: string) => setNewDrafts((current) => current.filter((draft) => draft.key !== key))
 
   return (
-    <div className="space-y-6">
-      <div className="space-y-2 text-sm text-muted-foreground">
+    <div className="space-y-5">
+      <div className="space-y-1.5 text-xs leading-5 text-muted-foreground">
         <p>
-          启用的视觉模型与 <Link to="/ai-image/sources" className="text-primary hover:underline">来源检测</Link>{' '}
+          启用的视觉模型与 <Link to="/ai-image/sources" className="link-inline">来源检测</Link>{' '}
           并行运行，各自给出「倾向 AI 生成 / 倾向非 AI 生成 / 无法判断」，回复中汇总多数意见。视觉模型只根据画面推测，可能误判，
           结论仅供参考；受信任的来源证据始终优先。
         </p>
@@ -38,39 +38,67 @@ export function SettingsAiImageVisionPage() {
         </p>
       </div>
 
-      <div className="card flex items-center gap-4">
+      <div className="card flex items-center justify-between gap-4">
         <div className="min-w-0 flex-1">
-          <h3 id="ai-image-vision-enabled" className="font-semibold text-foreground">启用视觉模型</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 id="ai-image-vision-enabled" className="section-title">启用视觉模型</h3>
+            <span className={visionEnabled ? 'badge-success text-[11px]' : 'badge-neutral text-[11px]'}>
+              {visionEnabled ? '已启用' : '已关闭'}
+            </span>
+          </div>
+          <p className="mt-1 text-xs leading-5 text-muted-foreground">
             总开关，切换后立即生效。关闭后检测时不调用任何视觉模型，回复中也不出现视觉模型结果；下方各模型的配置和启停状态保留，仍可编辑和测试。
           </p>
         </div>
-        <ToggleSwitch checked={visionEnabled} disabled={formDisabled} busy={saving} ariaLabelledBy="ai-image-vision-enabled"
-          onChange={(enabled) => void savePartial({ ai_image_vision_enabled: enabled })} />
+        <ToggleSwitch
+          checked={visionEnabled}
+          disabled={formDisabled}
+          busy={saving}
+          ariaLabelledBy="ai-image-vision-enabled"
+          onChange={(enabled) => void savePartial({ ai_image_vision_enabled: enabled })}
+        />
       </div>
 
       {providers.length === 0 && newDrafts.length === 0 ? (
-        <div className="card text-sm text-muted-foreground">尚未添加视觉模型，图片检测只使用来源检测。</div>
+        <div className="card py-8 text-center text-sm text-muted-foreground">
+          尚未添加视觉模型，图片检测只使用来源检测。
+        </div>
       ) : (
         <div className="space-y-3">
           {providers.map((provider, index) => (
-            <VisionProviderCard key={provider.id} provider={provider} index={index} proxies={proxies} disabled={formDisabled}
-              onProvidersChange={apply} />
+            <VisionProviderCard
+              key={provider.id}
+              provider={provider}
+              index={index}
+              proxies={proxies}
+              disabled={formDisabled}
+              onProvidersChange={apply}
+            />
           ))}
           {newDrafts.map((draft, offset) => (
-            <VisionProviderCard key={draft.key} initialDraft={draft} index={providers.length + offset} proxies={proxies} disabled={formDisabled}
+            <VisionProviderCard
+              key={draft.key}
+              initialDraft={draft}
+              index={providers.length + offset}
+              proxies={proxies}
+              disabled={formDisabled}
               onProvidersChange={(result) => { dropNew(draft.key); apply(result) }}
-              onDiscardNew={() => dropNew(draft.key)} />
+              onDiscardNew={() => dropNew(draft.key)}
+            />
           ))}
         </div>
       )}
 
       <div className="flex flex-wrap items-center gap-3">
-        <button type="button" className="btn-secondary" disabled={formDisabled}
-          onClick={() => setNewDrafts([...newDrafts, newDraft()])}>
+        <button
+          type="button"
+          className="btn-primary"
+          disabled={formDisabled}
+          onClick={() => setNewDrafts([...newDrafts, newDraft()])}
+        >
           添加视觉模型
         </button>
-        <span className="text-xs text-muted-foreground">
+        <span className="text-xs text-muted-foreground tabular-nums">
           已保存 {providers.length} 个，启用 {enabledCount} 个{visionEnabled ? '' : '（总开关已关闭，检测时都不调用）'}。
         </span>
       </div>

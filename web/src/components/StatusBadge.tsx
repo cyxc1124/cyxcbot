@@ -11,6 +11,10 @@ export function StatusBadge({
 }: StatusBadgeProps) {
   return (
     <span className={active ? 'badge-success' : 'badge-neutral'}>
+      <span
+        aria-hidden="true"
+        className={`size-1.5 rounded-full ${active ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+      />
       {active ? activeLabel : inactiveLabel}
     </span>
   )

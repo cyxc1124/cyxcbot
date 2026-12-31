@@ -167,28 +167,23 @@ export const CATEGORY_OPTIONS: { value: PushCategory; label: string }[] = [
   { value: 'x_tweet', label: 'X 推文' },
 ]
 
-export function platformLabel(platform: string): string {
-  if (platform === 'bilibili') return 'B 站'
-  if (platform === 'x') return 'X'
-  return platform
-}
-
-export function eventTypeLabel(eventType: string): string {
+export function pushSourceLabel(platform: string, eventType: string): string {
+  const source = platform === 'bilibili' ? 'B 站' : platform === 'x' ? 'X' : platform
   switch (eventType) {
     case 'dynamic':
-      return 'B 站动态'
+      return `${source}动态`
     case 'video':
-      return '新投稿视频'
+      return `${source} · 新投稿视频`
     case 'pinned':
-      return '置顶变更'
+      return `${source} · 置顶变更`
     case 'live_start':
-      return '正在直播'
+      return `${source} · 正在直播`
     case 'live_end':
-      return '直播下播'
+      return `${source} · 直播下播`
     case 'tweet':
-      return 'X 推文'
+      return `${source} 推文`
     default:
-      return eventType
+      return [source, eventType].filter(Boolean).join(' · ')
   }
 }
 

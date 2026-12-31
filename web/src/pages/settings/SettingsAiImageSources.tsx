@@ -25,10 +25,19 @@ function SourceToggleRow({ label, description, checked, disabled, onChange }: {
 }) {
   const id = useId()
   return (
-    <div className="flex items-center gap-4 rounded-lg border border-border bg-muted/30 px-3 py-3">
+    <div className="flex items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
       <div className="min-w-0 flex-1">
-        <div id={id} className="text-sm font-medium text-foreground">{label}</div>
-        <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <div id={id} className="text-sm font-semibold text-foreground">{label}</div>
+          <span className={checked ? 'badge-success text-[11px]' : 'badge-neutral text-[11px]'}>
+            <span
+              aria-hidden="true"
+              className={`size-1.5 rounded-full ${checked ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+            />
+            {checked ? '已启用' : '未启用'}
+          </span>
+        </div>
+        <p className="mt-1 text-xs leading-5 text-muted-foreground">{description}</p>
       </div>
       <ToggleSwitch checked={checked} disabled={disabled} onChange={onChange} ariaLabelledBy={id} />
     </div>
@@ -62,53 +71,83 @@ export function SettingsAiImageSourcesPage() {
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-6">
-      <p className="text-sm text-muted-foreground">
-        OneBot 群聊或私聊中引用一张图片发送 <Link to="/ai-image/command" className="text-primary hover:underline">触发词</Link>
+    <form onSubmit={handleSubmit} className="space-y-5">
+      <p className="text-xs leading-5 text-muted-foreground">
+        OneBot 群聊或私聊中引用一张图片发送{' '}
+        <Link to="/ai-image/command" className="link-inline">触发词</Link>
         （默认「ai吗？」）即可检测。关闭的来源不会执行，也不会出现在回复中；可再接入{' '}
-        <Link to="/ai-image/vision" className="text-primary hover:underline">视觉模型</Link> 共同判断。未检出不能证明图片由人类创作。
+        <Link to="/ai-image/vision" className="link-inline">视觉模型</Link> 共同判断。未检出不能证明图片由人类创作。
       </p>
 
       <div className="card space-y-4">
-        <div>
-          <h3 className="font-semibold text-foreground">检测来源</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
+        <div className="border-b border-border pb-3">
+          <h3 className="section-title">检测来源</h3>
+          <p className="mt-1 text-xs leading-5 text-muted-foreground">
             OpenAI C2PA 与 SynthID 由同一次 OpenAI Content Provenance 请求返回：任一开启就会上传原图，两项都关闭时不调用 OpenAI。
           </p>
         </div>
-        <SourceToggleRow label="本地 C2PA" checked={sources.local} disabled={disabled}
-          description="在机器人本机读取并校验图片内嵌的 C2PA 凭证，可识别各厂商的 AI 生成声明；不上传图片，无接口费用。"
-          onChange={(local) => setSources({ ...sources, local })} />
-        <SourceToggleRow label="OpenAI C2PA" checked={sources.openaiC2pa} disabled={disabled}
-          description="识别 OpenAI 签发的 AI 生成凭证并返回签名状态与签发者。"
-          onChange={(openaiC2pa) => setSources({ ...sources, openaiC2pa })} />
-        <SourceToggleRow label="SynthID（OpenAI）" checked={sources.synthid} disabled={disabled}
-          description="检测 OpenAI 接口支持的 SynthID 水印；不检测所有厂商的水印。"
-          onChange={(synthid) => setSources({ ...sources, synthid })} />
+        <div className="divide-y divide-border">
+          <SourceToggleRow
+            label="本地 C2PA"
+            checked={sources.local}
+            disabled={disabled}
+            description="在机器人本机读取并校验图片内嵌的 C2PA 凭证，可识别各厂商的 AI 生成声明；不上传图片，无接口费用。"
+            onChange={(local) => setSources({ ...sources, local })}
+          />
+          <SourceToggleRow
+            label="OpenAI C2PA"
+            checked={sources.openaiC2pa}
+            disabled={disabled}
+            description="识别 OpenAI 签发的 AI 生成凭证并返回签名状态与签发者。"
+            onChange={(openaiC2pa) => setSources({ ...sources, openaiC2pa })}
+          />
+          <SourceToggleRow
+            label="SynthID（OpenAI）"
+            checked={sources.synthid}
+            disabled={disabled}
+            description="检测 OpenAI 接口支持的 SynthID 水印；不检测所有厂商的水印。"
+            onChange={(synthid) => setSources({ ...sources, synthid })}
+          />
+        </div>
         {openaiEnabled && !keyConfigured && !openaiApiKey.trim() && (
-          <p className="text-xs text-amber-600 dark:text-amber-400">
+          <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3 py-2 text-xs text-[var(--status-warning-fg)]">
             尚未配置 OpenAI API Key，OpenAI C2PA / SynthID 会在回复中显示为未完成检测。
           </p>
         )}
       </div>
 
       <div className="card space-y-4">
-        <div>
-          <h3 className="font-semibold text-foreground">OpenAI API Key</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
-            用于 OpenAI Content Provenance 接口。密钥加密保存，读取设置时不会返回；接口费用以 OpenAI 实际计费为准。
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
+          <div>
+            <h3 className="section-title">OpenAI API Key</h3>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              用于 OpenAI Content Provenance 接口。密钥加密保存，读取设置时不会返回；接口费用以 OpenAI 实际计费为准。
+            </p>
+          </div>
+          <span className={keyConfigured ? 'badge-success' : 'badge-neutral'}>
+            {keyConfigured ? '已配置' : '未配置'}
+          </span>
         </div>
         <div>
           <label className="label" htmlFor="ai_image_openai_api_key">API Key</label>
-          <input id="ai_image_openai_api_key" type="password" autoComplete="new-password"
-            className="input font-mono text-sm" value={openaiApiKey} disabled={disabled}
+          <input
+            id="ai_image_openai_api_key"
+            type="password"
+            autoComplete="new-password"
+            className="input font-mono text-sm"
+            value={openaiApiKey}
+            disabled={disabled}
             placeholder={keyConfigured ? '已配置，留空保留原密钥' : '未配置'}
-            onChange={(event) => setOpenaiApiKey(event.target.value)} />
+            onChange={(event) => setOpenaiApiKey(event.target.value)}
+          />
         </div>
         {keyConfigured && (
-          <button type="button" className="btn-secondary" disabled={disabled}
-            onClick={() => { void savePartial({ ai_image_openai_api_key: '' }) }}>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={disabled}
+            onClick={() => { void savePartial({ ai_image_openai_api_key: '' }) }}
+          >
             清除检测密钥
           </button>
         )}
@@ -122,7 +161,9 @@ export function SettingsAiImageSourcesPage() {
         onChange={(proxyId) => setSources({ ...sources, proxyId })}
       />
 
-      <button type="submit" className="btn-primary" disabled={disabled}>{saving ? '保存中…' : '保存设置'}</button>
+      <button type="submit" className="settings-save" disabled={disabled}>
+        {saving ? '保存中…' : '保存设置'}
+      </button>
     </form>
   )
 }

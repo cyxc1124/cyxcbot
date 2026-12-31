@@ -8,11 +8,11 @@ export const WEB_LOG_LEVELS = OUTPUT_LOG_LEVELS.filter((level) => level !== 'TRA
 export const LOG_LEVEL_CLASS: Record<string, string> = {
   TRACE: 'text-muted-foreground',
   DEBUG: 'text-muted-foreground',
-  INFO: 'text-primary',
-  SUCCESS: 'text-emerald-600 dark:text-emerald-400',
-  WARNING: 'text-amber-600 dark:text-amber-400',
-  ERROR: 'text-red-600 dark:text-red-400',
-  CRITICAL: 'text-red-700 dark:text-red-300',
+  INFO: 'text-[var(--status-info-fg)]',
+  SUCCESS: 'text-[var(--status-success-fg)]',
+  WARNING: 'text-[var(--status-warning-fg)]',
+  ERROR: 'text-[var(--status-danger-fg)]',
+  CRITICAL: 'text-[var(--status-danger-fg)]',
 }
 
 export interface LogViewOptions {

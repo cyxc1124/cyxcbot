@@ -33,8 +33,8 @@ export function SettingsAiImageCommandPage() {
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-6">
-      <div className="space-y-2 text-sm text-muted-foreground">
+    <form onSubmit={handleSubmit} className="space-y-5">
+      <div className="space-y-1.5 text-xs leading-5 text-muted-foreground">
         <p>
           在 OneBot 群聊或私聊中引用一张图片，再发送触发词即可检测；官方 QQ Bot 暂不支持引用图片。保存后立即生效，关闭后不再响应，已填写的触发词会保留。
         </p>
@@ -42,9 +42,9 @@ export function SettingsAiImageCommandPage() {
           可直接发送触发词、加命令前缀发送，或 @机器人 后发送；群聊中引用消息后 @机器人，或回复机器人的消息时，消息以触发词开头或结尾也会触发（如「这张是ai吗？」）。触发词会与其他命令做冲突检查。
         </p>
         {settings && settings.command_prefixes.length > 0 && (
-          <p className="text-xs">
+          <p>
             当前生效的命令前缀：
-            <code className="mx-1 rounded bg-secondary px-1.5 py-0.5 font-mono">{settings.command_prefixes.join(' ')}</code>
+            <code className="mx-1 rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">{settings.command_prefixes.join(' ')}</code>
           </p>
         )}
       </div>
@@ -58,7 +58,9 @@ export function SettingsAiImageCommandPage() {
         onReset={() => update({ enabled: true, text: FIELD.defaultTriggers.join('\n') })}
       />
 
-      <button type="submit" className="btn-primary" disabled={disabled}>{saving ? '保存中…' : '保存设置'}</button>
+      <button type="submit" className="settings-save" disabled={disabled}>
+        {saving ? '保存中…' : '保存设置'}
+      </button>
     </form>
   )
 }
