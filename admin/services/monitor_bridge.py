@@ -161,18 +161,21 @@ async def trigger_live_check(room_id: Optional[str] = None) -> Dict[str, Any]:
         return {"success": False, "message": "No live targets configured"}
 
     if room_id:
-        results = []
         try:
             detail = await instance.check_room_now(room_id)
-            if detail:
-                results.append(detail)
         except Exception:
             logger.opt(exception=True).error("直播间 {} 手动检查失败", room_id)
-            return {"success": False, "message": f"Check failed for room {room_id}"}
+            detail = None
+        if not detail:
+            return {
+                "success": False,
+                "message": f"Check failed for room {room_id}",
+                "result": {"rooms": [], "failed_room_ids": [room_id]},
+            }
         return {
             "success": True,
-            "message": f"Checked {len(results)} room(s)",
-            "result": {"rooms": results},
+            "message": "Checked 1 room(s)",
+            "result": {"rooms": [detail]},
         }
 
     outcome = await instance.run_manual_check(room_ids)

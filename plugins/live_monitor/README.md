@@ -10,6 +10,10 @@
 >
 > 完整文档：[直播监控](https://cyxc1124.github.io/cyxcbot/docs/plugins/live-monitor)
 
+## 手动检查
+
+调用 `POST /api/v1/monitors/live/check?room_id=123` 时，只有取得直播间详情才算成功，未开播也可正常返回详情。查房失败或没有详情时，接口返回 `success=false`，并在 `result.failed_room_ids` 中列出请求的房间号。
+
 ## 命令
 
 | 命令 | 别名 | 说明 |

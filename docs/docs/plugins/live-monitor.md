@@ -12,6 +12,8 @@ sidebar_position: 1
 监控映射、轮询间隔、WebSocket 开关等均在 **Web Admin → B 站 → 直播订阅** 与 **B 站 → 订阅参数** 中配置，不再使用 `LIVE_MONITOR_*` 环境变量。订阅页支持 **立即检查** 手动触发一轮检查。保存配置后，新增房间的基准记录与弹幕连接在后台完成，保存请求不会等待；新房间在基准记录完成前不会推送，已开播的房间也不会被当作新开播。
 :::
 
+通过管理接口 `POST /api/v1/monitors/live/check?room_id=123` 检查单个房间时，未开播也可返回详情。若查房失败或未获取到详情，`success` 为 `false`，`result.rooms` 为空，`result.failed_room_ids` 列出请求的房间号。省略 `room_id` 可批量检查已启用的房间。
+
 ## 功能特点
 
 - **主动监控**：定时轮询 + WebSocket 弹幕双重机制
