@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
 import socket
@@ -39,6 +40,7 @@ _STATUS_PATH_RE = re.compile(
 
 _X_HOSTS = frozenset({"x.com", "twitter.com", "t.co"})
 _MAX_TCO_HOPS = 5
+_TCO_DNS_TIMEOUT = 5
 
 
 def _normalize_url(url: str) -> str:
@@ -88,7 +90,10 @@ def is_blocked_redirect_host(hostname: str | None) -> bool:
     except ValueError:
         pass
     try:
-        for info in socket.getaddrinfo(host, None):
+        addresses = socket.getaddrinfo(host, None)
+        if not addresses:
+            return True
+        for info in addresses:
             addr = info[4][0]
             try:
                 if _is_blocked_ip(ipaddress.ip_address(addr)):
@@ -98,6 +103,13 @@ def is_blocked_redirect_host(hostname: str | None) -> bool:
     except OSError:
         return True
     return False
+
+
+async def _blocked_tco_host(host: str | None) -> bool:
+    if _is_x_hostname(host):
+        return False
+    async with asyncio.timeout(_TCO_DNS_TIMEOUT):
+        return await asyncio.to_thread(is_blocked_redirect_host, host)
 
 
 def extract_x_urls(text: str) -> list[str]:
@@ -144,15 +156,12 @@ async def resolve_tco(session: aiohttp.ClientSession, url: str) -> Optional[str]
     parsed = urlparse(current)
     if (parsed.hostname or "").lower().rstrip(".") != "t.co":
         return None
-    if parsed.scheme not in {"http", "https"}:
-        return None
-    if is_blocked_redirect_host(parsed.hostname):
-        return None
-
     try:
         for _ in range(_MAX_TCO_HOPS):
-            host = urlparse(current).hostname
-            if is_blocked_redirect_host(host):
+            parsed = urlparse(current)
+            if parsed.scheme not in {"http", "https"} or await _blocked_tco_host(
+                parsed.hostname
+            ):
                 return None
             async with session.get(
                 current,
@@ -163,16 +172,14 @@ async def resolve_tco(session: aiohttp.ClientSession, url: str) -> Optional[str]
                     location = (response.headers.get("Location") or "").strip()
                     if not location:
                         return None
-                    nxt = _normalize_url(urljoin(str(response.url), location))
-                    nxt_parsed = urlparse(nxt)
-                    if nxt_parsed.scheme not in {"http", "https"}:
-                        return None
-                    if is_blocked_redirect_host(nxt_parsed.hostname):
-                        return None
-                    current = nxt
+                    # 下一轮在发出请求前检查这一跳，避免同一目标重复查 DNS。
+                    current = urljoin(str(response.url), location)
                     continue
                 final = str(response.url)
-                if is_blocked_redirect_host(urlparse(final).hostname):
+                final_host = urlparse(final).hostname
+                if final_host != parsed.hostname and await _blocked_tco_host(
+                    final_host
+                ):
                     return None
                 return final
     except Exception:
