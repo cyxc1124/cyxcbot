@@ -6,6 +6,7 @@
 
 - 监听 `on_message(priority=4, block=False)`（与 B 站 / 抖音链接解析同级，互不 `block`）
 - 策略默认关闭；仅当群 / 好友在 Web Admin「X 链接」中开启后生效
+- 匹配日志在 DEBUG 级别记录用户 ID 和链接数，省略分享文案与链接原文。
 - 复用 X 监控的 Bearer Token 与代理选择（X → 账号与代理；代理本身在系统 → 网络代理中维护）
 - 文案模板键：`link_template_x`（占位符：`{media}` `{name}` `{username}` `{time}` `{text}` `{url}` `{tweet_id}`）
 - 图片过多时按批发送（每条最多 10 张），避免 QQ NT `sendMsg result=34`

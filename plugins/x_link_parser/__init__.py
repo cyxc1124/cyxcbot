@@ -85,18 +85,15 @@ async def _handle_x_link_message(bot: Bot, event: Event) -> None:
         return
 
     message_text = collect_message_text(event)
-    if not message_text or not extract_x_urls(message_text):
+    urls = extract_x_urls(message_text)
+    if not urls:
         return
 
     if not config.x_api_bearer:
         logger.warning("X 链接解析：未配置 Bearer Token，跳过")
         return
 
-    logger.info(
-        "X 链接解析：收到消息 user={} text={!r}",
-        user_id,
-        message_text[:120],
-    )
+    logger.debug("X 链接解析：匹配链接 user={} count={}", user_id, len(urls))
 
     if _PIPELINE_SEM.locked():
         logger.info("X 链接解析：等待流水线名额 user={}", user_id)

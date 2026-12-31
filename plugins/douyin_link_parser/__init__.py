@@ -93,18 +93,15 @@ async def _handle_douyin_link_message(bot: Bot, event: Event) -> None:
         return
 
     message_text = collect_message_text(event)
-    if not message_text or not extract_douyin_urls(message_text):
+    urls = extract_douyin_urls(message_text)
+    if not urls:
         return
 
     if not config.douyin_cookie:
         # 对齐 douyin-downloader：无 Cookie 仅警告，仍尝试游客态解析
         logger.warning("抖音链接解析：未配置 Cookie，将继续尝试（失败率可能较高）")
 
-    logger.info(
-        "抖音链接解析：收到消息 user={} text={!r}",
-        user_id,
-        message_text[:120],
-    )
+    logger.debug("抖音链接解析：匹配链接 user={} count={}", user_id, len(urls))
 
     if _PIPELINE_SEM.locked():
         logger.info("抖音链接解析：等待流水线名额 user={}", user_id)
