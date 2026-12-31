@@ -177,6 +177,7 @@ def install_file_log_sink() -> Path | None:
             rotation=rotation,
             retention=retention_raw,
             encoding="utf-8",
+            diagnose=False,
             enqueue=True,
             catch=True,
         )

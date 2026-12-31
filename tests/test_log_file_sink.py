@@ -180,6 +180,7 @@ def test_install_passes_rotation_and_retention_to_loguru(
         kwargs = mock_add.call_args.kwargs
         assert kwargs["rotation"] == "10 MB"
         assert kwargs["retention"] == "7 days"
+        assert kwargs["diagnose"] is False
 
 
 @pytest.mark.asyncio
@@ -239,3 +240,36 @@ def test_install_file_log_sink_skips_on_add_failure(
     with patch.object(file_sink.nb_logger, "add", side_effect=OSError("disk full")):
         assert install_file_log_sink() is None
     assert not list(base.parent.glob("cyxcbot.*.log"))
+
+
+async def test_exception_keeps_traceback_without_local_values(tmp_path, monkeypatch):
+    from shared.logging import levels
+
+    monkeypatch.setenv("LOG_FILE_ENABLED", "true")
+    monkeypatch.setenv("LOG_FILE_PATH", str(tmp_path / "cyxcbot.log"))
+    monkeypatch.setenv("LOG_FILE_LEVEL", "ERROR")
+    monkeypatch.setattr(file_sink, "_installed", False)
+    monkeypatch.setattr(levels, "_file_level_no", levels._file_level_no)
+    logger = file_sink.nb_logger
+    previous = set(logger._core.handlers)
+
+    def reject(value):
+        raise ValueError("sample failure")
+
+    try:
+        path = install_file_log_sink()
+        assert path is not None
+        marker = "local-" + "diagnostic-value"
+        try:
+            reject(marker)
+        except ValueError:
+            logger.opt(exception=True).error("配置更新失败")
+        await logger.complete()
+        content = path.read_text(encoding="utf-8")
+        assert "配置更新失败" in content
+        assert "ValueError: sample failure" in content
+        assert "in reject" in content
+        assert marker not in content
+    finally:
+        for handler in set(logger._core.handlers) - previous:
+            logger.remove(handler)

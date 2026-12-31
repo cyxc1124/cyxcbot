@@ -87,6 +87,8 @@ data/logs/cyxcbot.2026-06-26_14-30-52.123.log
 
 ### 查看文件日志
 
+文件保留异常类型、异常消息和调用栈，关闭 Loguru 的局部变量展开（`diagnose=False`）。异常消息本身仍可能包含业务数据，分享日志前请检查并脱敏。
+
 ```bash
 # 本地
 tail -f data/logs/cyxcbot.*.log
