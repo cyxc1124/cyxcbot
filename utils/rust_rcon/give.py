@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 # Substrings from Rust console (case-insensitive match).
 _GIVE_FAILURE_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -10,6 +11,12 @@ _GIVE_FAILURE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("invalid item", "物品 ID 无效"),
     ("inventory full", "背包已满"),
     ("couldn't give item", "物品发放失败"),
+)
+
+# A phrase in a longer diagnostic is useful to the probe but cannot justify a refund.
+_GIVE_REJECTION_LINE = re.compile(
+    r"(?:couldn't find player|invalid item|inventory full|"
+    r"couldn't give item(?: \((?:inventory full|unknown reason)\??\))?)[!.]?"
 )
 
 _QUANTITY_TOKEN_RE = re.compile(r"^\d+$")
@@ -61,3 +68,20 @@ def is_give_confirmation(
         if detail.endswith(f" {quantity} x {item}"):
             return True
     return False
+
+
+def classify_give_receipt(
+    response: str, item_id: str, item_name: str, quantity: int
+) -> tuple[Literal["confirmed", "rejected", "unknown"], str]:
+    """Classify a shop receipt and return a refund reason only for a clear rejection."""
+    text = response.strip().casefold()
+    if len(text.splitlines()) != 1:
+        return "unknown", ""
+    rejection = parse_give_rejection(text)
+    if rejection:
+        if _GIVE_REJECTION_LINE.fullmatch(text):
+            return "rejected", rejection
+        return "unknown", ""
+    if is_give_confirmation(text, item_id, item_name, quantity):
+        return "confirmed", ""
+    return "unknown", ""

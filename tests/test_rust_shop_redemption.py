@@ -171,11 +171,15 @@ async def test_insufficient_points_replay_after_credit_does_not_spend(shop):
 @pytest.mark.parametrize(
     "response",
     [
+        "",
         "(无输出)",
         "unknown",
         "giving wood x7",
         "giving stone x5",
         "giving wood x5\ninventory full",
+        "Invalid item!\nGave\t5 x wood",
+        "Unknown result: inventory full check unavailable",
+        "Couldn't find player!\nUnknown command",
     ],
 )
 async def test_uncertain_receipt_is_not_automatically_settled(shop, response):

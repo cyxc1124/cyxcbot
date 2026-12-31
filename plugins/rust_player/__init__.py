@@ -30,7 +30,7 @@ from utils.rust_rcon.client import (
     RconNotSentError,
     execute_rcon_command,
 )
-from utils.rust_rcon.give import is_give_confirmation, parse_give_rejection
+from utils.rust_rcon.give import classify_give_receipt
 from utils.rust_rcon.status import is_steam_id_online
 
 __plugin_meta__ = PluginMetadata(
@@ -440,7 +440,6 @@ async def _handle_shop_redeem(
 async def _deliver_redemption(
     row: RustShopRedemption, server: RustRconBindingRecord
 ) -> None:
-    response = ""
     try:
         response = await execute_rcon_command(
             server.host,
@@ -451,20 +450,19 @@ async def _deliver_redemption(
             before_send=lambda: shop_store.begin_delivery(row),
         )
     except RconAuthError:
-        rejection = "游戏服务器认证失败"
+        outcome, rejection = "rejected", "游戏服务器认证失败"
     except RconNotSentError:
-        rejection = "未能连接游戏服务器"
+        outcome, rejection = "rejected", "未能连接游戏服务器"
     except RconError:
-        rejection = None
+        outcome, rejection = "unknown", ""
     else:
-        rejection = parse_give_rejection(response)
-        if rejection and ("giving " in response.lower() or "gave " in response.lower()):
-            rejection = None
-            response = ""
+        outcome, rejection = classify_give_receipt(
+            response, row.item_id, row.item_name, row.quantity
+        )
 
-    if rejection:
+    if outcome == "rejected":
         await shop_store.settle_redemption(row, refund_reason=rejection)
-    elif is_give_confirmation(response, row.item_id, row.item_name, row.quantity):
+    elif outcome == "confirmed":
         await shop_store.settle_redemption(row)
     else:
         # 空响应、未知回执和连接中断都无法证明未发货。
