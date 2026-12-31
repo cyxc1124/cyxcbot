@@ -379,3 +379,30 @@ def test_build_websocket_url_brackets_ipv6_literals() -> None:
         _build_websocket_url("192.168.1.1", 28016, "pass")
         == "ws://192.168.1.1:28016/pass"
     )
+
+
+async def test_delivery_journal_runs_before_write_and_can_abort_it(
+    webrcon_server, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    import aiohttp
+
+    host, port = webrcon_server
+    send = AsyncMock()
+    monkeypatch.setattr(aiohttp.ClientWebSocketResponse, "send_str", send)
+    record = AsyncMock(side_effect=RuntimeError("cannot persist"))
+    with pytest.raises(RuntimeError, match="cannot persist"):
+        await execute_rcon_command(host, port, "pass", "status", before_send=record)
+    record.assert_awaited_once()
+    send.assert_not_awaited()
+
+
+async def test_delivery_journal_not_marked_before_handshake(webrcon_auth_fail_server):
+    from unittest.mock import AsyncMock
+
+    host, port = webrcon_auth_fail_server
+    record = AsyncMock()
+    with pytest.raises(RconAuthError):
+        await execute_rcon_command(host, port, "wrong", "status", before_send=record)
+    record.assert_not_awaited()

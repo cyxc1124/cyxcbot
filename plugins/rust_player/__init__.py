@@ -18,8 +18,10 @@ from shared.config.rust_player import (
     resolve_checkin_rcon_binding,
     shop_list_trigger_hint,
 )
+from shared.config.rust_rcon import RustRconBindingRecord
 from shared.config.rust_rcon_policy import is_rust_rcon_enabled
 from shared.config.service import get_config_service
+from shared.db.models import RustShopRedemption
 from shared.notify.message_template import safe_text_message
 from shared.rust_player import rcon_online_cache, shop_store, store
 from utils.rust_rcon.client import (
@@ -28,7 +30,7 @@ from utils.rust_rcon.client import (
     RconNotSentError,
     execute_rcon_command,
 )
-from utils.rust_rcon.give import normalize_give_quantity, parse_give_rejection
+from utils.rust_rcon.give import is_give_confirmation, parse_give_rejection
 from utils.rust_rcon.status import is_steam_id_online
 
 __plugin_meta__ = PluginMetadata(
@@ -103,7 +105,15 @@ async def handle_rust_player(bot: Bot, event: GroupMessageEvent) -> None:
     redeem_args = parse_shop_redeem_args(text, command_aliases)
     if redeem_args is not None:
         identifier, quantity = redeem_args
-        await _handle_shop_redeem(group_id, user_id, identifier, quantity, snap)
+        await _handle_shop_redeem(
+            group_id,
+            user_id,
+            identifier,
+            quantity,
+            snap,
+            bot_id=bot.self_id,
+            message_id=event.message_id,
+        )
         return
 
 
@@ -349,13 +359,42 @@ async def _handle_shop_list(
     await rust_player_cmd.finish(safe_text_message("\n".join(lines)))
 
 
+def _redemption_reply(row: RustShopRedemption, user_id: str) -> str:
+    if row.user_id != user_id:
+        return "兑换消息编号冲突，请联系管理员核实。"
+    if row.status == "confirmed":
+        return (
+            f"兑换成功：{row.item_name} x{row.quantity}，"
+            f"消耗 {row.total_cost} 积分，兑换后剩余 {row.remaining_points} 积分"
+        )
+    if row.status == "declined":
+        return row.reason
+    if row.status == "refunded":
+        return f"发放失败：{row.reason}，积分已退回。"
+    progress = (
+        "已扣款，尚未发起发货" if row.status == "pending" else "已扣款，发货结果待核实"
+    )
+    return f"{progress}。请勿重复下单，如未到账请联系管理员核实（消息 ID {row.message_id}）。"
+
+
 async def _handle_shop_redeem(
     group_id: str,
     user_id: str,
     identifier: str,
     quantity: int,
     snap,
+    *,
+    bot_id: str,
+    message_id: int,
 ) -> None:
+    key = (bot_id, group_id, str(message_id))
+    # 重放必须读取原单，即使商品或账号绑定在首次兑换后已经删除。
+    existing = await shop_store.get_redemption(key)
+    if existing is not None:
+        await rust_player_cmd.finish(
+            safe_text_message(_redemption_reply(existing, user_id))
+        )
+
     binding = await store.get_steam_binding(user_id)
     if binding is None:
         trigger = bind_trigger_hint(snap.command_aliases)
@@ -363,7 +402,7 @@ async def _handle_shop_redeem(
             f"兑换前请先绑定 SteamID，发送：{trigger} 7656119xxxxxxxxxx"
         )
 
-    # allowed_qq_ids 仅限制 rust_rcon 插件的任意 RCON 命令；商城兑换走群管流程，不受该白名单约束。
+    # allowed_qq_ids 仅限制 rust_rcon 插件的任意 RCON 命令；商城兑换走群管流程。
     rcon_binding = resolve_checkin_rcon_binding(
         snap.rust_rcon_bindings,
         snap.rust_checkin_rcon_binding_id,
@@ -372,92 +411,78 @@ async def _handle_shop_redeem(
         await rust_player_cmd.finish("当前未配置可用的 RCON 服务器，无法发放物品。")
 
     try:
-        result = await shop_store.redeem_shop_item(
-            group_id, user_id, identifier, quantity
+        row, should_send = await shop_store.redeem_shop_item(
+            key,
+            user_id,
+            identifier,
+            quantity,
+            steam_id=binding.steam_id,
+            binding_id=rcon_binding.id,
+            binding_alias=rcon_binding.alias,
         )
     except ValueError as exc:
         await rust_player_cmd.finish(safe_text_message(str(exc)))
 
-    give_quantity = normalize_give_quantity(result.quantity)
-    give_command = f"giveto {binding.steam_id} {result.item.item_id} {give_quantity}"
+    if should_send:
+        try:
+            await _deliver_redemption(row, rcon_binding)
+        except Exception:
+            logger.opt(exception=True).error(
+                "Rust 兑换发货或结算异常，需核实原记录: bot={} group={} message={}",
+                *key,
+            )
+            await rust_player_cmd.finish(
+                f"兑换结果待核实，请勿重复下单，请联系管理员核实（消息 ID {message_id}）。"
+            )
+    await rust_player_cmd.finish(safe_text_message(_redemption_reply(row, user_id)))
+
+
+async def _deliver_redemption(
+    row: RustShopRedemption, server: RustRconBindingRecord
+) -> None:
+    response = ""
     try:
         response = await execute_rcon_command(
-            rcon_binding.host,
-            rcon_binding.port,
-            rcon_binding.password,
-            give_command,
+            server.host,
+            server.port,
+            server.password,
+            f"giveto {row.steam_id} {row.item_id} {row.quantity}",
             truncate_response=False,
+            before_send=lambda: shop_store.begin_delivery(row),
         )
     except RconAuthError:
-        logger.warning(
-            "Rust 兑换 RCON 认证失败: binding={} user={} item={}",
-            rcon_binding.id,
-            user_id,
-            result.item.item_id,
-        )
-        await shop_store.add_group_points(group_id, user_id, result.total_cost)
-        await rust_player_cmd.finish("游戏服务器认证失败，积分已退回，请稍后重试。")
+        rejection = "游戏服务器认证失败"
     except RconNotSentError:
-        logger.warning(
-            "Rust 兑换未发送发放命令: binding={} user={} item={}",
-            rcon_binding.id,
-            user_id,
-            result.item.item_id,
-        )
-        await shop_store.add_group_points(group_id, user_id, result.total_cost)
-        await rust_player_cmd.finish("未能连接游戏服务器，积分已退回，请稍后重试。")
+        rejection = "未能连接游戏服务器"
     except RconError:
-        logger.warning(
-            "Rust 兑换 RCON 结果未知: binding={} user={} item={} qty={}",
-            rcon_binding.id,
-            user_id,
-            result.item.item_id,
-            result.quantity,
-        )
-        await rust_player_cmd.finish(
-            "无法确认物品是否发放成功（连接或响应异常），积分未退回。"
-            "如未收到物品请联系管理员核实。"
-        )
-    except Exception:
-        logger.opt(exception=True).error(
-            "Rust 兑换 RCON 未预期错误: binding={} user={} item={} qty={}",
-            rcon_binding.id,
-            user_id,
-            result.item.item_id,
-            result.quantity,
-        )
-        await rust_player_cmd.finish(
-            "发放物品时发生错误，无法确认是否成功，积分未退回。"
-            "如未收到物品请联系管理员核实。"
-        )
+        rejection = None
+    else:
+        rejection = parse_give_rejection(response)
+        if rejection and ("giving " in response.lower() or "gave " in response.lower()):
+            rejection = None
+            response = ""
 
-    rejection = parse_give_rejection(response)
-    if rejection is not None:
+    if rejection:
+        await shop_store.settle_redemption(row, refund_reason=rejection)
+    elif is_give_confirmation(response, row.item_id, row.item_name, row.quantity):
+        await shop_store.settle_redemption(row)
+    else:
+        # 空响应、未知回执和连接中断都无法证明未发货。
         logger.warning(
-            "Rust 兑换 giveto 被拒绝: binding={} user={} item={} qty={} reason={}",
-            rcon_binding.id,
-            user_id,
-            result.item.item_id,
-            give_quantity,
-            rejection,
+            "Rust 兑换待核实: bot={} group={} message={} binding={}",
+            row.bot_id,
+            row.group_id,
+            row.message_id,
+            row.binding_id,
         )
-        await shop_store.add_group_points(group_id, user_id, result.total_cost)
-        await rust_player_cmd.finish(
-            safe_text_message(f"发放失败：{rejection}，积分已退回。")
-        )
-
+        return
     logger.info(
-        "Rust 商品兑换: group={} user={} item={} qty={} cost={} remaining={}",
-        group_id,
-        user_id,
-        result.item.item_id,
-        result.quantity,
-        result.total_cost,
-        result.remaining_points,
-    )
-    await rust_player_cmd.finish(
-        safe_text_message(
-            f"兑换成功：{result.item.name} x{result.quantity}，"
-            f"消耗 {result.total_cost} 积分，剩余 {result.remaining_points} 积分"
-        )
+        "Rust 商品兑换: bot={} group={} message={} binding={} item={} qty={} status={}",
+        row.bot_id,
+        row.group_id,
+        row.message_id,
+        row.binding_id,
+        row.item_id,
+        row.quantity,
+        row.status,
     )

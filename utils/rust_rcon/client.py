@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any, Final
 from urllib.parse import quote, urlunparse
@@ -108,6 +109,7 @@ async def _exchange_rcon_command(
     *,
     timeout: float,
     truncate: bool,
+    before_send: Callable[[], Awaitable[None]] | None = None,
 ) -> str:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -136,6 +138,8 @@ async def _exchange_rcon_command(
         except aiohttp.ClientError as exc:
             raise RconNotSentError(RCON_CONNECTION_FAILED) from exc
 
+        if before_send is not None:
+            await before_send()
         send_timeout = deadline - loop.time()
         if send_timeout <= 0:
             raise RconNotSentError(RCON_TIMEOUT)
@@ -180,6 +184,7 @@ async def execute_rcon_command(
     *,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     truncate_response: bool = True,
+    before_send: Callable[[], Awaitable[None]] | None = None,
 ) -> str:
     """Send *command* via Rust WebRCON and return the server response text."""
     url = _build_websocket_url(host, port, password)
@@ -190,6 +195,7 @@ async def execute_rcon_command(
             command,
             timeout=timeout,
             truncate=truncate_response,
+            before_send=before_send,
         )
     except aiohttp.ClientError as exc:
         raise RconError(RCON_CONNECTION_FAILED) from exc

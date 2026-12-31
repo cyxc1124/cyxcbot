@@ -273,7 +273,13 @@ async def test_credit_preserves_concurrent_shop_deduction(
             RustPlayerPoints, {"group_id": "10001", "user_id": _TEST_USER}
         )
         assert stale_balance.points == 100
-        assert await shop_store.deduct_group_points("10001", _TEST_USER, 30) == 70
+        async with factory.begin() as shop_session:
+            assert (
+                await shop_store.deduct_group_points(
+                    shop_session, "10001", _TEST_USER, 30
+                )
+                == 70
+            )
         total = await store._add_points_in_session(session, "10001", _TEST_USER, 5)
 
     assert total == 75

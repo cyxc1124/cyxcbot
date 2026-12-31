@@ -20,6 +20,7 @@ def _fixed_command_start(monkeypatch):
 
 def _actor():
     bot = MagicMock(spec=Bot)
+    bot.self_id = "999"
     bot.config.superusers = set()
     bot.adapter = MagicMock()
     bot.adapter.get_name.return_value = "OneBot V11"
@@ -28,6 +29,8 @@ def _actor():
 
 def _event(message, scope="onebot-group"):
     event = _scoped_event(scope, True)
+    if scope.startswith("onebot"):
+        event.message_id = 42
     event.message = Message(message)
     event.get_plaintext.return_value = event.message.extract_plain_text()
     return event
@@ -330,6 +333,7 @@ async def test_redeem_free_tail_is_not_a_separate_fuzzy_command(
     assert redeem.await_count == int(enabled)
     if enabled:
         assert redeem.await_args.args[2] == name
+        assert redeem.await_args.kwargs == {"bot_id": "999", "message_id": 42}
     points.assert_not_awaited()
     assert finish.await_count == int(not enabled)
 

@@ -58,6 +58,32 @@ RCON 任意远控命令见 [Rust RCON 远控](./rust-rcon)。两者共用「Rust
 
 签到 / 商城使用的 RCON 服务器在 **积分与绑定 → RCON 服务器** 中选择（`0` 表示使用首个启用的绑定）。
 
+## 核对兑换记录
+
+启动升级会自动创建 `shared_db_rustshopredemption` 表，保留已有积分。升级前的兑换没有对应记录。表内保存每笔兑换的玩家、服务器绑定、物品、数量、积分和结果，删除商品或绑定不会删除原单。请随数据库一起备份并限制访问。
+
+机器人按 OneBot 的机器人账号、群号和原消息 ID 识别同一笔兑换。重复收到原消息时只返回已记录的结果。重新发送相同文字会产生新的消息 ID，视为另一笔订单。遇到待核实提示时，请保留消息 ID，先联系管理员核对。
+
+管理员可在数据库中按 `bot_id`、`group_id`、`message_id` 读取原单。以下只读查询列出需要核实的记录。
+
+```sql
+SELECT bot_id, group_id, message_id, user_id, steam_id, binding_id,
+       binding_alias, item_id, quantity, total_cost, status, updated_at
+FROM shared_db_rustshopredemption
+WHERE status IN ('pending', 'attempted')
+ORDER BY updated_at;
+```
+
+| 状态 | 含义 |
+| --- | --- |
+| `pending` | 已扣款，尚未进入发送步骤。先确认原任务是否仍在运行。 |
+| `attempted` | 已进入发送步骤，可能已发货。按时间、服务器、SteamID 和物品数量核对游戏服务器记录。 |
+| `confirmed` | 已收到与订单物品和数量匹配的发货回执。 |
+| `refunded` | 明确未发送或服务器明确拒绝，积分已退回。 |
+| `declined` | 兑换时积分不足，未扣款。充值后若要购买，请发送新消息。 |
+
+系统在写入 WebSocket 前先提交 `attempted`。若此时进程中断，仅凭该状态无法确认服务器是否收到命令。空回执、无法识别或与订单不符的回执也保留待核实状态。系统不会自动重发或退款。先核对实际到账与扣款，再决定是否人工补偿，避免双重发放。降级会删除兑换记录，回退前请停用兑换并备份、核对未结订单。
+
 ## 管理（Web Admin）
 
 | 页面 | 说明 |

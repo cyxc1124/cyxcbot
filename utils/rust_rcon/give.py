@@ -45,3 +45,19 @@ def parse_give_rejection(response: str) -> str | None:
         if needle in lowered:
             return message
     return None
+
+
+def is_give_confirmation(
+    response: str, item_id: str, item_name: str, quantity: int
+) -> bool:
+    """Only confirm a single positive receipt that matches the purchased item and count."""
+    text = response.strip().casefold()
+    if len(text.splitlines()) != 1 or not text.startswith(("giving ", "gave ")):
+        return False
+    detail = text.split(maxsplit=1)[1]
+    for item in (item_id.casefold(), item_name.casefold()):
+        if detail == f"{item} x{quantity}" or detail == f"{quantity} x {item}":
+            return True
+        if detail.endswith(f" {quantity} x {item}"):
+            return True
+    return False
