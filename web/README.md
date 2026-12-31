@@ -128,6 +128,10 @@ B 站账号页支持连续扫码添加不同 UID，同 UID 重登更新凭据；
 
 ## 订阅编辑
 
+在 B 站动态订阅或 X 推文订阅页点击「立即检查」时，若同一目标已有检查在进行，重复请求会合并为一次补查。页面用信息提示单列待补查目标数，这些目标不计入本轮检查成功数。
+
+直接调用 `POST /api/v1/monitors/dynamic/check` 或 `POST /api/v1/monitors/x/check` 时，响应只在有待补查目标时增加 `result.deferred_uids` 或 `result.deferred_usernames`。这些目标不会出现在已成功或失败的列表中。有待补查目标时，只有本轮至少一个目标实际检查成功，`success` 才为 `true`。全部待补查时 `success` 为 `false`，无需重复触发。
+
 升级后请刷新订阅页。编辑、删除、切换开关和更新 X 用户资料都使用页面读取时的版本。若订阅已被修改或重建，先刷新页面，核对内容后再提交。
 
 直接调用 API 时，对 `/api/v1/dynamic-targets/{id}`、`/api/v1/live-targets/{id}`、`/api/v1/x-targets/{id}` 的 `PATCH`、`DELETE` 以及 `POST /api/v1/x-targets/{id}/refresh-profile`，须将读取该订阅时返回的 `created_at`、`updated_at` 原样作为查询参数传回，保留微秒和时区。版本缺失或冲突时返回 HTTP 409。数字 QQ 群号与好友号去掉前导零后去重，非数字 openid 保持原样。

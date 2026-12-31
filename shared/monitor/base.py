@@ -19,7 +19,7 @@ class PollingMonitorMixin:
     """分散 / 批量 / 手动检查的公共实现。
 
     子类需设置 ``_monitor_label``，并实现 ``_target_ids`` 与 ``_check_target``
-    （拉取失败返回 False）；``__init__`` 中需创建 ``is_running``、``last_check_at`` 与
+    （拉取失败返回 False，合并待补查返回 None）；``__init__`` 中需创建 ``is_running``、``last_check_at`` 与
     ``_cycle_logger``。
     """
 
@@ -32,7 +32,7 @@ class PollingMonitorMixin:
     def _target_ids(self) -> List[str]:
         raise NotImplementedError
 
-    async def _check_target(self, target_id: str) -> bool:
+    async def _check_target(self, target_id: str) -> bool | None:
         raise NotImplementedError
 
     def _touch_last_check_at(self) -> None:
@@ -53,13 +53,16 @@ class PollingMonitorMixin:
             for target_id, ok in zip(target_ids, results):
                 if isinstance(ok, BaseException):
                     self._cycle_logger.record_error(target_id, ok)
+                elif ok is None:
+                    self._cycle_logger.record_deferred()
                 elif ok is False:
                     self._cycle_logger.record_failure(target_id)
                 else:
                     self._cycle_logger.record_success()
 
+            if self._cycle_logger.checked_count:
+                self._touch_last_check_at()
             self._cycle_logger.emit_summary()
-            self._touch_last_check_at()
         except Exception:
             logger.opt(exception=True).error("{}检查出错", self._monitor_label)
 
@@ -75,6 +78,7 @@ class PollingMonitorMixin:
         cycle = CheckCycleLogger(f"{self._monitor_label}（手动）")
         checked: List[str] = []
         failed: List[str] = []
+        deferred: List[str] = []
 
         try:
             results = await run_with_concurrency(ids, self._check_target)
@@ -82,6 +86,9 @@ class PollingMonitorMixin:
                 if isinstance(ok, BaseException):
                     cycle.record_error(target_id, ok)
                     failed.append(target_id)
+                elif ok is None:
+                    cycle.record_deferred()
+                    deferred.append(target_id)
                 elif ok is False:
                     cycle.record_failure(target_id)
                     failed.append(target_id)
@@ -90,11 +97,15 @@ class PollingMonitorMixin:
                     checked.append(target_id)
 
             cycle.emit_summary(log_success_at_info=True)
-            self._touch_last_check_at()
+            if checked or failed:
+                self._touch_last_check_at()
         except Exception:
             logger.opt(exception=True).error("{}检查出错", self._monitor_label)
 
-        return {"checked": checked, "failed": failed}
+        outcome = {"checked": checked, "failed": failed}
+        if deferred:
+            outcome["deferred"] = deferred
+        return outcome
 
 
 class StaggeredPollingMixin(PollingMonitorMixin):
@@ -124,7 +135,9 @@ class StaggeredPollingMixin(PollingMonitorMixin):
 
         try:
             ok = await self._check_target(target_id)
-            if ok is False:
+            if ok is None:
+                self._cycle_logger.record_deferred()
+            elif ok is False:
                 self._cycle_logger.record_failure(target_id)
             else:
                 self._cycle_logger.record_success()
@@ -133,8 +146,9 @@ class StaggeredPollingMixin(PollingMonitorMixin):
             self._cycle_logger.record_error(target_id, e)
 
         if cycle_completed:
+            if self._cycle_logger.checked_count:
+                self._touch_last_check_at()
             self._cycle_logger.emit_summary()
-            self._touch_last_check_at()
 
 
 @dataclass
@@ -175,12 +189,12 @@ class DeliveryGuardMixin:
 
     async def _coalesce_delivery_check(
         self, target_id: str, check: Callable[[str], Awaitable[bool]]
-    ) -> bool:
+    ) -> bool | None:
         key = (target_id, self._check_generation.get(target_id, 0))
         current = self._target_delivery_checks.get(key)
         if current is not None:
             current.again = True
-            return True
+            return None
 
         current = self._target_delivery_checks[key] = _TargetDeliveryCheck(check)
         try:
@@ -197,8 +211,23 @@ class DeliveryGuardMixin:
         del self._target_delivery_checks[key]
         if current.again and self.is_running and self._check_still_valid(*key):
             self._spawn_delivery_task(
-                self._coalesce_delivery_check(key[0], current.check)
+                self._recheck(key, current.check),
+                name=f"{self._monitor_label}补查 {key[0]}",
             )
+
+    async def _recheck(
+        self, key: tuple[str, int], check: Callable[[str], Awaitable[bool]]
+    ) -> None:
+        if not self.is_running or not self._check_still_valid(*key):
+            return
+        result = await self._coalesce_delivery_check(key[0], check)
+        if result is None:
+            return
+        self._touch_last_check_at()
+        if result:
+            logger.debug("{}补查 {} 成功", self._monitor_label, key[0])
+        else:
+            logger.warning("{}补查 {} 失败", self._monitor_label, key[0])
 
     def _spawn_delivery_task(
         self, coro, *, name: str | None = None, target: tuple[str, int] | None = None
