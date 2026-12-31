@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 
 from shared.config.types import AppConfigSnapshot
@@ -1193,6 +1194,188 @@ async def test_reload_config_restarts_websocket_clients_on_logout(
 
     old_client.stop.assert_awaited_once()
     start_client.assert_awaited_once_with("111")
+
+
+@pytest.mark.asyncio
+async def test_websocket_session_does_not_keep_cookies_between_accounts(
+    live_monitor_modules: tuple[Any, Any, Any],
+) -> None:
+    monitor = _make_monitor(*live_monitor_modules, ["111"])
+    with (
+        patch(
+            "plugins.live_monitor.live_monitor.api_manager.init", new_callable=AsyncMock
+        ),
+        patch(
+            "plugins.live_monitor.live_monitor.init_card_image_downloader",
+            new_callable=AsyncMock,
+        ),
+        patch.object(monitor, "_load_persisted_states", new_callable=AsyncMock),
+        patch.object(monitor, "_connect_queue"),
+    ):
+        try:
+            await monitor.init_resources()
+            jar = monitor._ws_session.cookie_jar
+            assert isinstance(jar, aiohttp.DummyCookieJar)
+            jar.update_cookies({"old_session": "test"})
+            assert not list(jar)
+        finally:
+            if monitor._ws_session is not None:
+                await monitor._ws_session.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cookie_reload_waits_for_detached_client_cleanup(
+    live_monitor_modules: tuple[Any, Any, Any],
+) -> None:
+    monitor = _make_monitor(*live_monitor_modules, ["111"])
+    monitor.config.bilibili_cookie = "DedeUserID=111"
+    updated = monitor.config.model_copy(update={"bilibili_cookie": None})
+    started, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow_stop() -> None:
+        started.set()
+        await release.wait()
+        closed.set()
+
+    old = AsyncMock()
+    old.stop.side_effect = slow_stop
+    monitor._danmaku_clients["111"] = old
+    with (
+        patch(
+            "plugins.live_monitor.live_monitor.Config.from_service",
+            return_value=updated,
+        ),
+        patch(
+            "plugins.live_monitor.live_monitor.api_manager.init", new_callable=AsyncMock
+        ) as init_api,
+    ):
+        reload_task = asyncio.create_task(monitor.reload_config())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert not monitor._danmaku_clients
+            for _ in range(2):
+                reload_task.cancel()
+                await asyncio.sleep(0)
+                assert not reload_task.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(reload_task, timeout=1)
+
+    assert closed.is_set()
+    old.stop.assert_awaited_once()
+    init_api.assert_not_awaited()
+    assert not monitor._reload_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_cookie", [None, "DedeUserID=222"])
+async def test_cookie_change_failure_revokes_old_client_and_retries_current_identity(
+    live_monitor_modules: tuple[Any, Any, Any], new_cookie: str | None
+) -> None:
+    Config, LiveMonitor, LiveRoomState = live_monitor_modules
+    monitor = _make_monitor(Config, LiveMonitor, LiveRoomState, ["111"])
+    monitor.config.bilibili_cookie = "DedeUserID=111"
+    old, failed, current = AsyncMock(), AsyncMock(), AsyncMock()
+    monitor._danmaku_clients["111"] = old
+    updated = monitor.config.model_copy(update={"bilibili_cookie": new_cookie})
+
+    async def fail_start() -> None:
+        old.stop.assert_awaited_once()
+        raise ConnectionError("start failed")
+
+    failed.start.side_effect = fail_start
+    with (
+        patch(
+            "plugins.live_monitor.live_monitor.Config.from_service",
+            return_value=updated,
+        ),
+        patch(
+            "plugins.live_monitor.live_monitor.api_manager.init", new_callable=AsyncMock
+        ),
+        patch.object(
+            monitor, "_delete_persisted_state", new_callable=AsyncMock
+        ) as delete_state,
+        patch(
+            "plugins.live_monitor.live_monitor.DanmakuClient",
+            side_effect=[failed, current],
+        ) as create,
+    ):
+        await monitor.reload_config()
+        await monitor.drain_reload_tasks()
+        delete_state.assert_not_awaited()
+        assert "111" not in monitor._danmaku_clients
+        old.stop.assert_awaited_once()
+        failed.stop.assert_awaited_once()
+
+        await monitor.reload_config()
+        await monitor.drain_reload_tasks()
+        assert monitor._danmaku_clients == {"111": current}
+        assert [call.kwargs["cookie"] for call in create.call_args_list] == [
+            new_cookie
+        ] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_change", ["replace", "remove", "disable"])
+async def test_late_cookie_restart_failure_cannot_restore_revoked_client(
+    live_monitor_modules: tuple[Any, Any, Any], next_change: str
+) -> None:
+    Config, LiveMonitor, LiveRoomState = live_monitor_modules
+    monitor = _make_monitor(Config, LiveMonitor, LiveRoomState, ["111"])
+    monitor.config.bilibili_cookie = "DedeUserID=111"
+    old, pending, current = AsyncMock(), AsyncMock(), AsyncMock()
+    monitor._danmaku_clients["111"] = old
+    switching = monitor.config.model_copy(update={"bilibili_cookie": "DedeUserID=222"})
+    updates = {
+        "replace": {"bilibili_cookie": "DedeUserID=333"},
+        "remove": {"live_monitor_mapping": {}},
+        "disable": {"use_websocket": False},
+    }
+    latest = switching.model_copy(update=updates[next_change])
+    started, release, connected = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def late_failure() -> None:
+        started.set()
+        await release.wait()
+        raise ConnectionError("superseded")
+
+    pending.start.side_effect = late_failure
+    current.start.side_effect = connected.set
+    with (
+        patch(
+            "plugins.live_monitor.live_monitor.Config.from_service",
+            side_effect=[switching, latest],
+        ),
+        patch(
+            "plugins.live_monitor.live_monitor.api_manager.init", new_callable=AsyncMock
+        ),
+        patch("plugins.live_monitor.live_monitor.register_poll_job"),
+        patch.object(monitor, "_delete_persisted_state", new_callable=AsyncMock),
+        patch(
+            "plugins.live_monitor.live_monitor.DanmakuClient",
+            side_effect=[pending, current],
+        ) as create,
+    ):
+        try:
+            await monitor.reload_config()
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await monitor.reload_config()
+            if next_change == "replace":
+                await asyncio.wait_for(connected.wait(), timeout=1)
+        finally:
+            release.set()
+            await monitor.drain_reload_tasks()
+
+    old.stop.assert_awaited_once()
+    pending.stop.assert_awaited_once()
+    current.stop.assert_not_awaited()
+    if next_change == "replace":
+        assert create.call_args.kwargs["cookie"] == latest.bilibili_cookie
+        assert monitor._danmaku_clients == {"111": current}
+    else:
+        assert not monitor._danmaku_clients
+        assert not monitor._danmaku_client_epoch
 
 
 def test_plugins_package_available_after_live_monitor_tests() -> None:

@@ -353,6 +353,34 @@ async def test_reconnect_connects_with_refreshed_token(
 
 
 @pytest.mark.asyncio
+async def test_stop_cancels_pending_handshake_and_closes_socket(
+    danmaku_client_module: Any,
+) -> None:
+    client = danmaku_client_module.DanmakuClient(MagicMock(), room_id=123)
+    opened = asyncio.Event()
+    socket = AsyncMock(closed=False)
+
+    async def pending_handshake() -> None:
+        client._ws = socket
+        opened.set()
+        await asyncio.Event().wait()
+
+    with (
+        patch.object(client, "_update_danmu_info", new_callable=AsyncMock),
+        patch.object(client, "_connect", side_effect=pending_handshake),
+    ):
+        start = asyncio.create_task(client.start())
+        await asyncio.wait_for(opened.wait(), timeout=1)
+        await client.stop()
+        await asyncio.wait_for(start, timeout=1)
+
+    socket.close.assert_awaited_once()
+    assert client._startup_task is None
+    assert not client._running
+    assert client._reconnect_task is None
+
+
+@pytest.mark.asyncio
 async def test_stop_cancels_in_flight_reconnect_task(
     danmaku_client_module: Any,
 ) -> None:
