@@ -581,6 +581,35 @@ class RustShopItem(Model):
     )
 
 
+class RustShopRedemption(Model):
+    """One delivery decision per OneBot message, independent of mutable bindings."""
+
+    __tablename__ = "shared_db_rustshopredemption"
+
+    bot_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    group_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    steam_id: Mapped[str] = mapped_column(String(20), nullable=False)
+    binding_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    binding_alias: Mapped[str] = mapped_column(String(32), nullable=False)
+    item_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    item_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_cost: Mapped[int] = mapped_column(Integer, nullable=False)
+    remaining_points: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
 class RustSteamBindBonusAwarded(Model):
     """One-time Steam bind bonus per QQ user and per SteamID (survives unbind)."""
 

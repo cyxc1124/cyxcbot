@@ -32,7 +32,7 @@ OneBot 心跳明确报告账号离线或不可用时，该实例暂停推送。�
 - **链接解析**：[B 站](docs/docs/plugins/link-parser.md)（支持 QQ 小程序、`b23.tv` / `bili2233.cn` 短链，视频可直接发送，多 P 视频回复数字选择分 P）、[抖音](docs/docs/plugins/douyin-link-parser.md)（视频、图集，每部作品最多回传 3 段 Live 图）、[X](docs/docs/plugins/x-link-parser.md) 推文，按会话设置策略。B 站视频发送结束后只清理本次下载的文件，保留共享目录和其他文件。
 - **AI 图片检测**：引用一张图片发送触发词（默认 `ai吗？`，可自定义），本地校验 C2PA 凭证、按开关检查 OpenAI 支持的 C2PA 与 SynthID 信号，还可接入多个 OpenAI / Anthropic 兼容视觉模型共同判断；同一图片再次询问时复用保存的结果，可在 Web Admin 查看、修改或删除。见 [AI 图片检测](docs/docs/plugins/ai-image-detector.md)。
 - **命令与会话管理**：最新动态与[最新视频](docs/docs/plugins/video-monitor.md)查询、动态图片提取、[状态查询](docs/docs/plugins/status-check.md)、[群聊](docs/docs/plugins/group-guard.md) / [私聊](docs/docs/plugins/private-guard.md)白名单，以及自定义触发词和消息模板。
-- **Rust 服务器与群管理**：[RCON 远控](docs/docs/plugins/rust-rcon.md)、[签到积分与积分商城](docs/docs/plugins/rust-player.md)、[群专属头衔](docs/docs/plugins/group-special-title.md)。
+- **Rust 服务器与群管理**：[RCON 远控](docs/docs/plugins/rust-rcon.md)、[签到积分与积分商城](docs/docs/plugins/rust-player.md)、[群专属头衔](docs/docs/plugins/group-special-title.md)。商城按机器人、群和原消息编号记录兑换，重复收到同一条消息不会再次扣款或发货。发货结果不明确时，请按[兑换记录核对步骤](docs/docs/plugins/rust-player.md#核对兑换记录)处理。
 - **Web Admin**：在浏览器中管理订阅、账号、权限、模板、运行日志和连接状态；业务配置存入数据库，保存后热更新。见 [Web Admin](docs/docs/web-admin/overview.md)。管理员可从仪表盘的积压提醒进入[推送管理](docs/docs/web-admin/pages.md#推送管理)，在「待发送」选择放行、保留或忽略，在「发送记录」核对回执，在「推送设置」调整间隔与时限。仅处理已接入统一队列的来源。另见[推送管理接口](docs/docs/development/push-admin.md)。
 
 直播订阅的房间号只接受由 0–9 组成的正整数。已有前导零的房间号沿用原始写法，同号配置合并轮询。升级会自动整理同号订阅与历史开播回执，兼容旧版按群或好友保存的开播成功名单。旧开播提醒中，个别目标的回执不明不会影响其他符合条件的目标进入待发送列表。请先备份数据库和媒体。

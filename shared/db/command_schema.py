@@ -9,17 +9,17 @@ from shared.db.deadline_schema import is_utc_datetime
 _TABLE = "shared_db_pushcommand"
 
 
-def _has_extra_unique(inspector: sa.Inspector) -> bool:
+def has_extra_unique(inspector: sa.Inspector, table: str) -> bool:
     if inspector.dialect.name == "sqlite":
         # SQLite reflection can omit inline UNIQUE and expression indexes.
         bind = inspector.bind
         with bind.connect() if isinstance(bind, sa.Engine) else nullcontext(bind) as db:
             return any(
                 row.unique and row.origin != "pk"
-                for row in db.exec_driver_sql(f'PRAGMA index_list("{_TABLE}")')
+                for row in db.exec_driver_sql(f'PRAGMA index_list("{table}")')
             )
-    return bool(inspector.get_unique_constraints(_TABLE)) or any(
-        index["unique"] for index in inspector.get_indexes(_TABLE)
+    return bool(inspector.get_unique_constraints(table)) or any(
+        index["unique"] for index in inspector.get_indexes(table)
     )
 
 
@@ -48,7 +48,7 @@ def has_push_command(inspector: sa.Inspector) -> bool:
         and not inspector.get_check_constraints(_TABLE)
         and inspector.get_pk_constraint(_TABLE)["constrained_columns"]
         == ["command_key"]
-        and not _has_extra_unique(inspector)
+        and not has_extra_unique(inspector, _TABLE)
     ):
         raise RuntimeError(f"{_TABLE} 现有结构与迁移不一致，无法继续")
     return True

@@ -17,7 +17,8 @@ from shared.config.rust_player import (
     normalize_shop_sort_order,
     shop_item_integrity_error_message,
 )
-from shared.db.models import RustPlayerPoints, RustShopItem
+from shared.db.models import RustPlayerPoints, RustShopItem, RustShopRedemption
+from shared.rust_player.store import _add_points_in_session
 
 SHOP_LIST_PAGE_SIZE = 20
 
@@ -212,92 +213,130 @@ async def delete_shop_item(shop_id: int) -> bool:
             return True
 
 
-async def deduct_group_points(group_id: str, user_id: str, amount: int) -> int:
-    """Deduct points with a conditional UPDATE. Returns remaining balance."""
-    amount = int(amount)
+async def deduct_group_points(
+    session, group_id: str, user_id: str, amount: int
+) -> int | None:
+    """Return the updated balance or None when insufficient."""
     if amount <= 0:
         raise ValueError("扣除积分必须为正数")
-    group_id = str(group_id).strip()
-    user_id = str(user_id).strip()
+    return await session.scalar(
+        update(RustPlayerPoints)
+        .where(
+            RustPlayerPoints.group_id == group_id,
+            RustPlayerPoints.user_id == user_id,
+            RustPlayerPoints.points >= amount,
+        )
+        .values(points=RustPlayerPoints.points - amount)
+        .returning(RustPlayerPoints.points)
+    )
+
+
+type RedemptionKey = tuple[str, str, str]  # bot, group, OneBot message
+
+
+async def get_redemption(key: RedemptionKey) -> RustShopRedemption | None:
     async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                update(RustPlayerPoints)
-                .where(
-                    RustPlayerPoints.group_id == group_id,
-                    RustPlayerPoints.user_id == user_id,
-                    RustPlayerPoints.points >= amount,
-                )
-                .values(points=RustPlayerPoints.points - amount)
-            )
-            if result.rowcount == 1:
-                row = await session.get(
-                    RustPlayerPoints,
-                    {"group_id": group_id, "user_id": user_id},
-                )
-                assert row is not None
-                return row.points
-            row = await session.get(
-                RustPlayerPoints,
-                {"group_id": group_id, "user_id": user_id},
-            )
-            current = row.points if row is not None else 0
-            raise ValueError(f"积分不足，需要 {amount} 积分，当前 {current} 积分")
-
-
-async def add_group_points(group_id: str, user_id: str, amount: int) -> int:
-    """Add points with a conditional UPDATE. Returns new balance."""
-    amount = int(amount)
-    if amount <= 0:
-        raise ValueError("增加积分必须为正数")
-    group_id = str(group_id).strip()
-    user_id = str(user_id).strip()
-    async with get_session() as session:
-        async with session.begin():
-            result = await session.execute(
-                update(RustPlayerPoints)
-                .where(
-                    RustPlayerPoints.group_id == group_id,
-                    RustPlayerPoints.user_id == user_id,
-                )
-                .values(points=RustPlayerPoints.points + amount)
-            )
-            if result.rowcount == 1:
-                row = await session.get(
-                    RustPlayerPoints,
-                    {"group_id": group_id, "user_id": user_id},
-                )
-                assert row is not None
-                return row.points
-            row = RustPlayerPoints(group_id=group_id, user_id=user_id, points=amount)
-            session.add(row)
-            await session.flush()
-            return row.points
-
-
-@dataclass(frozen=True)
-class RedeemResult:
-    item: RustShopItem
-    quantity: int
-    total_cost: int
-    remaining_points: int
+        row = await session.get(RustShopRedemption, key)
+        if row is not None:
+            session.expunge(row)
+        return row
 
 
 async def redeem_shop_item(
-    group_id: str,
+    key: RedemptionKey,
     user_id: str,
     identifier: str,
     quantity: int,
-) -> RedeemResult:
+    *,
+    steam_id: str,
+    binding_id: int,
+    binding_alias: str,
+) -> tuple[RustShopRedemption, bool]:
+    """Return the journal entry and whether this call owns a paid delivery."""
     quantity = normalize_shop_quantity(quantity)
     item = await find_shop_item_by_identifier(identifier)
     if item is None:
         raise ValueError("未找到该商品，请检查物品 ID 或商品中文名")
-    total_cost = item.points_cost * quantity
-    remaining = await deduct_group_points(group_id, user_id, total_cost)
-    return RedeemResult(
-        item=item,
+    bot_id, group_id, message_id = key
+    row = RustShopRedemption(
+        bot_id=bot_id,
+        group_id=group_id,
+        message_id=message_id,
+        user_id=user_id,
+        steam_id=steam_id,
+        binding_id=binding_id,
+        binding_alias=binding_alias,
+        item_id=item.item_id,
+        item_name=item.name,
         quantity=quantity,
-        total_cost=total_cost,
-        remaining_points=remaining,
+        total_cost=item.points_cost * quantity,
+        remaining_points=0,
+        status="pending",
     )
+    try:
+        async with get_session() as session, session.begin():
+            # 先抢占消息主键，让重复事件在扣款前等待首笔事务提交或回滚。
+            session.add(row)
+            await session.flush()
+            balance = await deduct_group_points(
+                session, group_id, user_id, row.total_cost
+            )
+            if balance is None:
+                # 记录这次拒绝，避免充值后重放同一条旧消息变成新的购买。
+                points = await session.get(RustPlayerPoints, (group_id, user_id))
+                row.remaining_points = points.points if points else 0
+                row.status = "declined"
+                row.reason = f"积分不足，需要 {row.total_cost} 积分，兑换时有 {row.remaining_points} 积分"
+            else:
+                row.remaining_points = balance
+            await session.flush()
+            session.expunge(row)
+    except IntegrityError:
+        existing = await get_redemption(key)
+        if existing is None:
+            raise
+        return existing, False
+    return row, row.status == "pending"
+
+
+def _transition(row: RustShopRedemption, status: str, reason: str = ""):
+    return (
+        update(RustShopRedemption)
+        .where(
+            RustShopRedemption.bot_id == row.bot_id,
+            RustShopRedemption.group_id == row.group_id,
+            RustShopRedemption.message_id == row.message_id,
+            RustShopRedemption.status == row.status,
+        )
+        .values(status=status, reason=reason)
+    )
+
+
+async def begin_delivery(row: RustShopRedemption) -> None:
+    """Commit the handoff before the first possible WebSocket write."""
+    async with get_session() as session, session.begin():
+        if (
+            row.status != "pending"
+            or (await session.execute(_transition(row, "attempted"))).rowcount != 1
+        ):
+            raise RuntimeError("兑换已处理，不能再次发货")
+    row.status = "attempted"
+
+
+async def settle_redemption(
+    row: RustShopRedemption, *, refund_reason: str = ""
+) -> None:
+    """A failed credit must roll back the refund marker as well."""
+    status = "refunded" if refund_reason else "confirmed"
+    if row.status != "attempted" and not (refund_reason and row.status == "pending"):
+        raise RuntimeError("兑换状态不允许本次结算")
+    async with get_session() as session, session.begin():
+        result = await session.execute(_transition(row, status, refund_reason))
+        if result.rowcount != 1:
+            raise RuntimeError("兑换已经结算，请核实原记录")
+        if refund_reason:
+            await _add_points_in_session(
+                session, row.group_id, row.user_id, row.total_cost
+            )
+    row.status = status
+    row.reason = refund_reason
