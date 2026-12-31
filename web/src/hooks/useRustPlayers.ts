@@ -40,26 +40,44 @@ export function useRustPlayers() {
   const [rconBindings, setRconBindings] = useState<RustRconBinding[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [configLoading, setConfigLoading] = useState(true)
+  const [configError, setConfigError] = useState('')
   const [configForm, setConfigForm] = useState({
-    min_points: '1',
-    max_points: '10',
-    online_bonus_points: '50',
-    steam_bind_bonus_points: '200',
-    rcon_binding_id: '0',
+    min_points: '',
+    max_points: '',
+    online_bonus_points: '',
+    steam_bind_bonus_points: '',
+    rcon_binding_id: '',
   })
   const [savingConfig, setSavingConfig] = useState(false)
+  const configDisabled = !checkInConfig || configLoading || Boolean(configError) || savingConfig
+  const bindingUnavailable = Boolean(configForm.rcon_binding_id) &&
+    configForm.rcon_binding_id !== '0' &&
+    !rconBindings.some((binding) => binding.enabled && String(binding.id) === configForm.rcon_binding_id)
   const [savingRowKeys, setSavingRowKeys] = useState<Set<string>>(new Set())
   const [unbindingUserIds, setUnbindingUserIds] = useState<Set<string>>(new Set())
   const [draftPoints, setDraftPoints] = useState<Record<string, string>>({})
 
   const load = useCallback(async () => {
     try {
-      const [overview, config, bindings] = await Promise.all([
-        getRustPlayerOverview(),
-        getRustCheckInConfig(),
-        getRustRconBindings(),
-      ])
+      const overview = await getRustPlayerOverview()
       setItems(overview.items)
+      setDraftPoints(
+        Object.fromEntries(
+          overview.items.map((item) => [rowKey(item), String(item.points)]),
+        ),
+      )
+      setError('')
+    } catch (err) {
+      setError(formatApiError(err, '加载玩家列表失败') || '加载玩家列表失败')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  const loadConfig = useCallback(async () => {
+    try {
+      const [config, bindings] = await Promise.all([getRustCheckInConfig(), getRustRconBindings()])
       setCheckInConfig(config)
       setRconBindings(bindings)
       setConfigForm({
@@ -69,24 +87,22 @@ export function useRustPlayers() {
         steam_bind_bonus_points: String(config.steam_bind_bonus_points),
         rcon_binding_id: String(config.rcon_binding_id),
       })
-      setDraftPoints(
-        Object.fromEntries(
-          overview.items.map((item) => [rowKey(item), String(item.points)]),
-        ),
-      )
-      setError('')
+      setConfigError('')
     } catch (err) {
-      setError(formatApiError(err, '加载失败'))
+      setConfigError(formatApiError(err, '加载签到规则或服务器绑定失败') || '加载签到规则或服务器绑定失败')
     } finally {
-      setLoading(false)
+      setConfigLoading(false)
     }
   }, [])
 
   const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load])
+  const retryConfig = useMemo(() => createRetryHandler(loadConfig, setConfigLoading), [loadConfig])
 
   useMountAsync(load)
+  useMountAsync(loadConfig)
 
   const handleSaveConfig = useCallback(async () => {
+    if (configDisabled || bindingUnavailable) return
     const minPoints = Number.parseInt(configForm.min_points, 10)
     const maxPoints = Number.parseInt(configForm.max_points, 10)
     const onlineBonusPoints = Number.parseInt(configForm.online_bonus_points, 10)
@@ -137,7 +153,7 @@ export function useRustPlayers() {
     } finally {
       setSavingConfig(false)
     }
-  }, [configForm, showToast])
+  }, [bindingUnavailable, configDisabled, configForm, showToast])
 
   const handleSavePoints = useCallback(
     async (item: RustPlayerOverviewItem) => {
@@ -208,6 +224,11 @@ export function useRustPlayers() {
     loading,
     error,
     retryLoad,
+    configLoading,
+    configError,
+    retryConfig,
+    configDisabled,
+    bindingUnavailable,
     configForm,
     setConfigForm,
     savingConfig,
