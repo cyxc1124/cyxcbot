@@ -112,6 +112,9 @@
 
 @utility input {
   @apply min-h-10 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground shadow-[var(--control-shadow)] transition-[border-color,box-shadow] duration-150 placeholder:text-muted-foreground/80 focus:border-ring focus:outline-hidden focus:ring-2 focus:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-55;
+  &[aria-invalid="true"] {
+    border-color: var(--status-danger-fg);
+  }
 }
 
 @utility label {

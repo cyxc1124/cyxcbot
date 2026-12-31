@@ -140,6 +140,8 @@
 
 **表单。** 沿用 `setting-row`、`setting-input`、`settings-save`。宽屏左右对齐，窄屏标签在上。输入框和常规按钮最小高 40 px。每个独立保存范围只有一个明确的主动作，次要操作用白底描边或文字。保存中防重复提交，失败保留输入，成功后再更新显示。隐藏从属选项时不丢弃原值。密钥只显示配置状态，留空、替换和清除依接口分别表达。
 
+**字段校验。** 带 HTML 校验约束的表单使用 [ValidatedForm、ValidatedInput 和 ValidatedTextarea](src/components/ValidatedForm.tsx)。保留必填、长度、范围与步长属性，提交时用 `checkValidity()` 检查并聚焦第一处错误。为便于逐项修正，错误提示固定在字段下方，间距 4 px，字号 12 px，行高 20 px。文字和边框用 `--status-danger-fg`，保留独立焦点环，用 `aria-invalid` 和 `aria-describedby` 关联提示。修正或重置后清除提示。参见[登录页空表单提交](../docs/design/web-admin/login-validation-mobile.webp)（Chromium 实际渲染，深色，390 × 844）。
+
 **加载和异常。** 首次加载保持主要结构。后台刷新保留可用内容。空列表给出合理下一步，筛选无匹配提供清除入口。列表不完整时不能把未加载项当作未选中。批量部分失败展示成功与失败数量。跨标签页切换账号时用 [AuthShell](src/components/AuthShell.tsx) 显示暂停原因和身份核实入口，核实前不能继续操作原页面。
 
 **订阅版本。** B 站动态、直播及 X 的编辑、启停、全体提醒、删除和 X 资料刷新都要传入读取时的订阅对象，保留 `created_at` 和 `updated_at` 的原始精度与时区。格式化日期仅用于展示。遇到 HTTP 409 时显示服务端原因，保留输入和最后确认的状态。版本冲突需刷新核对，禁止自动覆盖。见[订阅编辑](README.md#订阅编辑)。

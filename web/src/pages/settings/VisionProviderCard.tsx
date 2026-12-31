@@ -13,6 +13,7 @@ import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { Icon } from '../../components/Icon'
 import { ProxyPicker } from '../../components/ProxyPicker'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
+import { ValidatedForm, ValidatedInput } from '../../components/ValidatedForm'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import {
@@ -202,7 +203,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
       </div>
 
       {expanded && (
-        <form
+        <ValidatedForm
           id={id('body')}
           className="mt-4 space-y-4 border-t border-border pt-4"
           onSubmit={(event) => { event.preventDefault(); void save() }}
@@ -218,7 +219,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label className="label" htmlFor={id('name')}>名称</label>
-              <input
+              <ValidatedInput
                 id={id('name')}
                 className="input"
                 maxLength={32}
@@ -240,7 +241,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
                   {busy === 'models' ? '获取中…' : '获取模型列表'}
                 </button>
               </div>
-              <input
+              <ValidatedInput
                 id={id('model')}
                 className="input font-mono text-sm"
                 maxLength={128}
@@ -270,7 +271,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
             </div>
             <div className="sm:col-span-2">
               <label className="label" htmlFor={id('base-url')}>接口地址（可选）</label>
-              <input
+              <ValidatedInput
                 id={id('base-url')}
                 className="input font-mono text-sm"
                 maxLength={256}
@@ -393,7 +394,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
               </button>
             )}
           </div>
-        </form>
+        </ValidatedForm>
       )}
 
       <ConfirmDialog

@@ -1,17 +1,18 @@
-import { useState, type InputHTMLAttributes } from 'react'
+import { useState, type ComponentProps } from 'react'
 import { Icon } from './Icon'
+import { ValidatedInput } from './ValidatedForm'
 
 export function PasswordInput({
   className = '',
   ...props
-}: Omit<InputHTMLAttributes<HTMLInputElement>, 'type'>) {
+}: Omit<ComponentProps<typeof ValidatedInput>, 'type'>) {
   const [visible, setVisible] = useState(false)
   return (
     <div className="relative">
-      <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-icon-muted">
+      <span className="pointer-events-none absolute top-0 left-3 flex h-11 items-center text-icon-muted">
         <Icon name="lock-closed" className="size-4" />
       </span>
-      <input
+      <ValidatedInput
         {...props}
         type={visible ? 'text' : 'password'}
         className={`input h-11 pl-9 pr-11 text-sm ${className}`}
@@ -23,7 +24,7 @@ export function PasswordInput({
         aria-controls={props.id}
         disabled={props.disabled}
         onClick={() => setVisible((value) => !value)}
-        className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-lg text-icon-muted transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+        className="absolute top-0 right-0 flex h-11 w-10 items-center justify-center rounded-r-lg text-icon-muted transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
       >
         <Icon name={visible ? 'eye-slash' : 'eye'} className="size-4" />
       </button>

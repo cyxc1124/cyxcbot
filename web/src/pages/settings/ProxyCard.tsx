@@ -5,6 +5,7 @@ import type { ProxiesResult, ProxyEntry, ProxyScheme } from '../../api/types'
 import { ChoiceCardGroup } from '../../components/ChoiceCardGroup'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { Icon } from '../../components/Icon'
+import { ValidatedForm, ValidatedInput } from '../../components/ValidatedForm'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import {
@@ -141,7 +142,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
       </button>
 
       {expanded && (
-        <form
+        <ValidatedForm
           id={id('body')}
           className="mt-4 space-y-4 border-t border-border pt-4"
           onSubmit={(event) => { event.preventDefault(); void save() }}
@@ -157,7 +158,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <label className="label" htmlFor={id('name')}>名称</label>
-              <input
+              <ValidatedInput
                 id={id('name')}
                 className="input"
                 maxLength={32}
@@ -169,7 +170,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
             </div>
             <div>
               <label className="label" htmlFor={id('host')}>主机</label>
-              <input
+              <ValidatedInput
                 id={id('host')}
                 className="input font-mono text-sm"
                 maxLength={255}
@@ -181,7 +182,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
             </div>
             <div>
               <label className="label" htmlFor={id('port')}>端口</label>
-              <input
+              <ValidatedInput
                 id={id('port')}
                 type="number"
                 min={1}
@@ -194,7 +195,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
             </div>
             <div>
               <label className="label" htmlFor={id('username')}>用户名（可选）</label>
-              <input
+              <ValidatedInput
                 id={id('username')}
                 className="input"
                 maxLength={128}
@@ -308,7 +309,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
               仍有功能在使用此代理，先在上面列出的功能中改选其他代理或直接连接，才能删除。
             </p>
           )}
-        </form>
+        </ValidatedForm>
       )}
 
       <ConfirmDialog

@@ -3,6 +3,7 @@ import { ChoiceCardGroup } from '../../components/ChoiceCardGroup'
 import { Icon } from '../../components/Icon'
 import { MonitorPollScheduleCard } from '../../components/MonitorPollScheduleCard'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
+import { ValidatedForm, ValidatedInput } from '../../components/ValidatedForm'
 import { useMountAsync } from '../../hooks/useMountAsync'
 import {
   getDynamicMonitorStatus,
@@ -97,7 +98,7 @@ export function SettingsBilibiliMonitorPage() {
   ])
 
   return (
-    <form id="monitor-settings" onSubmit={handleSubmit} className="space-y-5">
+    <ValidatedForm id="monitor-settings" onSubmit={handleSubmit} className="space-y-5">
       <section className="card space-y-5" aria-labelledby="dynamic-heading">
         <div className="flex items-start gap-2.5 border-b border-border pb-3.5">
           <Icon name="rss" className="mt-0.5 size-4 shrink-0 text-[var(--chart-orange)]" />
@@ -110,7 +111,7 @@ export function SettingsBilibiliMonitorPage() {
         <div className="setting-row">
           <label className="label pt-2" htmlFor="dynamic_interval">检查间隔（秒）</label>
           <div>
-            <input
+            <ValidatedInput
               id="dynamic_interval"
               type="number"
               min={10}
@@ -189,7 +190,7 @@ export function SettingsBilibiliMonitorPage() {
         <div className="setting-row">
           <label className="label pt-2" htmlFor="live_interval">检查间隔（秒）</label>
           <div>
-            <input
+            <ValidatedInput
               id="live_interval"
               type="number"
               min={30}
@@ -226,7 +227,7 @@ export function SettingsBilibiliMonitorPage() {
       <button type="submit" className="settings-save" disabled={saving || formDisabled}>
         {saving ? '保存中…' : '保存设置'}
       </button>
-    </form>
+    </ValidatedForm>
   )
 }
 
@@ -261,7 +262,7 @@ export function SettingsXMonitorPage() {
   }, [xTargetCount, settings?.x_monitor_interval, settings?.x_monitor_use_stagger])
 
   return (
-    <form id="monitor-settings" onSubmit={handleSubmit} className="space-y-5">
+    <ValidatedForm id="monitor-settings" onSubmit={handleSubmit} className="space-y-5">
       <div className="card space-y-5">
         <div className="flex items-start gap-2.5 border-b border-border pb-3.5">
           <Icon name="at-symbol" className="mt-0.5 size-4 shrink-0 text-foreground" />
@@ -274,7 +275,7 @@ export function SettingsXMonitorPage() {
         <div className="setting-row">
           <label className="label pt-2" htmlFor="x_interval">检查间隔（秒）</label>
           <div>
-            <input
+            <ValidatedInput
               id="x_interval"
               type="number"
               min={10}
@@ -317,6 +318,6 @@ export function SettingsXMonitorPage() {
       <button type="submit" className="settings-save" disabled={saving || formDisabled}>
         {saving ? '保存中…' : '保存设置'}
       </button>
-    </form>
+    </ValidatedForm>
   )
 }

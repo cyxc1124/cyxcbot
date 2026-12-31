@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import type { Settings } from '../../api/types'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
+import { ValidatedForm, ValidatedInput } from '../../components/ValidatedForm'
 import { useToast } from '../../contexts/ToastContext'
 import { useSettingsForm } from './SettingsContext'
 
@@ -40,7 +41,7 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
   }
 
   return (
-    <form className="card space-y-4" onSubmit={(event) => void handleSubmit(event)}>
+    <ValidatedForm className="card space-y-4" onSubmit={(event) => void handleSubmit(event)}>
       <div className="border-b border-border pb-3">
         <h3 className="section-title">缓存设置</h3>
         <p className="mt-0.5 text-xs text-muted-foreground">保存后立即生效。</p>
@@ -62,7 +63,7 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
       <div className="setting-row">
         <label className="label pt-2" htmlFor="ai-image-cache-max-entries">未修改记录上限</label>
         <div>
-          <input
+          <ValidatedInput
             id="ai-image-cache-max-entries"
             type="number"
             min={1}
@@ -80,6 +81,6 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
       <button type="submit" className="settings-save" disabled={disabled}>
         {saving ? '保存中…' : '保存设置'}
       </button>
-    </form>
+    </ValidatedForm>
   )
 }

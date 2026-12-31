@@ -3,6 +3,7 @@ import { Icon } from '../../components/Icon'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
+import { ValidatedForm, ValidatedInput } from '../../components/ValidatedForm'
 import { useRustRconBindings } from '../../hooks/useRustRconBindings'
 
 export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean }) {
@@ -153,7 +154,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
       </div>
 
       {showForm && (
-        <form className="card space-y-5" onSubmit={(e) => void handleSubmit(e)}>
+        <ValidatedForm className="card space-y-5" onSubmit={(e) => void handleSubmit(e)}>
           <div className="flex items-center justify-between gap-3 border-b border-border pb-3">
             <h3 className="section-title">
               {editingId ? '编辑远控绑定' : '添加远控绑定'}
@@ -213,7 +214,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
               <label className="label" htmlFor="rcon-port">
                 端口
               </label>
-              <input
+              <ValidatedInput
                 id="rcon-port"
                 type="number"
                 min={1}
@@ -280,7 +281,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
               取消
             </button>
           </div>
-        </form>
+        </ValidatedForm>
       )}
 
       <ConfirmDialog

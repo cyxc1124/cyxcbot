@@ -4,6 +4,7 @@ import { Icon } from '../../components/Icon'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { Pagination } from '../../components/Pagination'
+import { ValidatedForm, ValidatedInput } from '../../components/ValidatedForm'
 import { useToast } from '../../contexts/ToastContext'
 import { formatDateTime } from '../../utils/format'
 import { ActiveBatchBanner } from './ActiveBatchBanner'
@@ -235,8 +236,9 @@ export function PushQueuePage() {
           })}
         </div>
 
-        <form
+        <ValidatedForm
           onSubmit={handleApplyFilters}
+          onReset={handleResetFilters}
           className="grid grid-cols-2 gap-2.5 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_auto]"
         >
           <div className="col-span-2 min-w-0 sm:col-span-1">
@@ -259,35 +261,39 @@ export function PushQueuePage() {
             <label htmlFor="push-start-time" className="mb-1 block shrink-0 text-xs font-medium text-muted-foreground max-[480px]:mb-0">
               开始时间
             </label>
-            <input
-              id="push-start-time"
-              type="datetime-local"
-              className="input min-h-9 min-w-0 px-2 py-1.5 text-xs tabular-nums dark:scheme-dark sm:px-3"
-              value={startTimeInput}
-              onChange={(e) => setStartTimeInput(e.target.value)}
-            />
+            <div className="min-w-0 flex-1">
+              <ValidatedInput
+                id="push-start-time"
+                type="datetime-local"
+                className="input min-h-9 min-w-0 px-2 py-1.5 text-xs tabular-nums dark:scheme-dark sm:px-3"
+                value={startTimeInput}
+                onChange={(e) => setStartTimeInput(e.target.value)}
+              />
+            </div>
           </div>
           <div className="min-w-0 max-[480px]:col-span-2 max-[480px]:flex max-[480px]:items-center max-[480px]:gap-3">
             <label htmlFor="push-end-time" className="mb-1 block shrink-0 text-xs font-medium text-muted-foreground max-[480px]:mb-0">
               结束时间
             </label>
-            <input
-              id="push-end-time"
-              type="datetime-local"
-              className="input min-h-9 min-w-0 px-2 py-1.5 text-xs tabular-nums dark:scheme-dark sm:px-3"
-              value={endTimeInput}
-              onChange={(e) => setEndTimeInput(e.target.value)}
-            />
+            <div className="min-w-0 flex-1">
+              <ValidatedInput
+                id="push-end-time"
+                type="datetime-local"
+                className="input min-h-9 min-w-0 px-2 py-1.5 text-xs tabular-nums dark:scheme-dark sm:px-3"
+                value={endTimeInput}
+                onChange={(e) => setEndTimeInput(e.target.value)}
+              />
+            </div>
           </div>
           <div className="col-span-2 flex items-end gap-2 sm:col-span-1">
             <button type="submit" className="btn-primary min-h-9 flex-1 px-4 py-1.5 text-xs lg:flex-none">
               筛选
             </button>
-            <button type="button" className="btn-secondary min-h-9 px-3 py-1.5 text-xs" onClick={handleResetFilters}>
+            <button type="reset" className="btn-secondary min-h-9 px-3 py-1.5 text-xs">
               重置
             </button>
           </div>
-        </form>
+        </ValidatedForm>
       </div>
 
       {loading && <PageLoading />}
