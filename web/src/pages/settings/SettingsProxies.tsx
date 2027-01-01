@@ -13,7 +13,11 @@ export function SettingsProxiesPage() {
 
   // 只替换代理列表，其他卡片里未保存的修改保持不变。
   const apply = (result: ProxiesResult) => {
-    setSettings((current) => (current ? { ...current, proxies: result.proxies } : current))
+    setSettings((current) => (current ? {
+      ...current,
+      proxies: result.proxies,
+      x_monitor_session_pending: result.x_monitor_session_pending,
+    } : current))
   }
   const dropNew = (key: string) => setNewDrafts((current) => current.filter((draft) => draft.key !== key))
 
@@ -55,6 +59,13 @@ export function SettingsProxiesPage() {
             )
           })}
         </ul>
+        {settings?.x_monitor_session_pending && (
+          <p role="alert" className="text-xs text-[var(--status-warning-fg)]">
+            X 监控设置已保存，会话尚未生效。请检查代理后到
+            <Link to="/x/account" className="link-inline">X 账号与代理</Link>
+            重新应用。
+          </p>
+        )}
       </div>
 
       {proxies.length === 0 && newDrafts.length === 0 ? (

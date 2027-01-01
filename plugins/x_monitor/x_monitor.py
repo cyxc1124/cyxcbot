@@ -135,9 +135,17 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     def _is_active_target(self, target_id: str) -> bool:
         return self._is_active_username(target_id)
 
+    @property
+    def session_ready(self) -> bool:
+        return (
+            self.client is not None
+            and self.session is not None
+            and not self.session.closed
+        )
+
     def _target_ids(self) -> List[str]:
         # 缺少凭据时跳过整轮，避免逐个博主计为失败。
-        if not self.client or not self.client.bearer:
+        if not self.session_ready or not self.client.bearer:
             return []
         return self._username_list()
 
@@ -192,7 +200,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return True
 
     async def _init_new_usernames(self, usernames: List[str]) -> None:
-        if not self.client or not self.client.bearer:
+        if not self.session_ready or not self.client.bearer:
             return
         cycle = CheckCycleLogger("X 监控初始化")
         deferred = 0
@@ -244,12 +252,27 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             schedule=schedule,
         )
 
+    @staticmethod
+    async def _close_session(session: aiohttp.ClientSession | None) -> None:
+        if session is not None and not session.closed:
+            try:
+                await session.close()
+            except Exception:
+                logger.opt(exception=True).warning("清理 X 监控资源时出错")
+
     async def _rebuild_session(self) -> None:
-        previous = self.client
-        if self.session and not self.session.closed:
-            await self.session.close()
-        self.session = create_session(self.config.x_proxy)
-        self.client = XApiClient(self.session, self.config.x_api_bearer)
+        previous, old_session = self.client, self.session
+        session = None
+        try:
+            session = create_session(self.config.x_proxy)
+            client = XApiClient(session, self.config.x_api_bearer)
+        except Exception:
+            # 旧代理或凭据可能已被撤销，失败时暂停请求，等待同配置重试。
+            await self._cleanup_resources()
+            await self._close_session(session)
+            raise RuntimeError("X 监控会话创建失败，请核对代理配置后重试") from None
+        self.session, self.client = session, client
+        await self._close_session(old_session)
         if not self.client.bearer and (previous is None or previous.bearer):
             logger.warning(
                 "X 监控: 未配置 Bearer Token，暂停轮询，请在「X → 账号与代理」中配置"
@@ -329,6 +352,17 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self.config = Config.from_service()
         new_usernames_set = set(self.config.x_monitor_mapping.keys())
 
+        if (
+            not self.session_ready
+            or old_bearer != self.config.x_api_bearer
+            or old_proxy != self.config.x_proxy
+        ):
+            self._timeline_catchup.clear()
+            try:
+                await self._rebuild_session()
+            except RuntimeError:
+                logger.warning("X 监控会话重建失败，暂停轮询，等待重新加载配置")
+
         removed = old_usernames - new_usernames_set
         for username in removed:
             self._remove_username(username)
@@ -353,14 +387,6 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 len(readded),
                 ", ".join(sorted(readded)),
             )
-
-        session_changed = (
-            old_bearer != self.config.x_api_bearer or old_proxy != self.config.x_proxy
-        )
-        if session_changed:
-            self._timeline_catchup.clear()
-            await self._rebuild_session()
-            self._user_ids.clear()
 
         # 同步 DB 缓存的 user_id（热重载后优先用库内资料，避免重复 User: Read）
         self._user_ids = {
@@ -420,13 +446,10 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         logger.info("X 监控定时任务已添加到调度器")
 
     async def _cleanup_resources(self):
-        try:
-            if self.session and not self.session.closed:
-                await self.session.close()
-        except Exception:
-            logger.opt(exception=True).warning("清理 X 监控资源时出错")
+        session = self.session
         self.session = None
         self.client = None
+        await self._close_session(session)
 
     async def stop_monitoring(self):
         logger.info("正在停止 X 监控...")
@@ -517,7 +540,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     async def _check_user_tweets(self, username: str) -> bool | None:
         if self._stopped or (self.dispatcher and not self._timeline):
             return False
-        if not self.client or not self.client.bearer:
+        if not self.session_ready or not self.client.bearer:
             return False
         return await self._coalesce_delivery_check(
             username,

@@ -112,7 +112,7 @@ TLS 代理应保留浏览器原始 Host。若代理改写 Host，请设置启动
 | `/x/settings` | X 监控参数 |
 | `/bilibili/account` | B 站多账号（扫码添加 / 更新、逐个验证、移除 / 清空） |
 | `/douyin/account` | 抖音账号 |
-| `/x/account` | X 账号与 X 选用的出站代理（选择后立即保存；代理本身在 `/system/proxies` 维护） |
+| `/x/account` | X 账号与出站代理（选择后立即保存，代理在 `/system/proxies` 维护）。「重新应用」通过无请求体的 `POST /api/v1/settings/x-monitor/reapply` 按服务器当前配置重试，保留已保存的代理选择 |
 | `/system/permissions` | 全局权限（超级用户、状态查询额外授权） |
 | `/system/connections` | 官方 QQ Bot 接入与 OneBot 连接说明 |
 | `/system/commands` | 通用命令触发词、开关与前缀，保存时只提交有变化的字段 |

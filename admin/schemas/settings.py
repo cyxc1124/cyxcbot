@@ -122,6 +122,7 @@ class SettingsResponse(PushSettingsResponse):
     )
     proxies: list[ProxyResponse] = Field(default_factory=list)
     x_proxy_id: str = ""
+    x_monitor_session_pending: bool = False
     ai_image_openai_proxy_id: str = ""
     official_qq: OfficialQQSettingsResponse = Field(
         default_factory=lambda: OfficialQQSettingsResponse(

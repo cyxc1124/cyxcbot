@@ -4,7 +4,7 @@ import {
   getBotConnectionsStatus, getRecentLogs, getSetupStatus, clearLegacyToken,
   getMe, postLogin, postLogout, postSetup, pollBilibiliQrcodeLogin,
   pollDouyinQrcodeLogin, putPassword, streamLogs,
-  getPushSettings, updatePushSettings, getSettings, patchSettings,
+  getPushSettings, updatePushSettings, getSettings, patchSettings, reapplyXMonitor,
   updateDynamicTarget, updateLiveTarget, updateXTarget,
   deleteDynamicTarget, deleteLiveTarget, deleteXTarget, refreshXTargetProfile,
 } from './client'
@@ -160,6 +160,17 @@ describe('cookie sessions', () => {
 })
 
 describe('admin page ownership', () => {
+  it('reapplies the server-side X configuration without sending a stale selection', async () => {
+    const latest = { x_proxy_id: 'new', x_monitor_session_pending: false }
+    fetchMock.mockResolvedValueOnce(Response.json(latest))
+    await expect(reapplyXMonitor()).resolves.toEqual(latest)
+    const [url, options] = fetchMock.mock.calls[0]
+    expect(url).toBe('/api/v1/settings/x-monitor/reapply')
+    expect(options.method).toBe('POST')
+    expect(options.body).toBeUndefined()
+    expect(options.headers.get('X-Cyxcbot-Expected-Admin')).toBe('admin')
+  })
+
   it('reads each command editor baseline independently from earlier in-flight snapshots', async () => {
     const earlier = new AbortController()
     const current = new AbortController()

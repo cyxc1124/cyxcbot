@@ -275,7 +275,7 @@ async function request<T>(
   options: RequestInit = {},
   auth = true,
 ): Promise<T> {
-  const guarded = path.startsWith('/push/') || path === '/settings'
+  const guarded = path.startsWith('/push/') || path === '/settings' || path === reapplyXMonitorPath
   const session = guarded ? adminSession : undefined
   if (guarded && !session) throw new AdminChangedError()
   const method = (options.method ?? 'GET').toUpperCase()
@@ -357,6 +357,9 @@ export const getSettings = (signal?: AbortSignal) => request<Settings>('/setting
 
 export const patchSettings = (data: SettingsUpdate) =>
   request<Settings>('/settings', { method: 'PATCH', body: JSON.stringify(data) })
+
+const reapplyXMonitorPath = '/settings/x-monitor/reapply'
+export const reapplyXMonitor = () => request<Settings>(reapplyXMonitorPath, { method: 'POST' })
 
 export const testCookie = () =>
   request<CookieTestResult>('/settings/test-cookie', { method: 'POST' })

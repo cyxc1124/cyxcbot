@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from admin.api.v1 import proxies as proxies_api
 from admin.schemas.proxies import ProxyTestRequest
 from admin.services import proxy_check
-from shared.config.proxies import ProxyRecord, load_proxies, probe_proxy
+from shared.config.proxies import ProxyRecord, apply_proxy, load_proxies, probe_proxy
 from shared.config.proxy import ProxyConfig
 from shared.config.types import AppConfigSnapshot
 
@@ -25,6 +25,15 @@ SAVED = ProxyRecord(
     password_set=True,
 )
 REAL_CLIENT = httpx.AsyncClient
+
+
+def test_proxy_save_requires_valid_bracketed_ipv6():
+    fields = {"scheme": "http", "name": "v6", "port": 7890}
+    for host in ("[::xyz]", "[::1", "127.0.0.1]", "[127.0.0.1]", "::1"):
+        with pytest.raises(ValueError, match="IPv6"):
+            apply_proxy("[]", None, {**fields, "host": host})
+    raw, _ = apply_proxy("[]", None, {**fields, "host": "[::1]"})
+    assert load_proxies(raw)[0].to_config().to_url() == "http://[::1]:7890"
 
 
 def test_saved_password_only_follows_the_saved_host():
