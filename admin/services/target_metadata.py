@@ -13,7 +13,7 @@ from admin.schemas.targets import XTargetResponse
 from shared.config.proxy import ProxyConfig
 from shared.config.service import get_config_service
 from shared.db.models import DynamicTarget, LiveTarget, XTarget
-from utils.bilibili_api.dynamic_api import DynamicFetcher
+from utils.bilibili_api.dynamic_api import DynamicFetcher, nickname_log_uid
 from utils.bilibili_api.live_api import LiveApi
 from utils.x_api import XApiClient, XUser, create_session
 
@@ -59,7 +59,9 @@ async def resolve_up_name(
         ) as own_session:
             return await _resolve_up_name_with_session(own_session, uid)
     except Exception as exc:
-        logger.warning("解析 UP 主 {} 昵称失败: {}", uid, exc)
+        logger.warning(
+            "解析 UP 主 {} 昵称失败: {}", nickname_log_uid(uid), type(exc).__name__
+        )
         return None
 
 
@@ -116,7 +118,7 @@ async def resolve_missing_dynamic_target_names(
                 if name:
                     resolved.append((target_id, uid, name))
     except Exception as exc:
-        logger.warning("批量解析动态 target 名称失败: {}", exc)
+        logger.warning("批量解析 UP 主昵称失败: {}", type(exc).__name__)
         return
     if not resolved:
         return

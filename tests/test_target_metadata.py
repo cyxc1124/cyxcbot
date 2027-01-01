@@ -64,6 +64,29 @@ async def test_resolve_up_name_reuses_passed_session():
 
 
 @pytest.mark.asyncio
+async def test_nickname_lookup_wrappers_only_report_safe_failure_details(monkeypatch):
+    marker = "private-nickname-failure"
+    monkeypatch.setattr(
+        tm, "_resolve_up_name_with_session", AsyncMock(side_effect=ValueError(marker))
+    )
+    monkeypatch.setattr(
+        tm.aiohttp, "ClientSession", MagicMock(return_value=AsyncMock())
+    )
+    lines = []
+    sink = tm.logger.add(lines.append, level="WARNING", diagnose=False)
+    try:
+        assert await tm.resolve_up_name("99", session=MagicMock()) is None
+        assert await tm.resolve_up_name(marker, session=MagicMock()) is None
+        await tm.resolve_missing_dynamic_target_names([(1, "99")])
+    finally:
+        tm.logger.remove(sink)
+    assert len(lines) == 3
+    assert "99" in lines[0].record["message"]
+    assert all("ValueError" in line and not line.record["exception"] for line in lines)
+    assert marker not in "".join(lines)
+
+
+@pytest.mark.asyncio
 async def test_batch_resolve_missing_dynamic_names_uses_single_session():
     calls: list[str] = []
 
