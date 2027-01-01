@@ -137,12 +137,21 @@ def _target_check_result(outcome: dict[str, list[str]], suffix: str) -> Dict[str
 
 
 async def trigger_dynamic_check(uid: Optional[str] = None) -> Dict[str, Any]:
+    snap = get_config_service().get_snapshot()
+    if uid is not None:
+        uid = uid.strip()
+        if not uid or uid not in snap.dynamic_monitor_mapping:
+            return {
+                "success": False,
+                "message": "未找到已启用的动态监控目标，请检查 UID 和订阅状态",
+                "result": {"checked_uids": [], "failed_uids": []},
+            }
+
     instance = get_dynamic_monitor_instance()
     if not instance or not instance.is_running:
         return {"success": False, "message": "Dynamic monitor is not running"}
 
-    snap = get_config_service().get_snapshot()
-    uids = [uid] if uid else list(snap.dynamic_monitor_mapping.keys())
+    uids = [uid] if uid is not None else list(snap.dynamic_monitor_mapping)
     if not uids:
         return {"success": False, "message": "No dynamic targets configured"}
 
