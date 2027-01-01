@@ -22,8 +22,14 @@ _USER_NAME_CACHE_TTL_SECONDS = 15 * 60
 dynamic_poll_failures = PollFailureCollector("dynamic_poll_failures")
 
 
+def _log_id(value: int | str) -> str:
+    if isinstance(value, int):
+        return str(value) if 0 <= value < 10**20 else "无效"
+    return value if len(value) <= 20 and value.isascii() and value.isdigit() else "无效"
+
+
 def nickname_log_uid(uid: str) -> str:
-    return uid if uid.isascii() and uid.isdigit() else "无效"
+    return _log_id(uid)
 
 
 def _feed_failure(uid: str, reason: str) -> None:
@@ -227,9 +233,10 @@ class DynamicFetcher:
 
         dynamic_id = str(dynamic_id).strip()
         if not dynamic_id.isdigit():
-            logger.warning("动态 ID 无效: {!r}", dynamic_id)
+            logger.warning("动态 ID 无效")
             return None
 
+        log_id = _log_id(dynamic_id)
         api_url = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail"
         params = {
             "id": dynamic_id,
@@ -244,7 +251,7 @@ class DynamicFetcher:
         )
         logger.debug(
             "B 站动态详情请求: id={}, Cookie={}",
-            dynamic_id,
+            log_id,
             "已配置" if request_headers.get("Cookie") else "未配置",
         )
 
@@ -256,9 +263,7 @@ class DynamicFetcher:
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as response:
                 if response.status != 200:
-                    logger.warning(
-                        "获取动态 {} 失败: HTTP {}", dynamic_id, response.status
-                    )
+                    logger.warning("获取动态 {} 失败: HTTP {}", log_id, response.status)
                     return None
 
                 data = await response.json()
@@ -266,27 +271,27 @@ class DynamicFetcher:
                 if code != 0:
                     logger.warning(
                         "获取动态 {} 失败: API code={}",
-                        dynamic_id,
+                        log_id,
                         code if type(code) is int else "未知",
                     )
                     return None
 
                 item = (data.get("data") or {}).get("item")
                 if not item:
-                    logger.warning("动态 {} 不存在或响应为空", dynamic_id)
+                    logger.warning("动态 {} 不存在或响应为空", log_id)
                     return None
 
                 return await self._parse_dynamic_item(
                     item,
                     uid="0",
                     skip_live_dynamic=skip_live_dynamic,
-                    requested_id=dynamic_id,
+                    requested_id=log_id,
                 )
         except asyncio.TimeoutError:
-            logger.warning("获取动态 {} 超时", dynamic_id)
+            logger.warning("获取动态 {} 超时", log_id)
             return None
         except Exception as exc:
-            logger.error("获取动态 {} 异常: {}", dynamic_id, type(exc).__name__)
+            logger.error("获取动态 {} 异常: {}", log_id, type(exc).__name__)
             return None
 
     @staticmethod
@@ -414,12 +419,7 @@ class DynamicFetcher:
             )
             # 动态监控轮询跳过直播动态（由 live_monitor 负责）
             if is_live_dynamic and skip_live_dynamic:
-                logger.debug(
-                    "跳过直播动态: {}, 类型={}, UID={}",
-                    dynamic_id,
-                    bili_dynamic_type,
-                    author_uid,
-                )
+                logger.debug("跳过直播动态: {}", _log_id(dynamic_id))
                 return None
 
             dynamic_type = self._map_dynamic_type(bili_dynamic_type)
@@ -472,15 +472,6 @@ class DynamicFetcher:
                     else None
                 )
 
-            logger.debug(
-                "动态 {}: B站类型={}, 映射类型={}, UID={}, 图片数={}",
-                dynamic_id,
-                bili_dynamic_type,
-                dynamic_type,
-                author_uid,
-                len(images),
-            )
-
             # 创建DynamicItem对象
             dynamic_item = DynamicItem(
                 dynamic_id=dynamic_id,
@@ -508,6 +499,14 @@ class DynamicFetcher:
                 timestamp_from_api=timestamp_from_api,
             )
 
+            logger.debug(
+                "动态 {}: 映射类型={}, UID={}, 图片数={}",
+                _log_id(dynamic_item.id),
+                dynamic_item.type,
+                _log_id(dynamic_item.uid),
+                len(images),
+            )
+
             if live_room_id:
                 dynamic_item.url = f"https://live.bilibili.com/{live_room_id}"
 
@@ -527,24 +526,16 @@ class DynamicFetcher:
                                 dynamic_item.url = (
                                     f"https://www.bilibili.com/video/{bvid}"
                                 )
-                                logger.debug(
-                                    "视频动态 {} 使用BV号视频链接: {}",
-                                    dynamic_id,
-                                    dynamic_item.url,
-                                )
                             else:
                                 aid = archive.get("aid")
                                 if aid:
                                     dynamic_item.url = (
                                         f"https://www.bilibili.com/video/av{aid}"
                                     )
-                                    logger.debug(
-                                        "视频动态 {} 使用AV号视频链接: {}",
-                                        dynamic_id,
-                                        dynamic_item.url,
-                                    )
                 except Exception as e:
-                    logger.debug("提取视频链接失败，使用默认动态链接: {}", e)
+                    logger.debug(
+                        "提取视频链接失败，使用默认动态链接: {}", type(e).__name__
+                    )
                     # 失败时保持默认的动态链接
 
             return dynamic_item
@@ -801,7 +792,7 @@ class DynamicFetcher:
 
             # 提取原始动态的类型
             orig_type = orig.get("type", "DYNAMIC_TYPE_UNKNOWN")
-            orig_type_desc = self._get_forward_type_description(orig_type, orig)
+            orig_type_desc = self._get_forward_type_description(orig_type)
 
             return {
                 "author": orig_author_name,
@@ -811,12 +802,10 @@ class DynamicFetcher:
             }
 
         except Exception as e:
-            logger.debug("解析转发原始信息失败: {}", e)
+            logger.debug("解析转发原始信息失败: {}", type(e).__name__)
             return None
 
-    def _get_forward_type_description(
-        self, bili_type: str, orig_data: dict = None
-    ) -> str:
+    def _get_forward_type_description(self, bili_type: str) -> str:
         """获取转发类型描述"""
         # 基础类型映射
         type_descriptions = {
@@ -830,39 +819,7 @@ class DynamicFetcher:
             "DYNAMIC_TYPE_LIVE_RCMD": "直播",
         }
 
-        logger.debug(
-            "获取转发类型描述: bili_type={}, has_orig_data={}",
-            bili_type,
-            orig_data is not None,
-        )
-
-        # 如果有原始数据，尝试从major.type获取更精确的类型
-        if orig_data and bili_type == "DYNAMIC_TYPE_AV":
-            try:
-                # 直接检查major.type，简化逻辑
-                major_type = (
-                    orig_data.get("modules", {})
-                    .get("module_dynamic", {})
-                    .get("major", {})
-                    .get("type")
-                )
-
-                logger.debug("转发视频检查: major_type={}", major_type)
-
-                # 检查是否是投稿视频
-                if major_type == "MAJOR_TYPE_ARCHIVE":
-                    logger.debug("确认是投稿视频，返回'视频'")
-                    return "视频"
-                elif major_type:
-                    logger.debug("其他major_type: {}", major_type)
-                else:
-                    logger.debug("没有找到major.type")
-            except Exception:
-                logger.opt(exception=True).debug("解析转发视频类型失败")
-
-        result = type_descriptions.get(bili_type, "动态")
-        logger.debug("返回转发类型描述: {}", result)
-        return result
+        return type_descriptions.get(bili_type, "动态")
 
     def _generate_dm_img_list(self) -> str:
         """生成dm图像列表，参考RSSHub的getDmImgList实现"""
