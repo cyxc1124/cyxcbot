@@ -15,6 +15,7 @@ from shared.logging.levels import (
     file_log_filter,
     set_file_log_level,
 )
+from shared.logging.queued import QueuedSinkGuard
 
 DEFAULT_LOG_FILE = "data/logs/cyxcbot.log"
 DEFAULT_ROTATION = "10 MB"
@@ -171,17 +172,15 @@ def install_file_log_sink(*, level: LogLevel | None = None) -> Path | None:
             os.getenv("LOG_FILE_ROTATION", DEFAULT_ROTATION).strip() or DEFAULT_ROTATION
         )
 
-        nb_logger.add(
+        guard = QueuedSinkGuard("文件", file_log_filter)
+        guard.add(
             str(file_path),
             format=_FILE_LOG_FORMAT,
             level=0,
-            filter=file_log_filter,
             rotation=rotation,
             retention=retention_raw,
             encoding="utf-8",
             diagnose=False,
-            enqueue=True,
-            catch=True,
         )
         nb_logger.info(
             "文件日志已启用: {} (level={}, rotation={}, retention={}, pruned={})",
