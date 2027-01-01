@@ -120,6 +120,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self.client: Optional[XApiClient] = None
         self.sender: Optional[XSender] = None
         self._stagger_index = 0
+        self._poll_schedule_pending = False
         self._cycle_logger = CheckCycleLogger("X 监控")
         self.last_check_at: Optional[str] = None
         self.checks_total = 0
@@ -365,6 +366,13 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         old_usernames = set(self.config.x_monitor_mapping.keys())
         self.config = Config.from_service()
         new_usernames_set = set(self.config.x_monitor_mapping.keys())
+        cycle_changed = (
+            old_use_stagger != self.config.use_stagger_poll
+            or old_usernames != new_usernames_set
+        )
+        # 配置快照先于调度器更新。注册失败后同一份配置仍须重试替换旧任务。
+        if cycle_changed or old_interval != self.config.monitor_interval:
+            self._poll_schedule_pending = True
 
         if (
             not self.session_ready
@@ -424,18 +432,12 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 tasks=self._reload_tasks,
             )
 
-        if self.is_running and (
-            old_interval != self.config.monitor_interval
-            or old_use_stagger != self.config.use_stagger_poll
-            or old_usernames != new_usernames_set
-        ):
-            if (
-                old_usernames != new_usernames_set
-                or old_use_stagger != self.config.use_stagger_poll
-            ):
+        if self.is_running and self._poll_schedule_pending:
+            if cycle_changed:
                 self._stagger_index = 0
                 self._cycle_logger.reset()
             self._schedule_poll_job()
+            self._poll_schedule_pending = False
 
         if self.sender:
             self.sender.templates = self.config.message_templates
