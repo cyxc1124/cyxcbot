@@ -22,6 +22,10 @@ _USER_NAME_CACHE_TTL_SECONDS = 15 * 60
 dynamic_poll_failures = PollFailureCollector("dynamic_poll_failures")
 
 
+def nickname_log_uid(uid: str) -> str:
+    return uid if uid.isascii() and uid.isdigit() else "无效"
+
+
 def _feed_failure(uid: str, reason: str) -> None:
     dynamic_poll_failures.record(reason)
     logger.debug("获取 UP 主 {} 动态失败: {}", uid, reason)
@@ -618,8 +622,6 @@ class DynamicFetcher:
             if cookie:
                 user_headers["Cookie"] = cookie
 
-            logger.debug("获取UP主 {} 信息，请求URL: {}...", uid, url[:80])
-
             if signed_query:
                 async with self.session.get(
                     url, headers=user_headers, timeout=10
@@ -631,34 +633,38 @@ class DynamicFetcher:
                 ) as response:
                     return await self._parse_user_info_response(response, uid)
 
-        except Exception as e:
-            logger.debug("获取UP主信息异常 {}: {}", uid, e)
+        except Exception as exc:
+            logger.debug(
+                "查询 UP 主 {} 昵称异常: {}", nickname_log_uid(uid), type(exc).__name__
+            )
             return None
 
     async def _parse_user_info_response(self, response, uid: str) -> Optional[str]:
         """解析用户信息响应"""
+        log_uid = nickname_log_uid(uid)
         if response.status != 200:
-            logger.debug("获取用户信息失败 {}: HTTP {}", uid, response.status)
+            logger.debug("查询 UP 主 {} 昵称失败: HTTP {}", log_uid, response.status)
             return None
 
         data = await response.json()
-        logger.debug("用户信息API响应 {}: code={}", uid, data.get("code"))
-
-        if data.get("code") != 0:
+        code = data.get("code") if isinstance(data, dict) else None
+        if type(code) is not int or code != 0:
             logger.debug(
-                "获取用户信息失败 {}: {}", uid, data.get("message", "未知错误")
+                "查询 UP 主 {} 昵称失败: API code={}",
+                log_uid,
+                code if type(code) is int else "未知",
             )
             return None
 
-        user_data = data.get("data", {})
-        name = user_data.get("name")
-        if name:
-            self._cache_user_name(str(uid), name)
-            logger.debug("成功获取UP主 {} 信息: {}", uid, name)
-            return name
-        else:
-            logger.debug("用户信息中没有找到名字 {}", uid)
+        user_data = data.get("data")
+        name = user_data.get("name") if isinstance(user_data, dict) else None
+        if not isinstance(name, str) or not name:
+            logger.debug("查询 UP 主 {} 昵称失败: 响应缺少昵称", log_uid)
             return None
+
+        self._cache_user_name(uid, name)
+        logger.debug("查询 UP 主 {} 昵称成功", log_uid)
+        return name
 
     @staticmethod
     def _normalize_image_url(url: str) -> str:
