@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from types import TracebackType
 from typing import List
 
 from nonebot.log import logger
@@ -10,8 +15,46 @@ from nonebot.log import logger
 SUCCESS_HEARTBEAT_CYCLES = 10
 
 
+@dataclass
+class _PollDiagnostics:
+    reason: str | None = None
+    traceback: TracebackType | None = None
+    closed: bool = False
+
+
+class PollFailureCollector:
+    """Collect safe failure reasons across a single target's child tasks."""
+
+    def __init__(self, name: str) -> None:
+        self._current: ContextVar[_PollDiagnostics | None] = ContextVar(
+            name, default=None
+        )
+
+    @contextmanager
+    def collect(self) -> Iterator[_PollDiagnostics]:
+        poll = _PollDiagnostics()
+        with self._current.set(poll):
+            try:
+                yield poll
+            finally:
+                # A deferred check can inherit a context whose summary has closed.
+                poll.closed = True
+
+    def record(self, reason: str, traceback: TracebackType | None = None) -> bool:
+        poll = self._current.get()
+        if poll is None or poll.closed:
+            return False
+        poll.reason = reason
+        poll.traceback = traceback
+        return True
+
+
 class CheckFailure(Exception):
-    """Known polling failure with a short, safe reason for the cycle summary."""
+    """Safe reason, with an optional traceback for unexpected internal errors."""
+
+    def __init__(self, reason: str, traceback: TracebackType | None = None) -> None:
+        super().__init__(reason)
+        self.traceback = traceback
 
 
 class CheckCycleLogger:
@@ -24,6 +67,7 @@ class CheckCycleLogger:
         self._failures: List[str] = []
         self._success_cycles = 0
         self._deferred = 0
+        self._logged_exception = False
 
     def record_deferred(self) -> None:
         self._deferred += 1
@@ -39,6 +83,13 @@ class CheckCycleLogger:
         self.record_failure(target_id)
         if isinstance(exc, CheckFailure):
             self._reasons[str(exc)] += 1
+            if exc.traceback is not None and not self._logged_exception:
+                self._logged_exception = True
+                # Preserve the failure site without the upstream exception's values or chain.
+                detail = CheckFailure(str(exc)).with_traceback(exc.traceback)
+                logger.opt(exception=detail).error(
+                    "{}检查 {} 异常: {}", self.label, target_id, str(exc)
+                )
             return
         logger.error(f"{self.label}检查 {target_id} 失败: {exc}")
 
@@ -99,3 +150,4 @@ class CheckCycleLogger:
         self._checked = 0
         self._failures.clear()
         self._deferred = 0
+        self._logged_exception = False

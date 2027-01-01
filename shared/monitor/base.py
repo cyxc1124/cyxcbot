@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
@@ -11,7 +12,7 @@ from typing import Dict, List, Optional
 from nonebot.log import logger
 
 from shared.monitor.background_task import spawn_background_task
-from shared.monitor.check_cycle import CheckCycleLogger
+from shared.monitor.check_cycle import CheckCycleLogger, PollFailureCollector
 from shared.monitor.concurrency import run_with_concurrency
 
 
@@ -167,6 +168,7 @@ class DeliveryGuardMixin:
     """
 
     _delivery_task_name = "投递"
+    _recheck_failures: PollFailureCollector | None = None
 
     is_running: bool
     _check_generation: Dict[str, int]
@@ -220,12 +222,21 @@ class DeliveryGuardMixin:
     ) -> None:
         if not self.is_running or not self._check_still_valid(*key):
             return
-        result = await self._coalesce_delivery_check(key[0], check)
+        with (
+            self._recheck_failures.collect()
+            if self._recheck_failures
+            else nullcontext()
+        ) as poll:
+            result = await self._coalesce_delivery_check(key[0], check)
         if result is None or not self.is_running or not self._check_still_valid(*key):
             return
         self._touch_last_check_at()
         if result:
             logger.debug("{}补查 {} 成功", self._monitor_label, key[0])
+        elif poll and poll.reason:
+            logger.warning(
+                "{}补查 {} 失败: {}", self._monitor_label, key[0], poll.reason
+            )
         else:
             logger.warning("{}补查 {} 失败", self._monitor_label, key[0])
 

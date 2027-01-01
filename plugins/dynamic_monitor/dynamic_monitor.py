@@ -17,7 +17,7 @@ from nonebot.log import logger
 from shared.config.service import get_config_service
 from shared.monitor.background_task import spawn_background_task
 from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
-from shared.monitor.check_cycle import CheckCycleLogger
+from shared.monitor.check_cycle import CheckCycleLogger, CheckFailure
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
 from shared.notify.delivery import (
@@ -31,6 +31,7 @@ from shared.push.dispatcher import PushDispatcher, get_push_dispatcher
 from shared.push.execution import can_prepare_push
 from shared.push.types import PLUGIN_DYNAMIC_MONITOR
 from utils.bilibili_api import DynamicFetcher
+from utils.bilibili_api.dynamic_api import dynamic_poll_failures
 from utils.screenshot import (
     close_screenshot_service,
     get_dynamic_screenshot,
@@ -94,6 +95,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
     _monitor_label = "动态监控"
     _delivery_task_name = "动态投递"
+    _recheck_failures = dynamic_poll_failures
 
     def __init__(self, config: Config, *, dispatcher: PushDispatcher | None = None):
         super().__init__()
@@ -156,7 +158,14 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     async def _check_target(self, target_id: str) -> bool | None:
         if self._timeline is None or self._stopped:
             return False
-        return await self._check_user_dynamic(target_id)
+        return await self._poll_for_summary(target_id)
+
+    async def _poll_for_summary(self, uid: str) -> bool | None:
+        with dynamic_poll_failures.collect() as poll:
+            result = await self._check_user_dynamic(uid)
+        if result is False and poll.reason:
+            raise CheckFailure(poll.reason, poll.traceback)
+        return result
 
     def _remove_uid(self, uid: str) -> None:
         """从运行时状态中移除不再配置的 UP 主。"""
@@ -172,10 +181,31 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self._pending_targets.pop(key, None)
 
     async def _init_new_uids(self, uids: List[str]) -> None:
-        results = await run_with_concurrency(uids, self._check_user_dynamic)
+        generation = {uid: self._check_generation.get(uid, 0) for uid in uids}
+        cycle = CheckCycleLogger("动态监控初始化")
+
+        async def initialize(uid: str):
+            if self._stopped or not self._check_still_valid(uid, generation[uid]):
+                return False
+            return await self._poll_for_summary(uid)
+
+        results = await run_with_concurrency(uids, initialize)
         for uid, result in zip(uids, results):
-            if isinstance(result, BaseException):
-                logger.opt(exception=result).error("初始化UP主 {} 动态监控失败", uid)
+            if self._stopped or not self._check_still_valid(uid, generation[uid]):
+                logger.debug("动态监控初始化已失效，忽略 UP 主 {} 的结果", uid)
+            elif isinstance(result, CheckFailure):
+                cycle.record_error(uid, result)
+            elif isinstance(result, BaseException):
+                cycle.record_error(
+                    uid, CheckFailure(type(result).__name__, result.__traceback__)
+                )
+            elif result is None:
+                cycle.record_deferred()
+            elif result is False:
+                cycle.record_error(uid, CheckFailure("采集未完成"))
+            else:
+                cycle.record_success()
+        cycle.emit_summary()
 
     async def drain_reload_tasks(self) -> None:
         """等待热重载触发的后台初始化完成。"""
@@ -469,10 +499,11 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             raise
         except StalePoll:
             return False
-        except Exception:
-            logger.opt(exception=True).warning(
-                "UP 主 {} 采集未完成，保留未提交的进度", uid
-            )
+        except Exception as exc:
+            if not dynamic_poll_failures.record(type(exc).__name__, exc.__traceback__):
+                logger.warning(
+                    "UP 主 {} 采集未完成，保留未提交的进度: {}", uid, type(exc).__name__
+                )
             return False
         finally:
             self._poll_tasks.discard(task)
