@@ -27,6 +27,7 @@ from shared.notify.delivery import (
     DeliveryProgressCallback,
     DeliveryResult,
     TargetDelivery,
+    delivery_error_summary,
     empty_delivery_result,
 )
 from shared.notify.x_delivery import (
@@ -268,13 +269,17 @@ class XSender:
         ) as exc:
             return TargetDelivery("group", group_id, False, f"resume_from:{sent}:{exc}")
         except Exception as exc:
-            logger.opt(exception=True).error(
-                "发送消息到群组 {} 失败（已发 {}/{}）",
+            reason = delivery_error_summary(exc)
+            logger.error(
+                "发送消息到群组 {} 失败（已发 {}/{}）：{}",
                 group_id,
                 sent,
                 len(prepared),
+                reason,
             )
-            return TargetDelivery("group", group_id, False, f"resume_from:{sent}:{exc}")
+            return TargetDelivery(
+                "group", group_id, False, f"resume_from:{sent}:{reason}"
+            )
 
     async def send_to_users(
         self,
@@ -404,13 +409,17 @@ class XSender:
         ) as exc:
             return TargetDelivery("user", user_id, False, f"resume_from:{sent}:{exc}")
         except Exception as exc:
-            logger.opt(exception=True).error(
-                "发送消息到好友 {} 失败（已发 {}/{}）",
+            reason = delivery_error_summary(exc)
+            logger.error(
+                "发送消息到好友 {} 失败（已发 {}/{}）：{}",
                 user_id,
                 sent,
                 len(batches),
+                reason,
             )
-            return TargetDelivery("user", user_id, False, f"resume_from:{sent}:{exc}")
+            return TargetDelivery(
+                "user", user_id, False, f"resume_from:{sent}:{reason}"
+            )
 
     async def _send_official_batches(
         self,
@@ -486,9 +495,16 @@ class XSender:
                 target_type, target_id, False, f"resume_from:{sent}:{exc}"
             )
         except Exception as exc:
-            logger.opt(exception=True).error("发送 X 消息到官方会话 {} 失败", target_id)
+            reason = delivery_error_summary(exc)
+            logger.error(
+                "发送 X 消息到官方会话 {} 失败（已发 {}/{}）：{}",
+                target_id,
+                sent,
+                part_count,
+                reason,
+            )
             return TargetDelivery(
-                target_type, target_id, False, f"resume_from:{sent}:{exc}"
+                target_type, target_id, False, f"resume_from:{sent}:{reason}"
             )
 
     async def send_message(
