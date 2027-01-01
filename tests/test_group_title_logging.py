@@ -64,6 +64,17 @@ def command(monkeypatch):
         logger.remove(sink)
 
 
+async def test_invalid_bot_identity_is_one_safe_warning_before_role_lookup(command):
+    bot, handler, run = command
+    bot.self_id = "private-marker"
+    (line,) = await run()
+    assert line.record["level"].name == "WARNING"
+    assert "身份无法确认" in line and "self=unknown" in line
+    bot.get_group_member_info.assert_not_awaited()
+    handler.try_consume_daily_quota.assert_not_awaited()
+    bot.set_group_special_title.assert_not_awaited()
+
+
 @pytest.mark.parametrize("valid", [True, False])
 async def test_title_text_not_logged(command, valid):
     bot, handler, run = command

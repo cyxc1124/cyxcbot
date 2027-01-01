@@ -7,6 +7,7 @@ from nonebot import get_driver
 from nonebot.log import logger
 
 from shared.adapter.bots import is_console_bot
+from shared.logging.inbound import bot_id_for_log
 from shared.monitor.startup import log_monitor_failure
 
 from . import x_monitor
@@ -38,7 +39,7 @@ async def _on_bot_connect(bot):
 @driver.on_bot_disconnect
 async def _on_bot_disconnect(bot):
     """通道可用性由统一推送服务记录，离线时继续采集。"""
-    logger.debug("机器人 {} 断开，X 监控继续轮询", bot.self_id)
+    logger.debug("机器人 {} 断开，X 监控继续轮询", bot_id_for_log(bot.self_id))
 
 
 @driver.on_shutdown

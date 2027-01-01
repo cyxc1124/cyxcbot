@@ -231,6 +231,34 @@ def _normalize_inbound(record: Record) -> None:
     level.name, level.no, level.icon = target.name, target.no, target.icon
 
 
+def bot_id_for_log(identity: str) -> str:
+    """Only expose bounded ASCII account numbers, never raw X-Self-ID text."""
+    if (
+        isinstance(identity, str)
+        and len(identity) <= 20
+        and identity.isascii()
+        and identity.isdigit()
+    ):
+        return identity
+    return "unknown"
+
+
+def _normalize_onebot_connection(record: Record) -> None:
+    if record["name"] != "nonebot.utils":
+        return
+    message = record["message"]
+    for prefix, suffix in (
+        ("OneBot V11 | Bot ", " connected"),
+        ("OneBot V11 | WebSocket for Bot ", " closed by peer"),
+        ("OneBot V11 | There's already a bot ", ", ignored"),
+    ):
+        if message.startswith(prefix) and message.endswith(suffix):
+            identity = message[len(prefix) : -len(suffix)]
+            record["message"] = prefix + bot_id_for_log(identity) + suffix
+            record["exception"] = None
+            return
+
+
 def _omit_qq_api_urls(record: Record) -> None:
     if record["name"] != "nonebot.utils":
         return
@@ -284,6 +312,7 @@ def install_inbound_log_policy() -> None:
 
     def patch(record: Record) -> None:
         _normalize_inbound(record)
+        _normalize_onebot_connection(record)
         _omit_qq_api_urls(record)
         _omit_qq_auth_error(record)
         if previous is not None:

@@ -1,6 +1,7 @@
 """Rust 群积分、签到与 SteamID 绑定插件。"""
 
 import asyncio
+from pathlib import Path
 
 from nonebot import get_driver, on_message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
@@ -24,6 +25,7 @@ from shared.config.rust_rcon import RustRconBindingRecord
 from shared.config.rust_rcon_policy import is_rust_rcon_enabled
 from shared.config.service import get_config_service
 from shared.db.models import RustShopRedemption
+from shared.logging.inbound import bot_id_for_log
 from shared.notify.message_template import safe_text_message
 from shared.rust_player import rcon_online_cache, shop_store, store
 from utils.rust_rcon.client import (
@@ -429,10 +431,26 @@ async def _handle_shop_redeem(
     if should_send:
         try:
             await _deliver_redemption(row, rcon_binding)
-        except Exception:
-            logger.opt(exception=True).error(
-                "Rust 兑换发货或结算异常，需核实原记录: bot={} group={} message={}",
-                *key,
+        except Exception as exc:
+            # 保留异常发生的位置和原调用栈，不能把 RCON 回执、订单参数或因果链交给日志器。
+            name = type(exc).__name__
+            tb = exc.__traceback__
+            detail = RuntimeError(name).with_traceback(tb)
+            location = ""
+            if tb is not None:
+                while tb.tb_next is not None:
+                    tb = tb.tb_next
+                code = tb.tb_frame.f_code
+                location = (
+                    f"（{code.co_name}，{Path(code.co_filename).name}:{tb.tb_lineno}）"
+                )
+            logger.opt(exception=detail).error(
+                "Rust 兑换发货或结算异常，需核实原记录: bot={} group={} message={} type={}{}",
+                bot_id_for_log(bot_id),
+                group_id,
+                message_id,
+                name,
+                location,
             )
             await rust_player_cmd.finish(
                 f"兑换结果待核实，请勿重复下单，请联系管理员核实（消息 ID {message_id}）。"
@@ -484,7 +502,7 @@ async def _deliver_redemption(
         if outcome == "not_sent":
             logger.warning(
                 "Rust 商品兑换: bot={} group={} message={} binding={} status={} reason={}",
-                row.bot_id,
+                bot_id_for_log(row.bot_id),
                 row.group_id,
                 row.message_id,
                 row.binding_id,
@@ -498,7 +516,7 @@ async def _deliver_redemption(
         # 空响应、未知回执和连接中断都无法证明未发货。
         logger.warning(
             "Rust 兑换待核实: bot={} group={} message={} binding={}",
-            row.bot_id,
+            bot_id_for_log(row.bot_id),
             row.group_id,
             row.message_id,
             row.binding_id,
@@ -506,7 +524,7 @@ async def _deliver_redemption(
         return
     logger.info(
         "Rust 商品兑换: bot={} group={} message={} binding={} item={} qty={} status={}",
-        row.bot_id,
+        bot_id_for_log(row.bot_id),
         row.group_id,
         row.message_id,
         row.binding_id,

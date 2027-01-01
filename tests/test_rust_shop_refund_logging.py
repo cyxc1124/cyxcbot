@@ -69,6 +69,17 @@ async def test_other_outcomes_keep_their_levels(
     assert ("待核实" if status == "attempted" else f"status={status}") in logs[0]
 
 
+async def test_untrusted_bot_id_only_masked_in_log_not_order_key(shop, logs):
+    plugin, factory, send = shop
+    await _redeem(plugin, bot_id="private-marker")
+    await _redeem(plugin, bot_id="private-marker")
+    (row,) = await _ledger(factory, 75, "confirmed")
+    assert row.bot_id == "private-marker"
+    send.assert_awaited_once()
+    (line,) = logs
+    assert "bot=unknown" in line
+
+
 async def test_rollback_cannot_log_refunded(shop, logs, monkeypatch):
     plugin, factory, _ = shop
     plugin.execute_rcon_command.side_effect = RconAuthError("private-marker")
@@ -130,3 +141,39 @@ async def test_timeout_after_connection_respects_transport_boundary(
         ws.send_str.assert_awaited_once()
         assert "待核实" in logs[0] and "待核实" in reply
         await _ledger(factory, 75, "attempted")
+
+
+async def test_unexpected_settlement_error_keeps_safe_trace_and_order_key(
+    shop, monkeypatch
+):
+    from shared.logging.broadcast import LogEntry
+
+    plugin, factory, send = shop
+    marker = "private-marker"
+
+    async def fail_settlement(*args, **kwargs):
+        try:
+            raise ValueError(marker)
+        except ValueError as cause:
+            raise RuntimeError(marker) from cause
+
+    monkeypatch.setattr(plugin.shop_store, "settle_redemption", fail_settlement)
+    records = []
+    sink = logger.add(records.append, level="ERROR", diagnose=False, backtrace=False)
+    try:
+        assert "待核实" in await _redeem(plugin, bot_id=marker)
+        assert "待核实" in await _redeem(plugin, bot_id=marker)
+    finally:
+        logger.remove(sink)
+    send.assert_awaited_once()
+    (row,) = await _ledger(factory, 75, "attempted")
+    assert row.bot_id == marker
+    (line,) = records
+    assert "bot=unknown" in line
+    assert "Traceback" in line and "fail_settlement" in line
+    assert marker not in line and "ValueError" not in line
+    assert line.record["exception"].traceback is not None
+    assert line.record["exception"].value.__cause__ is None
+    web = LogEntry.from_loguru_record(line.record).message
+    assert marker not in web
+    assert "RuntimeError" in web and "fail_settlement" in web
