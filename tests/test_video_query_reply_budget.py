@@ -167,7 +167,7 @@ async def test_failed_and_empty_uids_share_the_summary(pipeline):
     caption = api.await_args.kwargs["message"].extract_plain_text()
     assert _video(1).get_video_url() in caption
     assert "UP主 2 视频查询失败，请稍后重试" in caption
-    assert "无法获取UP主 3 的视频，请检查UID是否正确" in caption
+    assert "UP主 3 暂无投稿视频" in caption
 
 
 @pytest.mark.asyncio
@@ -302,7 +302,7 @@ async def test_onebot_keeps_individual_video_and_error_messages(
     assert _video(1).get_video_url() in first.extract_plain_text()
     assert all(segment.type == "text" for segment in second)
     assert _video(2).get_video_url() in second.extract_plain_text()
-    bot.send.assert_awaited_once_with(event, "无法获取UP主 3 的视频，请检查UID是否正确")
+    bot.send.assert_awaited_once_with(event, "UP主 3 暂无投稿视频")
 
 
 @pytest.mark.asyncio
