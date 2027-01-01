@@ -140,9 +140,10 @@ async def fetch_playurl(
         "bvid": bvid,
     }
     cookie = bilibili_account_pool.select_cookie(cookie)
-    signed = await wbi.sign_params(session, params, cookie)
+    failure = DownloadFailure("WBI 签名失败")
+    signed = await wbi.sign_params(session, params, cookie, failure=failure)
     if not signed:
-        raise BilibiliVideoDownloadError("WBI 签名失败，无法获取播放地址")
+        raise BilibiliVideoDownloadError(f"{failure.reason}，无法获取播放地址")
 
     url = f"https://api.bilibili.com/x/player/wbi/playurl?{signed}"
     headers = {

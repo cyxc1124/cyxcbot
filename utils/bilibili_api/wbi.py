@@ -14,6 +14,8 @@ from typing import Any, Dict, Optional
 import aiohttp
 from nonebot.log import logger
 
+from utils.media_download import DownloadFailure
+
 # WBI 混淆数组（固定，从B站JS提取）
 # 注意：blrec 只取前32位，RSSHub 取64位
 MIXIN_KEY_MAPPING = [
@@ -187,10 +189,21 @@ def build_signed_params_str(key: str, params_str: str) -> str:
     return build_signed_query(key, param_dict)
 
 
+def _key_failure(reason: str, failure: DownloadFailure | None) -> None:
+    if failure is None:
+        logger.warning("{}", reason)
+    else:
+        # 视频下载由知道 BV 号、分 P 和降级方式的调用方统一告警。
+        failure.record(reason)
+        logger.debug("{}", reason)
+
+
 async def get_wbi_key(
     session: aiohttp.ClientSession,
     cookie: Optional[str] = None,
     force_refresh: bool = False,
+    *,
+    failure: DownloadFailure | None = None,
 ) -> Optional[str]:
     """
     获取 WBI Key（带缓存）
@@ -199,6 +212,7 @@ async def get_wbi_key(
         session: aiohttp 会话
         cookie: B站 Cookie（可选，用于提高成功率）
         force_refresh: 是否强制刷新缓存
+        failure: 视频下载失败原因，由调用方记录最终告警
 
     Returns:
         混淆后的 WBI Key，失败返回 None
@@ -224,26 +238,21 @@ async def get_wbi_key(
 
         async with session.get(url, headers=headers, timeout=10) as resp:
             if resp.status != 200:
-                logger.warning("获取WBI Key失败: HTTP {}", resp.status)
-                return None
+                return _key_failure(f"获取WBI Key失败: HTTP {resp.status}", failure)
 
             data = await resp.json()
 
-            if data.get("code") != 0:
-                code = data.get("code")
-                logger.warning(
-                    "获取WBI Key失败: API code={}",
-                    code if type(code) is int else "未知",
-                )
-                return None
+            code = data.get("code") if isinstance(data, dict) else None
+            if type(code) is not int or code != 0:
+                safe_code = code if type(code) is int else "未知"
+                return _key_failure(f"获取WBI Key失败: API code={safe_code}", failure)
 
             wbi_img = data.get("data", {}).get("wbi_img", {})
             img_url = wbi_img.get("img_url", "")
             sub_url = wbi_img.get("sub_url", "")
 
             if not img_url or not sub_url:
-                logger.warning("获取WBI Key失败: wbi_img 数据不完整")
-                return None
+                return _key_failure("获取WBI Key失败: wbi_img 数据不完整", failure)
 
             # 提取并混淆key
             img_key = extract_key(img_url)
@@ -258,12 +267,15 @@ async def get_wbi_key(
             return wbi_key
 
     except Exception as exc:
-        logger.warning("获取WBI Key异常: {}", type(exc).__name__)
-        return None
+        return _key_failure(f"获取WBI Key异常: {type(exc).__name__}", failure)
 
 
 async def sign_params(
-    session: aiohttp.ClientSession, params: Dict[str, Any], cookie: Optional[str] = None
+    session: aiohttp.ClientSession,
+    params: Dict[str, Any],
+    cookie: Optional[str] = None,
+    *,
+    failure: DownloadFailure | None = None,
 ) -> Optional[str]:
     """
     对参数进行WBI签名
@@ -272,11 +284,12 @@ async def sign_params(
         session: aiohttp 会话
         params: 请求参数字典
         cookie: B站 Cookie（可选）
+        failure: 视频下载失败原因，由调用方记录最终告警
 
     Returns:
         签名后的查询字符串，失败返回 None
     """
-    wbi_key = await get_wbi_key(session, cookie)
+    wbi_key = await get_wbi_key(session, cookie, failure=failure)
     if not wbi_key:
         return None
 
