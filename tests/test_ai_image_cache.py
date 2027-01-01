@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-import ai_image_helpers  # noqa: F401
 import pytest
+from ai_image_helpers import image_event
 from fastapi import HTTPException
+from nonebot.adapters.onebot.v11 import MessageSegment
 from PIL import Image
 from test_config_service_load_perf import db_context as db_context
 
+import plugins.ai_image_detector as plugin
 import plugins.ai_image_detector.cache as cache
 from admin.api.v1 import ai_image_cache as cache_api
 from admin.schemas.ai_image_cache import AiImageCacheUpdate
@@ -27,17 +32,19 @@ def _png(color: str = "red") -> bytes:
 
 
 @pytest.fixture
-def stored(db_context, monkeypatch):
+def config(db_context, monkeypatch):
     _, factory, *_ = db_context
     monkeypatch.setattr(cache, "get_session", factory)
     monkeypatch.setattr(cache_api, "get_session", factory)
-    snapshot = AppConfigSnapshot()
-    monkeypatch.setattr(
-        cache_api,
-        "get_config_service",
-        lambda: SimpleNamespace(get_snapshot=lambda: snapshot),
-    )
+    service = SimpleNamespace(snapshot=AppConfigSnapshot())
+    service.get_snapshot = lambda: service.snapshot
+    for module in (cache, cache_api, plugin):
+        monkeypatch.setattr(module, "get_config_service", lambda: service)
+    return service
 
+
+@pytest.fixture
+def stored(config):
     async def save(
         digest: str,
         result: str,
@@ -45,13 +52,16 @@ def stored(db_context, monkeypatch):
         data=None,
         max_entries: int = 500,
     ):
+        config.snapshot = replace(
+            config.snapshot, ai_image_cache_max_entries=max_entries
+        )
         await cache.store_result(
             digest,
             _png() if data is None else data,
             "image/png",
             result,
             fingerprint,
-            max_entries,
+            generation=cache.cache_state.generation,
         )
 
     return save
@@ -59,6 +69,56 @@ def stored(db_context, monkeypatch):
 
 async def _entries():
     return (await cache_api.list_cache(None, page=1, page_size=20)).items
+
+
+@pytest.mark.parametrize("action", ["clear", "disable", "disable_and_clear"])
+async def test_cache_changes_invalidate_detection_in_progress(
+    config, monkeypatch, action
+):
+    config.snapshot = replace(config.snapshot, ai_image_local_c2pa_enabled=False)
+    monkeypatch.setattr(plugin, "download_image", AsyncMock(return_value=_png()))
+    event = image_event(quoted=MessageSegment.image("https://gchat.qpic.cn/a"))
+
+    async def change_during_detection(*_args):
+        if action != "clear":
+            config.snapshot = replace(config.snapshot, ai_image_cache_enabled=False)
+            await plugin._apply_cache_limit(config.snapshot)
+        if action != "disable":
+            await cache_api.clear_cache(None)
+        config.snapshot = replace(config.snapshot, ai_image_cache_enabled=True)
+        await plugin._apply_cache_limit(config.snapshot)
+        return None, ""
+
+    monkeypatch.setattr(plugin, "_openai_outcome", change_during_detection)
+    report = await plugin.detect_quoted_image(None, event)
+    assert report and await _entries() == []
+
+    monkeypatch.setattr(plugin, "_openai_outcome", AsyncMock(return_value=(None, "")))
+    assert await plugin.detect_quoted_image(None, event) == report
+    (entry,) = await _entries()
+    assert entry.has_preview and entry.result == report
+
+
+@pytest.mark.parametrize("action", ["clear", "lower_limit", "disable"])
+async def test_cache_policy_checked_after_preview(config, stored, monkeypatch, action):
+    await stored("a" * 64, "旧结果")
+
+    async def change_during_preview(render, data):
+        if action == "clear":
+            await cache_api.clear_cache(None)
+        elif action == "lower_limit":
+            config.snapshot = replace(config.snapshot, ai_image_cache_max_entries=1)
+            await plugin._apply_cache_limit(config.snapshot)
+        else:
+            config.snapshot = replace(config.snapshot, ai_image_cache_enabled=False)
+        return render(data)
+
+    monkeypatch.setattr(
+        cache, "asyncio", SimpleNamespace(to_thread=change_during_preview)
+    )
+    await stored("b" * 64, "新结果")
+    expected = {"clear": [], "lower_limit": ["新结果"], "disable": ["旧结果"]}
+    assert [row.result for row in await _entries()] == expected[action]
 
 
 @pytest.mark.asyncio
@@ -163,3 +223,77 @@ async def test_admin_can_view_previews_and_delete_entries(stored):
     assert error.value.status_code == 404
     assert (await cache_api.clear_cache(None)).deleted == 1
     assert await _entries() == []
+
+
+async def test_disable_commit_revokes_detection_even_if_reloads_coalesce(
+    db_context, monkeypatch
+):
+    from admin.api.v1 import settings
+    from admin.schemas.settings import SettingsUpdateRequest
+
+    _, factory, ConfigService, *_ = db_context
+    service = ConfigService()
+    monkeypatch.setattr("shared.config.service.get_session", factory)
+    for module in (plugin, cache, cache_api, settings):
+        monkeypatch.setattr(module, "get_config_service", lambda: service)
+    monkeypatch.setattr(cache, "get_session", factory)
+    monkeypatch.setattr(cache_api, "get_session", factory)
+    await service.set_settings({"ai_image_local_c2pa_enabled": "false"})
+    await service.load()
+    started, resume = asyncio.Event(), asyncio.Event()
+    reloading, release = asyncio.Event(), asyncio.Event()
+    snapshots = []
+
+    async def hold_reload(snapshot):
+        snapshots.append(snapshot.ai_image_cache_enabled)
+        reloading.set()
+        await release.wait()
+
+    async def wait_for_result(*args):
+        started.set()
+        await resume.wait()
+        return None, ""
+
+    service.register_reload_callback(hold_reload)
+    service.register_reload_callback(plugin._apply_cache_limit)
+    monkeypatch.setattr(plugin, "download_image", AsyncMock(return_value=_png()))
+    monkeypatch.setattr(plugin, "_openai_outcome", wait_for_result)
+    event = image_event(quoted=MessageSegment.image("https://gchat.qpic.cn/a"))
+    reload = service.reload
+    committed = asyncio.Queue()
+
+    async def after_patch():
+        committed.put_nowait(None)
+        return await reload()
+
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        detection = tasks.create_task(plugin.detect_quoted_image(None, event))
+        await started.wait()
+        tasks.create_task(reload())
+        await reloading.wait()
+        monkeypatch.setattr(service, "reload", after_patch)
+        requests = []
+        for enabled in (False, True):
+            body = SettingsUpdateRequest(ai_image_cache_enabled=enabled)
+            requests.append(tasks.create_task(settings.update_settings(body, None)))
+            await committed.get()
+        release.set()
+        await asyncio.gather(*requests)
+        assert snapshots == [True, True]
+        resume.set()
+    assert detection.result()
+    assert await _entries() == []
+    assert await plugin.detect_quoted_image(None, event)
+    assert len(await _entries()) == 1
+
+
+async def test_rollback_does_not_revoke_cache_writes(db_context, monkeypatch):
+    _, factory, ConfigService, *_ = db_context
+    service = ConfigService()
+    monkeypatch.setattr("shared.config.service.get_session", factory)
+    generation = cache.cache_state.generation
+    with pytest.raises(ValueError, match="代理"):
+        await service.set_settings_with_proxy_check(
+            {"ai_image_cache_enabled": "false", "x_proxy_id": "missing"}
+        )
+    assert cache.cache_state.generation == generation

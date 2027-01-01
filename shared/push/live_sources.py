@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from typing import NamedTuple
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from sqlalchemy import and_, exists, or_, select
@@ -21,6 +22,7 @@ from shared.db.models import (
     LiveMonitorState,
     LiveTarget,
     PushAttempt,
+    PushDecision,
     PushPlanTarget,
     PushQueueItem,
     PushQueueTarget,
@@ -41,7 +43,7 @@ from shared.push.decisions import (
 from shared.push.legacy_compat import build_request_from_legacy_live_entry
 from shared.push.permit import invalidate
 from shared.push.roster import STOP_STATUSES
-from shared.push.subscriptions import canonical_member
+from shared.push.subscriptions import canonical_member, members_at
 from shared.push.types import (
     ACTIVE_QUEUE_STATUSES,
     EVENT_TYPE_LIVE_END,
@@ -50,12 +52,14 @@ from shared.push.types import (
     PLUGIN_LIVE_MONITOR,
     QUEUE_STATUS_COMPLETED,
     QUEUE_STATUS_EXPIRED,
+    QUEUE_STATUS_IGNORED,
     SENDABLE_TARGET_STATUSES,
     TARGET_STATUS_REJECTED,
     TARGET_STATUS_SENT,
     TARGET_STATUS_UNCERTAIN,
     TARGET_STATUS_UNSUBSCRIBED,
     dedupe_key_for,
+    from_unix_timestamp,
 )
 
 
@@ -177,6 +181,158 @@ def live_session_id(row: LiveMonitorState, data: dict) -> str | None:
     return None
 
 
+class LiveAliasClaim(NamedTuple):
+    subscription: str
+    sent: bool
+    withdrawn: bool = False
+
+
+def _target_names(member: str) -> list[str]:
+    """Match historical zero-padded OneBot IDs without conflating groups and users."""
+    kind, raw = canonical_member(member).split(":", 1)
+    if raw.isascii() and raw.isdecimal():
+        return [f"{kind}:{raw.zfill(size)}" for size in range(len(raw), 129)]
+    return [f"{kind}:{raw}"]
+
+
+def _target_filter(member: str):
+    kind = member.split(":", 1)[0]
+    ids = [name.split(":", 1)[1] for name in _target_names(member)]
+    return and_(
+        PushQueueTarget.target_type == kind,
+        PushQueueTarget.target_id.in_(ids),
+    )
+
+
+async def live_alias_claims(
+    db: AsyncSession,
+    key: str,
+    event: str,
+    session: str,
+    room: dict,
+    *,
+    item_id: int | None = None,
+    member: str | None = None,
+) -> dict[str, LiveAliasClaim]:
+    """Read the other room number's original subscription and confirmed receipt."""
+    if not isinstance(room, dict):
+        return {}
+    real, short = room.get("room_id"), room.get("short_room_id")
+    if (
+        type(real) is not int
+        or type(short) is not int
+        or min(real, short) <= 0
+        or real == short
+        or live_room_number(key) not in (str(real), str(short))
+    ):
+        return {}
+    prefix, _, stamp = session.partition(":")
+    if (
+        live_room_number(prefix) not in (str(real), str(short))
+        or stamp != str(room.get("live_start_time"))
+        or not stamp.isdecimal()
+        or not int(stamp)
+    ):
+        return {}
+
+    # 新场次以真实房号命名，旧短号快照仍保留其原始事件 ID。
+    peer = str(short if int(key) == real else real)
+    sources = live_room_variants(peer)
+    sessions = {f"{real}:{stamp}", f"{peer}:{stamp}"}
+    event_ids = {f"{source}:{stamp}" for source in sources} | sessions
+    target, item = PushQueueTarget, PushQueueItem
+    # 只有退订前从未进入执行计划的目标可交由另一条连续订阅承接。
+    withdrawn = and_(
+        target.status == TARGET_STATUS_UNSUBSCRIBED,
+        target.part_progress == 0,
+        target.owner_batch_id.is_(None),
+        target.in_flight_part.is_(None),
+        ~exists().where(PushPlanTarget.target_pk == target.id),
+        ~exists().where(PushAttempt.target_pk == target.id),
+    )
+    query = (
+        select(
+            target.target_type,
+            target.target_id,
+            target.subscription_id,
+            target.status,
+            withdrawn,
+        )
+        .join(item, target.item_id == item.id)
+        .where(
+            item.source_plugin == PLUGIN_LIVE_MONITOR,
+            item.source_key.in_(sources),
+            item.event_type == event,
+            item.event_id.in_(event_ids),
+        )
+    )
+    if member is not None:
+        query = query.where(_target_filter(member))
+    if item_id is not None:
+        # 旧库两侧可能各自已有待发正文。未发送时只允许较早的计划继续，
+        # 另一侧已有进度或终态则绝不从头发送。
+        query = query.where(
+            or_(
+                item.id < item_id,
+                target.status.in_(STOP_STATUSES),
+                target.part_progress > 0,
+                target.in_flight_part.is_not(None),
+            )
+        )
+    claims = {}
+    for kind, recipient, identity, status, retired in await db.execute(query):
+        name = f"{kind}:{normalize_target_id(recipient)}"
+        if name not in claims or claims[name].withdrawn or status == TARGET_STATUS_SENT:
+            claims[name] = LiveAliasClaim(
+                identity, status == TARGET_STATUS_SENT, retired
+            )
+
+    keys = {
+        _event_key(PLATFORM_BILIBILI, event, source, event_id)
+        for source in sources
+        for event_id in sessions
+    }
+    decision = PushDecision
+    query = select(
+        decision.target_key, decision.subscription_id, decision.decision
+    ).where(
+        decision.event_key.in_(keys),
+        decision.target_key != "*",
+        decision.decision.in_(
+            STOP_STATUSES | {QUEUE_STATUS_EXPIRED, QUEUE_STATUS_IGNORED}
+        ),
+    )
+    if member is not None:
+        query = query.where(decision.target_key.in_(_target_names(member)))
+    for name, identity, status in await db.execute(query):
+        name = canonical_member(name)
+        if name not in claims or claims[name].withdrawn or status == TARGET_STATUS_SENT:
+            claims[name] = LiveAliasClaim(identity, status == TARGET_STATUS_SENT)
+
+    # 旧直发台账可能尚未迁入队列。没有原订阅身份的结果只止发，不授予下播资格。
+    direction = "start" if event == EVENT_TYPE_LIVE_START else "end"
+    states = await db.scalars(
+        select(LiveMonitorState).where(
+            LiveMonitorState.room_id.in_(sources),
+            LiveMonitorState.start_time == int(stamp),
+        )
+    )
+    for state in states:
+        data = json.loads(state.pending_notifications or "{}")
+        if live_session_id(state, data) not in event_ids:
+            continue
+        if (data.get("last_live_room_info") or {}).get("room_id", real) != real:
+            continue
+        stopped = _recorded_stops(data, direction)
+        stopped.update(_snapshot_stops(data.get(f"pending_{direction}_delivery") or {}))
+        if member is not None:
+            stopped.intersection_update({canonical_member(member)})
+        for name in stopped:
+            if name not in claims or claims[name].withdrawn:
+                claims[name] = LiveAliasClaim("", False)
+    return claims
+
+
 def _snapshot_stops(snapshot: dict) -> dict[str, str]:
     """Retain the original cursor evidence before a merge or removal loses its body."""
     stops = pending_outcomes(snapshot)
@@ -208,9 +364,15 @@ def retain_pending_stops(data: dict) -> None:
 
 
 async def confirmed_live_starts(
-    db: AsyncSession, key: str, session: str, data: dict
+    db: AsyncSession,
+    key: str,
+    session: str,
+    data: dict,
+    *,
+    member: str | None = None,
+    remember_aliases: bool = False,
 ) -> dict[str, str]:
-    """Return only same-session receipts in the polling key's subscription space."""
+    """Verify start receipts, optionally retaining their source identities for release."""
     identities = data.get("start_subscriptions") or {}
     confirmed = {}
     for kind in ("group", "user"):
@@ -220,7 +382,9 @@ async def confirmed_live_starts(
                 name, identities.get(f"{kind}:{value}", "")
             )
     starts = await live_receipts(
-        db, dedupe_key_for(PLATFORM_BILIBILI, EVENT_TYPE_LIVE_START, key, session)
+        db,
+        dedupe_key_for(PLATFORM_BILIBILI, EVENT_TYPE_LIVE_START, key, session),
+        member=member,
     )
     if starts:
         for target in starts.targets:
@@ -228,13 +392,48 @@ async def confirmed_live_starts(
                 confirmed[f"{target.target_type}:{target.target_id}"] = (
                     target.subscription_id
                 )
+    shared = data.get("start_alias_subscriptions") or {}
+    # 升级前可能已按两种号码各自入队。去重时另一侧的正文不再发送，
+    # 但本侧原目标的订阅身份仍可与同场确认回执交叉核对。
+    room = data.get("last_live_room_info") or {}
+    originals = {
+        f"{t.target_type}:{normalize_target_id(t.target_id)}": t.subscription_id
+        for t in (starts.targets if starts else ())
+        if t.status != TARGET_STATUS_SENT
+    }
+    if shared or originals:
+        claims = await live_alias_claims(
+            db,
+            key,
+            EVENT_TYPE_LIVE_START,
+            session,
+            room,
+            member=member,
+        )
+        for name, (identity, peer_identity) in shared.items():
+            if claims.get(name) == LiveAliasClaim(peer_identity, True):
+                confirmed.setdefault(name, identity)
+        if candidates := (originals.keys() & claims.keys()) - shared.keys():
+            subscription = await db.get(
+                PushSubscriptionState, (PLUGIN_LIVE_MONITOR, key)
+            )
+            continuous = members_at(
+                subscription, candidates, from_unix_timestamp(room["live_start_time"])
+            )
+            for name, identity in continuous.items():
+                if identity == originals[name] and claims[name].sent:
+                    confirmed.setdefault(name, identity)
+                    if remember_aliases:
+                        # 下播待放行期间，终态清理会删掉未实际发包的本侧原目标。
+                        # 保留两侧订阅身份；放行仍需核实对侧的真实送达回执。
+                        data.setdefault("start_alias_subscriptions", {})[name] = [
+                            identity,
+                            claims[name].subscription,
+                        ]
     return confirmed
 
 
-async def live_stops(
-    db: AsyncSession, row: LiveMonitorState, data: dict, direction: str
-) -> set[str]:
-    """Only suppress a repeat. An alias cannot acknowledge this pending body."""
+def _recorded_stops(data: dict, direction: str) -> set[str]:
     stopped = {
         canonical_member(name) for name in data.get(f"{direction}_stopped") or {}
     }
@@ -243,6 +442,14 @@ async def live_stops(
             f"{kind}:{normalize_target_id(target)}"
             for target in data.get(f"{direction}_delivered_{kind}s") or []
         )
+    return stopped
+
+
+async def live_stops(
+    db: AsyncSession, row: LiveMonitorState, data: dict, direction: str
+) -> set[str]:
+    """Only suppress a repeat. An alias cannot acknowledge this pending body."""
+    stopped = _recorded_stops(data, direction)
     if session_id := live_session_id(row, data):
         item = PushQueueItem(
             platform=PLATFORM_BILIBILI,
@@ -721,7 +928,7 @@ async def route_live_item(db: AsyncSession, item: PushQueueItem) -> bool:
     variants = live_room_variants(item.source_key)
     source = await _polling_source(db, variants)
     claimed = {
-        (target.target_type, target.target_id)
+        (target.target_type, normalize_target_id(target.target_id))
         for target in item.targets
         if target.status in SENDABLE_TARGET_STATUSES
         and target.owner_batch_id is not None
@@ -733,7 +940,8 @@ async def route_live_item(db: AsyncSession, item: PushQueueItem) -> bool:
         item.targets = [
             target
             for target in item.targets
-            if (target.target_type, target.target_id) not in conflicts
+            if (target.target_type, normalize_target_id(target.target_id))
+            not in conflicts
         ]
     item.source_key = source or item.source_key
     item.event_id = session or item.event_id
@@ -745,7 +953,7 @@ async def live_target_conflicts(
 ) -> bool:
     # Use the stored owner here. The renderer sees the polling key, which
     # might itself be the alias that supplied a late receipt.
-    claimed = {(target.target_type, target.target_id)}
+    claimed = {(target.target_type, normalize_target_id(target.target_id))}
     conflicts, _ = await _live_conflicts(
         db, item, claimed, live_room_variants(item.source_key), None
     )
@@ -757,7 +965,7 @@ async def _live_conflicts(db, item, claimed, variants, source):
     # 同场次的另一个来源已有同目标计划或回执时不能再次发送，也不能
     # 按退订处理。保留原行和计划，由管理员核实。
     event_ids = _event_ids(item.source_key, item.event_id)
-    peers = await db.execute(
+    query = (
         select(PushQueueTarget.target_type, PushQueueTarget.target_id)
         .join(PushQueueItem)
         .where(
@@ -768,11 +976,23 @@ async def _live_conflicts(db, item, claimed, variants, source):
             PushQueueItem.event_id.in_(event_ids),
         )
     )
-    decisions, _ = await read_decisions(db, item)
+    member = None
+    if len(claimed) == 1:
+        kind, recipient = next(iter(claimed))
+        member = f"{kind}:{normalize_target_id(recipient)}"
+        query = query.where(_target_filter(member))
+    peers = await db.execute(query)
+    decisions, _ = await read_decisions(
+        db, item, target_keys=_target_names(member) if member else None
+    )
     # 整条忽略阻止后来补入的目标；已独立入队的另一份快照只核对重叠收件人。
     if decisions.get("*") == QUEUE_STATUS_EXPIRED:
         return claimed, session
-    conflicts = claimed.intersection(peers)
+    conflicts = claimed.intersection(
+        (kind, normalize_target_id(target)) for kind, target in peers
+    )
+    payload = json.loads(item.payload_json or "{}")
+    room = payload.get("room_info") or {}
     conflicts.update(
         (kind, key) for kind, key in claimed if f"{kind}:{key}" in decisions
     )
@@ -787,6 +1007,14 @@ async def _live_conflicts(db, item, claimed, variants, source):
         data = json.loads(row.pending_notifications)
         session_id = live_session_id(row, data)
         if session_id in event_ids:
+            # 老正文可能只有消息段。优先采用同场查房核实过的号码关系。
+            saved = data.get("last_live_room_info") or {}
+            if (
+                saved.get("short_room_id")
+                and saved.get("live_start_time") == row.start_time
+                and (not room.get("room_id") or room["room_id"] == saved.get("room_id"))
+            ):
+                room = saved
             if row.room_id == source:
                 session = session_id
             # The legacy poller can resume its own pending body before or
@@ -814,6 +1042,20 @@ async def _live_conflicts(db, item, claimed, variants, source):
                         (kind, normalize_target_id(key)) for key in delivered
                     )
                 )
+    alternate = await live_alias_claims(
+        db,
+        item.source_key,
+        item.event_type,
+        item.event_id,
+        room,
+        item_id=item.id,
+        member=member,
+    )
+    conflicts.update(
+        (kind, key)
+        for kind, key in claimed
+        if (claim := alternate.get(f"{kind}:{key}")) and not claim.withdrawn
+    )
     return conflicts, session
 
 
@@ -824,14 +1066,19 @@ def _copy_row(row):
     )
 
 
-async def live_receipts(db: AsyncSession, dedupe_key: str) -> PushQueueItem | None:
+async def live_receipts(
+    db: AsyncSession, dedupe_key: str, *, member: str | None = None
+) -> PushQueueItem | None:
     """Read plans and receipts across spellings of exactly one room and session."""
     platform, event, source, session_id = dedupe_key.split(":", 3)
     variants = live_room_variants(source)
+    load_targets = PushQueueItem.targets
+    if member is not None:
+        load_targets = load_targets.and_(_target_filter(member))
     rows = (
         await db.scalars(
             select(PushQueueItem)
-            .options(selectinload(PushQueueItem.targets))
+            .options(selectinload(load_targets))
             .where(
                 PushQueueItem.platform == platform,
                 PushQueueItem.source_plugin == PLUGIN_LIVE_MONITOR,
@@ -842,7 +1089,14 @@ async def live_receipts(db: AsyncSession, dedupe_key: str) -> PushQueueItem | No
             .order_by(PushQueueItem.id)
         )
     ).all()
-    history = await sent_receipts(db, platform, event, source, session_id)
+    history = await sent_receipts(
+        db,
+        platform,
+        event,
+        source,
+        session_id,
+        target_keys=_target_names(member) if member else None,
+    )
     if not rows and not history:
         return None
     # 已清理的消息只投影回执。它没有可执行的队列 ID，也没有可借用的正文。

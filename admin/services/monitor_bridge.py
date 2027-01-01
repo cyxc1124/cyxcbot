@@ -31,6 +31,20 @@ def get_x_monitor_instance():
     return x_monitor_instance
 
 
+def x_monitor_session_pending(snapshot) -> bool:
+    """没有启用的订阅时无需建立轮询会话。"""
+    if not snapshot.x_monitor_mapping:
+        return False
+    monitor = get_x_monitor_instance()
+    return (
+        monitor is None
+        or not monitor.is_running
+        or not monitor.session_ready
+        or monitor.config.x_proxy != snapshot.x_proxy
+        or monitor.config.x_api_bearer != snapshot.x_api_bearer
+    )
+
+
 async def reload_dynamic_monitor() -> bool:
     from plugins.dynamic_monitor import dynamic_monitor as dynamic_monitor_mod
 
@@ -137,12 +151,21 @@ def _target_check_result(outcome: dict[str, list[str]], suffix: str) -> Dict[str
 
 
 async def trigger_dynamic_check(uid: Optional[str] = None) -> Dict[str, Any]:
+    snap = get_config_service().get_snapshot()
+    if uid is not None:
+        uid = uid.strip()
+        if not uid or uid not in snap.dynamic_monitor_mapping:
+            return {
+                "success": False,
+                "message": "未找到已启用的动态监控目标，请检查 UID 和订阅状态",
+                "result": {"checked_uids": [], "failed_uids": []},
+            }
+
     instance = get_dynamic_monitor_instance()
     if not instance or not instance.is_running:
         return {"success": False, "message": "Dynamic monitor is not running"}
 
-    snap = get_config_service().get_snapshot()
-    uids = [uid] if uid else list(snap.dynamic_monitor_mapping.keys())
+    uids = [uid] if uid is not None else list(snap.dynamic_monitor_mapping)
     if not uids:
         return {"success": False, "message": "No dynamic targets configured"}
 
@@ -161,18 +184,21 @@ async def trigger_live_check(room_id: Optional[str] = None) -> Dict[str, Any]:
         return {"success": False, "message": "No live targets configured"}
 
     if room_id:
-        results = []
         try:
             detail = await instance.check_room_now(room_id)
-            if detail:
-                results.append(detail)
         except Exception:
             logger.opt(exception=True).error("直播间 {} 手动检查失败", room_id)
-            return {"success": False, "message": f"Check failed for room {room_id}"}
+            detail = None
+        if not detail:
+            return {
+                "success": False,
+                "message": f"Check failed for room {room_id}",
+                "result": {"rooms": [], "failed_room_ids": [room_id]},
+            }
         return {
             "success": True,
-            "message": f"Checked {len(results)} room(s)",
-            "result": {"rooms": results},
+            "message": "Checked 1 room(s)",
+            "result": {"rooms": [detail]},
         }
 
     outcome = await instance.run_manual_check(room_ids)
@@ -230,7 +256,7 @@ def get_monitor_status() -> Dict[str, Any]:
     snap = get_config_service().get_snapshot()
     dynamic_running = bool(dynamic and dynamic.is_running)
     live_running = bool(live and live.is_running)
-    x_running = bool(x_monitor and x_monitor.is_running)
+    x_running = bool(x_monitor and x_monitor.is_running and x_monitor.session_ready)
     return {
         "running": True,
         "uptime_seconds": get_uptime_seconds(),
@@ -370,7 +396,9 @@ def build_x_monitor_status() -> Dict[str, Any]:
         "target_count": target_count,
         "poll_schedule": poll_schedule,
         "last_check_at": instance.last_check_at if instance else None,
-        "last_error": None,
+        "last_error": "X 监控设置已保存，会话尚未生效，请检查代理后重试"
+        if x_monitor_session_pending(snap)
+        else None,
         "checks_total": instance.checks_total if instance else 0,
         "new_tweets_total": instance.new_tweets_total if instance else 0,
         "targets": get_x_monitor_details(),

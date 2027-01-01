@@ -387,11 +387,16 @@ async def test_disconnect_cancels_adapter_forward_tasks() -> None:
     task = asyncio.create_task(sleeper())
     await started.wait()
     bot = SimpleNamespace(self_id="test-app")
-    adapter = SimpleNamespace(tasks={task}, bot_disconnect=MagicMock())
-    with patch("shared.adapter.bots.iter_official_bots", return_value=[bot]):
-        await _disconnect(adapter)
+    adapter = SimpleNamespace(
+        qq_config=SimpleNamespace(qq_bots=[object()]),
+        tasks={task},
+        bots={bot.self_id: bot},
+        bot_disconnect=MagicMock(),
+    )
+    await _disconnect(adapter)
     assert task.cancelled()
     assert adapter.tasks == set()
+    assert adapter.qq_config.qq_bots == []
     adapter.bot_disconnect.assert_called_once_with(bot)
 
 
@@ -475,7 +480,7 @@ async def test_startup_starts_official_websocket_once_and_reload_reconnects(
     monkeypatch.setattr(
         "nonebot.adapters.qq.adapter.get_plugin_config", lambda _: QQConfig()
     )
-    adapter = QQAdapter(driver)
+    adapter = runtime.OfficialQQAdapter(driver)
     send = AsyncMock()
     monkeypatch.setattr(adapter, "run_bot_websocket", send)
     lifespan.on_ready(adapter.startup)
@@ -516,14 +521,9 @@ async def test_startup_starts_official_websocket_once_and_reload_reconnects(
         assert not adapter.tasks
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_sandbox", [False, True])
-async def test_webhook_credentials_verify_signed_event_and_clear(
-    monkeypatch, legacy_sandbox
-):
+def _webhook_adapter(monkeypatch):
     from nonebot.adapters.qq import Adapter as QQAdapter
     from nonebot.adapters.qq.config import Config as QQConfig
-    from nonebot.drivers import Request
 
     from shared.adapter import official_runtime as runtime
 
@@ -532,12 +532,35 @@ async def test_webhook_credentials_verify_signed_event_and_clear(
         "nonebot.adapters.qq.adapter.get_plugin_config", lambda _: QQConfig()
     )
     driver = SimpleNamespace(_bot_connect=MagicMock(), _bot_disconnect=MagicMock())
-    adapter = QQAdapter(driver)
+    adapter = runtime.OfficialQQAdapter(driver)
     monkeypatch.setattr(runtime, "_get_adapter", lambda: adapter)
     monkeypatch.setattr(runtime, "_applied_key", None)
-    monkeypatch.setattr(
-        "shared.adapter.bots.iter_official_bots", lambda: list(adapter.bots.values())
+    monkeypatch.setattr("nonebot.get_bots", lambda: adapter.bots)
+    return adapter
+
+
+def _webhook_payload():
+    return json.dumps(
+        {
+            "op": 0,
+            "t": "C2C_MESSAGE_CREATE",
+            "s": 1,
+            "id": "event-test",
+            "d": _official_event("c2c").model_dump(mode="json"),
+        }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_sandbox", [False, True])
+async def test_webhook_credentials_verify_signed_event_and_clear(
+    monkeypatch, legacy_sandbox
+):
+    from nonebot.drivers import Request
+
+    from shared.adapter import official_runtime as runtime
+
+    adapter = _webhook_adapter(monkeypatch)
     snap = SimpleNamespace(
         official_qq_app_id="test-app",
         official_qq_app_secret="test-secret",
@@ -561,15 +584,7 @@ async def test_webhook_credentials_verify_signed_event_and_clear(
     assert json.loads(response.content)["plain_token"] == "challenge"
     assert not adapter.bots  # 回调验证不等同于收到有效事件。
 
-    payload = json.dumps(
-        {
-            "op": 0,
-            "t": "C2C_MESSAGE_CREATE",
-            "s": 1,
-            "id": "event-test",
-            "d": _official_event("c2c").model_dump(mode="json"),
-        }
-    )
+    payload = _webhook_payload()
     response = await adapter._handle_http(
         Request("POST", "http://test/qq/webhook", headers=headers, content=payload)
     )
@@ -621,3 +636,99 @@ async def test_webhook_credentials_verify_signed_event_and_clear(
         Request("POST", "http://test/qq/webhook", headers=headers, content=payload)
     )
     assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["switch", "clear", "rotate", "switch_back"])
+async def test_late_first_webhook_cannot_reconnect_or_dispatch(monkeypatch, change):
+    from nonebot.adapters.qq import Adapter as QQAdapter
+    from nonebot.drivers import Request
+    from test_config_service_load_perf import _ensure_real_db_modules
+
+    _ensure_real_db_modules()
+    from shared.adapter import official_runtime as runtime
+    from shared.push.channel_state import CHANNEL_OFFICIAL_QQ, has_runtime_bots
+
+    adapter = _webhook_adapter(monkeypatch)
+    snap = SimpleNamespace(
+        official_qq_app_id="test-app",
+        official_qq_app_secret="test-secret",
+        official_qq_use_websocket=False,
+    )
+    await runtime.apply_official_runtime(snap)
+    first = adapter.qq_config.qq_bots[0]
+    payload = _webhook_payload()
+
+    def request(info):
+        key = adapter._get_ed25519_key(QQBot(adapter, info.id, info))
+        return Request(
+            "POST",
+            "http://test/qq/webhook",
+            headers={
+                "X-Bot-Appid": info.id,
+                "X-Signature-Timestamp": "123",
+                "X-Signature-Ed25519": key.sign(b"123" + payload.encode()).hex(),
+            },
+            content=payload,
+        )
+
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def me(bot):
+        if bot.bot_info is first:
+            started.set()
+            await resume.wait()
+        return SimpleNamespace(id="bot", username="test")
+
+    monkeypatch.setattr(QQBot, "me", me)
+    dispatch = MagicMock()
+    monkeypatch.setattr(QQAdapter, "dispatch_event", dispatch)
+    old = asyncio.create_task(adapter._handle_http(request(first)))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if change == "clear":
+            snap.official_qq_app_secret = ""
+        elif change == "rotate":
+            snap.official_qq_app_secret = "rotated-secret"
+        else:
+            snap.official_qq_app_id = "second-app"
+        await runtime.on_config_reload(snap)
+        if change == "switch_back":
+            snap.official_qq_app_id = first.id
+            await runtime.on_config_reload(snap)
+            # 同一 AppID 已重新上线，迟到的回调会跳过 SDK 的注册步骤。
+            await adapter._handle_http(request(adapter.qq_config.qq_bots[0]))
+    finally:
+        resume.set()
+        await old
+
+    await runtime.on_config_reload(snap)
+    if change != "switch_back":
+        assert not adapter.bots
+        adapter.driver._bot_connect.assert_not_called()
+        dispatch.assert_not_called()
+
+    # 即使上游列表仍残留旧实例，在线判断与出站也必须排除它。
+    stale = QQBot(adapter, first.id, first)
+    monkeypatch.setattr("nonebot.get_bots", lambda: {"old": stale, **adapter.bots})
+    if change != "switch_back":
+        assert not has_runtime_bots(CHANNEL_OFFICIAL_QQ)
+        assert not outbound.iter_official_bots()
+        if change == "clear":
+            return
+        await adapter._handle_http(request(adapter.qq_config.qq_bots[0]))
+
+    current = adapter.bots[snap.official_qq_app_id]
+    assert current.bot_info is adapter.qq_config.qq_bots[0]
+    adapter.driver._bot_connect.assert_called_once_with(current)
+    dispatch.assert_called_once()
+    assert dispatch.call_args.args[0] is current
+    assert has_runtime_bots(CHANNEL_OFFICIAL_QQ)
+    assert outbound.iter_official_bots() == [current]
+
+    monkeypatch.setattr(outbound, "_OFFICIAL_MIN_INTERVAL", 0)
+    monkeypatch.setattr(outbound, "_official_last_sent", {})
+    monkeypatch.setattr(current, "send_to_group", AsyncMock())
+    await send_group("group-openid", Message("hello"))
+    current.send_to_group.assert_awaited_once()

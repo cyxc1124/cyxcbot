@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import os
 import time
 import uuid
 from contextlib import AsyncExitStack
@@ -82,11 +81,14 @@ class DouyinQrSession:
     poll_ticket: int = 0
     poll_active: bool = False
     resources: AsyncExitStack | None = None
+    expiry_task: asyncio.Task[None] | None = None
+    refreshing: int = 0
 
 
 _sessions: dict[str, DouyinQrSession] = {}
 _deferred_close_tasks: dict[str, asyncio.Task] = {}
 _lock = asyncio.Lock()
+_start_generation = 0
 
 
 def cookies_to_header(cookies: list[dict[str, Any]]) -> str:
@@ -110,28 +112,6 @@ def is_logged_in_url(url: str) -> bool:
     if "douyin.com" not in lower:
         return False
     return not any(token in lower for token in ("passport", "/login", "/auth"))
-
-
-def _clear_proxy_env() -> dict[str, str]:
-    """Temporarily clear proxy env for Playwright; return removed pairs."""
-    removed: dict[str, str] = {}
-    for key in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "SOCKS_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "socks_proxy",
-    ):
-        if key in os.environ:
-            removed[key] = os.environ.pop(key)
-    return removed
-
-
-def _restore_proxy_env(removed: dict[str, str]) -> None:
-    os.environ.update(removed)
 
 
 async def _open_login_panel(page: Page) -> None:
@@ -284,6 +264,9 @@ async def _close_session(session: DouyinQrSession) -> None:
     if session.closed:
         return
     session.closed = True
+    task, session.expiry_task = session.expiry_task, None
+    if task is not None and task is not asyncio.current_task():
+        task.cancel()
     if session.resources is not None:
         try:
             await session.resources.aclose()
@@ -300,6 +283,27 @@ async def _close_session(session: DouyinQrSession) -> None:
             await closer()
         except Exception:
             logger.opt(exception=True).debug("关闭抖音扫码会话失败")
+
+
+async def _expire_idle_session(session: DouyinQrSession) -> None:
+    """Reclaim even if the client never starts polling or explicitly cancels."""
+    sid = session.session_id
+    while True:
+        remaining = session.created_at + _SESSION_TTL_SECONDS - time.monotonic()
+        await asyncio.sleep(max(0, remaining))
+        async with _lock:
+            if _sessions.get(sid) is not session or session.closed:
+                return
+            now = time.monotonic()
+            if session.poll_active or session.refreshing:
+                session.created_at = now
+                continue
+            if now - session.created_at < _SESSION_TTL_SECONDS:
+                continue
+            _sessions.pop(sid)
+            _cancel_deferred_close(sid)
+        await _close_session(session)
+        return
 
 
 async def _cleanup_stale_sessions_locked() -> None:
@@ -321,16 +325,19 @@ async def start_qrcode_login() -> dict[str, str]:
 
     Returns ``{"session_id", "image_base64"}``.
     """
+    global _start_generation
     if async_playwright is None:
         raise DouyinQrcodeError(
             "未安装 Playwright，请在项目环境运行 python scripts/secure_pip.py install -r requirements.txt，"
             "再运行 python scripts/playwright_install.py install --no-shell chromium"
         )
 
-    removed_proxy = _clear_proxy_env()
     resources = AsyncExitStack()
     try:
         async with _lock:
+            # 浏览器启动在锁外进行。仅最后一次请求有权发布二维码。
+            _start_generation += 1
+            generation = _start_generation
             await _cleanup_stale_sessions_locked()
             # 同时只保留一个扫码会话，避免堆积 Chromium
             for sid in list(_sessions):
@@ -347,6 +354,7 @@ async def start_qrcode_login() -> dict[str, str]:
             headless=True,
             args=[
                 "--disable-blink-features=AutomationControlled",
+                "--no-proxy-server",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
             ],
@@ -382,8 +390,13 @@ async def start_qrcode_login() -> dict[str, str]:
             page=page,
         )
         async with _lock:
+            if generation != _start_generation:
+                raise DouyinQrcodeError("已有更新的扫码请求，请使用最新二维码")
             _sessions[session_id] = session
             session.resources = resources.pop_all()
+            session.expiry_task = asyncio.create_task(
+                _expire_idle_session(session), name=f"douyin-qr-expiry-{session_id[:8]}"
+            )
         logger.info("抖音扫码会话已创建 session_id={}", session_id[:8])
         return {"session_id": session_id, "image_base64": image_base64}
     except DouyinQrcodeError:
@@ -402,8 +415,6 @@ async def start_qrcode_login() -> dict[str, str]:
             await resources.aclose()
         except Exception:
             logger.opt(exception=True).debug("关闭抖音扫码启动资源失败")
-        finally:
-            _restore_proxy_env(removed_proxy)
 
 
 async def _qr_fingerprint(page: Page) -> str | None:
@@ -450,20 +461,22 @@ async def refresh_qrcode_login(session_id: str) -> dict[str, str]:
         if not session.closed and session.page is not None:
             # 认领会话：使 poll abort 触发的延迟关闭失效
             _bump_session_epoch(session)
+            session.created_at = time.monotonic()
             _cancel_deferred_close(sid)
     if session.closed or session.page is None:
         await close_qr_session(sid)
         raise DouyinQrcodeError("二维码会话已关闭，请重新获取")
 
-    # 等待被 abort 的 poll 退出，避免与 refresh 并发操作同一 Page
-    wait_deadline = time.monotonic() + 3
-    while session.poll_active and time.monotonic() < wait_deadline:
-        await asyncio.sleep(0.05)
-
     page = session.page
     claimed_epoch = session.epoch
+    session.refreshing += 1
     succeeded = False
     try:
+        # 等待被 abort 的 poll 退出，避免与 refresh 并发操作同一 Page
+        wait_deadline = time.monotonic() + 3
+        while session.poll_active and time.monotonic() < wait_deadline:
+            await asyncio.sleep(0.05)
+
         old_fp = await _qr_fingerprint(page)
         await _trigger_qr_refresh(page)
 
@@ -503,6 +516,7 @@ async def refresh_qrcode_login(session_id: str) -> dict[str, str]:
         logger.info("抖音扫码二维码已刷新 session_id={}", sid[:8])
         return {"session_id": sid, "image_base64": image_base64}
     finally:
+        session.refreshing -= 1
         if not succeeded:
             # refresh 失败/取消且客户端可能已断开：重新挂上延迟清理，避免 Chromium 常驻
             async with _lock:
@@ -532,6 +546,7 @@ async def poll_qrcode_login(
             poll_ticket = session.poll_ticket
             _cancel_deferred_close(sid)
             session.poll_active = True
+            session.created_at = time.monotonic()
     if session is None:
         raise DouyinQrcodeError("二维码会话不存在或已过期，请重新获取")
 
@@ -539,57 +554,72 @@ async def poll_qrcode_login(
         await close_qr_session(sid)
         raise DouyinQrcodeError("二维码会话已关闭，请重新获取")
 
+    cancelled = False
+    try:
+        header = await _wait_for_login(session, poll_epoch, timeout_seconds)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except Exception:
+        # 手动换号或取消会关闭正在查询 Cookie 的页面。
+        if _sessions.get(sid) is not session or session.epoch != poll_epoch:
+            raise DouyinQrcodeError("扫码请求已失效，请使用最新二维码") from None
+        raise
+    finally:
+        async with _lock:
+            live = _sessions.get(sid)
+            # 刷新也会改变 epoch，但只有后续轮询能接管 poll_active。
+            owns_poll = live is session and session.poll_ticket == poll_ticket
+            if owns_poll:
+                session.poll_active = False
+            current = owns_poll and session.epoch == poll_epoch
+            if current:
+                if cancelled:
+                    _schedule_deferred_close(sid, poll_epoch)
+                else:
+                    _sessions.pop(sid)
+                    _cancel_deferred_close(sid)
+        if current and not cancelled:
+            await _close_session(session)
+
+    if not current:
+        raise DouyinQrcodeError("扫码请求已失效，请使用最新二维码")
+    return header
+
+
+async def _wait_for_login(
+    session: DouyinQrSession, epoch: int, timeout_seconds: int
+) -> str:
+    sid = session.session_id
     page = session.page
     context = session.context
     start_url = page.url
-    # 客户端 abort（刷新）会 CancelledError：暂勿立即关会话，改延迟清理；
-    # refresh/cancel/下一轮 poll 会认领并取消延迟任务。真断开则延迟后回收 Chromium。
-    close_when_done = True
+    for i in range(max(1, int(timeout_seconds))):
+        if session.epoch != epoch or session.closed:
+            raise DouyinQrcodeError("扫码请求已失效，请使用最新二维码")
+        cookies = await context.cookies()
+        if has_valid_login_cookie(cookies):
+            cookie_header = await _extract_login_cookies(context, page)
+            if cookie_header:
+                return cookie_header
 
-    try:
-        for i in range(max(1, int(timeout_seconds))):
-            cookies = await context.cookies()
-            if has_valid_login_cookie(cookies):
+        current_url = page.url
+        if is_logged_in_url(current_url) and current_url != start_url:
+            cookie_header = await _extract_login_cookies(context, page)
+            if cookie_header:
+                return cookie_header
+
+        try:
+            text = await page.inner_text("body")
+            if any(k in text for k in ("登录成功", "已登录", "登录完成")):
                 cookie_header = await _extract_login_cookies(context, page)
                 if cookie_header:
                     return cookie_header
+        except Exception:
+            pass
 
-            current_url = page.url
-            if is_logged_in_url(current_url) and current_url != start_url:
-                cookie_header = await _extract_login_cookies(context, page)
-                if cookie_header:
-                    return cookie_header
+        if i % 15 == 0:
+            logger.debug("抖音扫码等待中 session={} tick={}", sid[:8], i)
+        await asyncio.sleep(1)
 
-            try:
-                text = await page.inner_text("body")
-                if any(k in text for k in ("登录成功", "已登录", "登录完成")):
-                    cookie_header = await _extract_login_cookies(context, page)
-                    if cookie_header:
-                        return cookie_header
-            except Exception:
-                pass
-
-            if i % 15 == 0:
-                logger.debug("抖音扫码等待中 session={} tick={}", sid[:8], i)
-            await asyncio.sleep(1)
-
-        raise DouyinQrcodeError("二维码已超时，请重新获取（扫码后需在手机上确认）")
-    except asyncio.CancelledError:
-        close_when_done = False
-        # 只用本轮 poll 的 epoch 调度延迟关闭。若 refresh / 新 poll 已 bump epoch，
-        # 说明会话已被认领：再按「当前 epoch」挂延迟任务会在慢速 refresh（goto 等
-        # 可达数十秒）中把 Chromium 杀掉。
-        async with _lock:
-            live = _sessions.get(sid)
-            if live is not None and live.epoch == poll_epoch:
-                _schedule_deferred_close(sid, poll_epoch)
-        raise
-    finally:
-        # 按 poll_ticket 清理 active，避免：1) 盖掉后来的 poll；2) refresh bump
-        # epoch 后旧 poll 清不掉 active，导致 refresh 失败时的延迟清理被跳过。
-        async with _lock:
-            live = _sessions.get(sid)
-            if live is not None and live.poll_ticket == poll_ticket:
-                live.poll_active = False
-        if close_when_done:
-            await close_qr_session(sid)
+    raise DouyinQrcodeError("二维码已超时，请重新获取（扫码后需在手机上确认）")

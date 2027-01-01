@@ -53,8 +53,7 @@ function makeHookState(overrides: Partial<ReturnType<typeof useTargetMappings>> 
     setForm: vi.fn(),
     editOriginalId: '',
     saving: false,
-    togglingId: null,
-    refreshingId: null,
+    pendingWrites: new Map(),
     idLabel: 'UP 主 UID',
     targetLabel: 'UP 主',
     nameSource: 'B 站',
@@ -221,6 +220,36 @@ describe('TargetMappingSection subscription list and split detail', () => {
     expect(html).toContain('推送好友')
     expect(html).toContain('测试群')
     expect(html).toContain('好友A')
+  })
+
+  it.each([
+    { stage: 'submitting', saving: true, showForm: true },
+    { stage: 'failed', saving: false, showForm: true },
+    { stage: 'saved', saving: false, showForm: false },
+  ])('protects the editor controls while saving and unlocks them afterwards ($stage)', ({ saving, showForm }) => {
+    vi.mocked(useTargetMappings).mockReturnValue(makeHookState({
+      selectedId: sampleTarget.id, selectedTarget: sampleTarget,
+      editingId: showForm ? sampleTarget.id : null,
+      targets: [sampleTarget, { ...sampleTarget, id: 2, name: '其他订阅' }],
+      saving, showForm, dirty: showForm,
+    }))
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <TargetMappingSection
+          type="dynamic" title="动态订阅" description="监控 B 站 UP 主动态更新"
+          pollSchedule={null} checking={false} onCheck={vi.fn()}
+        />
+      </MemoryRouter>,
+    )
+    const buttons = html.match(/<button\b[\s\S]*?<\/button>/g) ?? []
+    for (const label of ['添加订阅', '其他订阅', ...(showForm ? ['取消', saving ? '保存中…' : '保存'] : ['编辑'])]) {
+      const control = buttons.find((button) => button.includes(label))
+      expect(control, label).toBeDefined()
+      expect(control?.includes('disabled=""'), label).toBe(saving)
+    }
+    if (showForm) {
+      expect(html.match(/<input[^>]*id="subscription-target-id"[^>]*>/)?.[0].includes('disabled=""')).toBe(saving)
+    }
   })
 
   it('renders edit form cleanly alongside target list and omits empty side list when creating first target', () => {

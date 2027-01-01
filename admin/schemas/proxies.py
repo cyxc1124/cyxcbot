@@ -37,6 +37,7 @@ class ProxiesResponse(BaseModel):
 
     id: Optional[str] = None
     proxies: list[ProxyResponse] = Field(default_factory=list)
+    x_monitor_session_pending: bool = False
 
 
 class ProxyTestRequest(BaseModel):

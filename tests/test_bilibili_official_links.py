@@ -276,6 +276,45 @@ async def test_actual_native_handler_policy_resolution_and_reply(
 
 
 @pytest.mark.asyncio
+async def test_card_mode_link_screenshot_follows_first_account(pipeline, monkeypatch):
+    from contextlib import AsyncExitStack
+
+    import utils.screenshot.screenshot as ss
+
+    plugin, snapshot, _ = pipeline
+    snapshot.dynamic_image_mode = "card"
+    snapshot.dynamic_enable_screenshot = True
+    bot = QQBot(MagicMock(), "app", _bot_info("app", "secret", False))
+    monkeypatch.setattr(bot, "send_to_group", AsyncMock())
+    monkeypatch.setattr(plugin, "get_dynamic_screenshot", ss.get_dynamic_screenshot)
+    shot = ss.DynamicScreenshot()
+    monkeypatch.setattr(ss, "dynamic_screenshot", shot)
+    monkeypatch.setattr(ss, "PLAYWRIGHT_AVAILABLE", True)
+    opened, captured = [], []
+
+    async def init(*, cookie_str):
+        opened.append(cookie_str)
+        return SimpleNamespace(cookie=cookie_str), AsyncExitStack()
+
+    async def capture(*args, **kwargs):
+        captured.append(shot.browser_context.cookie)
+        return b"png", None, None
+
+    monkeypatch.setattr(ss, "_init_browser", init)
+    monkeypatch.setattr(shot, "get_dynamic_screenshot", capture)
+    cookies = ["first", "first", "second", ""]
+    for cookie in cookies:
+        snapshot.bilibili_cookie = cookie
+        await plugin._on_config_reload(snapshot)
+        await plugin.handle_group_link(
+            bot, _event("group", "https://t.bilibili.com/123456789")
+        )
+    assert opened == ["first", "second", ""]
+    assert captured == cookies
+    await shot.close_browser()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["group", "c2c"])
 async def test_native_default_parser_off_and_master_guard_off(
     scope, pipeline, monkeypatch
@@ -594,6 +633,33 @@ async def test_page_menu_and_numeric_choice(page_client, mode):
     c.api.reset_mock()
     await c.handler(c.bot, c.event("2"))
     c.api.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("select_page", [False, True])
+async def test_video_directory_unavailable_replies_with_cover_and_link(
+    page_client, select_page
+):
+    c = page_client
+    # A regular file at the configured path prevents mkdir even when running as root.
+    c.snapshot.link_parser_shared_media_dir = str(c.path)
+    if select_page:
+        await c.handler(c.bot, c.event(c.video.bvid))
+        c.api.assert_awaited_once()
+        c.api.reset_mock()
+        await c.handler(c.bot, c.event("2"))
+    else:
+        c.video.pages = c.video.pages[:1]
+        await c.handler(c.bot, c.event(c.video.bvid))
+
+    c.download.assert_not_awaited()
+    assert c.path.read_bytes() == b"video"
+    messages = [call.kwargs["message"] for call in c.api.await_args_list]
+    assert any(seg.type in {"image", "file_image"} for msg in messages for seg in msg)
+    caption = messages[-1].extract_plain_text()
+    assert "视频标题" in caption and c.video.get_video_url() in caption
+    if select_page:
+        assert "P2 正式内容" in caption and "?p=2" in caption
 
 
 @pytest.mark.asyncio

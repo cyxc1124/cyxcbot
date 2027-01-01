@@ -1605,14 +1605,14 @@ class PushQueueStore:
                 .execution_options(populate_existing=True)
             )
             by_item = defaultdict(list)
-            changed = set()
+            removed_by_item = defaultdict(list)
             removed = []
             for target in targets:
                 by_item[target.item_id].append(target)
                 if target.status in SENDABLE_TARGET_STATUSES and (
                     keep is None or (target.target_type, target.target_id) not in keep
                 ):
-                    changed.add(target.item_id)
+                    removed_by_item[target.item_id].append(target)
                     invalidate(session, target_pk=target.id)
                     removed.append(target.id)
             for chunk in batched(removed, _MAINTENANCE_PAGE):
@@ -1641,15 +1641,14 @@ class PushQueueStore:
             groups = defaultdict(list)
             history = []
             for item in items:
-                if item.id not in changed:
+                if item.id not in removed_by_item:
                     continue
-                members = by_item[item.id]
-                status = active_status(members) or QUEUE_STATUS_EXPIRED
+                status = active_status(by_item[item.id]) or QUEUE_STATUS_EXPIRED
                 groups[status].append((item.id, item.version))
                 if status == QUEUE_STATUS_EXPIRED:
                     entry = self._item_record(
                         item,
-                        members,
+                        removed_by_item[item.id],
                         trigger_mode=TRIGGER_MODE_AUTO,
                         action=ACTION_EXPIRE,
                         outcome=OUTCOME_EXPIRED,
