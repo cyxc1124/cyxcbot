@@ -337,10 +337,30 @@ class ConfigService:
                 rust_rcon_user_policies = await self._load_rust_rcon_user_policies(
                     session
                 )
-                await self._prune_dynamic_monitor_states(session, set(dynamic_mapping))
-                await self._prune_live_monitor_states(session, set(live_mapping))
-                await self._prune_x_monitor_states(session, set(x_mapping))
+                dynamic_removed = await self._prune_dynamic_monitor_states(
+                    session, set(dynamic_mapping)
+                )
+                live_removed = await self._prune_live_monitor_states(
+                    session, set(live_mapping)
+                )
+                x_removed = await self._prune_x_monitor_states(session, set(x_mapping))
                 self._check_open()
+
+            # 三类清理共用一个事务。后续删除或提交失败时，前面的删除也会回滚。
+            for platform, removed, targets in (
+                ("动态监控", dynamic_removed, dynamic_mapping),
+                ("X 监控", x_removed, x_mapping),
+            ):
+                for kind, count in removed:
+                    logger.info(
+                        "已清除 {} 条{}{}（当前启用目标: {} 个）",
+                        count,
+                        platform,
+                        kind,
+                        len(targets),
+                    )
+            if live_removed:
+                logger.info("已清除 {} 条直播监控持久化状态", live_removed)
 
         cookie_encrypted = settings.get("bilibili_cookie_encrypted", "")
         accounts_encrypted = settings.get("bilibili_accounts_encrypted", "")
@@ -1021,22 +1041,20 @@ class ConfigService:
 
     async def _prune_dynamic_monitor_states(
         self, session, active_uids: set[str]
-    ) -> None:
+    ) -> list[tuple[str, int]]:
         """Drop persisted dynamic monitor state for disabled or removed targets."""
+        removed = []
         for model in (DynamicTimelineCapture, DynamicMonitorState):
             stmt = delete(model)
             if active_uids:
                 stmt = stmt.where(model.uid.not_in(active_uids))
             result = await session.execute(stmt)
-            if result.rowcount:
-                logger.info(
-                    "已清除 {} 条动态监控{}（当前启用目标: {} 个）",
-                    result.rowcount,
-                    "分页暂存" if model is DynamicTimelineCapture else "持久化状态",
-                    len(active_uids),
-                )
+            if result.rowcount > 0:
+                kind = "分页暂存" if model is DynamicTimelineCapture else "持久化状态"
+                removed.append((kind, result.rowcount))
+        return removed
 
-    async def _prune_live_monitor_states(self, session, polling: set[str]) -> None:
+    async def _prune_live_monitor_states(self, session, polling: set[str]) -> int:
         """Drop persisted live monitor state for disabled or removed targets."""
         # 运行快照会合并同号房间，不能据此清掉其余原始编号的历史状态。
         active = select(LiveTarget.room_id).where(LiveTarget.enabled.is_(True))
@@ -1051,26 +1069,22 @@ class ConfigService:
         for row in removed:
             invalidate(session, live_room=row.room_id)
             await preserve_live_stops(session, row)
-        deleted = len(removed)
-        if deleted:
-            logger.info("已清除 {} 条直播监控持久化状态", deleted)
+        return len(removed)
 
     async def _prune_x_monitor_states(
         self, session, active_usernames: set[str]
-    ) -> None:
+    ) -> list[tuple[str, int]]:
         """Drop persisted X monitor state for disabled or removed targets."""
+        removed = []
         for model in (XTimelineCapture, XMonitorState):
             stmt = delete(model)
             if active_usernames:
                 stmt = stmt.where(model.username.not_in(active_usernames))
             result = await session.execute(stmt)
-            if result.rowcount:
-                logger.info(
-                    "已清除 {} 条 X 监控{}（当前启用目标: {} 个）",
-                    result.rowcount,
-                    "分页暂存" if model is XTimelineCapture else "持久化状态",
-                    len(active_usernames),
-                )
+            if result.rowcount > 0:
+                kind = "分页暂存" if model is XTimelineCapture else "持久化状态"
+                removed.append((kind, result.rowcount))
+        return removed
 
     async def _load_dynamic_target_data(
         self, session
