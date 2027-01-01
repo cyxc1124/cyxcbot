@@ -20,6 +20,10 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
 export function UnsavedChangesGuard() {
   const drafts = useRef(new Map<symbol, DraftScope>())
   const [pending, setPending] = useState<DiscardRequest | null>(null)
+  const hasDraft = useCallback((scope?: DraftScope) => {
+    const entries = drafts.current
+    return scope ? Array.from(entries.values()).includes(scope) : entries.size > 0
+  }, [])
   const context = useMemo(() => ({
     register(scope: DraftScope) {
       const key = Symbol()
@@ -31,15 +35,15 @@ export function UnsavedChangesGuard() {
         if (entries.size === 0) window.removeEventListener('beforeunload', warnBeforeUnload)
       }
     },
+    hasDraft,
     request(request: DiscardRequest) {
-      const entries = drafts.current
-      if (request.scope ? Array.from(entries.values()).includes(request.scope) : entries.size > 0) {
+      if (hasDraft(request.scope)) {
         setPending(request)
       } else {
         request.action()
       }
     },
-  }), [])
+  }), [hasDraft])
   const shouldBlock = useCallback<BlockerFunction>(({ currentLocation, nextLocation }) =>
     drafts.current.size > 0 && (
       currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search

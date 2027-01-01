@@ -66,6 +66,14 @@ describe('AI image vision providers page', () => {
     }) as unknown as ReturnType<typeof useSettingsForm>)
   })
 
+  it('does not restore a deleted provider with the late response of another card', () => {
+    const [first, second] = cards()
+    const changed = { ...providers[0], name: '更新模型' }
+    second.onProvidersChange({ id: null, providers: [changed] })
+    first.onProvidersChange({ id: changed.id, providers: [changed, providers[1]] })
+    expect(settings.ai_image_vision_providers).toEqual([changed])
+  })
+
   it('lists every saved provider as its own collapsible card and explains costs', () => {
     const html = renderToStaticMarkup(<MemoryRouter>{renderPage()}</MemoryRouter>)
     expect(html).toContain('数量不设上限')

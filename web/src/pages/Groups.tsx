@@ -161,7 +161,7 @@ export function GroupsPage() {
 
   if (tab === 'message' && loading && groups.length === 0 && !error) return <PageLoading />
 
-  const busy = togglingId !== null
+  const busy = loading || togglingId !== null
   const policyEditable = groupListAvailable
 
   return (

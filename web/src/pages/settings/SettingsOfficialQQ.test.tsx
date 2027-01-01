@@ -40,7 +40,7 @@ function renderPage() {
 async function save() {
   const button = elements(renderPage()).find((props) => props.className === 'btn-primary')!
   ;(button.onClick as () => void)()
-  await vi.waitFor(() => expect(context.load).toHaveBeenCalledOnce())
+  await vi.waitFor(() => expect(context.setSettings).toHaveBeenCalledOnce())
 }
 
 describe('official QQ 1.7.3 settings', () => {
@@ -74,11 +74,9 @@ describe('official QQ 1.7.3 settings', () => {
 
     await save()
     expect(patchSettings).toHaveBeenCalledWith({
-      official_qq_app_id: 'test-app',
       official_qq_is_sandbox: false,
-      official_qq_use_websocket: false,
     })
-    expect(context.setSettings).toHaveBeenCalledOnce()
+    expect(context.load).not.toHaveBeenCalled()
   })
 
   it('continues to save WebSocket changes', async () => {
@@ -87,7 +85,6 @@ describe('official QQ 1.7.3 settings', () => {
 
     await save()
     expect(patchSettings).toHaveBeenCalledWith({
-      official_qq_app_id: 'test-app',
       official_qq_is_sandbox: false,
       official_qq_use_websocket: true,
     })
@@ -96,7 +93,7 @@ describe('official QQ 1.7.3 settings', () => {
   it('continues to clear credentials with legacy sandbox data', async () => {
     const dialog = elements(renderPage()).find((props) => props.title === '清除官方 Bot 凭证')!
     ;(dialog.onConfirm as () => void)()
-    await vi.waitFor(() => expect(context.load).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(context.setSettings).toHaveBeenCalledOnce())
     expect(patchSettings).toHaveBeenCalledWith({
       official_qq_app_id: '',
       official_qq_app_secret: '',

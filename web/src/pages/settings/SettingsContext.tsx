@@ -2,13 +2,14 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
 import { useLoadingOnKeyChange } from '../../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../../hooks/useMountAsync'
-import { createRetryHandler } from '../../utils/retryLoad'
 import {
   getSettings,
   logoutBilibili,
@@ -50,27 +51,41 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const [loggingOut, setLoggingOut] = useState(false)
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
 
+  const reading = useRef<AbortController | null>(null)
+  useEffect(() => () => reading.current?.abort(), [])
+
   const load = useCallback(async () => {
+    reading.current?.abort()
+    const controller = new AbortController()
+    reading.current = controller
     try {
-      setSettings(await getSettings())
+      const data = await getSettings(controller.signal)
+      if (controller.signal.aborted) return
+      setSettings(data)
       setError('')
     } catch (err) {
-      setError(formatApiError(err, '加载失败'))
+      if (!controller.signal.aborted) setError(formatApiError(err, '加载失败'))
     } finally {
-      setLoading(false)
+      if (!controller.signal.aborted) setLoading(false)
     }
   }, [setLoading])
 
   useMountAsync(load)
 
-  const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load, setLoading])
+  const retryLoad = useCallback(() => {
+    setLoading(true)
+    void load()
+  }, [load, setLoading])
 
   const savePartial = useCallback(async (payload: SettingsPatch, reportError: (message: string) => void) => {
     reportError('')
     setSaving(true)
     try {
       const updated = await patchSettings(payload)
-      setSettings(updated)
+      // 总开关与模型卡片可并发保存，不能用总开关回执中的整份旧列表覆盖卡片。
+      setSettings(current => current && payload.ai_image_vision_enabled !== undefined
+        ? { ...updated, ai_image_vision_providers: current.ai_image_vision_providers }
+        : updated)
       showToast('success', '设置已保存')
       return true
     } catch (err) {

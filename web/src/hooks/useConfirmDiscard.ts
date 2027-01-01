@@ -9,8 +9,15 @@ export type DiscardRequest = {
 
 export const DraftContext = createContext<{
   register: (scope: DraftScope) => () => void
+  hasDraft: (scope?: DraftScope) => boolean
   request: (request: DiscardRequest) => void
 } | null>(null)
+
+/** 在异步检查结束后读取当前状态，避免沿用请求开始时的草稿状态。 */
+export function useHasDraft(scope: DraftScope) {
+  const context = useContext(DraftContext)
+  return () => context?.hasDraft(scope) ?? false
+}
 
 export function useConfirmDiscard() {
   const context = useContext(DraftContext)
