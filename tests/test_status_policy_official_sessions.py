@@ -145,6 +145,32 @@ async def test_partial_roster_rejects_nonvisible_or_nonofficial_changes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformed", [None, [{"group_id": 1001, "user_id": 1001}, None]]
+)
+async def test_invalid_onebot_response_preserves_display_only_allowlist(
+    policy_api, monkeypatch, malformed
+):
+    from admin.services import onebot_bridge
+
+    policy = policy_api
+    bot = SimpleNamespace(self_id="42", call_api=AsyncMock(return_value=malformed))
+    monkeypatch.setattr(onebot_bridge, "get_bots", lambda: {"42": bot})
+    monkeypatch.setattr(onebot_bridge, "list_sessions", AsyncMock(return_value=[]))
+    enabled = ["1001", "1002"]
+    attr = f"enabled_{policy.key}_ids"
+    setattr(policy.snapshot, f"status_check_{attr}", enabled.copy())
+    display = {"show_detailed": False, "show_uptime": True, "show_memory": False}
+    response = await policy.api.update_status_policy(
+        _request(policy, enabled, display=display), None
+    )
+    assert response.onebot_list_status == "incomplete"
+    assert response.display.model_dump() == display
+    assert getattr(response, attr) == enabled
+    assert getattr(policy.snapshot, f"status_check_{attr}") == enabled
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fetch_status", ["offline", "incomplete"])
 @pytest.mark.parametrize("restrict", [True, False])
 async def test_display_only_save_preserves_partial_roster_policy(
