@@ -36,7 +36,7 @@ Uvicorn（Web Admin）的服务级日志（启动、错误）经同一管道汇�
 
 `LOG_LEVEL` 和 `LOG_FILE_LEVEL` 是各通道尚未在 Web 保存时的默认值。进入 Web Admin → 运行日志 → **显示选项 → 输出级别**，可分别点击终端与文件级别，点击即保存并立即生效，重启后保留；保存值优先于环境变量。两者支持 `TRACE`、`DEBUG`、`INFO`、`SUCCESS`、`WARNING`、`ERROR`、`CRITICAL`。修改终端级别不会同时修改文件级别。
 
-Web Admin 启动时会把 `LOG_LEVEL` 换算为数字传给 Uvicorn，因此 `SUCCESS`（25）等所有支持的级别均可使用。运行时调整输出级别只改变各输出通道的筛选，无法恢复 Uvicorn 在源头已过滤的记录。
+Uvicorn 的服务日志从 `DEBUG` 开始采集，最终由终端、文件和 Web 各自筛选。调低某个输出级别后，无需重启即可查看后续的服务诊断。HTTP 访问日志和 ASGI 消息追踪保持关闭。
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
@@ -153,7 +153,20 @@ except Exception:
 | `error` | 单条失败、需关注的异常 |
 | `critical` | 极少用；进程级致命问题 |
 
-第三方库使用 stdlib `logging` 时，在入口通过 `LoguruHandler` 桥接到 NoneBot/loguru 管道（见 [NoneBot 日志文档](https://nonebot.dev/docs/appendices/log)），不要另起一套 handler。`bot.py` 的 `configure_logging()` 仅调节第三方库噪声；已有的第三方日志源级别限制不会被输出级别设置解除。
+### 第三方日志
+
+标准库日志通过 `LoguruHandler` 转发给 NoneBot。日志源的安全限制独立于终端和文件级别，调低输出级别不能恢复已过滤的内容。
+
+| 来源 | 采集规则 |
+|---|---|
+| Uvicorn | 采集 `DEBUG` 及以上服务日志，省略请求头、消息帧和已识别的握手异常原文 |
+| APScheduler | 默认采集 `DEBUG` 及以上。调度器、默认执行器的日常 `INFO` 降为 `DEBUG`。显式指定的 `APSCHEDULER_LOG_LEVEL` 仍负责限制源级别 |
+| HTTPX、httpcore、aiohttp、Playwright | 采集 `WARNING` 及以上。无论启动级别为 `INFO`、`DEBUG` 还是 `TRACE`，都能在允许告警的通道查看后续告警 |
+| aiosqlite、SQLAlchemy、Alembic | 只采集 `WARNING` 及以上，避免逐条 SQL 和绑定参数进入日志 |
+
+aiohttp 的客户端、内部和 WebSocket 日志，以及 Playwright 事件日志，在携带异常时保留原有级别和异常类型。已知问题会附上分片编号或事件类型，其他异常只附日志来源、文件名和行号，省略原始参数和堆栈。
+
+ORM 创建默认引擎和额外绑定时都会关闭 `echo` 和 `echo_pool` 并启用 `hide_parameters`，覆盖对应的引擎选项。不要依赖开启 SQL 回显来诊断问题。第三方转发方式见 [NoneBot 日志文档](https://nonebot.dev/docs/appendices/log)。
 
 APScheduler、SQLAlchemy、Alembic 与 Uvicorn 如果已有可处理当前记录的 Loguru 转发器，根处理器会跳过重复转发。主服务的 FastAPI 和 Quart 驱动关闭 HTTP 访问日志。
 
@@ -165,6 +178,7 @@ Web Admin 的 Uvicorn 启动时使用 `log_config=None`、`access_log=False`，�
 
 | 模块 | 职责 |
 |------|------|
+| `shared/logging/sources.py` | 第三方日志采集门槛、调度降噪和 ORM 参数保护 |
 | `shared/logging/broadcast.py` | Web 环形缓冲与异步订阅广播 |
 | `shared/logging/file_sink.py` | 磁盘会话日志与清理 |
 | `shared/logging/levels.py` | 终端与文件的独立运行时级别、配置热重载 |

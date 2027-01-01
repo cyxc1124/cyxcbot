@@ -34,6 +34,23 @@ def _keep_service_log(record: logging.LogRecord) -> bool:
     # Uvicorn 的连接状态行和 ASGI TRACE 都可能包含查询参数，不能改动请求本身。
     match record.name, record.msg, record.args:
         case (
+            "uvicorn.error" | "websockets.server",
+            "! invalid handshake"
+            | "! invalid origin"
+            | "! invalid method"
+            | "! invalid protocol"
+            | "! invalid upgrade"
+            | "! request line too long"
+            | "! header fields too large"
+            | "! no valid HTTP request"
+            | "opening handshake failed",
+            _,
+        ) if record.exc_info and record.exc_info[0]:
+            # websockets 的握手异常及其异常链可能包含原始请求头。
+            record.msg = f"{record.msg} ({record.exc_info[0].__name__})"
+            record.args = ()
+            record.exc_info = record.exc_text = None
+        case (
             "uvicorn.error",
             '%s - "WebSocket %s" [accepted]'
             | '%s - "WebSocket %s" 403'

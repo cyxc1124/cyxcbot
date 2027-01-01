@@ -11,7 +11,6 @@ from unittest.mock import MagicMock
 import nonebot
 import pytest
 import uvicorn
-from nonebot.log import logger
 
 from shared.logging.levels import LogLevel
 
@@ -48,6 +47,6 @@ async def test_uvicorn_accepts_project_levels(level, monkeypatch):
         monkeypatch.setattr(target, "propagate", target.propagate)
     await startup.start_web_admin_server()
     assert len(configs) == 1
-    assert configs[0].log_level == logger.level(level).no
+    assert configs[0].log_level == logging.DEBUG
     assert configs[0].access_log is False
     assert configs[0].log_config is None

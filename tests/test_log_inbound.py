@@ -166,6 +166,31 @@ def test_websocket_handshake_and_frames_not_logged(inbound_policy, monkeypatch, 
     assert "service debug" in lines and "service warning" in lines
 
 
+@pytest.mark.parametrize("name", ["uvicorn.error", "websockets.server"])
+def test_websocket_handshake_error_omits_header_value(
+    inbound_policy, monkeypatch, caplog, name
+):
+    source = logging.getLogger(name)
+    monkeypatch.setattr(source, "handlers", [LoguruHandler()])
+    monkeypatch.setattr(source, "propagate", False)
+    caplog.set_level(logging.DEBUG, logger=name)
+    output = []
+    handler = logger.add(output.append, level=0, diagnose=False)
+    try:
+        request = ClientProtocol(parse_uri("ws://example.invalid/")).connect()
+        del request.headers["Sec-WebSocket-Key"]
+        request.headers["Sec-WebSocket-Key"] = "sample-invalid-header"
+        response = ServerProtocol(logger=source).accept(request)
+        assert response.status_code == 400
+        source.error("service failure", exc_info=ValueError("unrelated"))
+    finally:
+        logger.remove(handler)
+    lines = "".join(output)
+    assert "sample-invalid-header" not in lines
+    assert "! invalid handshake (InvalidHeaderValue)" in lines
+    assert "ValueError: unrelated" in lines
+
+
 @pytest.mark.parametrize("adapter", ["OneBot V11", "QQ"])
 def test_forward_ws_connection_omits_url_and_exception_input(inbound_policy, adapter):
     output = []
