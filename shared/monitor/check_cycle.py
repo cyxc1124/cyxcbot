@@ -21,6 +21,11 @@ class _PollDiagnostics:
     reason: str | None = None
     traceback: TracebackType | None = None
     closed: bool = False
+    stale: bool = False
+
+
+class StaleCheck(Exception):
+    """The subscription, cursor or session no longer owns this poll."""
 
 
 class PollFailureCollector:
@@ -40,6 +45,11 @@ class PollFailureCollector:
             finally:
                 # A deferred check can inherit a context whose summary has closed.
                 poll.closed = True
+
+    def mark_stale(self) -> None:
+        poll = self._current.get()
+        if poll is not None and not poll.closed:
+            poll.stale = True
 
     def record(self, reason: str, traceback: TracebackType | None = None) -> bool:
         poll = self._current.get()
@@ -79,6 +89,7 @@ class CheckCycleLogger:
 
     def __init__(self, label: str) -> None:
         self.label = label
+        self.generation = 0
         self._reasons: Counter[str] = Counter()
         self._checked = 0
         self._failures: List[str] = []
@@ -172,6 +183,7 @@ class CheckCycleLogger:
         self.reset()
 
     def reset(self) -> None:
+        self.generation += 1
         self._reasons.clear()
         self._checked = 0
         self._failures.clear()

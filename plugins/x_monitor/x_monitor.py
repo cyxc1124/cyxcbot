@@ -21,7 +21,7 @@ from shared.config.shared_media import chmod_shared_media_file, ensure_shared_me
 from shared.db.models import XTarget
 from shared.monitor.background_task import spawn_background_task
 from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
-from shared.monitor.check_cycle import CheckCycleLogger, CheckFailure
+from shared.monitor.check_cycle import CheckCycleLogger, CheckFailure, StaleCheck
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
 from shared.monitor.startup import cleanup_monitor, log_monitor_failure
@@ -154,6 +154,21 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             and bool(self.client.bearer)
         )
 
+    def _poll_guard(self, target_id: str):
+        # 只增删其他博主时，本目标仍可能有有效结果。
+        generation = self._check_generation.get(target_id, 0)
+        client, session = self.client, self.session
+        user_id = self.config.x_user_ids.get(target_id)
+        stagger = self.config.use_stagger_poll
+        return lambda: (
+            self._check_still_valid(target_id, generation)
+            and self._can_check_tweets()
+            and self.client is client
+            and self.session is session
+            and self.config.x_user_ids.get(target_id) == user_id
+            and self.config.use_stagger_poll == stagger
+        )
+
     def _recheck_guard(self, key: tuple[str, int]):
         # 更换凭据或代理会保留订阅代次。补查可能在会话重建失败后才开始。
         active = super()._recheck_guard(key)
@@ -186,6 +201,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     async def _check_target(self, target_id: str) -> bool | None:
         with x_poll_failures.collect() as poll:
             result = await self._check_user_tweets(target_id)
+        if poll.stale:
+            raise StaleCheck
         if result is False and poll.reason:
             if poll.traceback is not None:
                 raise CheckFailure.internal(poll.reason, poll.traceback)
@@ -244,6 +261,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         if not self.is_running:
             return
         for username, result in zip(usernames, results):
+            if isinstance(result, StaleCheck):
+                continue
             if isinstance(result, BaseException):
                 cycle.record_error(username, result)
             elif result is False:

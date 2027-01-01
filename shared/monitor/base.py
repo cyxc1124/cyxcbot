@@ -12,7 +12,11 @@ from typing import Dict, List, Optional
 from nonebot.log import logger
 
 from shared.monitor.background_task import spawn_background_task
-from shared.monitor.check_cycle import CheckCycleLogger, PollFailureCollector
+from shared.monitor.check_cycle import (
+    CheckCycleLogger,
+    PollFailureCollector,
+    StaleCheck,
+)
 from shared.monitor.concurrency import run_with_concurrency
 
 
@@ -36,6 +40,10 @@ class PollingMonitorMixin:
     async def _check_target(self, target_id: str) -> bool | None:
         raise NotImplementedError
 
+    def _poll_guard(self, target_id: str) -> Callable[[], bool]:
+        """Capture the target identity to recheck when a scheduled result is reported."""
+        return lambda: self.is_running
+
     def _touch_last_check_at(self) -> None:
         self.last_check_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -50,12 +58,18 @@ class PollingMonitorMixin:
             return
 
         try:
+            guards = [self._poll_guard(key) for key in target_ids]
             results = await run_with_concurrency(target_ids, self._check_target)
             # 停机时在途请求可能以 False 结束，不能把整轮取消统计为故障。
             if not self.is_running:
                 self._cycle_logger.reset()
                 return
-            for target_id, ok in zip(target_ids, results):
+            # 某个请求先返回后，等待同批其他请求期间仍可能被退订。
+            current = False
+            for target_id, ok, valid in zip(target_ids, results, guards):
+                if isinstance(ok, StaleCheck) or not valid():
+                    continue
+                current = True
                 if isinstance(ok, BaseException):
                     self._cycle_logger.record_error(target_id, ok)
                 elif ok is None:
@@ -65,6 +79,8 @@ class PollingMonitorMixin:
                 else:
                     self._cycle_logger.record_success()
 
+            if not current:
+                return
             if self._cycle_logger.checked_count:
                 self._touch_last_check_at()
             self._cycle_logger.emit_summary()
@@ -88,7 +104,10 @@ class PollingMonitorMixin:
         try:
             results = await run_with_concurrency(ids, self._check_target)
             for target_id, ok in zip(ids, results):
-                if isinstance(ok, BaseException):
+                if isinstance(ok, StaleCheck):
+                    # 手动调用仍按未完成返回，但不把过期观测纳入故障汇总。
+                    failed.append(target_id)
+                elif isinstance(ok, BaseException):
                     if self.is_running:
                         cycle.record_error(target_id, ok)
                     failed.append(target_id)
@@ -104,9 +123,9 @@ class PollingMonitorMixin:
 
             # 即使监控刚刚停止，仍向调用方返回各目标的实际结果。
             if self.is_running:
-                cycle.emit_summary(log_success_at_info=True)
-                if checked or failed:
+                if cycle.checked_count:
                     self._touch_last_check_at()
+                cycle.emit_summary(log_success_at_info=True)
         except Exception:
             logger.opt(exception=True).error("{}检查出错", self._monitor_label)
 
@@ -140,6 +159,8 @@ class StaggeredPollingMixin(PollingMonitorMixin):
         target_id = target_ids[self._stagger_index]
         self._stagger_index = (self._stagger_index + 1) % len(target_ids)
         cycle_completed = self._stagger_index == 0
+        generation = self._cycle_logger.generation
+        valid = self._poll_guard(target_id)
 
         try:
             ok = await self._check_target(target_id)
@@ -148,6 +169,13 @@ class StaggeredPollingMixin(PollingMonitorMixin):
 
         if not self.is_running:
             self._cycle_logger.reset()
+            return
+        # 重载可能已经重置分散检查并开始了新一轮。
+        if self._cycle_logger.generation != generation:
+            return
+        if isinstance(ok, StaleCheck) or not valid():
+            if cycle_completed:
+                self._cycle_logger.emit_summary()
             return
         if isinstance(ok, BaseException):
             self._cycle_logger.record_error(target_id, ok)
@@ -245,7 +273,7 @@ class DeliveryGuardMixin:
             else nullcontext()
         ) as poll:
             result = await self._coalesce_delivery_check(key[0], check)
-        if result is None or not active():
+        if result is None or not active() or (poll and poll.stale):
             return
         self._touch_last_check_at()
         if result:

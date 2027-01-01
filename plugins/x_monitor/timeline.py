@@ -122,6 +122,7 @@ class TweetTimeline:
                 return False
             raise
         except StalePoll:
+            x_poll_failures.mark_stale()
             return False
         except Exception as exc:
             if not x_poll_failures.record(type(exc).__name__, exc.__traceback__):

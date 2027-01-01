@@ -132,6 +132,16 @@ class LiveMonitor(PollingMonitorMixin):
     def _target_ids(self) -> list[str]:
         return self._configured_room_ids()
 
+    def _poll_guard(self, target_id: str):
+        config, sessions = self.config, self._sessions
+        state = self.room_states.get(target_id)
+        return lambda: (
+            self.config is config
+            and self._sessions is sessions
+            and self._is_active_room(target_id)
+            and self.room_states.get(target_id) is state
+        )
+
     async def _check_target(self, target_id: str) -> bool:
         if self._sessions is not None:
             return await self._sessions.check(target_id, raise_errors=True)
