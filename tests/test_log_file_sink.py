@@ -35,7 +35,8 @@ def test_build_session_log_path() -> None:
 
 def test_parse_retention() -> None:
     assert parse_retention("7 days") == timedelta(days=7)
-    assert parse_retention("bad") == timedelta(days=7)
+    with pytest.raises(ValueError):
+        parse_retention("bad")
 
 
 def test_managed_log_name_pattern() -> None:
@@ -179,7 +180,7 @@ def test_install_passes_rotation_and_retention_to_loguru(
         install_file_log_sink()
         kwargs = mock_add.call_args.kwargs
         assert kwargs["rotation"] == "10 MB"
-        assert kwargs["retention"] == "7 days"
+        assert callable(kwargs["retention"])
         assert kwargs["diagnose"] is False
 
 

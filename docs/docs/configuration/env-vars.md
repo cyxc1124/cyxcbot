@@ -62,8 +62,8 @@ SQLite 首次创建推送队列表时若升级中断，下次启动会核对已�
 | `LOG_FILE_ENABLED` | `true` | 设为 `false` 可禁用磁盘日志 |
 | `LOG_FILE_PATH` | `data/logs/cyxcbot.log` | 磁盘日志路径模板 |
 | `LOG_FILE_LEVEL` | 同 `LOG_LEVEL` | 写入文件的初始最低级别；Web 保存值优先 |
-| `LOG_FILE_ROTATION` | `10 MB` | 单次运行内 active 文件切分大小 |
-| `LOG_FILE_RETENTION` | `7 days` | 过期日志保留时长 |
+| `LOG_FILE_ROTATION` | `10 MB` | 单次运行内的切分条件，可填正大小、正间隔或 Loguru 日历规则 |
+| `LOG_FILE_RETENTION` | `7 days` | 过期日志保留时长（如 `30d`）。启动和切分使用同一时长，详见[过期清理](./logging#过期清理) |
 
 终端和文件级别可在 Web `/logs` 分别保存，实时生效。重启时会在加载插件前尝试读取已保存的级别。新库、缺失值或读取失败时使用各自的环境默认值。Web 显示筛选保持独立。三条通道的级别、保留策略与文件名规则见 **[日志](./logging)**。
 
