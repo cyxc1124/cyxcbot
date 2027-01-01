@@ -36,7 +36,7 @@ from shared.notify.x_delivery import (
 )
 from shared.push import PLUGIN_X_MONITOR, get_push_dispatcher
 from utils.x_api import TweetItem, XApiClient, XUser, create_session
-from utils.x_api.client import TimelineCatchup, collect_poll_failures
+from utils.x_api.client import TimelineCatchup, x_poll_failures
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
 from utils.x_api.models import TweetMediaItem, tweet_id_as_int
 
@@ -151,9 +151,11 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return self._username_list()
 
     async def _check_target(self, target_id: str) -> bool | None:
-        with collect_poll_failures() as poll:
+        with x_poll_failures.collect() as poll:
             result = await self._check_user_tweets(target_id)
         if result is False and poll.reason:
+            if poll.traceback is not None:
+                raise CheckFailure.internal(poll.reason, poll.traceback)
             raise CheckFailure(poll.reason)
         return result
 

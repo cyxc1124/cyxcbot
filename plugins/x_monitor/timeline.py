@@ -29,7 +29,7 @@ from shared.push.types import (
     PlannedTarget,
     PushEnqueueRequest,
 )
-from utils.x_api.client import TimelineCatchup
+from utils.x_api.client import TimelineCatchup, x_poll_failures
 from utils.x_api.models import tweet_id_as_int
 
 from .check_logic import compute_first_baseline_last_id
@@ -123,10 +123,13 @@ class TweetTimeline:
             raise
         except StalePoll:
             return False
-        except Exception:
-            logger.opt(exception=True).warning(
-                "X {} 时间线未完成，下一轮从已提交进度继续", name
-            )
+        except Exception as exc:
+            if not x_poll_failures.record(type(exc).__name__, exc.__traceback__):
+                logger.warning(
+                    "X {} 时间线未完成（{}），下一轮从已提交进度继续",
+                    name,
+                    type(exc).__name__,
+                )
             return False
         finally:
             self.tasks.discard(task)
