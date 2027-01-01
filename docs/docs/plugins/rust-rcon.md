@@ -60,7 +60,7 @@ sidebar_position: 9
 
 ## 注意事项
 
-- 认证失败会提示检查 Web Admin 中的密码配置
+- 认证失败会提示检查 Web Admin 中的密码配置。机器人只尝试回复一次，回信失败不会自动重发命令。排查时可按绑定 ID 查找错误日志，日志省略含密码的 WebRCON 连接地址。
 - 触发词与 [Rust 群管命令](./rust-player)、其它命令别名冲突时，保存时会校验；启动日志也可能 warning
 - 签到 / 商城兑换**不受**绑定级 QQ 白名单限制，但仍须开启 Rust 远控总开关
 - 无 QQ 环境可用仓库脚本 `scripts/rust_rcon_probe.py` 探测绑定与 `giveto` 链路

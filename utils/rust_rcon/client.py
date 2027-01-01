@@ -123,6 +123,7 @@ async def _exchange_rcon_command(
     session = aiohttp.ClientSession()
     ws: aiohttp.ClientWebSocketResponse | None = None
     try:
+        # WebRCON 密码位于 URL 路径，传输异常可能包含完整请求地址。
         try:
             ws = await asyncio.wait_for(
                 session.ws_connect(
@@ -131,12 +132,12 @@ async def _exchange_rcon_command(
                 ),
                 timeout=_remaining(),
             )
-        except aiohttp.WSServerHandshakeError as exc:
-            raise RconAuthError("RCON 认证失败") from exc
-        except asyncio.TimeoutError as exc:
-            raise RconNotSentError(RCON_TIMEOUT) from exc
-        except aiohttp.ClientError as exc:
-            raise RconNotSentError(RCON_CONNECTION_FAILED) from exc
+        except aiohttp.WSServerHandshakeError:
+            raise RconAuthError("RCON 认证失败") from None
+        except asyncio.TimeoutError:
+            raise RconNotSentError(RCON_TIMEOUT) from None
+        except aiohttp.ClientError:
+            raise RconNotSentError(RCON_CONNECTION_FAILED) from None
 
         if before_send is not None:
             await before_send()
@@ -148,13 +149,13 @@ async def _exchange_rcon_command(
                 ws.send_str(_build_command_packet(command, REQUEST_IDENTIFIER)),
                 timeout=send_timeout,
             )
-        except asyncio.TimeoutError as exc:
-            raise RconError(RCON_TIMEOUT) from exc
+        except asyncio.TimeoutError:
+            raise RconError(RCON_TIMEOUT) from None
         while True:
             try:
                 msg = await asyncio.wait_for(ws.receive(), timeout=_remaining())
-            except asyncio.TimeoutError as exc:
-                raise RconError(RCON_TIMEOUT) from exc
+            except asyncio.TimeoutError:
+                raise RconError(RCON_TIMEOUT) from None
             if msg.type == aiohttp.WSMsgType.TEXT:
                 data = json.loads(msg.data)
                 if data.get("Identifier") == REQUEST_IDENTIFIER:
@@ -197,5 +198,5 @@ async def execute_rcon_command(
             truncate=truncate_response,
             before_send=before_send,
         )
-    except aiohttp.ClientError as exc:
-        raise RconError(RCON_CONNECTION_FAILED) from exc
+    except aiohttp.ClientError:
+        raise RconError(RCON_CONNECTION_FAILED) from None
