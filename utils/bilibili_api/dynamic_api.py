@@ -14,10 +14,17 @@ import aiohttp
 from nonebot.log import logger
 
 from shared.bilibili.accounts import bilibili_account_pool
+from shared.monitor.check_cycle import PollFailureCollector
 
 from .dynamic_models import DynamicItem
 
 _USER_NAME_CACHE_TTL_SECONDS = 15 * 60
+dynamic_poll_failures = PollFailureCollector("dynamic_poll_failures")
+
+
+def _feed_failure(uid: str, reason: str) -> None:
+    dynamic_poll_failures.record(reason)
+    logger.debug("获取 UP 主 {} 动态失败: {}", uid, reason)
 
 
 class DynamicFetcher:
@@ -74,13 +81,15 @@ class DynamicFetcher:
         try:
             while True:
                 page = await self._fetch_user_dynamic_page(uid, cookie, offset)
+                if page is None:
+                    return None
                 if not isinstance(page, dict) or not isinstance(
                     page.get("items"), list
                 ):
-                    return None
+                    return _feed_failure(uid, "动态列表无效")
                 has_more = page.get("has_more", False)
                 if has_more not in (True, False) or (has_more and not page["items"]):
-                    return None
+                    return _feed_failure(uid, "分页数据不完整")
 
                 reached_cursor = False
                 parsed_page = []
@@ -88,13 +97,13 @@ class DynamicFetcher:
                     if not isinstance(item, dict) or not isinstance(
                         item.get("modules"), dict
                     ):
-                        return None
+                        return _feed_failure(uid, "动态条目无效")
                     tag = item["modules"].get("module_tag")
                     if tag is not None and (
                         not isinstance(tag, dict)
                         or not isinstance(tag.get("text"), str)
                     ):
-                        return None
+                        return _feed_failure(uid, "动态条目无效")
                     is_pinned = bool(tag and tag["text"] == "置顶")
                     raw_id = item.get("id_str")
                     if (
@@ -102,10 +111,10 @@ class DynamicFetcher:
                         or not str(raw_id).isascii()
                         or not str(raw_id).isdigit()
                     ):
-                        return None
+                        return _feed_failure(uid, "动态条目无效")
                     item_id = int(raw_id)
                     if not 0 < item_id < 2**63:
-                        return None
+                        return _feed_failure(uid, "动态条目无效")
                     if after_id is not None and not is_pinned and item_id <= after_id:
                         reached_cursor = True
                     # 只有明确归直播监控处理的条目允许跳过。其余解析失败保留整轮游标。
@@ -116,13 +125,16 @@ class DynamicFetcher:
                         continue
                     dynamic = await self._parse_dynamic_item(item, uid, is_pinned)
                     if dynamic is None:
-                        logger.warning(
-                            "UP 主 {} 的动态 {} 解析失败，保留监控进度", uid, item_id
+                        log = (
+                            logger.debug
+                            if dynamic_poll_failures.record("动态解析失败")
+                            else logger.warning
                         )
+                        log("UP 主 {} 的动态 {} 解析失败，保留监控进度", uid, item_id)
                         return None
                     if not offset and is_pinned:
                         if pinned_id is not None and pinned_id != item_id:
-                            return None
+                            return _feed_failure(uid, "置顶动态编号冲突")
                         pinned_id = item_id
                     # Keep one result per post, but a repeated row can supply
                     # earlier publication evidence for the original recipients.
@@ -135,7 +147,7 @@ class DynamicFetcher:
                     break
                 if "has_more" not in page and page.get("offset"):
                     # A continuation without an end marker cannot seal the scan.
-                    return None
+                    return _feed_failure(uid, "分页数据不完整")
                 if not has_more:
                     break
                 offset = page.get("offset")
@@ -144,7 +156,12 @@ class DynamicFetcher:
                     or not offset.strip()
                     or offset in seen_offsets
                 ):
-                    logger.warning("B 站动态翻页游标缺失或重复，保留监控进度: {}", uid)
+                    log = (
+                        logger.debug
+                        if dynamic_poll_failures.record("翻页游标缺失或重复")
+                        else logger.warning
+                    )
+                    log("B 站动态翻页游标缺失或重复，保留监控进度: {}", uid)
                     return None
                 seen_offsets.add(offset)
 
@@ -152,11 +169,13 @@ class DynamicFetcher:
                 dynamics.values(), key=lambda item: item.timestamp, reverse=True
             )
             return ordered, pinned_id
-        except asyncio.TimeoutError:
-            logger.debug("B站API请求超时 {}", uid)
-            return None
-        except Exception:
-            logger.opt(exception=True).error("B站API请求异常 {}", uid)
+        except (TimeoutError, aiohttp.ClientError, ValueError, OSError) as exc:
+            return _feed_failure(uid, type(exc).__name__)
+        except Exception as exc:
+            if dynamic_poll_failures.record(type(exc).__name__, exc.__traceback__):
+                logger.debug("获取 UP 主 {} 动态异常: {}", uid, type(exc).__name__)
+            else:
+                logger.error("获取 UP 主 {} 动态异常: {}", uid, type(exc).__name__)
             return None
 
     async def _fetch_user_dynamic_page(
@@ -179,14 +198,17 @@ class DynamicFetcher:
             api_url, params=params, headers=request_headers, timeout=30
         ) as response:
             if response.status != 200:
-                logger.debug("B站API请求失败 {}: HTTP {}", uid, response.status)
-                return None
+                return _feed_failure(uid, f"HTTP {response.status}")
             data = json.loads(await response.text())
-        if data.get("code") != 0:
-            logger.debug("B站API返回错误 {}: {}", uid, data.get("message", "未知错误"))
-            return None
+        code = data.get("code") if isinstance(data, dict) else None
+        if type(code) is not int or code != 0:
+            return _feed_failure(
+                uid, f"API code={code}" if type(code) is int else "响应无效"
+            )
         page = data.get("data")
-        return page if isinstance(page, dict) else None
+        if not isinstance(page, dict):
+            return _feed_failure(uid, "动态列表无效")
+        return page
 
     async def fetch_dynamic_detail(
         self,

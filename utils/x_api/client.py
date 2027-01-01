@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -12,6 +10,7 @@ import aiohttp
 from nonebot.log import logger
 
 from shared.config.proxy import ProxyConfig
+from shared.monitor.check_cycle import PollFailureCollector
 
 from .media import (
     index_media as _index_media,
@@ -27,36 +26,12 @@ from .models import TweetItem, XUser, tweet_id_as_int
 _API_BASE = "https://api.x.com/2"
 
 
-@dataclass
-class _PollDiagnostics:
-    reason: str | None = None
-    closed: bool = False
-
-
-_poll_failures: ContextVar[_PollDiagnostics | None] = ContextVar(
-    "x_poll_failures", default=None
-)
-
-
-@contextmanager
-def collect_poll_failures() -> Iterator[_PollDiagnostics]:
-    """Keep each concurrent target's diagnostics local, including child page tasks."""
-    poll = _PollDiagnostics()
-    with _poll_failures.set(poll):
-        try:
-            yield poll
-        finally:
-            # A deferred check may inherit this context and run after the summary.
-            poll.closed = True
+_poll_failures = PollFailureCollector("x_poll_failures")
+collect_poll_failures = _poll_failures.collect
 
 
 def _request_failure(action: str, target: str, reason: str) -> None:
-    poll = _poll_failures.get()
-    if poll is not None and not poll.closed:
-        poll.reason = reason
-        log = logger.debug
-    else:
-        log = logger.warning
+    log = logger.debug if _poll_failures.record(reason) else logger.warning
     log("X API {}失败: {} {}", action, target, reason)
 
 
