@@ -1,3 +1,4 @@
+import type { ActionItem } from '../../utils/pendingPushAction'
 import type { PushCategory, PushExecutionPhase, PushIgnoreResponse, PushItemActionResult, PushQueueItem, PushReleaseResponse } from '../../api/types'
 import type { ToastType } from '../../contexts/ToastContext'
 
@@ -82,7 +83,7 @@ export function reconcileSelection(selected: QueueSelection, items: PushQueueIte
   return next
 }
 
-export function summarizeSelection(chosen: PushQueueItem[]) {
+export function summarizeSelection(chosen: ActionItem[]) {
   const recipients = chosen.flatMap((item) =>
     item.targets
       .filter((t) => !t.owner_batch_id && ['pending', 'failed', 'uncertain'].includes(t.status))

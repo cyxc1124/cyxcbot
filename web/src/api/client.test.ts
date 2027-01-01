@@ -66,6 +66,11 @@ describe('cookie sessions', () => {
   it.each(changes)('uses a cookie-only %s response and keeps credentials out of the URL', async (_name, change, method, path, body) => {
     fetchMock.mockResolvedValue(new Response('{"message":"ok"}'))
     await expect(change()).resolves.toBeUndefined()
+    if (path === '/auth/password' || path === '/auth/login') {
+      expect(sessionStorage.removeItem).not.toHaveBeenCalledWith('cyxcbot.push.action.v1')
+    } else {
+      expect(sessionStorage.removeItem).toHaveBeenCalledWith('cyxcbot.push.action.v1')
+    }
     const [url, options] = fetchMock.mock.calls[0]
     expect(url).toBe(`/api/v1${path}`)
     expect(options.method).toBe(method)

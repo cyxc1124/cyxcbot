@@ -106,6 +106,7 @@ import type {
   User,
 } from './types'
 
+import { clearPendingPushAction } from '../utils/pendingPushAction'
 import { readLogStream } from './logStream'
 
 const TOKEN_KEY = 'cyxcbot_access_token'
@@ -327,6 +328,7 @@ function changeSession(path: string, options: RequestInit, auth = true): Promise
   // Keep logout after pending cookie issuance, so a late response cannot undo it.
   const change = pendingSessionChange.then(async () => {
     await request(path, options, auth)
+    if (path === '/auth/logout' || path === '/setup') clearPendingPushAction()
     markAuthChanged()
   })
   pendingSessionChange = change.catch(() => {})

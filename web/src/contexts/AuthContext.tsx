@@ -26,6 +26,7 @@ import {
 import type { LoginRequest, SetupRequest, User } from '../api/types'
 import { AuthShell } from '../components/AuthShell'
 import { clearDashboardSamples } from '../utils/dashboardSamples'
+import { reconcilePushActionOwner } from '../utils/pendingPushAction'
 import { getInitErrorOnRefreshFailure } from './authRefresh'
 
 interface AuthState {
@@ -73,7 +74,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       controller = new AbortController()
       const { signal } = controller
       const current = await checkSession(signal).catch(() => null)
-      if (!signal.aborted && current?.username === user.username && current.is_admin === user.is_admin) resume()
+      if (!signal.aborted && current?.id === user.id && current?.username === user.username && current.is_admin === user.is_admin) resume()
     }
     const changed = (event: StorageEvent) => {
       if (event.key === AUTH_VERSION_KEY) void verify()
@@ -108,7 +109,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       const me = await getMe()
-      if (operation === authOperation.current) setUser(me)
+      if (operation !== authOperation.current) return
+      reconcilePushActionOwner(me)
+      setUser(me)
     } catch (err) {
       if (operation !== authOperation.current) return
       clearDashboardSamples()
@@ -130,6 +133,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await postLogin(data)
     const me = await getMe()
     if (operation !== authOperation.current) return
+    reconcilePushActionOwner(me)
     clearDashboardSamples()
     setUser(me)
     setInitialized(true)

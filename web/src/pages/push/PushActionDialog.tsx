@@ -8,7 +8,8 @@ type Props = { selectionChanged?: boolean; stale?: boolean; action: ReturnType<t
 
 export function PushActionDialog({ action, stale, selectionChanged }: Props) {
   const { draft, pending, submitting, close, submit } = action
-  const error = pending?.error && `${pending.error}。请核对批次和发送记录。若原请求未受理，重试可能执行这次操作。`
+  const storageWarning = pending?.memoryOnly ? '浏览器无法暂存本次操作。刷新或关闭标签页将失去原命令的重试入口，请先核实。' : ''
+  const error = pending?.error && `${pending.error}。请核对批次和发送记录。若原请求未受理，重试可能执行这次操作。${storageWarning}`
 
   if (!draft) {
     if (!pending) return null
@@ -24,6 +25,7 @@ export function PushActionDialog({ action, stale, selectionChanged }: Props) {
             ? '正在等待回执，仍可中止运行中的批次。'
             : '结果未确认，请核对批次和发送记录。若原请求未受理，重试可能执行这次操作。'}
         </p>
+        {storageWarning && <p>{storageWarning}</p>}
         {!submitting && (
           <div className="flex flex-wrap gap-2">
             <button type="button" className="btn-secondary btn-compact" onClick={action.review}>
