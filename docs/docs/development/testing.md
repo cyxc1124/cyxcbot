@@ -66,8 +66,8 @@ Ruff 配置见 `pyproject.toml`，`web/` 与 `.venv/` 已排除。实际格式�
 
 GitHub Actions 的 Python 检查还会运行 `scripts/check_logging.py`。脚本只用标准库解析 `bot.py` 和 `admin/`、`plugins/`、`shared/`、`utils/` 下的 Python 源码，不加载业务模块或读取配置。报错只指明文件、行号和原因。测试、运维脚本以及模块中供直接运行的 `__main__` 示例不在检查范围内。
 
-- 业务代码应通过 `nonebot.log.logger` 输出，避免 `print`、手写 traceback 和另建日志器。日志级别与输出通道由入口和 `shared/logging/` 统一管理。
-- 不要将 Cookie、Token、密码、数据库地址或消息原文作为日志实参或直接插入格式字符串。可以记录是否配置、数量或调用已有脱敏函数。详见[日志约定](../configuration/logging)。
+- 业务代码应通过 `nonebot.log.logger` 输出，避免 `print`、手写 traceback 和另建日志器。日志级别与输出通道由入口和 `shared/logging/` 统一管理。业务模块不能修改 `logging.root` 的级别或处理器，也不能调用日志初始化入口。
+- 不要将 Cookie、Token、密码、数据库地址或消息原文作为日志实参或直接插入格式字符串。检查包括直接读取敏感环境变量的 `os.getenv` 及其导入别名，以及 `event.message`、`event.get_message()` 和 `event.get_plaintext()` 等常用写法。可以记录是否配置、数量或调用已有脱敏函数。详见[日志约定](../configuration/logging)。
 - 静态检查根据直接调用和字段名识别常见写法，不追踪赋值后的数据流。自定义包装、异常内容与脱敏函数仍需代码审查。修改规则时运行 `./.venv/bin/pytest tests/test_check_logging.py tests/test_github_workflows.py`。
 
 ## 前端

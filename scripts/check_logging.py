@@ -3,6 +3,7 @@
 import ast
 import re
 import sys
+import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,66 +12,57 @@ DIRECT_OUTPUT = {
     "builtins.print",
     "sys.stdout.write",
     "sys.stderr.write",
+    "sys.stdout.writelines",
+    "sys.stderr.writelines",
     "traceback.print_exc",
+    "traceback.print_exception",
+    "traceback.print_stack",
+    "traceback.print_tb",
     "traceback.format_exc",
+    "traceback.format_exception",
+    "traceback.format_exception_only",
+    "traceback.format_stack",
+    "traceback.format_tb",
 }
 STDLIB_CALLS = frozenset(
     "getLogger Logger basicConfig disable dictConfig fileConfig "
-    "debug info warning warn error exception critical log".split()
+    "debug info warning warn error exception critical fatal log".split()
 )
 CONFIG_METHODS = frozenset(
-    "configure add remove enable disable setLevel addHandler".split()
+    "configure add remove enable disable setLevel addHandler removeHandler "
+    "addFilter removeFilter".split()
 )
+LOG_SETUP = {
+    "shared.logging.install_log_broadcast",
+    "shared.logging.broadcast.install_log_broadcast",
+    "shared.logging.file_sink.install_file_log_sink",
+    "shared.logging.inbound.install_inbound_log_policy",
+    "shared.logging.levels.set_file_log_level",
+    "shared.logging.sources.configure_logging",
+}
+ADMIN_HOOKS = {
+    "shared.logging.broadcast.bridge_uvicorn_loggers",
+    "shared.logging.levels.on_config_reload",
+}
+EVENT_TEXT = {
+    "event.message",
+    "event.original_message",
+    "event.reply.message",
+    "event.get_message",
+    "event.get_plaintext",
+    "event.get_original_message",
+    "shared.adapter.inbound.plaintext_of",
+    "message_text.collect_message_text",
+}
 SENSITIVE = re.compile(
     r"(?:^|_)(?:cookies?|token|bearer|password(?:_hash)?|secret(?:_key)?|api_key|"
-    r"authorization|db_url|database_url|raw_message|message_text)$",
-    re.IGNORECASE,
+    r"authorization|db_url|database_url|raw_message|message_text)$"
 )
 
 
-def exposes_value(node: ast.AST) -> bool:
-    """Inspect emitted values, not conditions, counts or calls to masking helpers."""
-    match node:
-        case ast.Name(id=name) | ast.Attribute(attr=name):
-            return SENSITIVE.search(name) is not None
-        case ast.Subscript(slice=ast.Constant(value=str() as key)):
-            return SENSITIVE.search(key.replace("-", "_")) is not None
-        case ast.Call(
-            func=ast.Attribute(attr="get" | "getenv"),
-            args=[ast.Constant(value=str() as key), *_],
-        ):
-            return SENSITIVE.search(key.replace("-", "_")) is not None
-        case (
-            ast.Subscript(slice=ast.Slice(), value=source)
-            | ast.Call(
-                func=ast.Attribute(attr="strip" | "lstrip" | "rstrip", value=source)
-            )
-        ):
-            return exposes_value(source)
-        case ast.BoolOp(op=ast.Or(), values=values):
-            return any(exposes_value(value) for value in values)
-        case ast.BoolOp(op=ast.And(), values=values):
-            return exposes_value(values[-1])
-        case ast.IfExp():
-            return exposes_value(node.body) or exposes_value(node.orelse)
-        case ast.Call(func=ast.Name(id="str" | "repr") | ast.Attribute(attr="format")):
-            return exposes_arguments(node)
-        case (
-            ast.JoinedStr()
-            | ast.FormattedValue()
-            | ast.BinOp()
-            | ast.Tuple()
-            | ast.List()
-            | ast.Dict()
-        ):
-            return any(exposes_value(arg) for arg in ast.iter_child_nodes(node))
-    return False
-
-
-def exposes_arguments(node: ast.Call) -> bool:
-    return any(exposes_value(arg) for arg in node.args) or any(
-        exposes_value(kw.value) for kw in node.keywords
-    )
+def sensitive_name(name: str) -> bool:
+    name = name.lower().replace("-", "_")
+    return not name.startswith(("has_", "is_")) and SENSITIVE.search(name) is not None
 
 
 class LoggingCheck(ast.NodeVisitor):
@@ -111,6 +103,66 @@ class LoggingCheck(ast.NodeVisitor):
             return self._name(node.func)
         return ""
 
+    def _exposes_value(self, node: ast.AST) -> bool:
+        """Inspect emitted values, not conditions, counts or calls to masking helpers."""
+        if (
+            isinstance(node, (ast.Attribute, ast.Call))
+            and self._name(node) in EVENT_TEXT
+        ):
+            return True
+        match node:
+            case ast.Name(id=name) | ast.Attribute(attr=name):
+                return sensitive_name(name)
+            case (
+                ast.Subscript(value=source, slice=key)
+                | ast.Call(func=ast.Attribute(attr="get", value=source), args=[key, *_])
+            ):
+                return self._exposes_value(source) or (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and sensitive_name(key.value)
+                )
+            case ast.Call(func=func, args=[ast.Constant(value=str() as key), *_]) if (
+                self._name(func) == "os.getenv"
+            ):
+                return sensitive_name(key)
+            case ast.Call(
+                func=ast.Attribute(
+                    attr="strip" | "lstrip" | "rstrip" | "extract_plain_text",
+                    value=source,
+                )
+            ):
+                return self._exposes_value(source)
+            case ast.BoolOp(op=ast.Or(), values=values):
+                return any(self._exposes_value(value) for value in values)
+            case ast.BoolOp(op=ast.And(), values=values):
+                return self._exposes_value(values[-1])
+            case ast.IfExp():
+                return self._exposes_value(node.body) or self._exposes_value(
+                    node.orelse
+                )
+            case ast.Call(
+                func=ast.Name(id="str" | "repr") | ast.Attribute(attr="format")
+            ):
+                return self._exposes_arguments(node)
+            case (
+                ast.JoinedStr()
+                | ast.FormattedValue()
+                | ast.BinOp()
+                | ast.Tuple()
+                | ast.List()
+                | ast.Dict()
+            ):
+                return any(
+                    self._exposes_value(arg) for arg in ast.iter_child_nodes(node)
+                )
+        return False
+
+    def _exposes_arguments(self, node: ast.Call) -> bool:
+        return any(self._exposes_value(arg) for arg in node.args) or any(
+            self._exposes_value(kw.value) for kw in node.keywords
+        )
+
     def visit_Call(self, node: ast.Call):
         name = self._name(node.func)
         method = name.rsplit(".", 1)[-1]
@@ -120,7 +172,9 @@ class LoggingCheck(ast.NodeVisitor):
         elif not self.infrastructure and (
             name.startswith("loguru.logger.")
             or (name.startswith("logging.") and method in STDLIB_CALLS)
-            or name == "shared.logging.levels.set_file_log_level"
+            or (name.startswith("logging.root.") and method in CONFIG_METHODS)
+            or name in LOG_SETUP
+            or (name in ADMIN_HOOKS and self.path != Path("admin/startup.py"))
         ):
             self.errors.append(f"{location}: 请通过 nonebot.log.logger 记录业务日志")
         elif name.startswith(
@@ -133,14 +187,17 @@ class LoggingCheck(ast.NodeVisitor):
                 or "nonebot_log_level" in options
             ):
                 self.errors.append(f"{location}: 请勿在业务代码中更改日志配置")
-            if exposes_arguments(node):
+            if self._exposes_arguments(node):
                 self.errors.append(f"{location}: 请勿直接记录凭据或消息原文")
         self.generic_visit(node)
 
 
 def check(path: Path, source: str) -> list[str]:
     checker = LoggingCheck(path)
-    checker.visit(ast.parse(source, filename=str(path)))
+    # Python can include the entire source line when showing parser warnings.
+    with warnings.catch_warnings(action="ignore", category=SyntaxWarning):
+        tree = ast.parse(source, filename=str(path))
+    checker.visit(tree)
     return checker.errors
 
 
