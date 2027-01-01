@@ -2,8 +2,11 @@
 
 from typing import Callable
 
+from apscheduler.jobstores.base import JobLookupError
 from nonebot.log import logger
 from nonebot_plugin_apscheduler import scheduler
+
+from shared.monitor.startup import log_monitor_failure
 
 X_MONITOR_JOB_ID = "x_monitor_check"
 
@@ -51,10 +54,14 @@ def register_poll_job(
         logger.warning(schedule["warning"])
 
 
-def remove_poll_job() -> None:
+def remove_poll_job() -> bool:
     """移除 X 监控轮询定时任务。"""
     try:
         scheduler.remove_job(X_MONITOR_JOB_ID)
         logger.info("X 监控定时任务已从调度器移除")
-    except Exception:
-        logger.opt(exception=True).warning("移除定时任务时出错")
+    except JobLookupError:
+        return True
+    except Exception as exc:
+        log_monitor_failure("移除 X 监控定时任务失败", exc, level="WARNING")
+        return False
+    return True

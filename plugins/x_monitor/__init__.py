@@ -7,6 +7,7 @@ from nonebot import get_driver
 from nonebot.log import logger
 
 from shared.adapter.bots import is_console_bot
+from shared.monitor.startup import log_monitor_failure
 
 from . import x_monitor
 
@@ -16,8 +17,8 @@ driver = get_driver()
 async def _start_monitor() -> None:
     try:
         await x_monitor.start_x_monitor()
-    except Exception:
-        logger.opt(exception=True).error("X 监控初始化失败")
+    except Exception as exc:
+        log_monitor_failure("X 监控初始化失败", exc)
 
 
 @driver.on_startup
@@ -43,12 +44,7 @@ async def _on_bot_disconnect(bot):
 @driver.on_shutdown
 async def _on_shutdown():
     """应用关闭时确保监控完全停止"""
-    logger.info("应用关闭，确保 X 监控完全停止...")
-    try:
-        await x_monitor.stop_x_monitor()
-        logger.info("X 监控已在应用关闭时完全停止")
-    except Exception:
-        logger.opt(exception=True).error("应用关闭时 X 监控停止失败")
+    await x_monitor.stop_x_monitor()
 
 
 __plugin_meta__ = {
