@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
 
 import nonebot
 
@@ -19,17 +20,31 @@ def _scheduler_detail(record: logging.LogRecord) -> bool:
 
 
 def _client_details(record: logging.LogRecord) -> bool:
-    # Some warnings include a proxy URL, invalid cookie name or handshake headers.
-    if record.msg == "%s proxies %s are not supported, ignoring":
+    # aiohttp can also pass exceptions as format arguments without exc_info.
+    exc_type = record.exc_info[0] if record.exc_info else None
+    if exc_type is None and record.args:
+        args = record.args.values() if isinstance(record.args, Mapping) else record.args
+        exc_type = next(
+            (type(arg) for arg in args if isinstance(arg, BaseException)), None
+        )
+    if exc_type:
+        # Only render known safe details. Even the message may be preformatted.
+        match record.msg, record.args:
+            case "Failed to close multipart part %d: %s", (int() as index, _):
+                detail = f"Failed to close multipart part {index}"
+            case "Error occurred in event listener" | "Exception in eof callback", _:
+                detail = record.msg
+            case _:
+                detail = f"{record.name} {record.filename}:{record.lineno}"
+        record.msg = f"{detail} ({exc_type.__name__})"
+        record.args = ()
+        record.exc_info = record.exc_text = None
+    elif record.msg == "%s proxies %s are not supported, ignoring":
         record.msg, record.args = "Unsupported proxy scheme, ignoring", ()
     elif record.msg == "Can not load cookies: Illegal cookie name %r":
         record.msg, record.args = "Can not load cookies: Illegal cookie name", ()
     elif str(record.msg).startswith("%s: Client protocols %r"):
         record.msg, record.args = "No matching WebSocket protocol", ()
-    if record.exc_info and record.exc_info[0]:
-        record.msg = f"{record.getMessage()} ({record.exc_info[0].__name__})"
-        record.args = ()
-        record.exc_info = record.exc_text = None
     return True
 
 

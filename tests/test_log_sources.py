@@ -100,6 +100,35 @@ async def _check_engines():
             await engine.dispose()
 
 
+async def _emit_client_errors():
+    from aiohttp import MultipartWriter
+    from aiohttp.payload import BytesPayload
+
+    class FailingPart(BytesPayload):
+        @property
+        def autoclose(self):
+            return False
+
+        async def close(self):
+            raise ValueError("private-marker")
+
+    writer = MultipartWriter()
+    writer.append_payload(FailingPart(b"sample"))
+    # aiohttp supplies the exception as both a format argument and exc_info.
+    await writer.close()
+    logging.getLogger("aiohttp.client").warning(
+        "Could not read .netrc file: %s", OSError("private-marker")
+    )
+    try:
+        raise ValueError("private-marker")
+    except ValueError as exc:
+        logging.getLogger("playwright").exception("Error occurred in event listener")
+        logging.getLogger("playwright").exception(f"preformatted: {exc}")
+        logging.getLogger("aiohttp.websocket").warning(
+            "handshake %s: %s", "private-marker", exc, exc_info=True
+        )
+
+
 async def _check():
     import nonebot
     import uvicorn
@@ -162,10 +191,7 @@ async def _check():
             ["private-marker"],
             [],
         )
-        try:
-            raise ValueError("private-marker")
-        except ValueError:
-            logging.getLogger("playwright").exception("event-error")
+        await _emit_client_errors()
     await _check_engines()
     await logger.complete()
     web = get_log_hub().recent(limit=0)
@@ -176,9 +202,23 @@ async def _check():
         assert output.count("first-job") == (0 if override else 1)
         assert output.count("first-added") == (0 if override else 1)
         assert ("first-schedule-warning" in output) == (not override)
-        assert "event-error (ValueError)" in output
+        assert "Error occurred in event listener (ValueError)" in output
+        assert "Failed to close multipart part 0 (ValueError)" in output
+        assert "aiohttp.client test_log_sources.py:" in output
+        assert "aiohttp.websocket test_log_sources.py:" in output
+        assert "playwright test_log_sources.py:" in output
         for name in PROTECTED_SOURCES:
             assert output.count(f"first-{name}-warning") == 1
+    assert [
+        entry.level
+        for entry in web
+        if "Failed to close multipart part" in entry.message
+    ] == ["ERROR", "ERROR"]
+    assert [
+        entry.level
+        for entry in web
+        if "aiohttp.client test_log_sources.py:" in entry.message
+    ] == ["WARNING", "WARNING"]
     assert all(entry.level == "DEBUG" for entry in web if "-job" in entry.message)
     assert "second-service" not in disk
     assert "second-playwright-warning" not in disk

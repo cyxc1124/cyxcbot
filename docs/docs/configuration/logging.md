@@ -164,6 +164,8 @@ except Exception:
 | HTTPX、httpcore、aiohttp、Playwright | 采集 `WARNING` 及以上。无论启动级别为 `INFO`、`DEBUG` 还是 `TRACE`，都能在允许告警的通道查看后续告警 |
 | aiosqlite、SQLAlchemy、Alembic | 只采集 `WARNING` 及以上，避免逐条 SQL 和绑定参数进入日志 |
 
+aiohttp 的客户端、内部和 WebSocket 日志，以及 Playwright 事件日志，在携带异常时保留原有级别和异常类型。已知问题会附上分片编号或事件类型，其他异常只附日志来源、文件名和行号，省略原始参数和堆栈。
+
 ORM 创建默认引擎和额外绑定时都会关闭 `echo` 和 `echo_pool` 并启用 `hide_parameters`，覆盖对应的引擎选项。不要依赖开启 SQL 回显来诊断问题。第三方转发方式见 [NoneBot 日志文档](https://nonebot.dev/docs/appendices/log)。
 
 APScheduler、SQLAlchemy、Alembic 与 Uvicorn 如果已有可处理当前记录的 Loguru 转发器，根处理器会跳过重复转发。主服务的 FastAPI 和 Quart 驱动关闭 HTTP 访问日志。
