@@ -152,6 +152,25 @@ def is_matcher_dispatch(message: str) -> bool:
     )
 
 
+def _omit_matcher_adapter_error(record: Record) -> None:
+    # 连同异常链一起移除，保留框架生成的 Matcher 模块和位置。
+    from nonebot.adapters.onebot.v11.exception import OneBotV11AdapterException
+    from nonebot.adapters.qq.exception import QQAdapterException
+
+    from shared.adapter.outbound import reply_error_summary
+    from shared.onebot.diagnostics import api_error
+
+    error = record["exception"].value
+    if isinstance(error, OneBotV11AdapterException):
+        detail = f"OneBot V11 {api_error(error)}"
+    elif isinstance(error, QQAdapterException):
+        detail = f"QQ {reply_error_summary(error)}"
+    else:
+        return
+    record["message"] += f" [{detail}]"
+    record["exception"] = None
+
+
 def _normalize_inbound(record: Record) -> None:
     source = record["name"]
     level = record["level"]
@@ -286,6 +305,13 @@ def install_inbound_log_policy() -> None:
         _normalize_inbound(record)
         _omit_qq_api_urls(record)
         _omit_qq_auth_error(record)
+        if (
+            record["name"] == "nonebot.message"
+            and record["function"] == "_run_matcher"
+            and record["level"].name == "ERROR"
+            and record["exception"]
+        ):
+            _omit_matcher_adapter_error(record)
         if previous is not None:
             previous(record)
 

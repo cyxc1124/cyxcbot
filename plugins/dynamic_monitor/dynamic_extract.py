@@ -181,10 +181,15 @@ async def _handle_extract(bot: Bot, event: Event) -> None:
 
     logger.info(f"提取动态图片: id={dynamic_id} user={user_id}")
 
+    fetch_error = None
     try:
         images = await _fetch_dynamic_images(dynamic_id, cookie)
     except Exception as exc:
-        logger.error(f"提取动态 {dynamic_id} 图片失败: {exc}")
+        fetch_error = type(exc).__name__
+
+    # 回复失败时不能把抓取异常及其请求地址带入新的异常链。
+    if fetch_error is not None:
+        logger.error("提取动态 {} 图片失败: {}", dynamic_id, fetch_error)
         reply = build_extract_reply_message(templates, dynamic_id, [], kind="failed")
         await _send_reply(bot, event, reply)
         return
