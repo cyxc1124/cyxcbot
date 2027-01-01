@@ -7,6 +7,11 @@ from time import monotonic
 import aiohttp
 from nonebot import on_message
 from nonebot.adapters.onebot.v11 import Bot, MessageEvent, MessageSegment
+from nonebot.adapters.onebot.v11.exception import (
+    ActionFailed,
+    ApiNotAvailable,
+    NetworkError,
+)
 from nonebot.log import logger
 from nonebot.plugin import PluginMetadata
 from nonebot.rule import Rule
@@ -22,6 +27,7 @@ from shared.config.command_aliases import (
 )
 from shared.config.service import get_config_service
 from shared.config.types import AppConfigSnapshot
+from shared.onebot.diagnostics import api_error
 from utils.vision_api import (
     VisionAPIError,
     VisionImage,
@@ -282,15 +288,26 @@ async def detect_quoted_image(bot: Bot, event: MessageEvent) -> str:
     return report
 
 
-@ai_image_command.handle()
-async def handle_ai_image(bot: Bot, event: MessageEvent) -> None:
+async def _reply_to_image(
+    bot: Bot, event: MessageEvent, text: str, *, busy: bool = False
+) -> None:
     reply = MessageSegment.reply(
         event.reply.message_id if event.reply else event.message_id
     )
-    if _detection_lock.locked():
-        await send_event_message(
-            bot, event, reply + MessageSegment.text("图片检测正在进行，请稍后再试。")
+    try:
+        await send_event_message(bot, event, reply + MessageSegment.text(text))
+    except (ActionFailed, ApiNotAvailable, NetworkError) as exc:
+        logger.error(
+            "AI 图片检测回复失败: {} {}",
+            "繁忙提示" if busy else "检测结果",
+            api_error(exc),
         )
+
+
+@ai_image_command.handle()
+async def handle_ai_image(bot: Bot, event: MessageEvent) -> None:
+    if _detection_lock.locked():
+        await _reply_to_image(bot, event, "图片检测正在进行，请稍后再试。", busy=True)
         return
     async with _detection_lock:
         try:
@@ -305,4 +322,4 @@ async def handle_ai_image(bot: Bot, event: MessageEvent) -> None:
                 "AI 图片检测失败"
             )
             text = "图片检测失败，本次无法判断，请稍后重试。"
-        await send_event_message(bot, event, reply + MessageSegment.text(text))
+        await _reply_to_image(bot, event, text)
