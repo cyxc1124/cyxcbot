@@ -17,7 +17,7 @@ from nonebot.log import logger
 from shared.config.service import get_config_service
 from shared.monitor.background_task import spawn_background_task
 from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
-from shared.monitor.check_cycle import CheckCycleLogger, CheckFailure
+from shared.monitor.check_cycle import CheckCycleLogger, CheckFailure, StaleCheck
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
 from shared.monitor.startup import cleanup_monitor, log_monitor_failure
@@ -157,6 +157,13 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     def _target_ids(self) -> List[str]:
         return self._uid_list()
 
+    def _poll_guard(self, target_id: str):
+        active = self._recheck_guard(
+            (target_id, self._check_generation.get(target_id, 0))
+        )
+        stagger = self.config.use_stagger_poll
+        return lambda: active() and self.config.use_stagger_poll == stagger
+
     async def _check_target(self, target_id: str) -> bool | None:
         if self._timeline is None or self._stopped:
             return False
@@ -165,6 +172,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     async def _poll_for_summary(self, uid: str) -> bool | None:
         with dynamic_poll_failures.collect() as poll:
             result = await self._check_user_dynamic(uid)
+        if poll.stale:
+            raise StaleCheck
         if result is False and poll.reason:
             raise CheckFailure(poll.reason, poll.traceback)
         return result
@@ -195,6 +204,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         for uid, result in zip(uids, results):
             if self._stopped or not self._check_still_valid(uid, generation[uid]):
                 logger.debug("动态监控初始化已失效，忽略 UP 主 {} 的结果", uid)
+            elif isinstance(result, StaleCheck):
+                continue
             elif isinstance(result, CheckFailure):
                 cycle.record_error(uid, result)
             elif isinstance(result, BaseException):
@@ -498,6 +509,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 return False
             raise
         except StalePoll:
+            dynamic_poll_failures.mark_stale()
             return False
         except Exception as exc:
             if not dynamic_poll_failures.record(type(exc).__name__, exc.__traceback__):

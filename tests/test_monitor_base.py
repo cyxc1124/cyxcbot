@@ -11,7 +11,7 @@ from shared.monitor.base import (
     PollingMonitorMixin,
     StaggeredPollingMixin,
 )
-from shared.monitor.check_cycle import CheckCycleLogger
+from shared.monitor.check_cycle import CheckCycleLogger, StaleCheck
 
 
 class _Poller(StaggeredPollingMixin):
@@ -124,3 +124,22 @@ async def test_drain_waits_for_spawned_delivery_tasks():
 def test_stagger_is_opt_in():
     assert not hasattr(PollingMonitorMixin, "_check_next_target")
     assert hasattr(StaggeredPollingMixin, "_check_next_target")
+
+
+@pytest.mark.parametrize("earlier_valid", [True, False])
+async def test_stale_final_tick_preserves_time_only_for_valid_cycle_results(
+    earlier_valid, monkeypatch
+):
+    monitor = _Poller(["a", "b"])
+
+    async def check(target):
+        if earlier_valid and target == "a":
+            return False
+        raise StaleCheck()
+
+    monkeypatch.setattr(monitor, "_check_target", check)
+    await monitor._check_next_target()
+    assert monitor.last_check_at is None
+    await monitor._check_next_target()
+    assert (monitor.last_check_at is not None) is earlier_valid
+    assert monitor._cycle_logger.checked_count == 0
