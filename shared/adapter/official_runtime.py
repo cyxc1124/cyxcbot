@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from nonebot.adapters import Bot
@@ -10,6 +11,7 @@ from nonebot.adapters.qq import Adapter as QQAdapter
 from nonebot.adapters.qq import Bot as QQBot
 from nonebot.adapters.qq.exception import NetworkError
 from nonebot.adapters.qq.models import Dispatch
+from nonebot.drivers import Request, Response
 from nonebot.log import logger
 
 from shared.adapter.bots import is_current_official_bot
@@ -22,6 +24,36 @@ _applied_key: tuple[str, str, bool] | None = None
 
 class OfficialQQAdapter(QQAdapter):
     """首个 Webhook 在等待 bot.me() 期间可能发生凭据热更新。"""
+
+    _last_app_warning: float | None = None
+    _missing_app_ids = 0
+    _unknown_app_ids = 0
+
+    async def _handle_http(self, request: Request) -> Response:
+        # SDK 对未知 AppID 会在验签前原样记录请求头。只拦截它本来就会拒绝的请求。
+        app_id = request.headers.get("X-Bot-Appid")
+        if app_id and (
+            app_id in self.bots
+            or any(info.id == app_id for info in self.qq_config.qq_bots)
+        ):
+            return await super()._handle_http(request)
+
+        if app_id:
+            self._unknown_app_ids += 1
+        else:
+            self._missing_app_ids += 1
+        now = monotonic()
+        if self._last_app_warning is None or now - self._last_app_warning >= 60:
+            logger.warning(
+                "官方 QQ Webhook 已拒绝请求，AppID 缺失 {} 次，未匹配 {} 次",
+                self._missing_app_ids,
+                self._unknown_app_ids,
+            )
+            self._last_app_warning = now
+            self._missing_app_ids = self._unknown_app_ids = 0
+        return Response(
+            403, content="Bot not found" if app_id else "Missing X-Bot-Appid header"
+        )
 
     async def _call_api(self, bot: QQBot, api: str, **data: Any) -> Any:
         try:
