@@ -24,6 +24,7 @@ from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
 from shared.monitor.check_cycle import CheckCycleLogger, CheckFailure
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
+from shared.monitor.startup import cleanup_monitor, log_monitor_failure
 from shared.notify.delivery import (
     PENDING_DELIVERY_MAX_AGE_SECONDS,
     empty_delivery_result,
@@ -254,12 +255,14 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         )
 
     @staticmethod
-    async def _close_session(session: aiohttp.ClientSession | None) -> None:
+    async def _close_session(session: aiohttp.ClientSession | None) -> bool:
         if session is not None and not session.closed:
             try:
                 await session.close()
-            except Exception:
-                logger.opt(exception=True).warning("清理 X 监控资源时出错")
+            except Exception as exc:
+                log_monitor_failure("关闭 X 监控会话失败", exc, level="WARNING")
+                return False
+        return True
 
     async def _rebuild_session(self) -> None:
         previous, old_session = self.client, self.session
@@ -437,37 +440,44 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     async def start_monitoring(self):
         self._stopped = False
         await self.init_resources()
+        self._schedule_poll_job()
         self.is_running = True
         logger.info(
-            "X 监控已启动，{}模式，目标周期: {}秒",
+            "X 监控已启动，{}模式，目标周期: {}秒{}",
             "分散检查" if self.config.use_stagger_poll else "批量检查",
             self.config.monitor_interval,
+            "" if self.config.x_api_bearer.strip() else "，轮询暂停",
         )
-        self._schedule_poll_job()
-        logger.info("X 监控定时任务已添加到调度器")
 
-    async def _cleanup_resources(self):
+    async def _cleanup_resources(self) -> bool:
         session = self.session
         self.session = None
         self.client = None
-        await self._close_session(session)
+        return await self._close_session(session)
 
-    async def stop_monitoring(self):
-        logger.info("正在停止 X 监控...")
+    async def stop_monitoring(self) -> bool:
         self.is_running = False
         self._stopped = True
-        if (
-            self._handler
-            and self.dispatcher.get_handler(PLUGIN_X_MONITOR) is self._handler
-        ):
-            self.dispatcher.unregister_handler(PLUGIN_X_MONITOR)
-        if self._timeline:
-            await self._timeline.stop()
-        remove_poll_job()
-        await self._cancel_reload_tasks()
-        await self._drain_pending_deliveries()
-        await self._cleanup_resources()
-        logger.info("X 监控已完全停止")
+
+        def unregister():
+            if (
+                self._handler
+                and self.dispatcher.get_handler(PLUGIN_X_MONITOR) is self._handler
+            ):
+                self.dispatcher.unregister_handler(PLUGIN_X_MONITOR)
+
+        async def stop_timeline():
+            if self._timeline:
+                await self._timeline.stop()
+
+        return await cleanup_monitor(
+            ("注销 X 监控投递处理器失败", unregister),
+            ("停止 X 监控时间线失败", stop_timeline),
+            ("移除 X 监控定时任务失败", remove_poll_job),
+            ("取消 X 监控初始化任务失败", self._cancel_reload_tasks),
+            ("等待 X 监控投递完成失败", self._drain_pending_deliveries),
+            ("清理 X 监控资源失败", self._cleanup_resources),
+        )
 
     async def _lookup_profile(self, key: str) -> Optional[XUser]:
         # A profile response is allowed to fill a cache, never to supersede
@@ -1056,17 +1066,28 @@ async def start_x_monitor():
             config.monitor_interval,
         )
 
+        cancelled = None
         try:
             x_monitor_instance = XMonitor(config)
             await x_monitor_instance.start_monitoring()
-            logger.info("X 监控已启动")
-        except (Exception, asyncio.CancelledError) as exc:
-            monitor, x_monitor_instance = x_monitor_instance, None
-            if monitor is not None:
-                await monitor.stop_monitoring()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            logger.opt(exception=True).error("启动 X 监控失败")
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception as exc:
+            log_monitor_failure("启动 X 监控失败", exc)
+        else:
+            return
+
+        # 在原异常处理结束后再清理，避免次生故障携带启动异常链。
+        failed, x_monitor_instance = x_monitor_instance, None
+        if failed is not None:
+            try:
+                await failed.stop_monitoring()
+            except Exception as exc:
+                log_monitor_failure(
+                    "X 监控启动失败后清理资源出错", exc, level="WARNING"
+                )
+        if cancelled is not None:
+            raise cancelled
 
 
 async def stop_x_monitor():
@@ -1079,9 +1100,10 @@ async def stop_x_monitor():
 
         logger.info("正在停止 X 监控...")
         try:
-            await x_monitor_instance.stop_monitoring()
-            x_monitor_instance = None
-            logger.info("X 监控已完全停止")
-        except Exception:
-            logger.opt(exception=True).error("停止 X 监控时出错")
-            x_monitor_instance = None
+            complete = await x_monitor_instance.stop_monitoring()
+        except Exception as exc:
+            log_monitor_failure("停止 X 监控时出错", exc)
+        else:
+            if complete is not False:
+                logger.info("X 监控已完全停止")
+        x_monitor_instance = None
