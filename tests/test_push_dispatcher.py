@@ -272,6 +272,65 @@ async def dispatcher_env(
         await engine.dispose()
 
 
+async def test_missing_publication_uses_observation_for_queue_and_dispatch(
+    dispatcher_env,
+) -> None:
+    store, dispatcher, _, _, clock = dispatcher_env
+    start = datetime(2026, 12, 18, 6, tzinfo=timezone.utc)
+    middle = start + timedelta(minutes=5)
+    late = start + timedelta(minutes=10)
+    handler = _FakeHandler(active_groups={"100": {"10001"}}, clock=clock)
+    dispatcher.register_handler("dynamic_monitor", handler)
+
+    # 缺发布时间的记录与第二早的动态同时，ID 较大，两个排序方向均需跨页。
+    ids = {}
+    for name, published, observed in [
+        ("known", middle, late),
+        ("undated", None, middle),
+        ("late", late, late),
+        ("early", start, late),
+    ]:
+        out = await store.enqueue(
+            PushEnqueueRequest(
+                platform="bilibili",
+                source_plugin="dynamic_monitor",
+                event_type=EVENT_TYPE_DYNAMIC,
+                source_key="100",
+                event_id=name,
+                event_time=published,
+                event_time_reliable=published is not None,
+                observed_at=observed,
+                enqueue_reason=REASON_OFFLINE_BACKLOG,
+                targets=[PlannedTarget("group", "10001")],
+            )
+        )
+        ids[name] = out.item_id
+
+    expected = ["early", "known", "undated", "late"]
+    for ascending in (True, False):
+        actual = []
+        for page in (1, 2):
+            rows, total = await store.list_items(
+                page=page, page_size=2, order_asc=ascending
+            )
+            assert total == 4
+            actual.extend(row.event_id for row in rows)
+        assert actual == (expected if ascending else expected[::-1])
+    rows, total = await store.list_items(start_time=middle, end_time=middle)
+    assert total == 2
+    assert [row.event_id for row in rows] == ["known", "undated"]
+
+    selected = [ids[name] for name in reversed(expected)]
+    release = await dispatcher.release_items(
+        selected, actor="admin", interval_seconds=1
+    )
+    assert release.batch_id is not None
+    await clock.drive_until(dispatcher.wait_for_batch(release.batch_id), timeout=10)
+    assert release.accepted_ids == selected[::-1]
+    assert [result.item_id for result in release.results] == selected
+    assert [entry["event_id"] for entry in handler.sent_log] == expected
+
+
 async def test_cross_plugin_rate_limit_and_independent_groups(dispatcher_env) -> None:
     """Bilibili + X interleaved on Group 1 enforce 15s gap; Group 2 sends independently."""
     store, dispatcher, limiter, _, vclock = dispatcher_env

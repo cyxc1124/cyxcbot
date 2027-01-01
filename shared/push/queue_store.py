@@ -474,17 +474,13 @@ class PushQueueStore:
                     PushQueueItem.summary.icontains(keyword, autoescape=True),
                 )
             )
-        # Pin notifications describe a newly observed change on a possibly
-        # very old post. Use the same timeline for filtering and batch order.
-        event_clock = queue_clock()
-        effective_time = func.coalesce(event_clock, PushQueueItem.observed_at)
+        effective_time = queue_clock()
         if start_time is not None:
             conditions.append(effective_time >= ensure_utc(start_time))
         if end_time is not None:
             conditions.append(effective_time <= ensure_utc(end_time))
-        null_order = case((event_clock.is_(None), 0), else_=1)
         order_clauses = (
-            [null_order.asc(), effective_time.asc(), PushQueueItem.id.asc()]
+            [effective_time.asc(), PushQueueItem.id.asc()]
             if order_asc
             else [effective_time.desc(), PushQueueItem.id.desc()]
         )
@@ -535,7 +531,6 @@ class PushQueueStore:
 
         now = utcnow()
         results_by_id: dict[int, ItemActionResult] = {}
-        accepted_entries: list[tuple[int, datetime, int]] = []
 
         async with _use_session(session) as db:
             rows = await db.execute(
@@ -543,6 +538,7 @@ class PushQueueStore:
                 .outerjoin(PushSubscriptionState, _subscription_join())
                 .options(selectinload(PushQueueItem.targets))
                 .where(PushQueueItem.id.in_(unique_ids))
+                .order_by(queue_clock(), PushQueueItem.id)
                 .execution_options(populate_existing=True)
             )
             by_id = {row.id: (row, _original_members(members)) for row, members in rows}
@@ -610,18 +606,6 @@ class PushQueueStore:
                         current_status=row.status,
                     )
                     continue
-                # Snapshot sort keys BEFORE bulk UPDATE / session commit so
-                # expire_on_commit=True never triggers DetachedInstanceError.
-                event_clock = (
-                    row.observed_at
-                    if row.event_type == EVENT_TYPE_PINNED
-                    else row.event_time
-                )
-                sort_key = (
-                    0 if event_clock is None else 1,
-                    ensure_utc(event_clock) or ensure_utc(row.observed_at) or now,
-                    row.id,
-                )
                 res = await db.execute(
                     update(PushQueueItem)
                     .where(
@@ -656,7 +640,6 @@ class PushQueueStore:
                     allow_uncertain=allow_uncertain,
                 )
                 await db.flush()
-                accepted_entries.append(sort_key)
                 results_by_id[item_id] = ItemActionResult(
                     item_id=item_id,
                     status="accepted",
@@ -666,9 +649,10 @@ class PushQueueStore:
                     current_status=row.status,
                 )
 
-        # Match the source clock used by plan_items, including pin observations.
-        accepted_entries.sort()
-        accepted_ids = [entry[2] for entry in accepted_entries]
+        # 写入按 ID 顺序加锁；放行沿用查询顺序，逐项结果沿用请求顺序。
+        accepted_ids = [
+            item_id for item_id in by_id if results_by_id[item_id].status == "accepted"
+        ]
         ordered_results = [results_by_id[item_id] for item_id in unique_ids]
         return accepted_ids, ordered_results
 
