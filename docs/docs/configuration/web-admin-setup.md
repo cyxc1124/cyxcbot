@@ -57,6 +57,7 @@ Webhook 请求缺少 AppID 或找不到匹配的机器人时返回 HTTP 403。�
 - 直播开播/下播的消息快照、失败目标和分段进度会写入数据库，重建后继续未完成投递；首次订阅仅记录直播基线，不补发当前场次。官方群的 `@全体` 使用文字提示，OneBot 仍按群权限处理
 - 权限、关系或内容等确定性拒绝只终止本条通知的对应目标；频控、暂时下线和服务端故障保留重试。未收到成功回执的网络超时无法保证严格去重
 - 官方回复受平台限制：群聊回复窗口为 5 分钟、每条用户消息最多回复 5 次；C2C 回复窗口为 60 分钟、最多回复 4 次。分批图片/视频可能超出额度；请减少单次请求内容
+- 若运行日志提示“官方 QQ 回复时钟暂时无法写入”，当前进程仍会执行同一会话的 3 秒保护，但立即重启可能丢失剩余间隔。跨会话的连续故障每 60 秒最多汇总一次，恢复写入后提示一次。此告警不会触发消息重发。
 - 不覆盖频道（Guild）；Rust 群管 / 专属头衔仍仅 OneBot
 
 平台能力依据：[官方消息概述](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)、[群消息发送](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)、[C2C 消息发送](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)。
