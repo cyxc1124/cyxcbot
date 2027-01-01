@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from typing import Optional
 
 import aiohttp
@@ -174,7 +175,7 @@ async def resolve_x_user(username: str) -> Optional[XUser]:
         return None
     proxy, bearer = _x_proxy_and_bearer()
     if not bearer:
-        logger.warning("解析 X 用户失败: 未配置 Bearer Token")
+        logger.warning("解析 X 用户失败: Bearer Token 不可用")
         return None
     try:
         session = create_session(proxy)
@@ -182,7 +183,7 @@ async def resolve_x_user(username: str) -> Optional[XUser]:
             client = XApiClient(session, bearer)
             return await client.get_user_by_username(key)
     except Exception as exc:
-        logger.warning("解析 X 用户 {} 失败: {}", key, exc)
+        logger.warning("解析 X 用户 {} 失败: {}", key, type(exc).__name__)
         return None
 
 
@@ -218,8 +219,8 @@ _X_PROFILE_RETRY_SECONDS = 600
 _x_profile_attempts: dict[str, float] = {}
 
 
-def _claim_x_profile_lookups(items: list[XTargetResponse]) -> list[XTargetResponse]:
-    """Drop items looked up within the cooldown and mark the rest as attempted."""
+def _claim_x_profile_lookups(items: list[XTargetResponse]) -> Iterator[XTargetResponse]:
+    """只在即将查询时占用冷却名额，避免凭据撤销或任务取消影响后续目标。"""
     now = time.monotonic()
     for key in [
         key
@@ -227,23 +228,23 @@ def _claim_x_profile_lookups(items: list[XTargetResponse]) -> list[XTargetRespon
         if now - at >= _X_PROFILE_RETRY_SECONDS
     ]:
         del _x_profile_attempts[key]
-    claimed = []
     for item in items:
         if item.username in _x_profile_attempts:
             continue
-        _x_profile_attempts[item.username] = now
-        claimed.append(item)
-    return claimed
+        if not _x_proxy_and_bearer()[1]:
+            logger.warning(
+                "X 用户资料后台补全暂停：Bearer Token 不可用，跳过本批剩余目标"
+            )
+            return
+        _x_profile_attempts[item.username] = time.monotonic()
+        yield item
 
 
 async def resolve_missing_x_target_names(items: list[XTargetResponse]) -> None:
     """Background: resolve and persist missing X target display names / user_ids."""
-    items = _claim_x_profile_lookups(items)
-    if not items:
-        return
     resolved: list[tuple[XTargetResponse, XUser]] = []
     try:
-        for item in items:
+        for item in _claim_x_profile_lookups(items):
             user = await resolve_x_user(item.username)
             if (
                 not user
@@ -255,7 +256,7 @@ async def resolve_missing_x_target_names(items: list[XTargetResponse]) -> None:
                 continue
             resolved.append((item, user))
     except Exception as exc:
-        logger.warning("批量解析 X target 名称失败: {}", exc)
+        logger.warning("批量解析 X target 名称失败: {}", type(exc).__name__)
         return
     if not resolved:
         return

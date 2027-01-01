@@ -69,6 +69,7 @@ def x_profile_jobs(target_api, monkeypatch):
     _, session, _ = target_api
     monkeypatch.setattr("nonebot_plugin_orm.get_session", session)
     monkeypatch.setattr(target_metadata, "_x_profile_attempts", {})
+    monkeypatch.setattr(target_metadata, "_x_proxy_and_bearer", lambda: (None, "test"))
     pending = []
     monkeypatch.setattr(
         targets, "spawn_background_task", lambda _, coro: pending.append(coro)
