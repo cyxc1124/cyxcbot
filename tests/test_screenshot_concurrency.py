@@ -22,7 +22,7 @@ def test_get_dynamic_screenshot_caps_concurrency(monkeypatch) -> None:
             active -= 1
 
     # 跳过浏览器懒初始化，直接替换实际截图实现
-    monkeypatch.setattr(ss.dynamic_screenshot, "browser_context", object())
+    monkeypatch.setattr(ss.DynamicScreenshot, "browser_ready", True)
     monkeypatch.setattr(ss.dynamic_screenshot, "get_dynamic_screenshot", fake_capture)
 
     async def run() -> None:

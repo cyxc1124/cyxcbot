@@ -265,3 +265,46 @@ async def test_init_service_waits_for_inflight_screenshot(runtime, monkeypatch):
     await reinit
     assert ss._screenshot_semaphore._value == 2
     await shot.close_browser()
+
+
+async def test_cookie_switch_waits_for_active_capture_and_rebuilds_once(
+    runtime, monkeypatch
+):
+    replacement = _runtime()
+    runtime.factory.side_effect = [runtime.manager, replacement.manager]
+    runtime.browser.is_connected = replacement.browser.is_connected = lambda: True
+    shot = ss.DynamicScreenshot()
+    monkeypatch.setattr(ss, "dynamic_screenshot", shot)
+    monkeypatch.setattr(ss, "_screenshot_semaphore", asyncio.Semaphore(2))
+    monkeypatch.setattr(ss, "_close_lock", asyncio.Lock())
+    started, release = asyncio.Event(), asyncio.Event()
+    contexts = {}
+
+    async def capture(dynamic_id, **kwargs):
+        contexts[dynamic_id] = shot.browser_context
+        if dynamic_id == 1:
+            started.set()
+            await release.wait()
+        return b"img", None, None
+
+    monkeypatch.setattr(shot, "get_dynamic_screenshot", capture)
+    async with asyncio.timeout(5):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(ss.get_dynamic_screenshot(1))
+            await started.wait()
+            monkeypatch.setattr(
+                BilibiliConfig, "get_bilibili_cookie", lambda: "audit=new"
+            )
+            for i in (2, 3):
+                tasks.create_task(ss.get_dynamic_screenshot(i))
+            await asyncio.sleep(0)
+            runtime.context.close.assert_not_awaited()
+            assert set(contexts) == {1}
+            release.set()
+
+    assert contexts[1] is runtime.context
+    assert contexts[2] is contexts[3] is replacement.context
+    assert replacement.context.add_cookies.await_args.args[0][0]["value"] == "new"
+    _assert_closed(runtime)
+    await shot.close_browser()
+    _assert_closed(replacement)

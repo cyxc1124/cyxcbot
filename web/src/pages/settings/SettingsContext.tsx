@@ -14,6 +14,7 @@ import {
   getSettings,
   logoutBilibili,
   patchSettings,
+  reapplyXMonitor,
   testCookie,
 } from '../../api/client'
 import type { BilibiliConnectionStatus, Settings } from '../../api/types'
@@ -53,6 +54,7 @@ interface SettingsContextValue {
   formDisabled: boolean
   /** 仅提交传入字段，避免跨设置页脏数据互相覆盖 */
   savePartial: (payload: SettingsPatch) => Promise<boolean>
+  retryXMonitor: () => Promise<void>
   testing: boolean
   handleTestLogin: () => Promise<void>
   loggingOut: boolean
@@ -106,6 +108,23 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     }
   }, [showToast])
 
+  const retryXMonitor = useCallback(async () => {
+    setSaving(true)
+    try {
+      const updated = await reapplyXMonitor()
+      setSettings(updated)
+      if (updated.x_monitor_session_pending) {
+        showToast('error', 'X 监控会话仍未生效，请检查代理设置')
+      } else {
+        showToast('success', '已重新应用当前 X 监控设置')
+      }
+    } catch (err) {
+      showToast('error', formatApiError(err, '重新应用 X 监控设置失败'))
+    } finally {
+      setSaving(false)
+    }
+  }, [showToast])
+
   const handleTestLogin = useCallback(async () => {
     setTesting(true)
     try {
@@ -145,6 +164,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       saving,
       formDisabled: !settings,
       savePartial,
+      retryXMonitor,
       testing,
       handleTestLogin,
       loggingOut,
@@ -161,6 +181,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       retryLoad,
       saving,
       savePartial,
+      retryXMonitor,
       testing,
       handleTestLogin,
       loggingOut,

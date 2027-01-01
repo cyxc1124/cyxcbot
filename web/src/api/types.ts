@@ -62,6 +62,7 @@ export interface ProxyInput {
 export interface ProxiesResult {
   id: string | null
   proxies: ProxyEntry[]
+  x_monitor_session_pending?: boolean
 }
 
 /** 测试连接使用未保存的表单值；password 省略时沿用已保存密码 */
@@ -236,6 +237,7 @@ export interface Settings {
   /** 系统 → 网络代理；各功能按 id 选用，空字符串表示直接连接 */
   proxies: ProxyEntry[]
   x_proxy_id: string
+  x_monitor_session_pending?: boolean
   ai_image_openai_proxy_id: string
   official_qq: OfficialQQSettings
   status_check_allowed_qq: string[]
@@ -259,15 +261,18 @@ export type SettingsUpdate = Partial<
     | 'bilibili_cookie'
     | 'douyin_cookie'
     | 'x_api_bearer'
+    | 'x_monitor_session_pending'
     | 'ai_image_openai_api_key'
     | 'ai_image_vision_providers'
     | 'proxies'
     | 'official_qq'
+    | 'command_aliases'
     | 'command_prefixes'
     | 'link_parser_shared_media_dir_default'
     | 'link_parser_shared_media_dir_resolved'
   >
 > & {
+  command_aliases?: Record<string, Partial<CommandAliasEntry>>
   x_api_bearer?: string
   ai_image_openai_api_key?: string
   official_qq_app_id?: string
@@ -415,6 +420,7 @@ export interface StatusCheckDisplayOptions {
 }
 
 export interface GroupStatusPolicy {
+  revision: number
   restrict: boolean
   enabled_group_ids: string[]
   groups: Group[]
@@ -432,6 +438,7 @@ export interface GroupSpecialTitlePolicy {
 }
 
 export interface PrivateStatusPolicy {
+  revision: number
   restrict: boolean
   enabled_user_ids: string[]
   users: Friend[]

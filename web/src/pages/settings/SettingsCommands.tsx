@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { Link } from 'react-router-dom'
 import { patchSettings } from '../../api/client'
-import type { Settings } from '../../api/types'
+import type { SettingsUpdate } from '../../api/types'
 import { ConfirmButton } from '../../components/ConfirmButton'
 import { CommandAliasCard } from '../../components/CommandAliasCard'
 import {
@@ -15,7 +15,7 @@ import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import {
   buildExtraPrefixesText,
-  commandsChanged,
+  commandChanges,
   buildForm,
   parseLines,
   type CommandForm,
@@ -99,10 +99,22 @@ export function SettingsCommandsPage() {
     })
   }
 
+  const aliases = commandChanges(form, buildForm(settings))
+  const extraPrefixes = parseLines(extraPrefixesText)
+  const patch: SettingsUpdate = {}
+  if (Object.keys(aliases).length) patch.command_aliases = aliases
+  if (extraPrefixes.join('\n') !== buildExtraPrefixesText(settings)) {
+    patch.command_extra_prefixes = extraPrefixes
+  }
+  const dirty = Object.keys(patch).length > 0
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-
-    const payload: Settings['command_aliases'] = {}
+    if (formDisabled || saving) return
+    if (!dirty) {
+      showToast('info', '命令设置没有变化')
+      return
+    }
     for (const field of COMMAND_FIELDS) {
       const value = form[field.id]
       if (!value) continue
@@ -111,16 +123,11 @@ export function SettingsCommandsPage() {
         showToast('error', `「${field.label}」已启用但未填写触发词`)
         return
       }
-      payload[field.id] = { enabled: value.enabled, triggers }
     }
-    const extraPrefixes = parseLines(extraPrefixesText)
 
     setSaving(true)
     try {
-      const updated = await patchSettings({
-        command_aliases: payload,
-        command_extra_prefixes: extraPrefixes,
-      })
+      const updated = await patchSettings(patch)
       setSettings(updated)
       setForm(buildForm(updated))
       setExtraPrefixesText(buildExtraPrefixesText(updated))
@@ -135,9 +142,7 @@ export function SettingsCommandsPage() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
-      <UnsavedChanges when={
-        extraPrefixesText !== buildExtraPrefixesText(settings) || commandsChanged(form, buildForm(settings))
-      } />
+      <UnsavedChanges when={dirty} />
       <div className="space-y-1.5 text-xs leading-5 text-muted-foreground">
         <p>
           自定义每条命令的触发词，保存后立即生效，无需重启。关闭后该命令不再响应；已填写的触发词会保留，方便随时重新启用。Rust 群管相关命令请在{' '}

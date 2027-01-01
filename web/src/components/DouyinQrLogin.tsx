@@ -77,7 +77,7 @@ export function DouyinQrLogin({ onSuccess, onError }: DouyinQrLoginProps) {
     abortRef.current = controller
 
     try {
-      const qr = await getDouyinQrcode()
+      const qr = await getDouyinQrcode(controller.signal)
       if (controller.signal.aborted) {
         void cancelDouyinQrcodeLogin(qr.session_id).catch(() => {
           // best-effort cleanup of Playwright session

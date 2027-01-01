@@ -105,7 +105,7 @@ export function XLinkParserGroupPolicyTab() {
       )}
       {listStatus === 'incomplete' && !error && (
         <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3 py-2 text-xs text-[var(--status-warning-fg)]">
-          OneBot 群列表同步不完整，数字 QQ 群暂时只读；官方 QQ Bot 群仍可配置。
+          群列表不完整，数字 QQ 群暂为只读。可单独配置列表中的官方群。
         </p>
       )}
       {items.length === 0 && !error ? (
@@ -230,7 +230,7 @@ export function XLinkParserUserPolicyTab() {
       )}
       {listStatus === 'incomplete' && !error && (
         <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3 py-2 text-xs text-[var(--status-warning-fg)]">
-          OneBot 好友列表同步不完整，数字 QQ 用户暂时只读；官方 QQ Bot 用户仍可配置。
+          好友列表不完整，数字 QQ 用户暂为只读。可单独配置列表中的官方好友。
         </p>
       )}
       {items.length === 0 && !error ? (

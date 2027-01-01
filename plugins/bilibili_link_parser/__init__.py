@@ -132,7 +132,7 @@ async def _maybe_download_video(
     *,
     enabled: bool,
     cookie: str | None,
-    output_dir: Path,
+    shared_media_dir: str | None,
 ) -> Path | None:
     if not enabled:
         return None
@@ -149,7 +149,7 @@ async def _maybe_download_video(
             bvid=video.bvid,
             cid=video.cid,
             cookie=cookie,
-            output_dir=output_dir,
+            output_dir=ensure_shared_media_dir(shared_media_dir),
         )
         chmod_shared_media_file(path)
         return path
@@ -175,7 +175,7 @@ async def _video_reply(
             video,
             enabled=True,
             cookie=config.bilibili_cookie or None,
-            output_dir=ensure_shared_media_dir(shared_media_configured),
+            shared_media_dir=shared_media_configured,
         )
     return _ResolvedReply(
         video=video,

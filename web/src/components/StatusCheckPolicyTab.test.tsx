@@ -2,6 +2,7 @@ import { isValidElement } from 'react'
 import type { ReactElement, ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  ApiClientError,
   getGroupStatusPolicy,
   getPrivateStatusPolicy,
   updateGroupStatusPolicy,
@@ -33,7 +34,8 @@ vi.mock('react', async (importOriginal) => ({
   useCallback: <T,>(callback: T) => callback,
   useMemo: <T,>(factory: () => T) => factory(),
 }))
-vi.mock('../api/client', () => ({
+vi.mock('../api/client', async (importOriginal) => ({
+  ApiClientError: (await importOriginal<typeof import('../api/client')>()).ApiClientError,
   getGroupStatusPolicy: vi.fn(),
   getPrivateStatusPolicy: vi.fn(),
   updateGroupStatusPolicy: vi.fn(),
@@ -81,6 +83,7 @@ function deferred<T>() {
 
 const display = { show_detailed: true, show_uptime: true, show_memory: true }
 const groupPolicy = {
+  revision: 3,
   restrict: true,
   enabled_group_ids: ['1001'],
   groups: ['1001', '1002', '1003'].map((id) => ({ group_id: id, group_name: id })),
@@ -88,6 +91,7 @@ const groupPolicy = {
   group_list_available: true,
 }
 const friendPolicy = {
+  revision: 3,
   restrict: true,
   enabled_user_ids: ['1001'],
   users: ['1001', '1002', '1003'].map((id) => ({ user_id: id, nickname: id })),
@@ -133,9 +137,13 @@ describe.each(['group', 'friend'] as const)('%s status policy saves', (scope) =>
       click(controls.enableAll)
       click(controls.switches[1])
       expect(update).toHaveBeenCalledTimes(1)
+      if (operation === 'display') {
+        expect(update).toHaveBeenCalledWith({ display: { show_detailed: false } })
+      }
       expect(render().all.every((button) => button.props.disabled)).toBe(true)
 
       const saved = {
+        revision: operation === 'display' ? 3 : 4,
         restrict: operation !== 'all',
         display: operation === 'display' ? { ...display, show_detailed: false } : display,
       }
@@ -152,8 +160,8 @@ describe.each(['group', 'friend'] as const)('%s status policy saves', (scope) =>
       const nextIds = operation === 'row' ? []
         : operation === 'all' ? ['1001', '1002'] : ['1001', '1003']
       expect(update).toHaveBeenLastCalledWith(scope === 'group'
-        ? { restrict: operation !== 'row', enabled_group_ids: nextIds }
-        : { restrict: operation !== 'row', enabled_user_ids: nextIds })
+        ? { revision: saved.revision, restrict: operation !== 'row', enabled_group_ids: nextIds }
+        : { revision: saved.revision, restrict: operation !== 'row', enabled_user_ids: nextIds })
       await Promise.all([groupPending.promise, friendPending.promise])
     },
   )
@@ -182,8 +190,8 @@ describe.each(['group', 'friend'] as const)('%s status policy saves', (scope) =>
       click(restored.switches[4])
       expect(update).toHaveBeenCalledTimes(2)
       expect(update).toHaveBeenLastCalledWith(scope === 'group'
-        ? { restrict: true, enabled_group_ids: ['1001', '1002'] }
-        : { restrict: true, enabled_user_ids: ['1001', '1002'] })
+        ? { revision: 3, restrict: true, enabled_group_ids: ['1001', '1002'] }
+        : { revision: 3, restrict: true, enabled_user_ids: ['1001', '1002'] })
       await pending.promise.catch(() => {})
     },
   )
@@ -240,9 +248,26 @@ describe.each(['group', 'friend'] as const)('%s status policy saves', (scope) =>
     const nextIds = outcome === 'failure' || operation === 'display' ? ['1001', '1003']
       : operation === 'all' ? ['1001', '1002'] : []
     expect(update).toHaveBeenLastCalledWith(scope === 'group'
-      ? { restrict: nextIds.length !== 0, enabled_group_ids: nextIds }
-      : { restrict: nextIds.length !== 0, enabled_user_ids: nextIds })
+      ? { revision: 3, restrict: nextIds.length !== 0, enabled_group_ids: nextIds }
+      : { revision: 3, restrict: nextIds.length !== 0, enabled_user_ids: nextIds })
     await pending.promise.catch(() => {})
+  })
+
+  it('reloads the new allowlist on a conflict without retrying the stale edit', async () => {
+    render()
+    await hooks.load()
+    const update = scope === 'group' ? updateGroupStatusPolicy : updatePrivateStatusPolicy
+    const conflict = new ApiClientError('状态查询权限已变更，请核对最新权限后重试', 409)
+    vi.mocked(updateGroupStatusPolicy).mockRejectedValueOnce(conflict)
+    vi.mocked(updatePrivateStatusPolicy).mockRejectedValueOnce(conflict)
+    vi.mocked(getGroupStatusPolicy).mockResolvedValue({ ...groupPolicy, revision: 4, enabled_group_ids: [] })
+    vi.mocked(getPrivateStatusPolicy).mockResolvedValue({ ...friendPolicy, revision: 4, enabled_user_ids: [] })
+
+    click(render().enableAll)
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ revision: 3, restrict: false }))
+    await vi.waitFor(() => expect(render().switches[3].props['aria-checked']).toBe(false))
+    expect(hooks.showToast).toHaveBeenCalledWith('error', conflict.message)
+    expect(update).toHaveBeenCalledTimes(1)
   })
 
   it('waits for an old save when navigating to the other status policy scope', async () => {

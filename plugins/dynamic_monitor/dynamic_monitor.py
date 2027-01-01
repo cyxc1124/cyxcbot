@@ -456,7 +456,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
     async def _collect(self, uid):
         if not self._is_active_uid(uid):
-            return True
+            return False
         self.checks_total += 1
         generation = self._check_generation.get(uid, 0)
         task = asyncio.create_task(self._timeline.collect(uid, generation))

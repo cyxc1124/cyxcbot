@@ -7,9 +7,9 @@ from pathlib import Path
 import nonebot
 from nonebot.adapters.console import Adapter as ConsoleAdapter  # 避免重复命名
 from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter  # 添加OneBot适配器
-from nonebot.adapters.qq import Adapter as QQAdapter
 from nonebot.log import LoguruHandler, logger
 
+from shared.adapter.official_runtime import OfficialQQAdapter
 from shared.logging.levels import default_log_levels
 from shared.security.database_url import mask_database_url
 from shared.security.tls import configure_tls
@@ -254,7 +254,7 @@ nonebot.get_driver().config.console_headless_mode = True
 driver = nonebot.get_driver()
 driver.register_adapter(ConsoleAdapter)
 driver.register_adapter(OneBotAdapter)
-driver.register_adapter(QQAdapter)
+driver.register_adapter(OfficialQQAdapter)
 
 # 加载插件
 try:

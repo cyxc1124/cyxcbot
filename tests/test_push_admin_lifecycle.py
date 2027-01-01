@@ -284,6 +284,47 @@ async def test_receipt_during_stop_agrees_with_recovery(
     assert row["targets"][0]["status"] == ("failed" if rejected else "uncertain")
 
 
+async def test_last_unsubscription_audits_only_newly_removed_targets(api_env):
+    d = api_env["dispatcher"]
+    groups = ("10001", "OPENID_B", "OPENID_C")
+    handler = _SimpleHandler({"100": set(groups)})
+    d.register_handler("dynamic_monitor", handler)
+    await api_env["ch_svc"].record_channel_disconnected(
+        "official_qq", still_connected=False
+    )
+    targets = {("group", gid) for gid in groups}
+    async with d.session() as db, db.begin():
+        plan = await stage_collected(
+            d, _claim_request(*groups), session=db, auto_targets=targets
+        )
+    await d.start_auto(plan)
+    path = f"queue/{plan.item_id}"
+    (original,) = (await _api(api_env, path))["records"]
+    assert original["action"] == "push" and original["target_succeeded"] == 1
+
+    for gid in ("OPENID_C", "OPENID_B"):
+        keep = targets - {("group", gid)}
+        async with d.session() as db, db.begin():
+            await d.store.revoke_removed(
+                db, "dynamic_monitor", "100", keep, previous=targets
+            )
+        targets = keep
+        row = await _api(api_env, path)
+        if gid == "OPENID_C":
+            assert row["status"] == "pending" and len(row["records"]) == 1
+
+    assert row["status"] == "expired"
+    expiration, sent = row["records"]
+    assert sent["id"] == original["id"] and sent["targets"] == original["targets"]
+    assert expiration["action"] == "expire" and not expiration["targets_incomplete"]
+    assert expiration["target_total"] == expiration["target_skipped"] == 1
+    assert expiration["target_succeeded"] == 0
+    (removed,) = expiration["targets"]
+    assert (removed["target_id"], removed["status"]) == ("OPENID_B", "unsubscribed")
+    assert sum(record["target_succeeded"] for record in row["records"]) == 1
+    assert handler.sent == [("201", "10001")]
+
+
 @pytest.mark.parametrize("in_flight", [False, True])
 @pytest.mark.parametrize("by_batch", [False, True])
 async def test_expiry_audits_only_the_triggering_plan_or_the_whole_event(
