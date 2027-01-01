@@ -301,7 +301,8 @@ class DanmakuClient:
 
     async def stop(self) -> None:
         """停止弹幕客户端"""
-        if not self._running:
+        # 上次 close 抛错时循环已停，但连接可能仍然打开。
+        if not self._running and (self._ws is None or self._ws.closed):
             return
 
         logger.info("正在停止房间 {} 的弹幕客户端...", self.room_id)
@@ -332,6 +333,7 @@ class DanmakuClient:
         # 关闭 WebSocket
         if self._ws and not self._ws.closed:
             await self._ws.close()
+        self._ws = None
 
         logger.info("房间 {} 弹幕客户端已停止", self.room_id)
 

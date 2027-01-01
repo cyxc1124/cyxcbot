@@ -1,6 +1,7 @@
 """更新 B 站调度失败后，相同配置仍重试，WebSocket 单独生效。"""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -137,3 +138,80 @@ async def test_live_cancelled_switch_retries_with_latest_interval(runtime):
     assert owner._stop_danmaku_clients.await_count == 2
     assert mod.register_poll_job.call_count == 2
     assert mod.register_poll_job.call_args.args == (owner._check_all_targets, 145)
+
+
+@pytest.mark.parametrize("replace_cookie", [False, True])
+async def test_same_value_retries_only_socket_whose_close_failed(
+    runtime, monkeypatch, replace_cookie
+):
+    create, cfg, lines = runtime
+    mod, owner = create("live")
+    mod.register_poll_job.side_effect = None
+    client = mod.DanmakuClient(Mock(), 123)
+    client._running = True
+    client.start = AsyncMock()
+    socket = client._ws = SimpleNamespace(closed=False)
+    owner._handle_live_signal = AsyncMock()
+    owner._handle_preparing_signal = AsyncMock()
+    monkeypatch.setattr(mod, "DanmakuClient", Mock(return_value=client))
+    await owner._start_single_danmaku_client("123")
+    other = owner._danmaku_clients["456"] = AsyncMock()
+
+    async def close():
+        await client.on_live()
+        await client.on_preparing(0)
+        if socket.close.await_count == 1:
+            raise OSError("private-socket")
+        socket.closed = True
+
+    socket.close = AsyncMock(side_effect=close)
+    cfg.snapshot.live_monitor_use_websocket = False
+    if replace_cookie:
+        cfg.snapshot.bilibili_cookie = "private-cookie"
+    await cfg.reload()
+    assert not socket.closed and not client._running
+    assert not owner._danmaku_clients
+    assert any("回调失败" in line for line in lines)
+    assert not any("配置已热重载" in line or "配置热重载完成" in line for line in lines)
+    lines.clear()
+    await cfg.reload()
+    assert socket.closed and not owner._pending_danmaku_stops
+    assert any("WebSocket=关闭" in line for line in lines)
+    await cfg.reload()
+    await client.stop()
+    assert socket.close.await_count == 2
+    other.stop.assert_awaited_once()
+    owner._handle_live_signal.assert_not_awaited()
+    owner._handle_preparing_signal.assert_not_awaited()
+    mod.register_poll_job.assert_called_once()
+
+
+async def test_cookie_change_retries_detached_client_without_stopping_new_identity(
+    runtime, monkeypatch
+):
+    create, cfg, lines = runtime
+    mod, owner = create("live")
+    cfg.snapshot.live_monitor_mapping["456"] = ["789"]
+    owner.config.live_monitor_mapping["456"] = ["789"]
+    owner.room_states["456"] = mod.LiveRoomState(room_id=456)
+    owner.initialized_rooms["456"] = True
+    old, retired = AsyncMock(), AsyncMock()
+    old.stop.side_effect = [OSError("private-close"), None]
+    owner._danmaku_clients.update({"123": old, "456": retired})
+    fresh, retry = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(mod, "DanmakuClient", Mock(side_effect=[fresh, retry]))
+    cfg.snapshot.bilibili_cookie = "private-cookie"
+
+    await cfg.reload()
+    await asyncio.gather(*owner._reload_tasks)
+    assert any("回调失败" in line for line in lines)
+    mod.api_manager.init.assert_awaited_once_with("private-cookie")
+    assert owner._danmaku_clients == {"456": fresh}
+    lines.clear()
+    await cfg.reload()
+    await asyncio.gather(*owner._reload_tasks)
+    assert owner._danmaku_clients == {"456": fresh, "123": retry}
+    assert old.stop.await_count == 2
+    retired.stop.assert_awaited_once()
+    fresh.stop.assert_not_awaited()
+    assert any("配置热重载完成" in line for line in lines)
