@@ -93,12 +93,15 @@ class LiveMonitor(PollingMonitorMixin):
     def __init__(self, config: Config, *, dispatcher=None):
         self.config = config
         self.is_running = False
+        self._poll_schedule_pending = False
+        self._websocket_change_pending = False
         # 房间状态缓存: room_id -> LiveRoomState
         self.room_states: Dict[str, LiveRoomState] = {}
         # 是否已完成首次基准记录（避免启动时已开播的房间误推送）
         self.initialized_rooms: Dict[str, bool] = {}
         # WebSocket 客户端: room_id -> DanmakuClient
         self._danmaku_clients: Dict[str, DanmakuClient] = {}
+        self._pending_danmaku_stops: dict[str, DanmakuClient] = {}
         # 重建或移除房间后，旧任务不得删除或恢复当前客户端。
         self._danmaku_client_epoch: Dict[str, object] = {}
         self._signal_warnings: dict[str, float] = {}
@@ -232,15 +235,25 @@ class LiveMonitor(PollingMonitorMixin):
         old_room_ids = set(self.room_states.keys())
         old_cookie = self.config.bilibili_cookie
         self.config = Config.from_service()
+        if old_ws != self.config.use_websocket:
+            self._websocket_change_pending = True
+        if (
+            old_interval != self.config.monitor_interval
+            or old_ws != self.config.use_websocket
+        ):
+            self._poll_schedule_pending = True
         self._delivery.retain_configured_targets(self.room_states)
 
         cookie_changed = old_cookie != self.config.bilibili_cookie
+        disabling = self._websocket_change_pending and not self.config.use_websocket
         if cookie_changed:
             # 在首次 await 前撤销所有旧连接，避免逐房间建连期间旧账号仍在重连。
-            revoked, self._danmaku_clients = self._danmaku_clients, {}
-            self._danmaku_client_epoch.clear()
+            self._detach_danmaku_clients()
             closing = asyncio.gather(
-                *(self._stop_client(key, client) for key, client in revoked.items()),
+                *(
+                    self._finish_danmaku_stop(key, client)
+                    for key, client in self._pending_danmaku_stops.items()
+                ),
                 return_exceptions=True,
             )
             try:
@@ -251,6 +264,15 @@ class LiveMonitor(PollingMonitorMixin):
                     with suppress(asyncio.CancelledError):
                         await asyncio.shield(closing)
                 raise
+        elif self.is_running and disabling:
+            # 关闭旧连接不依赖新轮询任务的注册结果。
+            if not await self._stop_danmaku_clients():
+                raise RuntimeError("关闭直播弹幕客户端未完成")
+        elif self._pending_danmaku_stops:
+            # 换号后其它房间可能已经连接，不能将新客户端一起停掉。
+            await self._retry_danmaku_stops()
+        if disabling and not self._pending_danmaku_stops:
+            self._websocket_change_pending = False
 
         await api_manager.init(self.config.bilibili_cookie)
 
@@ -304,20 +326,9 @@ class LiveMonitor(PollingMonitorMixin):
                 self.initialized_rooms[room_id] = False
 
         if self.is_running:
-            poll_interval = self._scheduled_poll_interval_seconds()
-            if (
-                old_interval != self.config.monitor_interval
-                or old_ws != self.config.use_websocket
-            ):
-                register_poll_job(self._check_all_targets, poll_interval)
-                logger.info("直播监控轮询间隔已更新为 {}秒", poll_interval)
-
-            ws_toggled = old_ws != self.config.use_websocket
-            if ws_toggled and not self.config.use_websocket:
-                await self._stop_danmaku_clients()
-
+            start_all = self._websocket_change_pending and self.config.use_websocket
             restart_room_ids: list[str] = []
-            if not ws_toggled and self.config.use_websocket:
+            if not start_all and self.config.use_websocket:
                 restart_room_ids = [
                     room_id
                     for room_id in self._configured_room_ids()
@@ -326,25 +337,28 @@ class LiveMonitor(PollingMonitorMixin):
                     and room_id not in self._danmaku_clients
                 ]
 
-            if (
-                new_room_ids
-                or restart_room_ids
-                or (ws_toggled and self.config.use_websocket)
-            ):
+            if new_room_ids or restart_room_ids or start_all:
                 spawn_background_task(
                     "直播监控热重载应用",
                     self._apply_reload_changes(
                         new_room_ids,
                         restart_room_ids,
-                        start_all=ws_toggled,
+                        start_all=start_all,
                     ),
                     tasks=self._reload_tasks,
                 )
+                self._websocket_change_pending = False
 
         self._sender.include_room_info = self.config.include_room_info
         self._sender.templates = self.config.message_templates
 
+        if self._pending_danmaku_stops:
+            self._websocket_change_pending = True
+            raise RuntimeError("关闭旧账号弹幕客户端未完成")
         poll_interval = self._scheduled_poll_interval_seconds()
+        if self.is_running and self._poll_schedule_pending:
+            register_poll_job(self._check_all_targets, poll_interval)
+            self._poll_schedule_pending = False
         logger.info(
             "直播监控配置已热重载: {} 个房间, 轮询间隔 {}秒, WebSocket={}",
             len(self.config.live_monitor_mapping),
@@ -357,6 +371,7 @@ class LiveMonitor(PollingMonitorMixin):
         return (
             self.is_running
             and self.config.use_websocket
+            and room_id not in self._pending_danmaku_stops
             and self._is_active_room(room_id)
         )
 
@@ -451,6 +466,7 @@ class LiveMonitor(PollingMonitorMixin):
 
         poll_interval = self._scheduled_poll_interval_seconds()
         register_poll_job(self._check_all_targets, poll_interval)
+        self._poll_schedule_pending = False
         if self.config.use_websocket:
             # 连接在后台逐房间执行，任务创建不表示握手成功。
             spawn_background_task(
@@ -547,11 +563,17 @@ class LiveMonitor(PollingMonitorMixin):
         )
 
         async def on_live():
-            if self._danmaku_clients.get(room_id) is client:
+            if (
+                self._should_connect_danmaku(room_id)
+                and self._danmaku_clients.get(room_id) is client
+            ):
                 await self._handle_live_signal(room_id)
 
         async def on_preparing(round_status: Optional[int]):
-            if self._danmaku_clients.get(room_id) is client:
+            if (
+                self._should_connect_danmaku(room_id)
+                and self._danmaku_clients.get(room_id) is client
+            ):
                 await self._handle_preparing_signal(room_id, round_status)
 
         client.on_live = on_live
@@ -575,15 +597,30 @@ class LiveMonitor(PollingMonitorMixin):
             return
         logger.debug("房间 {} WebSocket 监控已启动", room_id)
 
-    async def _stop_danmaku_clients(self) -> bool:
-        """停止所有弹幕客户端"""
-        complete = True
-        for room_id, client in list(self._danmaku_clients.items()):
-            if not await self._stop_client(room_id, client):
-                complete = False
+    def _detach_danmaku_clients(self) -> None:
+        self._pending_danmaku_stops.update(self._danmaku_clients)
         self._danmaku_clients.clear()
         self._danmaku_client_epoch.clear()
-        return complete
+
+    async def _finish_danmaku_stop(self, room_id: str, client: DanmakuClient) -> None:
+        if await self._stop_client(room_id, client):
+            self._pending_danmaku_stops.pop(room_id, None)
+
+    async def _retry_danmaku_stops(self) -> None:
+        for room_id, client in list(self._pending_danmaku_stops.items()):
+            await self._finish_danmaku_stop(room_id, client)
+
+    async def _stop_danmaku_clients(self) -> bool:
+        """补关上次未完成的连接。待关闭的实例不再接收信号。"""
+        self._detach_danmaku_clients()
+        await self._retry_danmaku_stops()
+        # 在途注册若刚刚完成，也要撤销并关闭，不能丢失实例。
+        if self._danmaku_clients:
+            late = list(self._danmaku_clients.items())
+            self._detach_danmaku_clients()
+            for room_id, client in late:
+                await self._finish_danmaku_stop(room_id, client)
+        return not self._pending_danmaku_stops
 
     async def _fetch_room_info_with_prefetch(
         self, room_id: str, status: str, state: LiveRoomState

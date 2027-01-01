@@ -117,6 +117,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self.fetcher: Optional[DynamicFetcher] = None
         self.sender: Optional[DynamicSender] = None
         self._stagger_index = 0
+        self._poll_schedule_pending = False
         self._cycle_logger = CheckCycleLogger("动态监控")
         self.last_check_at: Optional[str] = None
         self.checks_total = 0
@@ -328,6 +329,12 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         old_uids = set(self.config.dynamic_monitor_mapping.keys())
         self.config = Config.from_service()
         new_uids_set = set(self.config.dynamic_monitor_mapping.keys())
+        cycle_changed = (
+            old_uids != new_uids_set or old_use_stagger != self.config.use_stagger_poll
+        )
+        # 快照先于调度器更新，只有注册成功才能清除待更新标记。
+        if cycle_changed or old_interval != self.config.monitor_interval:
+            self._poll_schedule_pending = True
 
         # UID 仍启用时，单个目标的退订不会改变 UID 代次。同步剔除退订者，
         # 避免同一地址在拉取、截图或发包等待期间重新加入后继承本次投递。
@@ -388,18 +395,9 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 tasks=self._reload_tasks,
             )
 
-        if self.is_running and (
-            old_interval != self.config.monitor_interval
-            or old_use_stagger != self.config.use_stagger_poll
-            or old_uids != new_uids_set
-        ):
-            if (
-                old_uids != new_uids_set
-                or old_use_stagger != self.config.use_stagger_poll
-            ):
-                self._stagger_index = 0
-                self._cycle_logger.reset()
-            self._schedule_poll_job()
+        if self.is_running and cycle_changed:
+            self._stagger_index = 0
+            self._cycle_logger.reset()
 
         use_browser = (
             self.config.enable_screenshot and self.config.image_mode == "screenshot"
@@ -416,6 +414,10 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         if self.sender:
             self.sender.templates = self.config.message_templates
 
+        if self.is_running and self._poll_schedule_pending:
+            self._schedule_poll_job()
+            self._poll_schedule_pending = False
+
         logger.info(
             "动态监控配置已热重载: {} 个UP主, 间隔 {}秒, 模式={}, 动态图片配置={}",
             len(self.config.dynamic_monitor_mapping),
@@ -429,6 +431,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self._stopped = False
         await self.init_resources()
         self._schedule_poll_job()
+        self._poll_schedule_pending = False
         self.is_running = True
         logger.info(
             "UP主动态监控已启动，{}模式，目标周期: {}秒",
