@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
+from time import monotonic, time
 from typing import Annotated, Any
 
-from anyio import BrokenResourceError
-from fastapi import APIRouter, Depends, Query, Request
+from anyio import BrokenResourceError, CancelScope
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.sse import EventSourceResponse
+from nonebot.log import logger
 
-from admin.deps import AdminUser, RequireSetup
+from admin.deps import (
+    AdminUser,
+    RequireSetup,
+    get_admin_user,
+    get_current_user,
+    security,
+)
 from admin.schemas.logs import LogEntryResponse, RecentLogsResponse
 from shared.logging.broadcast import (
     LEVEL_RANK,
@@ -21,6 +29,9 @@ from shared.logging.broadcast import (
     LogEntry,
     get_log_hub,
 )
+
+_STREAM_AUTH_INTERVAL = 30.0
+_STREAM_AUTH_TIMEOUT = 5.0
 
 router = APIRouter(
     tags=["logs"],
@@ -141,13 +152,66 @@ async def _managed_log_stream(
         await stream.aclose()
 
 
+async def _stream_expiration(request: Request, _: AdminUser) -> int:
+    expires_at = getattr(request.state, "token_expires_at", None)
+    if type(expires_at) is not int:
+        raise HTTPException(status_code=401, detail="Invalid token expiration")
+    return expires_at
+
+
+async def _recheck_stream_admin(request: Request, remaining: float) -> bool:
+    try:
+        # Reuse the original request and the normal short-lived DB session.
+        async with asyncio.timeout(min(remaining, _STREAM_AUTH_TIMEOUT)):
+            user = await get_current_user(request, await security(request))
+            await get_admin_user(request, user)
+    except HTTPException:
+        return False
+    except Exception as exc:
+        logger.warning("日志流复核管理员身份失败，已断开连接（{}）", type(exc).__name__)
+        return False
+    return True
+
+
 @router.get("/logs/stream", response_class=EventSourceResponse)
 async def stream_logs(
-    _: AdminUser,
+    request: Request,
+    expires_at: Annotated[int, Depends(_stream_expiration)],
     stream: Annotated[AsyncIterator[dict[str, Any]], Depends(_managed_log_stream)],
 ) -> AsyncIterator[dict[str, Any]]:
-    async for entry in stream:
-        yield entry
+    recheck_at = monotonic() + _STREAM_AUTH_INTERVAL
+    pending = None
+    try:
+        while True:
+            remaining = expires_at - time()
+            if remaining <= 0:
+                return
+            until_check = recheck_at - monotonic()
+            if until_check <= 0:
+                if not await _recheck_stream_admin(request, remaining):
+                    return
+                recheck_at = monotonic() + _STREAM_AUTH_INTERVAL
+                continue
+
+            # Keep the same pending read across idle rechecks. Cancelling anext
+            # on each timeout would close the generator and lose its subscription.
+            if pending is None:
+                pending = asyncio.create_task(anext(stream))
+            if not pending.done():
+                await asyncio.wait((pending,), timeout=min(remaining, until_check))
+                continue
+            finished, pending = pending, None
+            try:
+                entry = finished.result()
+            except StopAsyncIteration:
+                return
+            yield entry
+    finally:
+        if pending is not None:
+            pending.cancel()
+            # The request dependency closes the generator after this producer exits.
+            with CancelScope(shield=True):
+                await asyncio.gather(pending, return_exceptions=True)
 
 
 def _level_gte(level: str, minimum: str) -> bool:

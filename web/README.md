@@ -90,6 +90,8 @@ X Token 和抖音 Cookie 输入框使用 [PasswordInput](src/components/Password
 
 右上角账户菜单显示用户名和角色，提供「修改密码」与「退出登录」；手机端点击用户图标展开。修改密码须验证当前密码并重复输入新密码，新密码至少 8 个字符且不超过 72 个 UTF-8 字节。成功后当前浏览器更新登录凭据，其他旧凭据在下一次请求时失效。更新到包含此功能的版本后，原有登录需重新登录一次。
 
+运行日志的 SSE 连接以建连时的登录凭据为准。凭据到期即停止推送，服务端每 30 秒用独立的短会话复核密码和管理员权限，复核失败或超过 5 秒即断开。改密后的页面重连会携带更新后的 Cookie。
+
 Web 登录凭据使用仅限当前主机、`HttpOnly`、`SameSite=Strict` 的 Cookie，作用于 `/api/v1`；前端不读取 JWT，也不将其保存到 localStorage 或 sessionStorage。升级时清理旧的浏览器令牌，需要重新登录一次；刷新页面会通过 Cookie 恢复会话，退出登录会由服务端清除 Cookie。HTTPS 请求及浏览器以 HTTPS 访问的反向代理使用 Secure Cookie；直接 HTTP 访问仍可用，公网部署应使用 HTTPS。API 必须与页面同源访问，Vite 的 `/api` 代理保留原始 Host；Cookie 请求还要求专用请求头并拒绝跨源请求，CORS 不允许携带浏览器凭据。独立 API 客户端仍可通过原有登录/初始化接口获取 JSON 令牌，再使用 `Authorization: Bearer …`，无需使用 Cookie。用于识别会话更新的浏览器标记不包含凭据。
 
 TLS 代理应保留浏览器原始 Host。若代理改写 Host，请设置启动环境变量 `WEB_PUBLIC_ORIGIN=https://bot.example.com`（仅协议、主机及可选端口，不含路径），供缺少 `Sec-Fetch-Site` 的浏览器按公网 Origin 校验。保留 Host、仅在代理终止 HTTPS 的场景可直接识别同一 Host 的 HTTPS 源；不会信任客户端随意提交的 `X-Forwarded-Host`。
