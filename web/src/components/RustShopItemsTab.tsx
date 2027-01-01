@@ -21,7 +21,7 @@ export function RustShopItemsTab() {
     form,
     setForm,
     saving,
-    togglingId,
+    togglingIds,
     deleteTarget,
     setDeleteTarget,
     deleting,
@@ -217,7 +217,7 @@ export function RustShopItemsTab() {
             ) : viewMode === 'grid' ? (
               <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {filteredItems.map((item) => {
-                  const toggling = togglingId === item.id
+                  const toggling = togglingIds.has(item.id)
                   return (
                     <div key={item.id} className="record-card flex flex-col justify-between gap-3">
                       <div>
@@ -255,6 +255,7 @@ export function RustShopItemsTab() {
                           <button
                             type="button"
                             className="btn-secondary btn-compact"
+                            disabled={toggling}
                             onClick={() => openEdit(item)}
                           >
                             编辑
@@ -262,6 +263,7 @@ export function RustShopItemsTab() {
                           <button
                             type="button"
                             className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+                            disabled={toggling}
                             onClick={() => setDeleteTarget(item)}
                           >
                             删除
@@ -287,7 +289,7 @@ export function RustShopItemsTab() {
                   </thead>
                   <tbody className="divide-y divide-border">
                     {filteredItems.map((item) => {
-                      const toggling = togglingId === item.id
+                      const toggling = togglingIds.has(item.id)
                       return (
                         <tr key={item.id} className="transition-colors hover:bg-hover">
                           <td className="px-4 py-3 font-medium text-foreground">{item.name}</td>
@@ -310,6 +312,7 @@ export function RustShopItemsTab() {
                               <button
                                 type="button"
                                 className="btn-secondary btn-compact"
+                                disabled={toggling}
                                 onClick={() => openEdit(item)}
                               >
                                 编辑
@@ -317,6 +320,7 @@ export function RustShopItemsTab() {
                               <button
                                 type="button"
                                 className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+                                disabled={toggling}
                                 onClick={() => setDeleteTarget(item)}
                               >
                                 删除

@@ -1,15 +1,15 @@
+import { useCallback, useRef, useState, type FormEvent } from 'react'
 import { fieldsChanged } from '../utils/formChanges'
-import { useCallback, useMemo, useState, type FormEvent } from 'react'
+import { applySavedRow } from '../utils/listRefresh'
 import {
   createRustShopItem,
   deleteRustShopItem,
   getRustShopItems,
   updateRustShopItem,
 } from '../api/client'
-import type { RustShopItem } from '../api/types'
+import type { RustShopItem, RustShopItemUpdate } from '../api/types'
 import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
-import { createRetryHandler } from '../utils/retryLoad'
 import { useMountAsync } from './useMountAsync'
 
 export interface RustShopFormState {
@@ -46,50 +46,58 @@ export function useRustShopItems() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [showForm, setShowForm] = useState(false)
-  const [editingId, setEditingId] = useState<number | null>(null)
+  const [editingItem, setEditingItem] = useState<RustShopItem | null>(null)
   const [form, setForm] = useState<RustShopFormState>(emptyRustShopForm)
   const [saving, setSaving] = useState(false)
-  const [togglingId, setTogglingId] = useState<number | null>(null)
+  const [togglingIds, setTogglingIds] = useState<Set<number>>(() => new Set())
   const [deleteTarget, setDeleteTarget] = useState<RustShopItem | null>(null)
   const [deleting, setDeleting] = useState(false)
 
+  const latestLoad = useRef(0)
   const load = useCallback(async () => {
+    const request = ++latestLoad.current
     try {
       const data = await getRustShopItems()
+      if (request !== latestLoad.current) return
       setItems(data.items)
       setError('')
     } catch (err) {
-      setError(formatApiError(err, '加载失败'))
+      if (request === latestLoad.current) setError(formatApiError(err, '加载失败'))
     } finally {
-      setLoading(false)
+      if (request === latestLoad.current) setLoading(false)
     }
   }, [])
 
-  const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load])
+  const retryLoad = useCallback(() => {
+    setLoading(true)
+    void load()
+  }, [load])
 
   useMountAsync(load)
 
   const resetForm = useCallback(() => {
     setForm(emptyRustShopForm())
-    setEditingId(null)
+    setEditingItem(null)
     setShowForm(false)
   }, [])
 
   const openCreate = useCallback(() => {
     setForm(emptyRustShopForm())
-    setEditingId(null)
+    setEditingItem(null)
     setShowForm(true)
   }, [])
 
   const openEdit = useCallback((item: RustShopItem) => {
+    if (togglingIds.has(item.id)) return
     setForm(formFromItem(item))
-    setEditingId(item.id)
+    setEditingItem(item)
     setShowForm(true)
-  }, [])
+  }, [togglingIds])
 
   const handleSubmit = useCallback(
     async (event: FormEvent) => {
       event.preventDefault()
+      if (saving) return
       const pointsCost = Number(form.points_cost)
       const sortOrder = Number(form.sort_order)
       if (!form.name.trim()) {
@@ -109,51 +117,68 @@ export function useRustShopItems() {
         return
       }
 
+      const name = form.name.trim()
+      const itemId = form.item_id.trim()
       setSaving(true)
       try {
-        if (editingId === null) {
-          await createRustShopItem({
-            name: form.name.trim(),
-            item_id: form.item_id.trim(),
+        let saved: RustShopItem
+        if (editingItem === null) {
+          saved = await createRustShopItem({
+            name,
+            item_id: itemId,
             points_cost: pointsCost,
             sort_order: sortOrder,
             enabled: form.enabled,
           })
           showToast('success', '商品已添加')
         } else {
-          await updateRustShopItem(editingId, {
-            name: form.name.trim(),
-            item_id: form.item_id.trim(),
-            points_cost: pointsCost,
-            sort_order: sortOrder,
-            enabled: form.enabled,
-          })
+          // 以打开表单时的快照为准，不能把后续刷新改变的字段当成用户修改。
+          const patch: RustShopItemUpdate = {}
+          if (name !== editingItem.name) patch.name = name
+          if (itemId !== editingItem.item_id) patch.item_id = itemId
+          if (pointsCost !== editingItem.points_cost) patch.points_cost = pointsCost
+          if (sortOrder !== editingItem.sort_order) patch.sort_order = sortOrder
+          if (form.enabled !== editingItem.enabled) patch.enabled = form.enabled
+          if (!Object.keys(patch).length) {
+            resetForm()
+            return
+          }
+          saved = await updateRustShopItem(editingItem.id, patch)
           showToast('success', '商品已更新')
         }
+        setItems((rows) => applySavedRow(rows, saved))
         resetForm()
-        await load()
       } catch (err) {
         showToast('error', formatApiError(err, '保存失败'))
+        return
       } finally {
         setSaving(false)
       }
+      await load()
     },
-    [editingId, form, load, resetForm, showToast],
+    [editingItem, form, load, resetForm, saving, showToast],
   )
 
   const handleToggleEnabled = useCallback(
     async (item: RustShopItem) => {
-      setTogglingId(item.id)
+      if (togglingIds.has(item.id)) return
+      setTogglingIds((ids) => new Set(ids).add(item.id))
       try {
-        await updateRustShopItem(item.id, { enabled: !item.enabled })
-        await load()
+        const saved = await updateRustShopItem(item.id, { enabled: !item.enabled })
+        setItems((rows) => applySavedRow(rows, saved))
       } catch (err) {
         showToast('error', formatApiError(err, '更新失败'))
+        return
       } finally {
-        setTogglingId(null)
+        setTogglingIds((ids) => {
+          const next = new Set(ids)
+          next.delete(item.id)
+          return next
+        })
       }
+      await load()
     },
-    [load, showToast],
+    [load, showToast, togglingIds],
   )
 
   const handleDelete = useCallback(async () => {
@@ -161,6 +186,7 @@ export function useRustShopItems() {
     setDeleting(true)
     try {
       await deleteRustShopItem(deleteTarget.id)
+      setItems((rows) => rows.filter((row) => row.id !== deleteTarget.id))
       showToast('success', '商品已删除')
       setDeleteTarget(null)
       await load()
@@ -171,19 +197,18 @@ export function useRustShopItems() {
     }
   }, [deleteTarget, load, showToast])
 
-  const original = editingId === null ? null : items.find((item) => item.id === editingId)
   return {
-    dirty: showForm && fieldsChanged(form, original ? formFromItem(original) : emptyRustShopForm()),
+    dirty: showForm && fieldsChanged(form, editingItem ? formFromItem(editingItem) : emptyRustShopForm()),
     items,
     loading,
     error,
     retryLoad,
     showForm,
-    editingId,
+    editingId: editingItem?.id ?? null,
     form,
     setForm,
     saving,
-    togglingId,
+    togglingIds,
     deleteTarget,
     setDeleteTarget,
     deleting,

@@ -195,14 +195,14 @@ function buildQuery(params: Record<string, string | number | undefined>): string
 
 /** 合并开发模式下 StrictMode 触发的并发相同 GET 请求 */
 const inflightGetRequests = new Map<string, Promise<unknown>>()
-// 推送写操作后即使已有同路径 GET 尚未完成，也要发起新读取。
-let pushReadGeneration = 0
-
-function getInflightKey(method: string, path: string, auth: boolean): string | null {
-  if (method !== 'GET') return null
-  const generation = path.startsWith('/push/') ? pushReadGeneration : ''
-  return `${path}:${generation}:${auth ? getAuthVersion() : ''}`
-}
+// 同一资源下的写操作会改变列表，刷新时不能复用写入前的 GET。
+const readGenerations = new Map([
+  ['push', 0],
+  ['dynamic-targets', 0],
+  ['live-targets', 0],
+  ['x-targets', 0],
+  ['rust-shop', 0],
+])
 
 async function requestResponse(
   path: string,
@@ -279,8 +279,12 @@ async function request<T>(
   const session = guarded ? adminSession : undefined
   if (guarded && !session) throw new AdminChangedError()
   const method = (options.method ?? 'GET').toUpperCase()
+  const resource = path.split(/[/?]/, 2)[1]
+  const generation = readGenerations.get(resource)
   // 独立取消的请求不能共享 Promise，避免取消旧请求时影响新挂载的页面。
-  const inflightKey = options.signal ? null : getInflightKey(method, path, auth)
+  const inflightKey = method === 'GET' && !options.signal
+    ? `${path}:${generation ?? ''}:${auth ? getAuthVersion() : ''}`
+    : null
 
   if (inflightKey) {
     const existing = inflightGetRequests.get(inflightKey)
@@ -297,11 +301,11 @@ async function request<T>(
   }
 
   if (!inflightKey) {
-    if (method !== 'GET' && path.startsWith('/push/')) {
+    if (method !== 'GET' && generation !== undefined) {
       try {
         return await execute()
       } finally {
-        pushReadGeneration++
+        readGenerations.set(resource, readGenerations.get(resource)! + 1)
       }
     }
     return execute()
