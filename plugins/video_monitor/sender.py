@@ -6,6 +6,7 @@
 from typing import List
 
 from nonebot.adapters.onebot.v11.message import Message, MessageSegment
+from nonebot.adapters.qq.exception import ActionFailed as QQActionFailed
 from nonebot.log import logger
 
 from shared.adapter.outbound import (
@@ -113,5 +114,8 @@ class VideoSender:
                 except LoggedQQApiError as exc:
                     if is_terminal_qq_code(exc.code) or is_qq_throttled(exc):
                         raise
-                except Exception:
-                    logger.opt(exception=True).warning("发送视频封面失败")
+                except QQActionFailed:
+                    # SDK 尚未确认发送结果，由命令层记录一次并结束本次回复。
+                    raise
+                except Exception as exc:
+                    logger.warning("发送视频封面失败: {}", type(exc).__name__)

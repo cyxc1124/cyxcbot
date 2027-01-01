@@ -12,7 +12,7 @@ from nonebot.plugin import PluginMetadata
 
 from shared.adapter.bots import is_console_bot
 from shared.adapter.inbound import group_id_of, is_group_event, is_tome, plaintext_of
-from shared.adapter.outbound import send_matcher_reply
+from shared.adapter.outbound import reply_error_summary, send_matcher_reply
 from shared.config.command_aliases import (
     command_aliases_for_event,
     match_command_arg,
@@ -75,6 +75,16 @@ async def _():
         logger.error(f"应用关闭时直播监控停止失败: {e}")
 
 
+async def _reply_live(matcher, bot: Bot, event: Event, message, *, finish=True) -> bool:
+    try:
+        return await send_matcher_reply(matcher, bot, event, message, finish=finish)
+    except FinishedException:
+        raise
+    except Exception as exc:
+        logger.error("直播命令回复失败: {}", reply_error_summary(exc))
+        return False
+
+
 # 查询直播状态命令（触发词可在 Web Admin 设置 → 命令 中自定义）
 live_status_cmd = on_message(priority=10, block=False)
 
@@ -94,20 +104,18 @@ async def handle_live_status(bot: Bot, event: Event):
     room_id = room_id_arg.strip()
 
     if not room_id:
-        await send_matcher_reply(
+        await _reply_live(
             live_status_cmd, bot, event, "请指定房间号，例如：直播状态 12345"
         )
         return
 
     # 验证房间号格式
     if not room_id.isdigit():
-        await send_matcher_reply(
-            live_status_cmd, bot, event, "房间号格式错误，请输入数字"
-        )
+        await _reply_live(live_status_cmd, bot, event, "房间号格式错误，请输入数字")
         return
 
     logger.info("直播状态查询: group={} room={}", group_id_of(event), room_id)
-    if not await send_matcher_reply(
+    if not await _reply_live(
         live_status_cmd,
         bot,
         event,
@@ -162,27 +170,13 @@ async def handle_live_status(bot: Bot, event: Event):
                 message += f"分区：{result['area']}\n"
                 message += f"人气：{result['online']}\n"
                 message += f"直播间：https://live.bilibili.com/{result['room_id']}"
-
-            await send_matcher_reply(
-                live_status_cmd, bot, event, safe_text_message(message)
-            )
         else:
-            await send_matcher_reply(
-                live_status_cmd,
-                bot,
-                event,
-                safe_text_message(
-                    f"无法获取房间 {room_id} 的信息，请检查房间号是否正确"
-                ),
-            )
+            message = f"无法获取房间 {room_id} 的信息，请检查房间号是否正确"
+    except Exception as exc:
+        logger.error("查询直播状态失败: room={} type={}", room_id, type(exc).__name__)
+        message = "查询直播状态失败，请稍后重试"
 
-    except FinishedException:
-        raise
-    except Exception as e:
-        logger.error(f"查询直播状态失败: {e}")
-        await send_matcher_reply(
-            live_status_cmd, bot, event, safe_text_message(f"查询失败：{str(e)}")
-        )
+    await _reply_live(live_status_cmd, bot, event, safe_text_message(message))
 
 
 # 列出监控房间命令（触发词可在 Web Admin 设置 → 命令 中自定义）
@@ -216,7 +210,7 @@ async def handle_list_monitor(bot: Bot, event: Event):
             monitored_rooms.append(room_id)
 
     if not monitored_rooms:
-        await send_matcher_reply(
+        await _reply_live(
             list_monitor_cmd, bot, event, "当前群组没有配置任何直播间监控"
         )
         return
@@ -240,4 +234,4 @@ async def handle_list_monitor(bot: Bot, event: Event):
         except AttributeError, TypeError, KeyError:
             message += f"⚫ 房间{room_id}\n"
 
-    await send_matcher_reply(list_monitor_cmd, bot, event, safe_text_message(message))
+    await _reply_live(list_monitor_cmd, bot, event, safe_text_message(message))

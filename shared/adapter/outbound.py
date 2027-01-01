@@ -1925,6 +1925,16 @@ async def send_user(
     )
 
 
+def reply_error_summary(exc: Exception) -> str:
+    """Describe a failed passive reply without copying the SDK response or classifying delivery."""
+    reason = type(exc).__name__
+    if isinstance(exc, QQActionFailed):
+        reason += f" HTTP {exc.status_code}"
+        if (code := qq_api_code(exc)) is not None:
+            reason += f"（业务码 {code}）"
+    return reason
+
+
 async def send_event_message(bot: Any, event: Any, message: Message) -> Any:
     """Reply on the event's adapter. Official path converts OneBot Message."""
     if is_official_qq_bot(bot):
