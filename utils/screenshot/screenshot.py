@@ -4,7 +4,8 @@
 """
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
+from hashlib import sha256
 from io import BytesIO
 from typing import List, Optional, Tuple
 from urllib.parse import urlparse
@@ -14,6 +15,7 @@ from PIL import Image
 
 from shared.security.browser import create_browser_context
 from shared.security.playwright import configure_playwright_tls
+from utils.bilibili_api.config import BilibiliConfig
 
 try:
     from playwright.async_api import (
@@ -244,7 +246,9 @@ def _parse_cookie_string(cookie_str: str) -> list:
     return cookies
 
 
-async def _init_browser(proxy=None, **kwargs) -> tuple[BrowserContext, AsyncExitStack]:
+async def _init_browser(
+    *, cookie_str: str, proxy=None, **kwargs
+) -> tuple[BrowserContext, AsyncExitStack]:
     """初始化浏览器 - 最佳实践配置"""
     logger.info("初始化Playwright浏览器")
 
@@ -299,9 +303,6 @@ async def _init_browser(proxy=None, **kwargs) -> tuple[BrowserContext, AsyncExit
         resources.push_async_callback(browser_resources.aclose)
 
         # 注入B站Cookie
-        from utils.bilibili_api.config import BilibiliConfig
-
-        cookie_str = BilibiliConfig.get_bilibili_cookie()
         if cookie_str:
             cookies = _parse_cookie_string(cookie_str)
             await context.add_cookies(cookies)
@@ -318,6 +319,7 @@ class DynamicScreenshot:
 
     def __init__(self):
         self.browser_context: Optional[BrowserContext] = None
+        self._cookie_digest: bytes | None = None
         self._browser_resources = AsyncExitStack()
         self._lifecycle_lock = asyncio.Lock()
 
@@ -335,7 +337,11 @@ class DynamicScreenshot:
                 except Exception:
                     # 浏览器崩溃后旧资源可能无法正常关闭，不应阻止重建。
                     logger.opt(exception=True).warning("释放旧浏览器资源时出错")
-                self.browser_context, self._browser_resources = await _init_browser()
+                cookie = BilibiliConfig.get_bilibili_cookie()
+                self.browser_context, self._browser_resources = await _init_browser(
+                    cookie_str=cookie
+                )
+                self._cookie_digest = sha256(cookie.encode()).digest()
                 logger.info("浏览器初始化成功")
                 return True
             except Exception:
@@ -351,11 +357,20 @@ class DynamicScreenshot:
         browser = getattr(context, "browser", None)
         return browser is None or browser.is_connected()
 
+    @property
+    def browser_ready(self) -> bool:
+        """链接解析可单独启动浏览器，账号变更时不能依赖动态监控重启它。"""
+        if not self.browser_alive:
+            return False
+        cookie = BilibiliConfig.get_bilibili_cookie()
+        return self._cookie_digest == sha256(cookie.encode()).digest()
+
     async def close_browser(self):
         """关闭浏览器"""
         async with self._lifecycle_lock:
             try:
                 self.browser_context = None
+                self._cookie_digest = None
                 await self._browser_resources.aclose()
                 logger.info("浏览器已关闭")
             except Exception:
@@ -660,11 +675,10 @@ dynamic_screenshot = DynamicScreenshot()
 
 # 浏览器是全局单例，共享同一个 browser_context。所有调用方（动态监控 + 链接解析）
 # 都经由本便捷函数，故在此处统一给「同时打开的截图页数」封顶，避免用户刷 opus 链接
-# 触发无上限的并发 new_page() 拖垮进程。_init_lock 防止懒初始化被并发重复触发。
+# 触发无上限的并发 new_page() 拖垮进程。
 _SCREENSHOT_CONCURRENCY = 2
 _screenshot_semaphore = asyncio.Semaphore(_SCREENSHOT_CONCURRENCY)
-_init_lock = asyncio.Lock()
-# 串行化「占满全部名额」的关闭流程，避免两个关闭方各占一部分名额互相等待。
+# 串行化占满全部名额的操作，避免两个操作各占一部分名额互相等待。
 _close_lock = asyncio.Lock()
 
 
@@ -683,39 +697,41 @@ async def get_dynamic_screenshot(
     Returns:
         Tuple[图片bytes, 错误信息, 实际截图页面 URL]
     """
-    global dynamic_screenshot
     logger.debug("请求获取动态 {} 截图{}", dynamic_id, "（专栏）" if is_article else "")
 
-    # 先占名额再检查浏览器：close_screenshot_service 占满名额时等它关完，随后在此懒重建，
-    # 不会在检查通过后被关闭打断。加锁双重检查，避免并发重复启动浏览器。
-    async with _screenshot_semaphore:
-        if not dynamic_screenshot.browser_alive:
-            async with _init_lock:
-                if not dynamic_screenshot.browser_alive:
-                    logger.info("为动态 {} 初始化浏览器", dynamic_id)
-                    success = await dynamic_screenshot.init_browser()
-                    if not success:
-                        logger.error("浏览器初始化失败")
-                        return None, "浏览器初始化失败", None
-        screenshot, error, page_url = await dynamic_screenshot.get_dynamic_screenshot(
-            dynamic_id, is_article=is_article
-        )
-    if error:
+    while True:
+        async with _screenshot_semaphore:
+            if dynamic_screenshot.browser_ready:
+                result = await dynamic_screenshot.get_dynamic_screenshot(
+                    dynamic_id, is_article=is_article
+                )
+                break
+        # 先归还当前名额再等待在途截图结束。排队或启动浏览器期间首账号仍可能改变。
+        async with _all_screenshot_slots():
+            if dynamic_screenshot.browser_ready:
+                continue
+            logger.info("为动态 {} 初始化浏览器", dynamic_id)
+            success = await dynamic_screenshot.init_browser()
+            if not success or not dynamic_screenshot.browser_alive:
+                logger.error("浏览器初始化失败")
+                return None, "浏览器初始化失败", None
+    if error := result[1]:
         logger.warning("动态 {} 截图失败: {}", dynamic_id, error)
     else:
         logger.debug("动态 {} 截图请求完成", dynamic_id)
-    return screenshot, error, page_url
+    return result
 
 
-async def _with_all_slots(action) -> None:
-    """占满全部截图名额后执行 action，等进行中的截图完成，期间新截图排队。"""
+@asynccontextmanager
+async def _all_screenshot_slots():
+    """等进行中的截图完成，独占浏览器，期间新截图排队。"""
     async with _close_lock:
         acquired = 0
         try:
             for _ in range(_SCREENSHOT_CONCURRENCY):
                 await _screenshot_semaphore.acquire()
                 acquired += 1
-            await action()
+            yield
         finally:
             for _ in range(acquired):
                 _screenshot_semaphore.release()
@@ -723,9 +739,11 @@ async def _with_all_slots(action) -> None:
 
 async def init_screenshot_service():
     """（重新）初始化截图服务；浏览器由动态监控与链接解析共用，先等进行中的截图完成。"""
-    await _with_all_slots(lambda: dynamic_screenshot.init_browser())
+    async with _all_screenshot_slots():
+        await dynamic_screenshot.init_browser()
 
 
 async def close_screenshot_service():
     """关闭截图服务；同 init_screenshot_service，先等进行中的截图完成。"""
-    await _with_all_slots(lambda: dynamic_screenshot.close_browser())
+    async with _all_screenshot_slots():
+        await dynamic_screenshot.close_browser()
