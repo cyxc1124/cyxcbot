@@ -1,17 +1,16 @@
 import { decimalInteger } from '../utils/decimalInteger'
-import { fieldsChanged } from '../utils/formChanges'
-import { useCallback, useMemo, useState, type FormEvent } from 'react'
+import { changedFields, fieldsChanged } from '../utils/formChanges'
+import { useCallback, useState, type FormEvent } from 'react'
 import {
   createRustRconBinding,
   deleteRustRconBinding,
   getRustRconBindings,
   updateRustRconBinding,
 } from '../api/client'
-import type { RustRconBinding } from '../api/types'
+import type { RustRconBinding, RustRconBindingUpdate } from '../api/types'
 import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
-import { createRetryHandler } from '../utils/retryLoad'
-import { useMountAsync } from './useMountAsync'
+import { useRustRconRows } from './useRustRconRows'
 
 const DEFAULT_PORT = 28016
 
@@ -71,59 +70,47 @@ function formFromBinding(binding: RustRconBinding): RustRconFormState {
   }
 }
 
+async function readBindings() {
+  return { items: await getRustRconBindings() }
+}
+
 export function useRustRconBindings() {
   const { showToast } = useToast()
-  const [bindings, setBindings] = useState<RustRconBinding[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const { items: bindings, loading, error, retryLoad, saved, removed, togglingIds, handleToggleEnabled } =
+    useRustRconRows(readBindings, updateRustRconBinding)
+  const [editing, setEditing] = useState<RustRconBinding | null>(null)
   const [showForm, setShowForm] = useState(false)
-  const [editingId, setEditingId] = useState<number | null>(null)
   const [form, setForm] = useState<RustRconFormState>(emptyRustRconForm)
   const [saving, setSaving] = useState(false)
-  const [togglingId, setTogglingId] = useState<number | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<RustRconBinding | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [saveError, setSaveError] = useState('')
 
-  const load = useCallback(async () => {
-    try {
-      const items = await getRustRconBindings()
-      setBindings(items)
-      setError('')
-    } catch (err) {
-      setError(formatApiError(err, '加载失败'))
-    } finally {
-      setLoading(false)
-    }
-  }, [])
-
-  const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load])
-
-  useMountAsync(load)
-
   const resetForm = useCallback(() => {
     setShowForm(false)
-    setEditingId(null)
+    setEditing(null)
     setForm(emptyRustRconForm())
   }, [])
 
   const openCreate = useCallback(() => {
-    setEditingId(null)
+    setEditing(null)
     setForm(emptyRustRconForm())
     setSaveError('')
     setShowForm(true)
   }, [])
 
   const openEdit = useCallback((binding: RustRconBinding) => {
-    setEditingId(binding.id)
+    if (togglingIds.has(binding.id)) return
+    setEditing(binding)
     setForm(formFromBinding(binding))
     setSaveError('')
     setShowForm(true)
-  }, [])
+  }, [togglingIds])
 
   const handleSubmit = useCallback(
     async (event: FormEvent) => {
       event.preventDefault()
+      if (saving || (editing && togglingIds.has(editing.id))) return
       const alias = form.alias.trim()
       const host = form.host.trim()
       const port = decimalInteger(form.port)
@@ -141,7 +128,7 @@ export function useRustRconBindings() {
         setSaveError('端口须为 1–65535 的十进制整数')
         return
       }
-      if (!editingId && !form.password.trim()) {
+      if (!editing && !form.password.trim()) {
         setSaveError('请填写 RCON 密码')
         return
       }
@@ -156,77 +143,47 @@ export function useRustRconBindings() {
       setSaveError('')
       setSaving(true)
       try {
-        if (editingId) {
-          const payload = {
-            alias,
-            host,
-            port,
-            enabled: form.enabled,
-            name: name || null,
-            allowed_qq_ids: allowedQqIds,
-            ...(form.password.trim() ? { password: form.password } : {}),
+        const values = { alias, host, port, enabled: form.enabled, name: name || null }
+        if (editing) {
+          const patch: RustRconBindingUpdate = changedFields<typeof values>(values, editing)
+          if (formatQqInput(allowedQqIds) !== formatQqInput(editing.allowed_qq_ids)) patch.allowed_qq_ids = allowedQqIds
+          if (form.password.trim()) patch.password = form.password
+          if (!Object.keys(patch).length) {
+            resetForm()
+            return
           }
-          await updateRustRconBinding(editingId, payload)
+          saved(await updateRustRconBinding(editing.id, patch))
           showToast('success', 'RCON 绑定已更新')
         } else {
-          await createRustRconBinding({
-            alias,
-            host,
-            port,
-            password: form.password,
-            enabled: form.enabled,
-            name: name || null,
-            allowed_qq_ids: allowedQqIds,
-          })
+          saved(await createRustRconBinding({ ...values, password: form.password, allowed_qq_ids: allowedQqIds }))
           showToast('success', 'RCON 绑定已创建')
         }
         resetForm()
-        await load()
       } catch (err) {
         setSaveError(formatApiError(err, '保存失败'))
       } finally {
         setSaving(false)
       }
     },
-    [editingId, form, load, resetForm, showToast],
-  )
-
-  const handleToggleEnabled = useCallback(
-    async (binding: RustRconBinding) => {
-      setTogglingId(binding.id)
-      try {
-        const saved = await updateRustRconBinding(binding.id, { enabled: !binding.enabled })
-        setBindings((current) => current.map((entry) => entry.id === saved.id ? saved : entry))
-      } catch (err) {
-        showToast('error', formatApiError(err, '更新失败'))
-        return false
-      } finally {
-        setTogglingId(null)
-      }
-    },
-    [showToast],
+    [editing, form, resetForm, saved, saving, showToast, togglingIds],
   )
 
   const handleDelete = useCallback(async () => {
-    if (!deleteTarget) return
+    if (!deleteTarget || deleting || togglingIds.has(deleteTarget.id)) return
     setDeleting(true)
     try {
       await deleteRustRconBinding(deleteTarget.id)
       showToast('success', 'RCON 绑定已删除')
+      removed(deleteTarget.id)
       setDeleteTarget(null)
-      if (editingId === deleteTarget.id) {
-        resetForm()
-      }
-      await load()
     } catch (err) {
       showToast('error', formatApiError(err, '删除失败'))
     } finally {
       setDeleting(false)
     }
-  }, [deleteTarget, editingId, load, resetForm, showToast])
+  }, [deleteTarget, deleting, removed, showToast, togglingIds])
 
-  const original = editingId === null ? null : bindings.find((item) => item.id === editingId)
-  const savedForm = original ? formFromBinding(original) : emptyRustRconForm()
+  const savedForm = editing ? formFromBinding(editing) : emptyRustRconForm()
   return {
     dirty: showForm && fieldsChanged(form, savedForm),
     saveError,
@@ -239,11 +196,11 @@ export function useRustRconBindings() {
     error,
     retryLoad,
     showForm,
-    editingId,
+    editingId: editing?.id ?? null,
     form,
     setForm,
     saving,
-    togglingId,
+    togglingIds,
     deleteTarget,
     setDeleteTarget,
     deleting,

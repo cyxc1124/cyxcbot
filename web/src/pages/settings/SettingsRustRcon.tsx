@@ -24,7 +24,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
     form,
     setForm,
     saving,
-    togglingId,
+    togglingIds,
     deleteTarget,
     setDeleteTarget,
     deleting,
@@ -99,7 +99,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
               </thead>
               <tbody className="divide-y divide-border">
                 {bindings.map((binding) => {
-                  const toggling = togglingId === binding.id
+                  const toggling = togglingIds.has(binding.id)
                   return (
                     <tr key={binding.id} className="transition-colors hover:bg-hover">
                       <td className="px-4 py-3 font-mono font-medium text-foreground">
@@ -144,6 +144,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
                           <button
                             type="button"
                             className="btn-secondary btn-compact"
+                            disabled={toggling}
                             onClick={() => openEdit(binding)}
                           >
                             编辑
@@ -151,6 +152,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
                           <button
                             type="button"
                             className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+                            disabled={toggling}
                             onClick={() => setDeleteTarget(binding)}
                           >
                             删除

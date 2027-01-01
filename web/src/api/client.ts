@@ -205,6 +205,7 @@ const readGenerations = new Map([
   ['live-targets', 0],
   ['x-targets', 0],
   ['rust-shop', 0],
+  ['rust-rcon', 0],
 ])
 
 async function requestResponse(
@@ -442,24 +443,35 @@ export const deleteXTarget = (target: TargetRevision) =>
 export const refreshXTargetProfile = (target: TargetRevision) =>
   request<XTarget>(targetPath('x', target, '/refresh-profile'), { method: 'POST' })
 
-// Rust RCON bindings
-export const getRustRconBindings = () =>
-  request<RustRconBinding[]>('/rust-rcon/bindings')
+// 返回页面时等同一列表的写入结束，再读取服务端状态。各行写操作互不等待。
+function rconCollection<Row, Create, Patch, List = Row[]>(path: string) {
+  const writes = new Set<Promise<unknown>>()
+  async function write<T>(url: string, options: RequestInit) {
+    const pending = request<T>(url, options)
+    writes.add(pending)
+    try {
+      return await pending
+    } finally {
+      writes.delete(pending)
+    }
+  }
+  return {
+    async list() {
+      while (writes.size) await Promise.allSettled(writes)
+      return request<List>(path)
+    },
+    create: (data: Create) => write<Row>(path, { method: 'POST', body: JSON.stringify(data) }),
+    update: (id: number, data: Patch) =>
+      write<Row>(`${path}/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+    remove: (id: number) => write<void>(`${path}/${id}`, { method: 'DELETE' }),
+  }
+}
 
-export const createRustRconBinding = (data: RustRconBindingCreate) =>
-  request<RustRconBinding>('/rust-rcon/bindings', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  })
-
-export const updateRustRconBinding = (id: number, data: RustRconBindingUpdate) =>
-  request<RustRconBinding>(`/rust-rcon/bindings/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  })
-
-export const deleteRustRconBinding = (id: number) =>
-  request<void>(`/rust-rcon/bindings/${id}`, { method: 'DELETE' })
+const bindings = rconCollection<RustRconBinding, RustRconBindingCreate, RustRconBindingUpdate>('/rust-rcon/bindings')
+export const getRustRconBindings = bindings.list
+export const createRustRconBinding = bindings.create
+export const updateRustRconBinding = bindings.update
+export const deleteRustRconBinding = bindings.remove
 
 export const getRustRconGroupPolicies = () =>
   request<RustRconGroupPolicyList>('/rust-rcon/policies/groups')
@@ -537,27 +549,13 @@ export const updateRustShopItem = (id: number, data: RustShopItemUpdate) =>
 export const deleteRustShopItem = (id: number) =>
   request<void>(`/rust-shop/items/${id}`, { method: 'DELETE' })
 
-// Rust RCON custom commands
-export const getRustRconCustomCommands = () =>
-  request<RustRconCustomCommandListResponse>('/rust-rcon/custom-commands')
-
-export const createRustRconCustomCommand = (data: RustRconCustomCommandCreate) =>
-  request<RustRconCustomCommand>('/rust-rcon/custom-commands', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  })
-
-export const updateRustRconCustomCommand = (
-  id: number,
-  data: RustRconCustomCommandUpdate,
-) =>
-  request<RustRconCustomCommand>(`/rust-rcon/custom-commands/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  })
-
-export const deleteRustRconCustomCommand = (id: number) =>
-  request<void>(`/rust-rcon/custom-commands/${id}`, { method: 'DELETE' })
+const customCommands = rconCollection<
+  RustRconCustomCommand, RustRconCustomCommandCreate, RustRconCustomCommandUpdate, RustRconCustomCommandListResponse
+>('/rust-rcon/custom-commands')
+export const getRustRconCustomCommands = customCommands.list
+export const createRustRconCustomCommand = customCommands.create
+export const updateRustRconCustomCommand = customCommands.update
+export const deleteRustRconCustomCommand = customCommands.remove
 
 // Groups
 export const getGroups = async (): Promise<Group[]> => {

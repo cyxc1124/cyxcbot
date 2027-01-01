@@ -1,4 +1,4 @@
-import { fieldsChanged } from '../utils/formChanges'
+import { changedFields, fieldsChanged } from '../utils/formChanges'
 import { useCallback, useMemo, useState, type FormEvent } from 'react'
 import {
   createRustRconCustomCommand,
@@ -7,11 +7,10 @@ import {
   getRustRconCustomCommands,
   updateRustRconCustomCommand,
 } from '../api/client'
-import type { RustRconBinding, RustRconCustomCommand } from '../api/types'
+import type { RustRconCustomCommand, RustRconCustomCommandUpdate } from '../api/types'
 import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
-import { createRetryHandler } from '../utils/retryLoad'
-import { useMountAsync } from './useMountAsync'
+import { useRustRconRows } from './useRustRconRows'
 
 function parseQqInput(raw: string): string[] {
   return [
@@ -65,19 +64,21 @@ function formFromItem(item: RustRconCustomCommand): RustRconCustomCommandFormSta
   }
 }
 
+async function readCommands() {
+  const [commands, bindings] = await Promise.all([getRustRconCustomCommands(), getRustRconBindings()])
+  return { items: commands.items, bindings }
+}
+
 export function useRustRconCustomCommands() {
   const { showToast } = useToast()
-  const [items, setItems] = useState<RustRconCustomCommand[]>([])
-  const [bindings, setBindings] = useState<RustRconBinding[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const { items, bindings, loading, error, retryLoad, saved, removed, togglingIds, handleToggleEnabled } =
+    useRustRconRows(readCommands, updateRustRconCustomCommand)
+  const [editing, setEditing] = useState<RustRconCustomCommand | null>(null)
   const [showForm, setShowForm] = useState(false)
-  const [editingId, setEditingId] = useState<number | null>(null)
   const [form, setForm] = useState<RustRconCustomCommandFormState>(
     emptyRustRconCustomCommandForm(),
   )
   const [saving, setSaving] = useState(false)
-  const [togglingId, setTogglingId] = useState<number | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<RustRconCustomCommand | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [saveError, setSaveError] = useState('')
@@ -97,49 +98,31 @@ export function useRustRconCustomCommands() {
     [bindings],
   )
 
-  const load = useCallback(async () => {
-    try {
-      const [commands, bindingRows] = await Promise.all([
-        getRustRconCustomCommands(),
-        getRustRconBindings(),
-      ])
-      setItems(commands.items)
-      setBindings(bindingRows)
-      setError('')
-    } catch (err) {
-      setError(formatApiError(err, '加载失败'))
-    } finally {
-      setLoading(false)
-    }
-  }, [])
-
-  const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load])
-
-  useMountAsync(load)
-
   const resetForm = useCallback(() => {
     setForm(emptyRustRconCustomCommandForm(defaultBindingId))
-    setEditingId(null)
+    setEditing(null)
     setShowForm(false)
   }, [defaultBindingId])
 
   const openCreate = useCallback(() => {
     setForm(emptyRustRconCustomCommandForm(defaultBindingId))
-    setEditingId(null)
+    setEditing(null)
     setSaveError('')
     setShowForm(true)
   }, [defaultBindingId])
 
   const openEdit = useCallback((item: RustRconCustomCommand) => {
+    if (togglingIds.has(item.id)) return
     setForm(formFromItem(item))
-    setEditingId(item.id)
+    setEditing(item)
     setSaveError('')
     setShowForm(true)
-  }, [])
+  }, [togglingIds])
 
   const handleSubmit = useCallback(
     async (event: FormEvent) => {
       event.preventDefault()
+      if (saving || (editing && togglingIds.has(editing.id))) return
       const bindingId = Number(form.binding_id)
       if (!form.name.trim()) {
         setSaveError('请填写指令名')
@@ -163,69 +146,51 @@ export function useRustRconCustomCommands() {
       setSaveError('')
       setSaving(true)
       try {
-        if (editingId === null) {
-          await createRustRconCustomCommand({
-            name: form.name.trim(),
-            template: form.template.trim(),
-            binding_id: bindingId,
-            allowed_qq_ids: allowedQqIds,
-            enabled: form.enabled,
-          })
-          showToast('success', '自定义指令已添加')
-        } else {
-          await updateRustRconCustomCommand(editingId, {
-            name: form.name.trim(),
-            template: form.template.trim(),
-            binding_id: bindingId,
-            allowed_qq_ids: allowedQqIds,
-            enabled: form.enabled,
-          })
+        const values = {
+          name: form.name.trim(),
+          template: form.template.trim(),
+          binding_id: bindingId,
+          enabled: form.enabled,
+        }
+        if (editing) {
+          const patch: RustRconCustomCommandUpdate = changedFields<typeof values>(values, editing)
+          if (formatQqInput(allowedQqIds) !== formatQqInput(editing.allowed_qq_ids)) patch.allowed_qq_ids = allowedQqIds
+          if (!Object.keys(patch).length) {
+            resetForm()
+            return
+          }
+          saved(await updateRustRconCustomCommand(editing.id, patch))
           showToast('success', '自定义指令已更新')
+        } else {
+          saved(await createRustRconCustomCommand({ ...values, allowed_qq_ids: allowedQqIds }))
+          showToast('success', '自定义指令已添加')
         }
         resetForm()
-        await load()
       } catch (err) {
         setSaveError(formatApiError(err, '保存失败'))
       } finally {
         setSaving(false)
       }
     },
-    [editingId, form, load, resetForm, showToast],
-  )
-
-  const handleToggleEnabled = useCallback(
-    async (item: RustRconCustomCommand) => {
-      setTogglingId(item.id)
-      try {
-        const saved = await updateRustRconCustomCommand(item.id, { enabled: !item.enabled })
-        setItems((current) => current.map((entry) => entry.id === saved.id ? saved : entry))
-      } catch (err) {
-        showToast('error', formatApiError(err, '更新失败'))
-        return false
-      } finally {
-        setTogglingId(null)
-      }
-    },
-    [showToast],
+    [editing, form, resetForm, saved, saving, showToast, togglingIds],
   )
 
   const handleDelete = useCallback(async () => {
-    if (!deleteTarget) return
+    if (!deleteTarget || deleting || togglingIds.has(deleteTarget.id)) return
     setDeleting(true)
     try {
       await deleteRustRconCustomCommand(deleteTarget.id)
       showToast('success', '自定义指令已删除')
+      removed(deleteTarget.id)
       setDeleteTarget(null)
-      await load()
     } catch (err) {
       showToast('error', formatApiError(err, '删除失败'))
     } finally {
       setDeleting(false)
     }
-  }, [deleteTarget, load, showToast])
+  }, [deleteTarget, deleting, removed, showToast, togglingIds])
 
-  const original = editingId === null ? null : items.find((item) => item.id === editingId)
-  const savedForm = original ? formFromItem(original) : emptyRustRconCustomCommandForm(defaultBindingId)
+  const savedForm = editing ? formFromItem(editing) : emptyRustRconCustomCommandForm(defaultBindingId)
   return {
     dirty: showForm && fieldsChanged(form, savedForm),
     saveError,
@@ -240,11 +205,11 @@ export function useRustRconCustomCommands() {
     error,
     retryLoad,
     showForm,
-    editingId,
+    editingId: editing?.id ?? null,
     form,
     setForm,
     saving,
-    togglingId,
+    togglingIds,
     deleteTarget,
     setDeleteTarget,
     deleting,

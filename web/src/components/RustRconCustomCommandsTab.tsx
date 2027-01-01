@@ -25,7 +25,7 @@ export function RustRconCustomCommandsTab() {
     form,
     setForm,
     saving,
-    togglingId,
+    togglingIds,
     deleteTarget,
     setDeleteTarget,
     deleting,
@@ -194,7 +194,7 @@ export function RustRconCustomCommandsTab() {
               </thead>
               <tbody className="divide-y divide-border">
                 {items.map((item) => {
-                  const toggling = togglingId === item.id
+                  const toggling = togglingIds.has(item.id)
                   return (
                     <tr key={item.id} className="transition-colors hover:bg-hover">
                       <td className="px-4 py-3 font-mono font-medium text-foreground">{item.name}</td>
@@ -221,6 +221,7 @@ export function RustRconCustomCommandsTab() {
                           <button
                             type="button"
                             className="btn-secondary btn-compact"
+                            disabled={toggling}
                             onClick={() => openEdit(item)}
                           >
                             编辑
@@ -228,6 +229,7 @@ export function RustRconCustomCommandsTab() {
                           <button
                             type="button"
                             className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+                            disabled={toggling}
                             onClick={() => setDeleteTarget(item)}
                           >
                             删除
