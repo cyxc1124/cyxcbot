@@ -110,7 +110,11 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     [selectedId, targets],
   )
 
+  // 取消后再新建或重开同一行也属于另一份草稿。
+  const editorVersion = useRef(0)
   const resetForm = useCallback(() => {
+    editorVersion.current++
+    setSaving(false)
     setShowForm(false)
     setEditingTarget(null)
     setForm(emptyForm(type))
@@ -124,6 +128,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const openEdit = useCallback(
     (target: SubscriptionTarget) => {
+      editorVersion.current++
+      setSaving(false)
       setEditingTarget(target)
       setSelectedId(target.id)
       setForm(formFromTarget(target, type))
@@ -133,19 +139,19 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   )
 
   const selectTarget = useCallback((target: SubscriptionTarget) => {
-    setShowForm(false)
-    setEditingTarget(null)
+    resetForm()
     setSelectedId(target.id)
-  }, [])
+  }, [resetForm])
 
   const clearSelection = useCallback(() => {
+    resetForm()
     setSelectedId(null)
-    setShowForm(false)
-    setEditingTarget(null)
-  }, [])
+  }, [resetForm])
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
+    if (saving) return
+    const submittedVersion = editorVersion.current
     setSaving(true)
     try {
       const idValue = form.id.trim()
@@ -168,7 +174,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
           showToast('success', '订阅已更新')
         } else {
           const created = await createDynamicTarget({ uid: idValue, ...payload })
-          setSelectedId(created.id)
+          if (submittedVersion === editorVersion.current) setSelectedId(created.id)
           showToast('success', '订阅已创建')
           applySaved(created)
         }
@@ -182,7 +188,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
           showToast('success', '订阅已更新')
         } else {
           const created = await createXTarget({ username: idValue, ...payload })
-          setSelectedId(created.id)
+          if (submittedVersion === editorVersion.current) setSelectedId(created.id)
           showToast('success', '订阅已创建')
           applySaved(created)
         }
@@ -195,18 +201,18 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
         showToast('success', '订阅已更新')
       } else {
         const created = await createLiveTarget({ room_id: idValue, ...payload })
-        setSelectedId(created.id)
+        if (submittedVersion === editorVersion.current) setSelectedId(created.id)
         showToast('success', '订阅已创建')
         applySaved(created)
       }
 
-      resetForm()
+      if (submittedVersion === editorVersion.current) resetForm()
       await load()
       await notifyTargetsChanged()
     } catch (err) {
       showToast('error', formatApiError(err, '保存失败'))
     } finally {
-      setSaving(false)
+      if (submittedVersion === editorVersion.current) setSaving(false)
     }
   }
 
