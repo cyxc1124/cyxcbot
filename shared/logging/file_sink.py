@@ -10,6 +10,7 @@ from pathlib import Path
 from nonebot.log import logger as nb_logger
 
 from shared.logging.levels import (
+    LogLevel,
     default_log_levels,
     file_log_filter,
     set_file_log_level,
@@ -128,7 +129,7 @@ def prune_old_session_logs(
     return removed
 
 
-def install_file_log_sink() -> Path | None:
+def install_file_log_sink(*, level: LogLevel | None = None) -> Path | None:
     """Register a per-startup file sink on the NoneBot loguru logger (idempotent).
 
     Each process start writes to ``{stem}.{timestamp}{suffix}``; a legacy plain
@@ -163,7 +164,8 @@ def install_file_log_sink() -> Path | None:
         )
 
         file_path = build_session_log_path(base_path)
-        _, level = default_log_levels()
+        if level is None:
+            _, level = default_log_levels()
         set_file_log_level(level)
         rotation = (
             os.getenv("LOG_FILE_ROTATION", DEFAULT_ROTATION).strip() or DEFAULT_ROTATION

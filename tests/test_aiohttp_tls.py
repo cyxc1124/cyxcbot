@@ -165,7 +165,7 @@ def test_startup_installs_policy_before_nonebot_init(
     stale_context = ssl.create_default_context(cafile=str(_AFFECTED_ROOT))
     monkeypatch.setattr(connector, "_SSL_CONTEXT_VERIFIED", stale_context)
     monkeypatch.setattr(
-        alembic_repair, "repair_alembic_version_if_needed", lambda url: None
+        alembic_repair, "repair_alembic_version_if_needed", lambda url, **kwargs: None
     )
     monkeypatch.setattr(click, "confirm", click.confirm)
     monkeypatch.setenv("SQLALCHEMY_DATABASE_URL", "sqlite+aiosqlite:///:memory:")

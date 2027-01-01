@@ -10,6 +10,7 @@ alembic_version 非空的健康库一律不动。
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 from typing import Protocol
@@ -325,29 +326,37 @@ def _run_repair_on_connection(conn: Connection) -> None:
     )
 
 
-def _repair_sync(url: str) -> None:
+def _repair_sync(url: str, before_repair: Callable[[Connection], None] | None) -> None:
     engine: Engine | None = None
     try:
         engine = create_engine(url, pool_pre_ping=True)
         with engine.begin() as conn:
+            if before_repair:
+                before_repair(conn)
             _run_repair_on_connection(conn)
     finally:
         if engine is not None:
             engine.dispose()
 
 
-async def _repair_async(url: str) -> None:
+async def _repair_async(
+    url: str, before_repair: Callable[[Connection], None] | None
+) -> None:
     engine: AsyncEngine | None = None
     try:
         engine = create_async_engine(url, pool_pre_ping=True)
         async with engine.begin() as conn:
+            if before_repair:
+                await conn.run_sync(before_repair)
             await conn.run_sync(_run_repair_on_connection)
     finally:
         if engine is not None:
             await engine.dispose()
 
 
-def repair_alembic_version_if_needed(url: str) -> None:
+def repair_alembic_version_if_needed(
+    url: str, *, before_repair: Callable[[Connection], None] | None = None
+) -> None:
     """修复空版本标记或中断的 SQLite 调度迁移，避免升级时重复建表。"""
     sync_url = sync_database_url(url)
     if _sqlite_file_missing(sync_url):
@@ -357,23 +366,23 @@ def repair_alembic_version_if_needed(url: str) -> None:
     for index, (candidate_url, use_async) in enumerate(candidates):
         try:
             if use_async:
-                asyncio.run(_repair_async(candidate_url))
+                asyncio.run(_repair_async(candidate_url, before_repair))
             else:
-                _repair_sync(candidate_url)
+                _repair_sync(candidate_url, before_repair)
             return
         except (ImportError, ModuleNotFoundError, SQLAlchemyError) as exc:
             is_last = index == len(candidates) - 1
             if is_last:
-                logger.opt(exception=True).warning(
+                logger.warning(
                     "无法连接数据库或修复 alembic_version（最后尝试 {}），跳过自动标记: {}",
                     mask_database_url(candidate_url),
-                    exc,
+                    type(exc).__name__,
                 )
             else:
                 logger.debug(
                     "alembic repair 使用 {} 失败，尝试下一种连接方式: {}",
                     mask_database_url(candidate_url),
-                    exc,
+                    type(exc).__name__,
                 )
 
 
