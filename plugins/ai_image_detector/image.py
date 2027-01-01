@@ -39,7 +39,7 @@ def qq_image_url(url: str) -> str:
             raise ValueError
     except ValueError:
         raise ImageDetectionError(
-            "图片下载地址不可用，请引用 QQ 中的一张原图。"
+            "图片下载地址不可用，请引用 QQ 中的一张原图。", log_reason=None
         ) from None
     return urlunsplit(("https", host, parsed.path, parsed.query, ""))
 
@@ -65,15 +65,22 @@ async def download_image(url: str) -> bytes:
     ) as session:
         async with session.get(url, allow_redirects=False) as response:
             if response.status != 200:
-                raise ImageDetectionError("图片下载失败或地址已过期，请重新发送原图。")
+                raise ImageDetectionError(
+                    "图片下载失败或地址已过期，请重新发送原图。",
+                    log_reason=f"HTTP {response.status}",
+                )
             if (
                 response.content_length is not None
                 and response.content_length > MAX_IMAGE_BYTES
             ):
-                raise ImageDetectionError("图片超过 20 MiB，无法检测。")
+                raise ImageDetectionError(
+                    "图片超过 20 MiB，无法检测。", log_reason=None
+                )
             data = bytearray()
             async for chunk in response.content.iter_chunked(64 * 1024):
                 data.extend(chunk)
                 if len(data) > MAX_IMAGE_BYTES:
-                    raise ImageDetectionError("图片超过 20 MiB，无法检测。")
+                    raise ImageDetectionError(
+                        "图片超过 20 MiB，无法检测。", log_reason=None
+                    )
             return bytes(data)
