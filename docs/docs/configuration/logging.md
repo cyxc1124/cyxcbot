@@ -51,7 +51,7 @@ Uvicorn 的服务日志从 `DEBUG` 开始采集，最终由终端、文件和 We
 | `LOG_FILE_PATH` | `data/logs/cyxcbot.log` | 路径**模板**（见下文文件名规则） |
 | `LOG_FILE_LEVEL` | 同 `LOG_LEVEL` | 写入文件的初始最低级别 |
 | `LOG_FILE_ROTATION` | `10 MB` | 单次运行内 active 文件切分条件（支持 loguru 大小/时间，如 `50 MB`、`1 day`） |
-| `LOG_FILE_RETENTION` | `7 days` | 过期日志保留时长（格式：`7 days`、`30 days` 等） |
+| `LOG_FILE_RETENTION` | `7 days` | 过期日志保留时长，支持 `7 days`、`30d` 和 `1 month` 等 Loguru 正时长 |
 
 示例（`.env`）：
 
@@ -97,9 +97,12 @@ data/logs/cyxcbot.2026-06-26_14-30-52.123.log
 
 ### 过期清理
 
-- **下次启动**时：删除目录内超过 `LOG_FILE_RETENTION` 的、由本 sink 管理的会话/归档文件。
-- **运行中切分**时：loguru 按 `retention` 清理同 sink 产生的旧片段。
-- 清理**不会**误删同目录下其他日志（如 `cyxcbot.access.log`），仅匹配本 sink 的时间戳命名规则。
+启动和运行中切分都使用同一个保留时长，按文件最后修改时间计算。`30d` 和 `30 days` 都保留 30 天。`1 month` 使用 Loguru 的固定时长（30 天 10 小时）。
+
+- 启动时，成功注册文件日志后才归档旧版文件、清理本程序的过期会话和归档。清理失败会按错误类型和数量汇总一条 `WARNING`，其余文件继续处理。
+- 运行中切分时，仅清理当前会话生成的过期片段。清理会跳过符号链接、手工备份及其他日志（如 `cyxcbot.access.log`）。
+
+`LOG_FILE_RETENTION`、`LOG_FILE_ROTATION` 填写无效值，或切分大小、时长不为正时，本次启动跳过文件日志，保留原有文件，并尝试记录 `WARNING`。修正配置后重启。未填写或留空时仍使用默认值。
 
 推送恢复日志中的已中止批次和回到待发送的消息数，在对应数据库事务成功提交后才会出现。回滚或提交失败不打印这条成功记录。
 
