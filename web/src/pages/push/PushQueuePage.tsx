@@ -1,3 +1,4 @@
+import { PendingFilters } from './PendingFilters'
 import { useListState, useListScroll } from '../../hooks/useListState'
 import { useState, type FormEvent } from 'react'
 import type { PushCategory, PushQueueItem, PushQueueListResponse } from '../../api/types'
@@ -41,12 +42,14 @@ export function PushQueuePage() {
   const { showToast } = useToast()
 
   const [category, setCategory] = useListState<PushCategory>('queue:category', 'all')
-  const [searchInput, setSearchInput] = useListState('queue:searchInput', '')
   const [appliedSearch, setAppliedSearch] = useListState('queue:appliedSearch', '')
-  const [startTimeInput, setStartTimeInput] = useListState('queue:startTimeInput', '')
-  const [endTimeInput, setEndTimeInput] = useListState('queue:endTimeInput', '')
+  const [searchInput, setSearchInput] = useState(appliedSearch)
   const [appliedStartTime, setAppliedStartTime] = useListState('queue:appliedStartTime', '')
   const [appliedEndTime, setAppliedEndTime] = useListState('queue:appliedEndTime', '')
+  const [startTimeInput, setStartTimeInput] = useState(appliedStartTime)
+  const [endTimeInput, setEndTimeInput] = useState(appliedEndTime)
+  const filtersPending = searchInput.trim() !== appliedSearch ||
+    startTimeInput !== appliedStartTime || endTimeInput !== appliedEndTime
   useListScroll('queue')
   const [page, setPage] = useListState('queue:page', 1)
 
@@ -69,7 +72,7 @@ export function PushQueuePage() {
       page_size: PAGE_SIZE,
     })
   const action = usePushAction({ release, ignore, refresh }, () => setSelection(new Map()))
-  const awaitingResult = !!action.pending || listFailed || outdated
+  const actionsDisabled = filtersPending || !!action.pending || listFailed || outdated
   const pendingIds = new Set(action.pending?.command.items.map(item => item.id))
   const [previous, setPrevious] = useState<PushQueueListResponse>()
   if (queue && queue !== previous) {
@@ -100,6 +103,7 @@ export function PushQueuePage() {
       showToast('error', '开始时间不能晚于结束时间')
       return
     }
+    setSearchInput(searchInput.trim())
     setAppliedSearch(searchInput.trim())
     setAppliedStartTime(startTimeInput)
     setAppliedEndTime(endTimeInput)
@@ -298,6 +302,19 @@ export function PushQueuePage() {
         </ValidatedForm>
       </div>
 
+      {filtersPending && (
+        <PendingFilters
+          search={appliedSearch}
+          start={appliedStartTime}
+          end={appliedEndTime}
+          onRestore={() => {
+            setSearchInput(appliedSearch)
+            setStartTimeInput(appliedStartTime)
+            setEndTimeInput(appliedEndTime)
+          }}
+        />
+      )}
+
       {loading && <PageLoading />}
 
       {!waitingForList && items.length > 0 && (
@@ -306,6 +323,7 @@ export function PushQueuePage() {
             <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-foreground">
               <input
                 type="checkbox"
+                disabled={filtersPending}
                 className="size-4 rounded border-input accent-primary"
                 checked={allVisibleSelected}
                 onChange={(e) =>
@@ -332,7 +350,7 @@ export function PushQueuePage() {
             <button
               type="button"
               className="btn-primary btn-compact"
-              disabled={!settings || !selectedItems.length || awaitingResult || selectedItems.some((item) => item.handler_available === false || !!item.release_blocked_reason)}
+              disabled={!settings || !selectedItems.length || actionsDisabled || selectedItems.some((item) => item.handler_available === false || !!item.release_blocked_reason)}
               onClick={() => action.open('release', selectedItems, intervalSeconds)}
             >
               批量放行 ({selectedItems.length})
@@ -340,7 +358,7 @@ export function PushQueuePage() {
             <button
               type="button"
               className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
-              disabled={selectedItems.length === 0 || awaitingResult}
+              disabled={selectedItems.length === 0 || actionsDisabled}
               onClick={() => action.open('ignore', selectedItems)}
             >
               忽略选中 ({selectedItems.length})
@@ -382,6 +400,7 @@ export function PushQueuePage() {
                   <div className="flex min-w-0 items-start gap-3">
                     <input
                       type="checkbox"
+                      disabled={filtersPending}
                       aria-label={`选择消息 ${item.source_name || item.source_key}`}
                       className="mt-1 size-4 shrink-0 rounded border-input accent-primary"
                       checked={selected}
@@ -435,7 +454,7 @@ export function PushQueuePage() {
                     <button
                       type="button"
                       className="btn-primary btn-compact"
-                      disabled={!settings || awaitingResult || item.handler_available === false || !!item.release_blocked_reason}
+                      disabled={!settings || actionsDisabled || item.handler_available === false || !!item.release_blocked_reason}
                       onClick={() => action.open('release', [item], intervalSeconds)}
                     >
                       放行
@@ -451,7 +470,7 @@ export function PushQueuePage() {
                     <button
                       type="button"
                       className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
-                      disabled={awaitingResult}
+                      disabled={actionsDisabled}
                       onClick={() => action.open('ignore', [item])}
                     >
                       忽略

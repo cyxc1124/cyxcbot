@@ -12,7 +12,8 @@ vi.mock('react', async (importOriginal) => ({
 }))
 vi.mock('../../api/client', () => ({ patchSettings: vi.fn() }))
 vi.mock('./SettingsContext', () => ({ useSettingsForm: vi.fn() }))
-vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }))
+const showToast = vi.hoisted(() => vi.fn())
+vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ showToast }) }))
 
 function elements(node: ReactNode): Record<string, unknown>[] {
   return Children.toArray(node).flatMap((child) => isValidElement<Record<string, unknown>>(child)
@@ -40,11 +41,12 @@ function renderPage() {
 async function save() {
   const button = elements(renderPage()).find((props) => props.className === 'btn-primary')!
   ;(button.onClick as () => void)()
-  await vi.waitFor(() => expect(context.load).toHaveBeenCalledOnce())
+  await vi.waitFor(() => expect(context.setSettings).toHaveBeenCalledOnce())
 }
 
 describe('official QQ 1.7.3 settings', () => {
   beforeEach(() => {
+    showToast.mockClear()
     state = []
     vi.mocked(useState).mockImplementation(((initial: unknown) => {
       const index = stateIndex++
@@ -74,11 +76,23 @@ describe('official QQ 1.7.3 settings', () => {
 
     await save()
     expect(patchSettings).toHaveBeenCalledWith({
-      official_qq_app_id: 'test-app',
       official_qq_is_sandbox: false,
-      official_qq_use_websocket: false,
     })
-    expect(context.setSettings).toHaveBeenCalledOnce()
+    expect(context.load).not.toHaveBeenCalled()
+  })
+
+  it('uses the saved unreadable status without refreshing or announcing a connection', async () => {
+    const receipt = {
+      ...settings,
+      official_qq: {
+        ...settings.official_qq, secret: { configured: true, preview: null, unreadable: true },
+      },
+    } as Settings
+    vi.mocked(patchSettings).mockResolvedValueOnce(receipt)
+    await save()
+    expect(context.setSettings).toHaveBeenCalledWith(receipt)
+    expect(context.load).not.toHaveBeenCalled()
+    expect(showToast).toHaveBeenCalledExactlyOnceWith('error', expect.stringContaining('无法解密'))
   })
 
   it('keeps unreadable credentials separate from both usable and cleared states', () => {
@@ -99,7 +113,6 @@ describe('official QQ 1.7.3 settings', () => {
 
     await save()
     expect(patchSettings).toHaveBeenCalledWith({
-      official_qq_app_id: 'test-app',
       official_qq_is_sandbox: false,
       official_qq_use_websocket: true,
     })
@@ -108,7 +121,7 @@ describe('official QQ 1.7.3 settings', () => {
   it('continues to clear credentials with legacy sandbox data', async () => {
     const dialog = elements(renderPage()).find((props) => props.title === '清除官方 Bot 凭证')!
     ;(dialog.onConfirm as () => void)()
-    await vi.waitFor(() => expect(context.load).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(context.setSettings).toHaveBeenCalledOnce())
     expect(patchSettings).toHaveBeenCalledWith({
       official_qq_app_id: '',
       official_qq_app_secret: '',

@@ -64,5 +64,7 @@ function SettingsLayoutContent() {
 }
 
 export function SettingsLayout() {
-  return <SettingsProvider><SettingsLayoutContent /></SettingsProvider>
+  // 各设置页独立持有读取结果，上一页发出的请求不能替换新页面的草稿。
+  const { pathname } = useLocation()
+  return <SettingsProvider key={pathname}><SettingsLayoutContent /></SettingsProvider>
 }

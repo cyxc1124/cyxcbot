@@ -199,6 +199,8 @@ const inflightGetRequests = new Map<string, Promise<unknown>>()
 // 同一资源下的写操作会改变列表，刷新时不能复用写入前的 GET。
 const readGenerations = new Map([
   ['push', 0],
+  ['groups', 0],
+  ['private', 0],
   ['dynamic-targets', 0],
   ['live-targets', 0],
   ['x-targets', 0],
@@ -563,16 +565,32 @@ export const getGroups = async (): Promise<Group[]> => {
   return data.groups ?? []
 }
 
-export const getMessagePolicy = () => request<GroupMessagePolicy>('/groups/message-policy')
+// 切页不会取消已经提交的写入。再进入时先等同一份名单写完，失败也要重新读取。
+function messagePolicy<T, Patch>(path: string) {
+  const writes = new Set<Promise<T>>()
+  return {
+    async read() {
+      while (writes.size) await Promise.allSettled(writes)
+      return request<T>(path)
+    },
+    async write(payload: Patch) {
+      const pending = request<T>(path, { method: 'PUT', body: JSON.stringify(payload) })
+      writes.add(pending)
+      try {
+        return await pending
+      } finally {
+        writes.delete(pending)
+      }
+    },
+  }
+}
 
-export const updateMessagePolicy = (payload: {
-  restrict: boolean
-  enabled_group_ids: string[]
-}) =>
-  request<GroupMessagePolicy>('/groups/message-policy', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  })
+const groupMessages = messagePolicy<
+  GroupMessagePolicy,
+  Pick<GroupMessagePolicy, 'restrict' | 'enabled_group_ids'>
+>('/groups/message-policy')
+export const getMessagePolicy = groupMessages.read
+export const updateMessagePolicy = groupMessages.write
 
 export const getGroupStatusPolicy = () => request<GroupStatusPolicy>('/groups/status-policy')
 
@@ -597,20 +615,15 @@ export const updateGroupSpecialTitlePolicy = (payload:
     body: JSON.stringify(payload),
   })
 
-export const getPrivateMessagePolicy = () =>
-  request<PrivateMessagePolicy>('/private/message-policy')
+const privateMessages = messagePolicy<
+  PrivateMessagePolicy,
+  Pick<PrivateMessagePolicy, 'restrict' | 'enabled_user_ids'>
+>('/private/message-policy')
+export const getPrivateMessagePolicy = privateMessages.read
+export const updatePrivateMessagePolicy = privateMessages.write
 
 export const getFriends = () =>
   request<{ friends: Friend[] }>('/private/friends').then((data) => data.friends ?? [])
-
-export const updatePrivateMessagePolicy = (payload: {
-  restrict: boolean
-  enabled_user_ids: string[]
-}) =>
-  request<PrivateMessagePolicy>('/private/message-policy', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  })
 
 export const getPrivateStatusPolicy = () => request<PrivateStatusPolicy>('/private/status-policy')
 

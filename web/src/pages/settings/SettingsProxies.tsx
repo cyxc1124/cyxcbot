@@ -1,3 +1,4 @@
+import { applyCardResult } from '../../utils/listRefresh'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import type { ProxiesResult } from '../../api/types'
@@ -11,13 +12,14 @@ export function SettingsProxiesPage() {
   const proxies = settings?.proxies ?? []
   const usages = proxyUsages(settings)
 
-  // 只替换代理列表，其他卡片里未保存的修改保持不变。
-  const apply = (result: ProxiesResult) => {
-    setSettings((current) => (current ? {
+  const apply = (result: ProxiesResult, originalId?: string) => {
+    setSettings(current => current ? {
       ...current,
-      proxies: result.proxies,
-      x_monitor_session_pending: result.x_monitor_session_pending,
-    } : current))
+      proxies: applyCardResult(current.proxies ?? [], result.proxies, result.id, originalId),
+      x_monitor_session_pending: originalId && current.x_proxy_id === originalId && result.x_monitor_session_pending !== undefined
+        ? result.x_monitor_session_pending
+        : current.x_monitor_session_pending,
+    } : current)
   }
   const dropNew = (key: string) => setNewDrafts((current) => current.filter((draft) => draft.key !== key))
 
@@ -81,7 +83,7 @@ export function SettingsProxiesPage() {
               index={index}
               disabled={formDisabled}
               usages={usages.filter((usage) => usage.proxyId === proxy.id)}
-              onProxiesChange={apply}
+              onProxiesChange={(result) => apply(result, proxy.id)}
             />
           ))}
           {newDrafts.map((draft, offset) => (

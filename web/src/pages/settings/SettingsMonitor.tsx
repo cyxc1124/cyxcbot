@@ -1,6 +1,6 @@
 import { SaveActions } from '../../components/SaveActions'
 import { useCallback, useId, useMemo, useState, type FormEvent } from 'react'
-import { fieldsChanged } from '../../utils/formChanges'
+import { changedFields } from '../../utils/formChanges'
 import type { Settings, SettingsUpdate } from '../../api/types'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { ChoiceCardGroup } from '../../components/ChoiceCardGroup'
@@ -48,7 +48,8 @@ function useMonitorDraft<T extends SettingsUpdate>(select: (settings: Settings) 
   const [draft, setDraft] = useState<Partial<T>>({})
   const original = saved && select(saved)
   const settings = original && { ...original, ...draft }
-  const dirty = !!settings && !!original && fieldsChanged(settings, original)
+  const patch = original && changedFields(draft, original)
+  const dirty = !!patch && Object.keys(patch).length > 0
   const update = (patch: Partial<T>) => setDraft((current) => ({ ...current, ...patch }))
   const discard = () => {
     setDraft({})
@@ -56,7 +57,7 @@ function useMonitorDraft<T extends SettingsUpdate>(select: (settings: Settings) 
   }
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
-    if (settings && dirty && !saving && !formDisabled && await savePartial(settings)) setDraft({})
+    if (patch && dirty && !saving && !formDisabled && await savePartial(patch)) setDraft({})
   }
   return { settings, update, dirty, formDisabled, saving, handleSubmit, saveError, discard }
 }

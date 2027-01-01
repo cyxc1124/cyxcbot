@@ -44,7 +44,7 @@ describe('monitor card choices', () => {
     expect(save.className).not.toContain('hidden')
   })
   it('keeps conditional palette choices and saves their values with existing settings', () => {
-    const { settings, context, page } = setup()
+    const { context, page } = setup()
     const html = renderToStaticMarkup(page)
     expect(html).toContain('卡片取色来源')
     expect(html.match(/type="radio"/g)).toHaveLength(4)
@@ -55,7 +55,7 @@ describe('monitor card choices', () => {
     draft = updater(draft)
     expect(draft.dynamic_card_color_source).toBe('avatar')
     SettingsBilibiliMonitorPage().props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
-    expect(context.savePartial).toHaveBeenCalledWith({ ...settings, dynamic_card_color_source: 'avatar' })
+    expect(context.savePartial).toHaveBeenCalledWith({ dynamic_card_color_source: 'avatar' })
   })
 
   it('hides palette choices for webpage screenshots without losing the saved source', () => {
@@ -66,17 +66,17 @@ describe('monitor card choices', () => {
   })
 
   it.each(['card', 'screenshot'] as const)('hides image choices when images are disabled in %s mode', (mode) => {
-    const { settings, context, page } = setup(mode, true, false)
+    const { context, page } = setup(mode, true, false)
     const html = renderToStaticMarkup(page)
     expect(html).not.toContain('动态图片模式')
     expect(html).not.toContain('卡片取色来源')
     expect(html).not.toContain('type="radio"')
     draft = { dynamic_monitor_interval: 100 }
     SettingsBilibiliMonitorPage().props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
-    expect(context.savePartial).toHaveBeenCalledWith({ ...settings, ...draft })
+    expect(context.savePartial).toHaveBeenCalledWith({ dynamic_monitor_interval: 100 })
   })
 
-  it('defaults an unset palette source to the author avatar when displaying and saving', () => {
+  it('displays the default palette without writing it on unrelated edits', () => {
     const { settings, context } = setup()
     delete settings.dynamic_card_color_source
     draft = { live_monitor_interval: 90 }
@@ -84,7 +84,7 @@ describe('monitor card choices', () => {
     const choice = elements(page).find((props) => props.label === '卡片取色来源')!
     expect(choice.value).toBe('avatar')
     page.props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
-    expect(context.savePartial).toHaveBeenCalledWith({ ...settings, ...draft, dynamic_card_color_source: 'avatar' })
+    expect(context.savePartial).toHaveBeenCalledWith({ live_monitor_interval: 90 })
   })
 
   it('describes the actual polling strategy when staggered checks are disabled', () => {

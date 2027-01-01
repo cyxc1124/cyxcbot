@@ -1,7 +1,7 @@
 import { SaveActions } from '../../components/SaveActions'
 import { useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
-import { fieldsChanged } from '../../utils/formChanges'
+import { useHasDraft } from '../../hooks/useConfirmDiscard'
 import { getAiImageCache } from '../../api/client'
 import type { Settings } from '../../api/types'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
@@ -15,7 +15,7 @@ import { useSettingsForm } from './SettingsContext'
 const DEFAULT_MAX_ENTRIES = 500
 const MAX_ENTRIES_LIMIT = 10000
 
-type CacheSettings = Required<Pick<Settings, 'ai_image_cache_enabled' | 'ai_image_cache_max_entries'>>
+type CacheSettings = Partial<Pick<Settings, 'ai_image_cache_enabled' | 'ai_image_cache_max_entries'>>
 
 function formFrom(settings: Settings | null) {
   return {
@@ -25,7 +25,11 @@ function formFrom(settings: Settings | null) {
 }
 
 /** 缓存开关与条数上限；保存后通知页面刷新列表（调低上限会立即清理）。 */
-export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
+export function AiImageCacheSettingsCard({ onSaved, onTrimming }: {
+  onSaved: () => void | Promise<void>
+  onTrimming?: (busy: boolean) => void
+}) {
+  const hasDraftReplies = useHasDraft('cache-entry')
   const { showToast } = useToast()
   const { settings, formDisabled, saving, savePartial, saveError, setSaveError } = useSettingsForm()
   const [form, setForm] = useState(() => formFrom(settings))
@@ -41,27 +45,45 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
     setPending(null)
   }
 
-  const dirty = fieldsChanged(form, formFrom(settings))
+  const maxEntries = Number(form.maxEntries)
+  const enabledChanged = form.enabled !== formFrom(settings).enabled
+  const dirty = enabledChanged || maxEntries !== savedLimit
   const discard = () => {
     setForm(formFrom(settings))
     setSaveError('')
   }
 
-  const save = async (payload: CacheSettings) => {
-    if (await savePartial(payload)) onSaved()
+  const blockCleanup = () => {
+    if (!hasDraftReplies()) return false
+    setSaveError('清理可能删除正在编辑的记录。请先保存或放弃下方未保存的检测回复，再调低上限。')
     setPending(null)
+    return true
+  }
+
+  const save = async (payload: CacheSettings) => {
+    const lowering = payload.ai_image_cache_max_entries !== undefined && payload.ai_image_cache_max_entries < savedLimit
+    if (pending && blockCleanup()) return
+    if (lowering) onTrimming?.(true)
+    try {
+      if (await savePartial(payload)) await onSaved()
+    } finally {
+      if (lowering) onTrimming?.(false)
+      setPending(null)
+    }
   }
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!dirty || disabled || pending) return
     const element = event.currentTarget
-    const maxEntries = Number(form.maxEntries)
     if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES_LIMIT) {
       showToast('error', `最多保留条数须为 1–${MAX_ENTRIES_LIMIT} 的整数`)
       return
     }
-    const payload = { ai_image_cache_enabled: form.enabled, ai_image_cache_max_entries: maxEntries }
+    const payload: CacheSettings = {
+      ...(enabledChanged && { ai_image_cache_enabled: form.enabled }),
+      ...(maxEntries !== savedLimit && { ai_image_cache_max_entries: maxEntries }),
+    }
     if (maxEntries < savedLimit) {
       setChecking(true)
       try {
@@ -69,6 +91,7 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
         const { total, unedited_total: unedited } = await getAiImageCache(1, 1)
         if (!element.isConnected) return
         if ((unedited ?? total) > maxEntries) {
+          if (blockCleanup()) return
           setPending({ payload, excess: unedited == null ? undefined : unedited - maxEntries })
           return
         }
@@ -148,7 +171,7 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
                   ? '当前服务未提供未修改记录数，保存后可能会清理超出上限的记录。'
                   : `按当前数量，预计立即清理 ${pending.excess} 条记录。`}
               </p>
-              <p>优先删除最久未被询问的记录及其预览图，无法撤销。人工修改过的回复会保留。</p>
+              <p>优先删除最久未被询问的记录及其预览图，无法撤销。已保存的人工回复会保留。</p>
             </div>
           }
           confirmLabel="确认保存并清理"

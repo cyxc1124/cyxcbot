@@ -98,8 +98,17 @@ describe('SettingsBotPage drafts', () => {
 
     expect(patchSettings).toHaveBeenCalledWith({
       nonebot_superusers: [...savedSettings.nonebot_superusers, '10001'],
-      status_check_allowed_qq: savedSettings.status_check_allowed_qq,
     })
+  })
+
+  it('does not send the superuser list when only status permissions change', async () => {
+    vi.mocked(patchSettings).mockResolvedValue(savedSettings)
+    renderPage(savedSettings)
+    state[1] = '  12345678,official_user_id  '
+    state[2] = ''
+    await renderPage(savedSettings).props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
+    expect(patchSettings).toHaveBeenCalledExactlyOnceWith({ status_check_allowed_qq: [] })
+    expect(vi.mocked(useSettingsForm).mock.results.at(-1)?.value.load).not.toHaveBeenCalled()
   })
 
   it.each([null, savedSettings])('synchronizes drafts when settings refresh from %s', (initial) => {

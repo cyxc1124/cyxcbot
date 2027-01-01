@@ -1,3 +1,4 @@
+import { applyCardResult } from '../../utils/listRefresh'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import type { VisionProvidersResult } from '../../api/types'
@@ -14,9 +15,11 @@ export function SettingsAiImageVisionPage() {
   const enabledCount = providers.filter((provider) => provider.enabled).length
   const visionEnabled = settings?.ai_image_vision_enabled ?? true
 
-  // 只替换供应商列表，其他卡片里未保存的修改保持不变。
-  const apply = (result: VisionProvidersResult) => {
-    setSettings((current) => (current ? { ...current, ai_image_vision_providers: result.providers } : current))
+  const apply = (result: VisionProvidersResult, originalId?: string) => {
+    setSettings(current => current ? {
+      ...current,
+      ai_image_vision_providers: applyCardResult(current.ai_image_vision_providers ?? [], result.providers, result.id, originalId),
+    } : current)
   }
   const dropNew = (key: string) => setNewDrafts((current) => current.filter((draft) => draft.key !== key))
 
@@ -73,7 +76,7 @@ export function SettingsAiImageVisionPage() {
               index={index}
               proxies={proxies}
               disabled={formDisabled}
-              onProvidersChange={apply}
+              onProvidersChange={(result) => apply(result, provider.id)}
             />
           ))}
           {newDrafts.map((draft, offset) => (

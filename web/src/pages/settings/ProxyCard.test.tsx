@@ -98,9 +98,7 @@ describe('proxy card', () => {
     const updated = { ...saved, port: 1081 }
     vi.mocked(updateProxy).mockResolvedValue({ id: 'p1', proxies: [updated] })
     await submit()
-    expect(updateProxy).toHaveBeenCalledWith('p1', {
-      name: '香港', scheme: 'socks5', host: 'hk.proxy.test', port: 1081, username: 'user',
-    })
+    expect(updateProxy).toHaveBeenCalledWith('p1', { port: 1081 })
     expect(onProxiesChange).toHaveBeenCalledWith({ id: 'p1', proxies: [updated] })
     expect(state[1]).toBe(false)
     expect(draft().port).toBe(1081)

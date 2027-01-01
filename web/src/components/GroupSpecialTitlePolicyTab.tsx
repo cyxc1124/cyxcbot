@@ -1,3 +1,4 @@
+import { decimalInteger } from '../utils/decimalInteger'
 import { SaveActions } from './SaveActions'
 import { useCallback, useMemo, useState } from 'react'
 import { UnsavedChanges } from './UnsavedChanges'
@@ -124,17 +125,16 @@ export function GroupSpecialTitlePolicyTab() {
 
   const [saveError, setSaveError] = useState('')
   const dirty = dailyLimitDraft !== String(dailyLimit)
+  const parsed = decimalInteger(dailyLimitDraft)
+  const limitError = !dailyLimitDraft
+    ? '请输入每日上限。若不限制次数，请明确填写 0。'
+    : !Number.isInteger(parsed) || parsed > 100 ? '每日上限须为 0–100 的整数' : ''
   const discard = () => {
     setDailyLimitDraft(String(dailyLimit))
     setSaveError('')
   }
   const handleSaveDailyLimit = async () => {
-    const parsed = Number(dailyLimitDraft)
-    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
-      setSaveError('每日上限须为 0–100 的整数（0 表示不限制）')
-      return
-    }
-
+    if (limitError || busy) return
     if (parsed === dailyLimit) {
       setDailyLimitDraft(String(dailyLimit))
       return
@@ -177,17 +177,26 @@ export function GroupSpecialTitlePolicyTab() {
             </label>
             <input
               id="special_title_daily_limit"
+              required
+              inputMode="numeric"
+              aria-invalid={!!limitError}
+              aria-describedby={limitError ? 'daily-limit-error' : undefined}
               type="number"
               min={0}
               max={100}
               className="input tabular-nums"
               value={dailyLimitDraft}
               disabled={busy}
-              onChange={(e) => setDailyLimitDraft(e.target.value)}
+              onChange={(e) => { setDailyLimitDraft(e.target.value); setSaveError('') }}
             />
+            {limitError && (
+              <p id="daily-limit-error" role="alert" className="mt-1 text-xs leading-5 text-[var(--status-danger-fg)]">
+                {limitError}
+              </p>
+            )}
           </div>
           <SaveActions dirty={dirty} busy={busy} error={saveError} onDiscard={discard}>
-            <button type="button" className="btn-primary" disabled={busy || !dirty} onClick={() => void handleSaveDailyLimit()}>
+            <button type="button" className="btn-primary" disabled={busy || !dirty || !!limitError} onClick={() => void handleSaveDailyLimit()}>
               {savingDailyLimit ? '保存中…' : '保存上限'}
             </button>
           </SaveActions>

@@ -164,6 +164,10 @@
 
 以下示例来自 Chromium 和模拟接口。深色手机视口为 390 × 844，展示[搜索后的批量操作](../docs/design/web-admin/groups-filtered-mobile.webp)和[订阅已保存但监控刷新失败](../docs/design/web-admin/bilibili-dynamic-refresh-mobile.webp)。浅色桌面视口为 1280 × 720，展示 [Rust 远控权限部分失败后的重试](../docs/design/web-admin/rust-remote-groups-retry.webp)。
 
+**防止误提交。** 推送列表有待应用的条件时，用 [PendingFilters](src/pages/push/PendingFilters.tsx) 在筛选区下方列出实际生效的条件，提供「恢复原条件」，并暂停对旧结果的放行和忽略。检测缓存可能被清理且有回复草稿时，在保存栏提示先处理草稿。群头衔上限留空时在对应字段下方提示如何明确设置为不限次数。
+
+Chromium 模拟数据示例包含浅色桌面 1280 × 720 的[推送筛选待应用](../docs/design/web-admin/push-queue-unapplied.webp)、[检测缓存草稿保护](../docs/design/web-admin/ai-image-cache-draft.webp)和深色手机 390 × 844 的[群头衔上限提示](../docs/design/web-admin/groups-limit-mobile.webp)。
+
 ## 页面索引
 
 页面名链接到仓库内的 [WebP 参考图](../docs/design/web-admin/)。仪表盘三张图来自可交互原型。推送管理的七张图由 Chromium 渲染前端构建产物，使用隔离的模拟数据。其余 36 张为 AI 生成的静态构图，原图 1484 × 1060，不能从图中直接量 CSS 像素。图中控件与下表有差异时，保留真实功能。图仅用于设计对照，不进入前端静态资源或运行时依赖。

@@ -11,7 +11,7 @@ import { useSettingsForm } from './SettingsContext'
 
 export function SettingsOfficialQQPage() {
   const { showToast } = useToast()
-  const { settings, setSettings, formDisabled, load } = useSettingsForm()
+  const { settings, setSettings, formDisabled } = useSettingsForm()
   const [appId, setAppId] = useState('')
   const [secret, setSecret] = useState('')
   const [saving, setSaving] = useState(false)
@@ -48,9 +48,10 @@ export function SettingsOfficialQQPage() {
     setSaving(true)
     try {
       const payload: Parameters<typeof patchSettings>[0] = {
-        official_qq_app_id: nextAppId,
-        official_qq_is_sandbox: false,
-        official_qq_use_websocket: useWebsocket,
+        ...(settings?.official_qq?.is_sandbox && { official_qq_is_sandbox: false }),
+        ...((nextAppId !== currentAppId || secret.trim()) && { official_qq_app_id: nextAppId }),
+        ...(useWebsocket !== (settings?.official_qq?.use_websocket ?? false) &&
+          { official_qq_use_websocket: useWebsocket }),
       }
       if (secret.trim()) {
         payload.official_qq_app_secret = secret.trim()
@@ -60,12 +61,11 @@ export function SettingsOfficialQQPage() {
       setAppId('')
       setSecret('')
       setWebsocketDraft(null)
-      if (updated.official_qq.secret.unreadable) {
+      if (updated.official_qq?.secret.unreadable) {
         showToast('error', '设置已保存，但 AppSecret 无法解密，请重新填写。')
       } else {
-        showToast('success', useWebsocket ? '设置已保存，将尝试旧版 WebSocket 连接' : '设置已保存，等待官方 Webhook 回调')
+        showToast('success', updated.official_qq?.use_websocket ? '设置已保存，将尝试旧版 WebSocket 连接' : '设置已保存，等待官方 Webhook 回调')
       }
-      await load()
     } catch (err) {
       setSaveError(formatApiError(err, '保存失败'))
     } finally {
@@ -85,7 +85,6 @@ export function SettingsOfficialQQPage() {
       setSecret('')
       setShowClearConfirm(false)
       showToast('success', '已清除官方 Bot 凭证并断开连接')
-      await load()
     } catch (err) {
       showToast('error', formatApiError(err, '清除失败'))
     } finally {

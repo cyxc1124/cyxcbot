@@ -1,7 +1,7 @@
 import { SaveActions } from '../../components/SaveActions'
 import { useRef, useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
-import { fieldsChanged } from '../../utils/formChanges'
+import { changedFields, fieldsChanged } from '../../utils/formChanges'
 import { Link } from 'react-router-dom'
 import { createProxy, deleteProxy, testProxy, updateProxy } from '../../api/client'
 import type { ProxiesResult, ProxyEntry, ProxyScheme } from '../../api/types'
@@ -109,7 +109,19 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
     setSaveError('')
     setBusy('save')
     try {
-      const result = proxy ? await updateProxy(proxy.id, proxyInput(draft)) : await createProxy(proxyInput(draft))
+      const input = proxyInput(draft)
+      let result: ProxiesResult
+      if (proxy) {
+        const changes = changedFields(input, proxyInput(proxyDraftFrom(proxy)))
+        // 更换密码时必须同时指定用户核对过的连接目标。
+        if (input.password) {
+          const { scheme, host, port, username } = input
+          Object.assign(changes, { scheme, host, port, username })
+        }
+        result = await updateProxy(proxy.id, changes)
+      } else {
+        result = await createProxy(input)
+      }
       const saved = result.proxies.find((item) => item.id === result.id)
       if (saved) update(proxyDraftFrom(saved))
       setExpanded(false)

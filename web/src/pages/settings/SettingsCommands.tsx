@@ -75,7 +75,7 @@ function ExtraPrefixesCard({
 
 export function SettingsCommandsPage() {
   const { showToast } = useToast()
-  const { settings, setSettings, formDisabled, load } = useSettingsForm()
+  const { settings, setSettings, formDisabled } = useSettingsForm()
   const [saving, setSaving] = useState(false)
   const [syncedSettings, setSyncedSettings] = useState(settings)
   const [form, setForm] = useState<CommandForm>(() => buildForm(settings))
@@ -141,7 +141,6 @@ export function SettingsCommandsPage() {
       setForm(buildForm(updated))
       setExtraPrefixesText(buildExtraPrefixesText(updated))
       showToast('success', '命令设置已保存')
-      await load()
     } catch (err) {
       setSaveError(formatApiError(err, '保存失败'))
     } finally {

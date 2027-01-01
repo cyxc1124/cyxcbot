@@ -126,9 +126,7 @@ describe('vision provider card', () => {
     const updated = { ...saved, model: 'deepseek-v4-pro' }
     vi.mocked(updateVisionProvider).mockResolvedValue(result([updated, { ...saved, id: 'p2', name: '其他' }]))
     await submit()
-    expect(updateVisionProvider).toHaveBeenCalledWith('p1', {
-      name: 'DeepSeek', api_type: 'openai', base_url: 'https://api.deepseek.com', model: 'deepseek-v4-pro', proxy_id: '',
-    })
+    expect(updateVisionProvider).toHaveBeenCalledWith('p1', { model: 'deepseek-v4-pro' })
     expect(onProvidersChange).toHaveBeenCalledWith(result([updated, { ...saved, id: 'p2', name: '其他' }]))
     expect(state[1]).toBe(false)
     expect((state[0] as VisionProviderDraft).model).toBe('deepseek-v4-pro')

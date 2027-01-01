@@ -34,7 +34,7 @@ function validateQqList(list: string[]): string[] | null {
 
 export function SettingsBotPage() {
   const { showToast } = useToast()
-  const { settings, setSettings, formDisabled, load } = useSettingsForm()
+  const { settings, setSettings, formDisabled } = useSettingsForm()
   const [saving, setSaving] = useState(false)
   const [superuserText, setSuperuserText] = useState(() =>
     formatQqInput(settings?.nonebot_superusers ?? []),
@@ -53,10 +53,11 @@ export function SettingsBotPage() {
   }
 
   const [saveError, setSaveError] = useState('')
-  const dirty = !!settings && (
-    superuserText !== formatQqInput(settings.nonebot_superusers) ||
-    statusCheckText !== formatQqInput(settings.status_check_allowed_qq)
-  )
+  const superusers = parseQqInput(superuserText)
+  const statusCheck = parseQqInput(statusCheckText)
+  const superusersChanged = formatQqInput(superusers) !== formatQqInput(settings?.nonebot_superusers ?? [])
+  const statusChanged = formatQqInput(statusCheck) !== formatQqInput(settings?.status_check_allowed_qq ?? [])
+  const dirty = !!settings && (superusersChanged || statusChanged)
   const discard = () => {
     setSuperuserText(formatQqInput(settings?.nonebot_superusers ?? []))
     setStatusCheckText(formatQqInput(settings?.status_check_allowed_qq ?? []))
@@ -66,10 +67,8 @@ export function SettingsBotPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
     if (!dirty || saving || formDisabled) return
-    const superusers = parseQqInput(superuserText)
-    const statusCheck = parseQqInput(statusCheckText)
-    const invalidSuper = validateQqList(superusers)
-    const invalidStatus = validateQqList(statusCheck)
+    const invalidSuper = superusersChanged && validateQqList(superusers)
+    const invalidStatus = statusChanged && validateQqList(statusCheck)
     if (invalidSuper) {
       setSaveError(`超级用户 QQ 号格式无效：${invalidSuper.join('、')}`)
       return
@@ -83,14 +82,13 @@ export function SettingsBotPage() {
     setSaving(true)
     try {
       const updated = await patchSettings({
-        nonebot_superusers: superusers,
-        status_check_allowed_qq: statusCheck,
+        ...(superusersChanged && { nonebot_superusers: superusers }),
+        ...(statusChanged && { status_check_allowed_qq: statusCheck }),
       })
       setSettings(updated)
       setSuperuserText(formatQqInput(updated.nonebot_superusers))
       setStatusCheckText(formatQqInput(updated.status_check_allowed_qq))
       showToast('success', '权限设置已保存')
-      await load()
     } catch (err) {
       setSaveError(formatApiError(err, '保存失败'))
     } finally {
@@ -98,8 +96,8 @@ export function SettingsBotPage() {
     }
   }
 
-  const superuserCount = parseQqInput(superuserText).length
-  const statusCheckCount = parseQqInput(statusCheckText).length
+  const superuserCount = superusers.length
+  const statusCheckCount = statusCheck.length
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">

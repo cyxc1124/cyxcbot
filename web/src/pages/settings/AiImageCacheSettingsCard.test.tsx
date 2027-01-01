@@ -7,7 +7,7 @@ import { AiImageCacheSettingsCard } from './AiImageCacheSettingsCard'
 import { useSettingsForm } from './SettingsContext'
 
 vi.mock('react', async (importOriginal) => ({
-  ...await importOriginal<typeof import('react')>(), useState: vi.fn(),
+  ...await importOriginal<typeof import('react')>(), useState: vi.fn(), useContext: () => null,
 }))
 vi.mock('./SettingsContext', () => ({ useSettingsForm: vi.fn() }))
 vi.mock('../../api/client', async (original) => ({
@@ -26,6 +26,12 @@ let state: unknown[]
 let stateIndex: number
 let settings: Partial<Settings>
 const savePartial = vi.fn()
+const setSaveError = vi.fn()
+const hasDraft = vi.hoisted(() => vi.fn())
+vi.mock('../../hooks/useConfirmDiscard', async original => ({
+  ...await original<typeof import('../../hooks/useConfirmDiscard')>(),
+  useHasDraft: () => hasDraft,
+}))
 const onSaved = vi.fn()
 
 function renderCard() {
@@ -64,7 +70,7 @@ describe('AI image cache settings', () => {
       }]
     }) as typeof useState)
     vi.mocked(useSettingsForm).mockImplementation(() => ({
-      settings, setSaveError: vi.fn(), savePartial, saving: false, formDisabled: false,
+      settings, setSaveError, savePartial, saving: false, formDisabled: false,
     }) as unknown as ReturnType<typeof useSettingsForm>)
     savePartial.mockResolvedValue(true)
     vi.mocked(getAiImageCache).mockResolvedValue({
@@ -105,7 +111,32 @@ describe('AI image cache settings', () => {
     expect(savePartial).not.toHaveBeenCalled()
     ;(dialog()!.onConfirm as () => void)()
     await vi.waitFor(() => expect(onSaved).toHaveBeenCalledOnce())
-    expect(savePartial).toHaveBeenCalledExactlyOnceWith({ ai_image_cache_enabled: true, ai_image_cache_max_entries: 100 })
+    expect(savePartial).toHaveBeenCalledExactlyOnceWith({ ai_image_cache_max_entries: 100 })
+    expect(dialog()).toBeUndefined()
+  })
+
+  it('checks reply drafts after counting and again before confirmation', async () => {
+    setLimit('100')
+    submit()
+    hasDraft.mockReturnValue(true)
+    await vi.waitFor(() => expect(setSaveError).toHaveBeenCalledWith(expect.stringContaining('未保存的检测回复')))
+    expect(dialog()).toBeUndefined()
+    expect(savePartial).not.toHaveBeenCalled()
+    hasDraft.mockReturnValue(false)
+    submit()
+    await vi.waitFor(() => expect(dialog()).toBeDefined())
+    hasDraft.mockReturnValue(true)
+    ;(dialog()!.onConfirm as () => void)()
+    expect(savePartial).not.toHaveBeenCalled()
+    expect(onSaved).not.toHaveBeenCalled()
+    expect(dialog()).toBeUndefined()
+  })
+
+  it('allows a harmless change while a reply is being edited', async () => {
+    hasDraft.mockReturnValue(true)
+    setLimit('400')
+    submit()
+    await vi.waitFor(() => expect(savePartial).toHaveBeenCalledWith({ ai_image_cache_max_entries: 400 }))
     expect(dialog()).toBeUndefined()
   })
 

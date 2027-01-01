@@ -1,3 +1,4 @@
+import { decimalInteger } from '../utils/decimalInteger'
 import { useCallback, useMemo, useState } from 'react'
 import {
   deleteRustSteamBinding,
@@ -110,11 +111,11 @@ export function useRustPlayers() {
 
   const handleSaveConfig = useCallback(async () => {
     if (configDisabled || bindingUnavailable) return
-    const minPoints = Number.parseInt(configForm.min_points, 10)
-    const maxPoints = Number.parseInt(configForm.max_points, 10)
-    const onlineBonusPoints = Number.parseInt(configForm.online_bonus_points, 10)
-    const steamBindBonusPoints = Number.parseInt(configForm.steam_bind_bonus_points, 10)
-    const rconBindingId = Number.parseInt(configForm.rcon_binding_id, 10)
+    const minPoints = decimalInteger(configForm.min_points)
+    const maxPoints = decimalInteger(configForm.max_points)
+    const onlineBonusPoints = decimalInteger(configForm.online_bonus_points)
+    const steamBindBonusPoints = decimalInteger(configForm.steam_bind_bonus_points)
+    const rconBindingId = decimalInteger(configForm.rcon_binding_id)
     const minError = pointsValidationError(minPoints)
     if (minError) {
       setConfigSaveError(minError)
@@ -173,7 +174,7 @@ export function useRustPlayers() {
       const key = rowKey(item)
       const report = (message: string) => setRowErrors((prev) => ({ ...prev, [key]: message }))
       report('')
-      const points = Number.parseInt(draftPoints[key] ?? String(item.points), 10)
+      const points = decimalInteger(draftPoints[key] ?? String(item.points))
       const pointsError = pointsValidationError(points)
       if (pointsError) {
         report(pointsError)
