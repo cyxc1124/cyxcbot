@@ -26,10 +26,10 @@ BASE_HEADERS = {
 }
 
 
-def _parse_video_detail(data: object) -> VideoInfo | None:
+def _parse_video(data: object) -> VideoInfo | None:
     if not isinstance(data, dict):
         return None
-    # VideoInfo 也用于投稿列表，详情需额外保证回复中至少有一个可用的视频编号。
+    # 列表与详情都需要至少一个有效编号，避免生成错误的视频链接。
     bvid = data.get("bvid")
     if not isinstance(bvid, str) or not BV_PATTERN.fullmatch(bvid):
         bvid = ""
@@ -99,7 +99,7 @@ class VideoApi:
             order: 排序方式 pubdate-最新发布 click-最多播放 stow-最多收藏
 
         Returns:
-            视频列表
+            有效投稿列表。空列表表示确实无投稿，请求失败或整页不可用时返回 None。
         """
         api_url = "https://api.bilibili.com/x/space/wbi/arc/search"
 
@@ -132,14 +132,12 @@ class VideoApi:
             if signed_query:
                 url = f"{api_url}?{signed_query}"
             else:
-                logger.warning("无法获取WBI签名，尝试无签名请求")
+                logger.debug("UP主 {} 视频列表改用无签名请求", uid)
                 from urllib.parse import urlencode
 
                 url = f"{api_url}?{urlencode(params)}"
 
             headers = self._get_headers(uid, cookie)
-
-            logger.debug("请求UP主 {} 视频列表: {}...", uid, url[:100])
 
             async with self.session.get(url, headers=headers, timeout=15) as response:
                 if response.status != 200:
@@ -150,34 +148,48 @@ class VideoApi:
 
                 data = await response.json()
 
-                if data.get("code") != 0:
+                code = data.get("code") if isinstance(data, dict) else None
+                if type(code) is not int or code != 0:
                     logger.warning(
-                        "获取UP主 {} 视频列表失败: {}",
+                        "获取UP主 {} 视频列表失败: API code={}",
                         uid,
-                        data.get("message", "未知错误"),
+                        code if type(code) is int else "未知",
                     )
                     return None
 
-                vlist = data.get("data", {}).get("list", {}).get("vlist", [])
+                match data:
+                    case {"data": {"list": {"vlist": list() as vlist}}}:
+                        pass
+                    case _:
+                        logger.warning("获取UP主 {} 视频列表失败: 响应格式异常", uid)
+                        return None
 
                 if not vlist:
-                    logger.debug("UP主 {} 没有投稿视频", uid)
+                    logger.debug("UP主 {} 暂无投稿视频", uid)
                     return []
 
                 videos = []
                 for item in vlist:
                     try:
-                        video = VideoInfo.from_api_data(item)
-                        videos.append(video)
-                    except Exception:
-                        logger.opt(exception=True).warning("解析视频信息失败")
+                        video = _parse_video(item)
+                    except AttributeError, TypeError, ValueError, OverflowError:
                         continue
+                    if video is not None:
+                        videos.append(video)
 
-                logger.info("成功获取UP主 {} 的 {} 个视频", uid, len(videos))
-                return videos
+                if len(videos) < len(vlist):
+                    logger.warning(
+                        "UP主 {} 视频列表解析异常: 跳过 {} 条，保留 {} 条",
+                        uid,
+                        len(vlist) - len(videos),
+                        len(videos),
+                    )
+                else:
+                    logger.debug("成功获取UP主 {} 的 {} 个视频", uid, len(videos))
+                return videos or None
 
-        except Exception:
-            logger.opt(exception=True).error("获取UP主 {} 视频列表异常", uid)
+        except Exception as exc:
+            logger.error("获取UP主 {} 视频列表异常: {}", uid, type(exc).__name__)
             return None
 
     async def get_latest_video(self, uid: int) -> Optional[VideoInfo]:
@@ -244,7 +256,7 @@ class VideoApi:
                     )
                     return None
 
-                video = _parse_video_detail(payload.get("data"))
+                video = _parse_video(payload.get("data"))
                 if video is None:
                     logger.warning("获取视频 {} 详情失败: 缺少有效视频编号", identifier)
                 return video

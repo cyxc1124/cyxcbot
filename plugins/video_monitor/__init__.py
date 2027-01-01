@@ -156,13 +156,12 @@ async def handle_video_commands(bot: Bot, event: Event):
                 if isinstance(videos, BaseException):
                     raise videos
 
-                logger.info("为UP主 {} 获取最新视频", uid)
-
-                if videos:
-                    reply = video_sender.build_video_message(videos)
+                if videos is None:
+                    reply = f"UP主 {uid} 视频查询失败，请稍后重试"
+                elif not videos:
+                    reply = f"UP主 {uid} 暂无投稿视频"
                 else:
-                    logger.warning("无法获取UP主 {} 的视频", uid)
-                    reply = f"无法获取UP主 {uid} 的视频，请检查UID是否正确"
+                    reply = video_sender.build_video_message(videos)
             except Exception as exc:
                 logger.error("获取UP主 {} 最新视频失败: {}", uid, type(exc).__name__)
                 reply = f"UP主 {uid} 视频查询失败，请稍后重试"
