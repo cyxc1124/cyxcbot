@@ -43,10 +43,13 @@ USER_PROMPT = "请判断这张图片是否由 AI 生成。"
 class VisionAPIError(Exception):
     """``message`` 可直接回复给群聊；``detail`` 是上游原文，只给管理员看。"""
 
-    def __init__(self, message: str, detail: str = "") -> None:
+    def __init__(
+        self, message: str, detail: str = "", *, log_reason: str | None = "响应异常"
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.detail = detail
+        self.log_reason = log_reason
 
 
 @dataclass(frozen=True)
@@ -135,9 +138,14 @@ async def request_json(
                     params=params,
                 )
     except TimeoutError:
-        raise VisionAPIError("请求超时，本次未完成。") from None
-    except httpx.HTTPError, httpx.InvalidURL:
-        raise VisionAPIError("连接失败或超时，本次未完成。") from None
+        raise VisionAPIError("请求超时，本次未完成。", log_reason="请求超时") from None
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise VisionAPIError(
+            "连接失败或超时，本次未完成。",
+            log_reason="请求超时"
+            if isinstance(exc, httpx.TimeoutException)
+            else "连接失败",
+        ) from None
     if response.status_code != 200:
         if response.status_code in _STATUS_MESSAGES:
             message = _STATUS_MESSAGES[response.status_code]
@@ -145,7 +153,13 @@ async def request_json(
             message = "接口返回了重定向，请管理员检查接口地址。"
         else:
             message = "服务暂不可用，本次未完成。"
-        raise VisionAPIError(message, _upstream_detail(response, provider.api_key))
+        raise VisionAPIError(
+            message,
+            _upstream_detail(response, provider.api_key),
+            log_reason=None
+            if response.status_code == 413
+            else f"HTTP {response.status_code}",
+        )
     try:
         return response.json()
     except ValueError:
@@ -201,7 +215,9 @@ def _openai_reply(payload: object) -> tuple[str, tuple[int | None, ...]]:
     except KeyError, IndexError, TypeError, AttributeError:
         raise VisionAPIError("返回格式异常，本次未完成。") from None
     if refusal:
-        raise VisionAPIError("模型拒绝了本次判断。", _clip(str(refusal)))
+        raise VisionAPIError(
+            "模型拒绝了本次判断。", _clip(str(refusal)), log_reason=None
+        )
     if isinstance(content, list):
         content = "".join(
             part["text"]
@@ -217,7 +233,7 @@ def _anthropic_reply(payload: object) -> tuple[str, tuple[int | None, ...]]:
     if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
         raise VisionAPIError("返回格式异常，本次未完成。")
     if payload.get("stop_reason") == "refusal":
-        raise VisionAPIError("模型拒绝了本次判断。")
+        raise VisionAPIError("模型拒绝了本次判断。", log_reason=None)
     text = "".join(
         block["text"]
         for block in payload["content"]
