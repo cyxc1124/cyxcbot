@@ -545,6 +545,11 @@ async def poll_qrcode_login(
     except asyncio.CancelledError:
         cancelled = True
         raise
+    except Exception:
+        # 手动换号或取消会关闭正在查询 Cookie 的页面。
+        if _sessions.get(sid) is not session or session.epoch != poll_epoch:
+            raise DouyinQrcodeError("扫码请求已失效，请使用最新二维码") from None
+        raise
     finally:
         async with _lock:
             live = _sessions.get(sid)

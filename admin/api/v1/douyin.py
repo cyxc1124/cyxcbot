@@ -11,15 +11,19 @@ from admin.schemas.douyin import (
     DouyinQrcodePollRequest,
     DouyinQrcodeStartResponse,
 )
+from admin.services.douyin_login import (
+    begin_login,
+    cancel_login,
+    commit_login,
+    replace_cookie,
+)
 from shared.config.service import get_config_service
 from shared.douyin.qrcode_login import (
     DouyinQrcodeError,
-    close_qr_session,
     poll_qrcode_login,
     refresh_qrcode_login,
-    start_qrcode_login,
 )
-from shared.security.crypto import encrypt_value, mask_secret
+from shared.security.crypto import mask_secret
 from utils.douyin_api import validate_cookie_header
 
 router = APIRouter(
@@ -32,15 +36,11 @@ router = APIRouter(
 @router.get("/login/qrcode", response_model=DouyinQrcodeStartResponse)
 async def start_douyin_qrcode_login(_: AdminUser):
     try:
-        data = await start_qrcode_login()
+        return await begin_login()
     except DouyinQrcodeError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
         ) from exc
-    return DouyinQrcodeStartResponse(
-        session_id=data["session_id"],
-        image_base64=data["image_base64"],
-    )
 
 
 @router.post("/login/qrcode/refresh", response_model=DouyinQrcodeStartResponse)
@@ -78,8 +78,10 @@ async def poll_douyin_qrcode_login(body: DouyinQrcodePollRequest, _: AdminUser):
         )
 
     svc = get_config_service()
-    await svc.set_settings({"douyin_cookie_encrypted": encrypt_value(cookie_header)})
-    await svc.reload()
+    try:
+        await commit_login(svc, body.session_id.strip(), cookie_header)
+    except DouyinQrcodeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     snap = svc.get_snapshot()
     preview = mask_secret(snap.douyin_cookie) if snap.douyin_cookie else None
 
@@ -101,17 +103,14 @@ async def poll_douyin_qrcode_login(body: DouyinQrcodePollRequest, _: AdminUser):
 
 @router.post("/login/qrcode/cancel")
 async def cancel_douyin_qrcode_login(body: DouyinQrcodePollRequest, _: AdminUser):
-    await close_qr_session(body.session_id)
+    if not await cancel_login(body.session_id.strip()):
+        raise HTTPException(status_code=409, detail="扫码登录已完成，请刷新账号状态")
     return {"success": True, "message": "已取消扫码登录"}
 
 
 @router.post("/logout", response_model=DouyinLogoutResponse)
 async def logout_douyin(_: AdminUser):
-    svc = get_config_service()
-    snap = svc.get_snapshot()
-    if not snap.douyin_cookie_set:
+    if not await replace_cookie(get_config_service()):
         return DouyinLogoutResponse(success=True, message="当前未配置抖音 Cookie")
 
-    await svc.set_settings({"douyin_cookie_encrypted": ""})
-    await svc.reload()
     return DouyinLogoutResponse(success=True, message="已退出抖音登录")
