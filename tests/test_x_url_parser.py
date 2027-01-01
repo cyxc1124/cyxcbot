@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import socket
+import threading
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from utils.x_api import url_parser
 from utils.x_api.url_parser import (
+    extract_x_tweet_ids,
     extract_x_urls,
     is_blocked_redirect_host,
     parse_tweet_id_from_url,
@@ -115,3 +122,70 @@ async def test_resolve_tco_follows_to_x_status():
     assert (
         await resolve_tco(session, "https://t.co/abc") == "https://x.com/foo/status/42"
     )
+
+
+def _short_link_session(*destinations):
+    redirects = iter(destinations)
+
+    @asynccontextmanager
+    async def request(url, *, allow_redirects, timeout):
+        assert not allow_redirects
+        location = next(redirects, None)
+        headers = {"Location": location} if location else {}
+        yield SimpleNamespace(status=302 if location else 200, headers=headers, url=url)
+
+    return SimpleNamespace(get=MagicMock(side_effect=request))
+
+
+async def test_tco_slow_dns_yields_to_loop_and_checks_each_hop_once(monkeypatch):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    resume = threading.Event()
+    hosts = []
+
+    def lookup(host, port):
+        hosts.append(host)
+        loop.call_soon_threadsafe(started.set)
+        if not resume.wait(3):
+            raise OSError("event loop blocked")
+        return [(0, 0, 0, "", ("1.1.1.1", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    final = "https://second.example/path"
+    session = _short_link_session("https://first.example/path", final)
+    task = asyncio.create_task(resolve_tco(session, "https://t.co/a"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not task.done()
+    finally:
+        resume.set()
+    assert await task == final
+    assert hosts == ["first.example", "second.example"]
+
+
+@pytest.mark.parametrize("result", ["timeout", "failure", "mixed", "empty"])
+async def test_tco_bad_dns_skips_only_affected_link(monkeypatch, result):
+    release = threading.Event()
+
+    def lookup(host, port):
+        if result == "timeout":
+            release.wait(3)
+            return [(0, 0, 0, "", ("1.1.1.1", 0))]
+        if result == "failure":
+            raise socket.gaierror
+        if result == "mixed":
+            return [(0, 0, 0, "", (ip, 0)) for ip in ("1.1.1.1", "127.0.0.1")]
+        return []
+
+    if result == "timeout":
+        monkeypatch.setattr(url_parser, "_TCO_DNS_TIMEOUT", 0.05)
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    session = _short_link_session("https://redirect.example/path")
+    try:
+        ids = await extract_x_tweet_ids(
+            "https://t.co/a https://x.com/foo/status/42", session
+        )
+    finally:
+        release.set()
+    assert ids == ["42"]
+    assert session.get.call_count == 1

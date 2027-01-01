@@ -13,7 +13,7 @@ sidebar_position: 5.6
 
 - `https://x.com/{user}/status/{id}`
 - `https://twitter.com/...`
-- `https://t.co/...`（会跟随重定向解析推文 ID）
+- `https://t.co/...`（逐跳校验并解析推文 ID。每次 DNS 校验最多等待 5 秒，超时或校验失败时跳过该短链，继续处理其他链接）
 - `https://x.com/i/status/{id}`
 
 支持 OneBot 与官方 QQ Bot 的官方群/C2C。官方群需 @ 机器人；C2C 直接发送。须先在群组/好友页面开启该会话的消息总开关，再启用 X 链接解析。官方会话通过收到事件发现，已缓存的官方会话即使没有 OneBot 在线也可单独配置。
