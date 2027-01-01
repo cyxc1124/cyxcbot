@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { Link } from 'react-router-dom'
 import { Icon } from '../../components/Icon'
 import { useSettingsForm } from './SettingsContext'
@@ -20,6 +21,7 @@ export function SettingsAdvancedPage() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
+      <UnsavedChanges when={directory !== (settings?.link_parser_shared_media_dir ?? '')} />
       <p className="text-xs leading-5 text-muted-foreground">
         AI 图片检测的来源开关、OpenAI 密钥与视觉模型位于侧栏「AI 图片检测」，见{' '}
         <Link to="/ai-image/sources" className="link-inline">检测来源</Link>。

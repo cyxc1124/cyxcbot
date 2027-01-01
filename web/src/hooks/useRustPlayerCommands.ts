@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState, type FormEvent } from 'react'
 import { getSettings, patchSettings } from '../api/client'
-import type { CommandAliasEntry, Settings } from '../api/types'
+import type { Settings } from '../api/types'
 import {
   RUST_PLAYER_COMMAND_FIELDS,
   type RustPlayerCommandId,
@@ -10,6 +10,7 @@ import { formatApiError } from '../utils/apiError'
 import { createRetryHandler } from '../utils/retryLoad'
 import {
   buildForm,
+  commandChanges,
   parseLines,
   type CommandForm,
   type CommandFormValue,
@@ -58,29 +59,24 @@ export function useRustPlayerCommands() {
     updateField(id, { enabled: true, text: field.defaultTriggers.join('\n') })
   }
 
+  const payload = useMemo(() => commandChanges(form, savedForm), [form, savedForm])
+  const dirty = Object.keys(payload).length > 0
+
   const handleSubmit = useCallback(
     async (event: FormEvent) => {
       event.preventDefault()
       if (!savedForm || loading || error || saving) return
+      if (!dirty) {
+        showToast('info', '群管命令没有变化')
+        return
+      }
 
-      const payload: Record<string, Partial<CommandAliasEntry>> = {}
       for (const field of RUST_PLAYER_COMMAND_FIELDS) {
         const value = form[field.id]
-        const previous = savedForm[field.id]
-        if (!value || !previous) continue
-        const triggers = parseLines(value.text)
-        if (value.enabled && triggers.length === 0) {
+        if (value?.enabled && parseLines(value.text).length === 0) {
           showToast('error', `「${field.label}」已启用但未填写触发词`)
           return
         }
-        const change: Partial<CommandAliasEntry> = {}
-        if (value.enabled !== previous.enabled) change.enabled = value.enabled
-        if (triggers.join('\n') !== previous.text) change.triggers = triggers
-        if (Object.keys(change).length) payload[field.id] = change
-      }
-      if (!Object.keys(payload).length) {
-        showToast('info', '群管命令没有变化')
-        return
       }
 
       setSaving(true)
@@ -94,11 +90,12 @@ export function useRustPlayerCommands() {
         setSaving(false)
       }
     },
-    [applySettings, error, form, loading, savedForm, saving, showToast],
+    [applySettings, dirty, error, form, loading, payload, savedForm, saving, showToast],
   )
 
   return {
     form,
+    dirty,
     loading,
     error,
     saving,

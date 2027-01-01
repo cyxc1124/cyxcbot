@@ -1,3 +1,4 @@
+import { fieldsChanged } from '../utils/formChanges'
 import { useCallback, useMemo, useState, type FormEvent } from 'react'
 import {
   createRustShopItem,
@@ -170,7 +171,9 @@ export function useRustShopItems() {
     }
   }, [deleteTarget, load, showToast])
 
+  const original = editingId === null ? null : items.find((item) => item.id === editingId)
   return {
+    dirty: showForm && fieldsChanged(form, original ? formFromItem(original) : emptyRustShopForm()),
     items,
     loading,
     error,

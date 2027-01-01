@@ -60,6 +60,7 @@ beforeEach(() => {
 it('blocks submission while loading and after failure, then patches only the edited triggers', async () => {
   vi.mocked(getSettings).mockRejectedValueOnce(new Error('读取命令失败'))
   const initial = render()
+  expect(initial.dirty).toBe(false)
   const loading = hooks.load()
   expect(page()).not.toContain('<form')
   await initial.handleSubmit(event)
@@ -73,7 +74,9 @@ it('blocks submission while loading and after failure, then patches only the edi
   await vi.waitFor(() => expect(render().loading).toBe(false))
   expect(render().form.rust_player_checkin?.text).toBe('打卡')
   expect(render().form.rust_player_shop_redeem?.enabled).toBe(false)
+  expect(render().dirty).toBe(false)
   render().updateField('rust_player_checkin', { text: ' 领取积分 \n' })
+  expect(render().dirty).toBe(true)
   vi.mocked(patchSettings).mockResolvedValue({
     ...settings,
     command_aliases: {
@@ -82,6 +85,7 @@ it('blocks submission while loading and after failure, then patches only the edi
     },
   })
   await render().handleSubmit(event)
+  expect(render().dirty).toBe(false)
   await render().handleSubmit(event)
   expect(patchSettings).toHaveBeenCalledExactlyOnceWith({
     command_aliases: { rust_player_checkin: { triggers: ['领取积分'] } },
@@ -89,10 +93,25 @@ it('blocks submission while loading and after failure, then patches only the edi
   expect(render().form.rust_player_shop_redeem).toEqual({ enabled: false, text: '换物品' })
 })
 
+it('ignores whitespace-only trigger changes for both saving and navigation', async () => {
+  render()
+  await hooks.load()
+  render().updateField('rust_player_checkin', { text: '打卡\n' })
+  expect(render().dirty).toBe(false)
+  await render().handleSubmit(event)
+  expect(patchSettings).not.toHaveBeenCalled()
+  expect(render().dirty).toBe(false)
+  render().updateField('rust_player_checkin', { text: '打卡\n签到' })
+  expect(render().dirty).toBe(true)
+  render().updateField('rust_player_checkin', { text: '\n  打卡  \n' })
+  expect(render().dirty).toBe(false)
+})
+
 it('does not send unchanged trigger words when toggling a command', async () => {
   render()
   await hooks.load()
-  render().updateField('rust_player_checkin', { enabled: false })
+  render().updateField('rust_player_checkin', { enabled: false, text: '打卡\n' })
+  expect(render().dirty).toBe(true)
   vi.mocked(patchSettings).mockResolvedValue(settings)
   await render().handleSubmit(event)
   expect(patchSettings).toHaveBeenCalledExactlyOnceWith({

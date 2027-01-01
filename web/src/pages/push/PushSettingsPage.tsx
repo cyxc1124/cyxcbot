@@ -1,4 +1,5 @@
 import type { PushSettingsValues } from '../../api/types'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
@@ -37,6 +38,7 @@ export function PushSettingsPage() {
 
   return (
     <div className="max-w-4xl space-y-5">
+      <UnsavedChanges when={editor.dirty} />
       <div>
         <h2 className="page-title">推送设置</h2>
         <p className="page-subtitle">

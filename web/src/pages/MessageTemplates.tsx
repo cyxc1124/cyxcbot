@@ -4,7 +4,8 @@ import { useMountAsync } from '../hooks/useMountAsync'
 import { createRetryHandler } from '../utils/retryLoad'
 import { getSettings, patchSettings } from '../api/client'
 import { ConfirmButton } from '../components/ConfirmButton'
-import { ConfirmDialog } from '../components/ConfirmDialog'
+import { UnsavedChanges } from '../components/UnsavedChanges'
+import { useConfirmDiscard } from '../hooks/useConfirmDiscard'
 import { Icon } from '../components/Icon'
 import { LoadErrorBanner } from '../components/LoadErrorBanner'
 import { PageLoading } from '../components/LoadingSpinner'
@@ -232,10 +233,6 @@ function TemplateDetailPanel({
   )
 }
 
-type UnsavedPrompt =
-  | { kind: 'switch'; targetKey: TemplateKey; label: string }
-  | { kind: 'back'; label: string }
-
 export function MessageTemplatesPage({ platform }: { platform: TemplateCategory }) {
   const { showToast } = useToast()
   const [form, setForm] = useState(templatesFromSettings(null))
@@ -245,17 +242,10 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
   const [loading, setLoading] = useLoadingOnKeyChange('message-templates')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [unsavedPrompt, setUnsavedPrompt] = useState<UnsavedPrompt | null>(null)
-  const [selectionPlatform, setSelectionPlatform] = useState<TemplateCategory | null>(null)
+  const confirmDiscard = useConfirmDiscard()
 
   const platformFields = PLATFORM_FIELDS[platform]
   const templateGroups = groupTemplateFields(platformFields)
-
-  if (platform !== selectionPlatform) {
-    setSelectionPlatform(platform)
-    setSelectedKey(null)
-    setUnsavedPrompt(null)
-  }
 
   const load = useCallback(async () => {
     try {
@@ -279,6 +269,9 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
   const getCurrentValue = (key: TemplateKey) => draftValues[key] ?? form[key]
 
   const isDirty = (key: TemplateKey) => getCurrentValue(key) !== savedForm[key]
+  const selectedField = selectedKey
+    ? platformFields.find((item) => item.key === selectedKey) ?? null
+    : null
 
   const discardDraftForKey = (key: TemplateKey) => {
     setDraftValues((current) => {
@@ -288,44 +281,15 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
     })
   }
 
-  const selectTemplate = (key: TemplateKey) => {
+  const selectTemplate = (key: TemplateKey | null) => {
     if (key === selectedKey) return
-    if (selectedKey && isDirty(selectedKey)) {
-      const field = allTemplateFields.find((item) => item.key === selectedKey)
-      setUnsavedPrompt({
-        kind: 'switch',
-        targetKey: key,
-        label: field?.label ?? '当前模板',
-      })
-      return
-    }
-    setSelectedKey(key)
-  }
-
-  const clearSelection = () => {
-    if (selectedKey && isDirty(selectedKey)) {
-      const field = allTemplateFields.find((item) => item.key === selectedKey)
-      setUnsavedPrompt({
-        kind: 'back',
-        label: field?.label ?? '当前模板',
-      })
-      return
-    }
-    setSelectedKey(null)
-  }
-
-  const handleUnsavedConfirm = () => {
-    if (!unsavedPrompt || !selectedKey) {
-      setUnsavedPrompt(null)
-      return
-    }
-    discardDraftForKey(selectedKey)
-    if (unsavedPrompt.kind === 'switch') {
-      setSelectedKey(unsavedPrompt.targetKey)
-    } else {
-      setSelectedKey(null)
-    }
-    setUnsavedPrompt(null)
+    confirmDiscard({
+      message: `${key ? '切换模板' : '返回列表'}将丢失「${selectedField?.label ?? '当前模板'}」尚未保存的修改。`,
+      action: () => {
+        if (selectedKey) discardDraftForKey(selectedKey)
+        setSelectedKey(key)
+      },
+    })
   }
 
   const updateCurrent = (value: string) => {
@@ -345,11 +309,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
       const next = templatesFromSettings(updated)
       setForm(next)
       setSavedForm(next)
-      setDraftValues((current) => {
-        const copy = { ...current }
-        delete copy[selectedKey]
-        return copy
-      })
+      discardDraftForKey(selectedKey)
       showToast('success', '模板已保存')
     } catch (err) {
       showToast('error', formatApiError(err, '保存失败'))
@@ -365,9 +325,6 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
     setDraftValues((current) => ({ ...current, [selectedKey]: field.defaultValue }))
   }
 
-  const selectedField = selectedKey
-    ? platformFields.find((item) => item.key === selectedKey) ?? null
-    : null
   const showSplit = selectedKey !== null
   const listHiddenOnMobile = showSplit && selectedField
 
@@ -482,7 +439,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
               onChange={updateCurrent}
               onSave={() => void handleSave()}
               onReset={handleReset}
-              onBack={clearSelection}
+              onBack={() => selectTemplate(null)}
             />
           </section>
         )}
@@ -495,25 +452,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
         )}
       </div>
 
-      <ConfirmDialog
-        open={unsavedPrompt !== null}
-        title="未保存的修改"
-        message={
-          unsavedPrompt ? (
-            <>
-              「{unsavedPrompt.label}」有未保存的修改，
-              {unsavedPrompt.kind === 'switch' ? '切换模板' : '返回列表'}
-              后将丢失这些更改。
-            </>
-          ) : (
-            ''
-          )
-        }
-        confirmLabel={unsavedPrompt?.kind === 'switch' ? '仍要切换' : '仍要返回'}
-        cancelLabel="继续编辑"
-        onCancel={() => setUnsavedPrompt(null)}
-        onConfirm={handleUnsavedConfirm}
-      />
+      <UnsavedChanges when={selectedKey !== null && isDirty(selectedKey)} />
     </div>
   )
 }

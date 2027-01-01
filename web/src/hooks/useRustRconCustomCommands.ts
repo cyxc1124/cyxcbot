@@ -1,3 +1,4 @@
+import { fieldsChanged } from '../utils/formChanges'
 import { useCallback, useMemo, useState, type FormEvent } from 'react'
 import {
   createRustRconCustomCommand,
@@ -218,7 +219,9 @@ export function useRustRconCustomCommands() {
     }
   }, [deleteTarget, load, showToast])
 
+  const original = editingId === null ? null : items.find((item) => item.id === editingId)
   return {
+    dirty: showForm && fieldsChanged(form, original ? formFromItem(original) : emptyRustRconCustomCommandForm(defaultBindingId)),
     items,
     bindings,
     bindingLabel,

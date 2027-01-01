@@ -1,4 +1,5 @@
 import { CommandAliasCard } from './CommandAliasCard'
+import { UnsavedChanges } from './UnsavedChanges'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { PageLoading } from './LoadingSpinner'
 import {
@@ -8,7 +9,7 @@ import {
 import { useRustPlayerCommands } from '../hooks/useRustPlayerCommands'
 
 export function RustPlayerCommandsTab() {
-  const { form, loading, error, saving, retryLoad, updateField, handleReset, handleSubmit } =
+  const { form, dirty, loading, error, saving, retryLoad, updateField, handleReset, handleSubmit } =
     useRustPlayerCommands()
 
   if (loading) return <PageLoading />
@@ -16,6 +17,7 @@ export function RustPlayerCommandsTab() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
+      <UnsavedChanges when={dirty} />
       <p className="text-xs leading-5 text-muted-foreground">
         自定义 Rust 群管相关命令的触发词，保存后立即生效。关闭后该命令不再响应；已填写的触发词会保留，方便随时重新启用。触发词会与 RCON
         绑定及全局命令做冲突检测。
