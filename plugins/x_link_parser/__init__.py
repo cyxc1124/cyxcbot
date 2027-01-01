@@ -177,7 +177,7 @@ async def _fetch_and_reply(
                 f"group={group_id_of(event)}" if is_group_event(event) else "private"
             )
             logger.info(
-                "已回复 X 链接解析: user={}, tweet_id={}, segments={}, {}",
+                "已回复 X 链接解析: user={}, tweet_id={}, batches={}, {}",
                 user_id,
                 tweet_id,
                 len(send_results),

@@ -62,7 +62,7 @@ async def test_roster_and_login_error_summaries(monkeypatch, messages):
         (ActionFailed(retcode=1200, message=_MARKER), "ActionFailed retcode=1200"),
         (TimeoutError(_MARKER), "TimeoutError"),
         ({"retcode": "101", "data": _MARKER}, "segment=2/2 retcode=101"),
-        ({"message_id": _MARKER}, "segments=2"),
+        ({"message_id": _MARKER}, "batches=2"),
     ],
 )
 async def test_link_receipts(monkeypatch, messages, platform, outcome, expected):
@@ -173,3 +173,103 @@ async def test_partial_video_success_never_resends_cover(monkeypatch):
     )
     assert result == partial
     send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_official_media_refusal_continues_without_duplicate_warning(
+    monkeypatch, messages, confirmed
+):
+    from shared.adapter.qq_errors import note_qq_api_error
+
+    plugin = _plugin("bilibili_link_parser", monkeypatch)
+    sender = sys.modules[plugin.__name__ + ".video_send"]
+    monkeypatch.setattr(plugin, "logger", logger)
+    for module in (plugin, sender):
+        monkeypatch.setattr(module, "is_official_qq_bot", lambda _: True)
+        monkeypatch.setattr(module, "official_reply_remaining", lambda _: 5)
+    calls = []
+
+    async def send(bot, event, message):
+        calls.append(message[0].type)
+        if message[0].type == "image":
+            error = SimpleNamespace(code=304080, message=_MARKER)
+            raise note_qq_api_error(error, target="group")
+        return {"ok": True} if confirmed else None
+
+    monkeypatch.setattr(sender, "send_event_message", send)
+    reply = plugin.Message(
+        [
+            plugin.MessageSegment.image("https://example.invalid/cover.jpg"),
+            plugin.MessageSegment.text("caption"),
+        ]
+    )
+    await plugin._resolve_and_reply(
+        MagicMock(),
+        SimpleNamespace(group_id=123, user_id=456),
+        plugin.Config(),
+        "",
+        plugin.LinkParserScopePolicy(),
+        enable_dynamic_screenshot=False,
+        selection=plugin._ResolvedReply(message=reply),
+    )
+    assert calls == ["image", "text"]
+    warnings = [
+        row.record["message"] for row in messages if row.record["level"].no >= 30
+    ]
+    assert len(warnings) == (1 if confirmed else 2)
+    assert "304080" in warnings[0]
+    assert not any("已回复 B 站" in row for row in messages)
+    if not confirmed:
+        assert "segment=2/2" in warnings[1]
+
+
+@pytest.mark.parametrize("platform", ["x", "douyin"])
+async def test_official_mixed_media_success_reports_batches(
+    platform, messages, monkeypatch
+):
+    from nonebot.adapters.onebot.v11 import Message, MessageSegment
+
+    plugin = _plugin(platform + "_link_parser", monkeypatch)
+    monkeypatch.setattr(plugin, "logger", logger)
+    monkeypatch.setattr(plugin, "is_official_qq_bot", lambda _: True)
+    monkeypatch.setattr(plugin, "official_reply_remaining", lambda _: 5)
+    monkeypatch.setattr(plugin, "ensure_shared_media_dir", MagicMock())
+    reply = Message(
+        [
+            MessageSegment.image("https://example.invalid/image.jpg"),
+            MessageSegment.text("caption"),
+        ]
+    )
+    send = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(plugin, "send_event_message", send)
+    bot, event = MagicMock(), SimpleNamespace(group_id=123, user_id=456)
+    if platform == "x":
+        monkeypatch.setattr(plugin, "create_session", lambda *_: AsyncMock())
+        monkeypatch.setattr(plugin, "XApiClient", lambda *_: AsyncMock())
+        monkeypatch.setattr(
+            plugin, "extract_x_tweet_ids", AsyncMock(return_value=["42"])
+        )
+        monkeypatch.setattr(
+            plugin, "materialize_tweet_media", AsyncMock(return_value=[])
+        )
+        monkeypatch.setattr(
+            plugin, "build_x_link_message", MagicMock(return_value=reply)
+        )
+        await plugin._fetch_and_reply(bot, event, plugin.Config(), "")
+    else:
+        result = SimpleNamespace(items=[], file_path=None, aweme_id="42")
+        monkeypatch.setattr(
+            plugin, "resolve_and_download", AsyncMock(return_value=result)
+        )
+        monkeypatch.setattr(
+            plugin, "build_douyin_link_message", MagicMock(return_value=reply)
+        )
+        monkeypatch.setattr(
+            plugin, "prepare_official_reply", AsyncMock(return_value=(reply, []))
+        )
+        await plugin._download_and_reply(bot, event, plugin.Config(), "")
+
+    send.assert_awaited_once()
+    assert len(send.await_args.args[2]) == 2
+    assert any("batches=1" in line for line in messages)
+    assert not any("segments=1" in line for line in messages)

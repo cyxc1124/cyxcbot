@@ -24,6 +24,9 @@ from utils.bilibili_api import VideoInfo
 from .send_result import is_onebot_send_success
 from .sender import build_video_link_message, official_reply_message, reply_batches
 
+# 官方媒体失败可以继续发送文案。区分已记录的失败和没有回执的分段。
+LOGGED_MEDIA_FAILURE = object()
+
 
 def all_sends_ok(send_results: list[object] | None) -> bool:
     return bool(send_results) and all(
@@ -57,7 +60,7 @@ async def send_batches(bot: Any, event: Any, batches: list[Message]) -> list[obj
                     40034006,
                 }:
                     raise
-                results.append(None)
+                results.append(LOGGED_MEDIA_FAILURE)
             except Exception as exc:
                 if segment.type not in {"image", "video"}:
                     raise
@@ -67,7 +70,7 @@ async def send_batches(bot: Any, event: Any, batches: list[Message]) -> list[obj
                     len(reply),
                     api_error(exc),
                 )
-                results.append(None)
+                results.append(LOGGED_MEDIA_FAILURE)
         return results
     return [await send_event_message(bot, event, batch) for batch in batches]
 

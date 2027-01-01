@@ -80,7 +80,11 @@ from .sender import (
     build_video_link_message,
     build_video_page_menu,
 )
-from .video_send import send_batches, send_video_with_cover_fallback
+from .video_send import (
+    LOGGED_MEDIA_FAILURE,
+    send_batches,
+    send_video_with_cover_fallback,
+)
 
 __plugin_meta__ = PluginMetadata(
     name="B 站链接解析",
@@ -441,13 +445,19 @@ async def _resolve_and_reply(
         else:
             return
 
-        problem = unconfirmed_segment(send_results, is_onebot_send_success)
+        problem = unconfirmed_segment(
+            send_results,
+            lambda item: item is LOGGED_MEDIA_FAILURE or is_onebot_send_success(item),
+        )
         if problem:
             logger.warning(
                 "B 站链接解析发送未确认成功 target={} {}",
                 "group" if is_group_event(event) else "private",
                 problem,
             )
+            return
+
+        if any(item is LOGGED_MEDIA_FAILURE for item in send_results):
             return
 
         if resolved.page_menu and resolved.video is not None:
@@ -457,7 +467,7 @@ async def _resolve_and_reply(
             f"group={group_id_of(event)}" if is_group_event(event) else "private"
         )
         logger.info(
-            "已回复 B 站链接解析: user={}, segments={}, {}",
+            "已回复 B 站链接解析: user={}, batches={}, {}",
             user_id,
             len(send_results),
             reply_scope,

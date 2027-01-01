@@ -164,7 +164,7 @@ async def _download_and_reply(
             f"group={group_id_of(event)}" if is_group_event(event) else "private"
         )
         logger.info(
-            "已回复抖音链接解析: user={}, aweme_id={}, segments={}, {}",
+            "已回复抖音链接解析: user={}, aweme_id={}, batches={}, {}",
             user_id,
             result.aweme_id,
             len(send_results),
