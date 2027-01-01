@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from types import TracebackType
 from typing import List
 
@@ -57,6 +58,20 @@ class CheckFailure(Exception):
     def __init__(self, reason: str, traceback: TracebackType | None = None) -> None:
         super().__init__(reason)
         self.traceback = traceback
+        self.location = ""
+
+    @classmethod
+    def internal(cls, name: str, tb: TracebackType | None) -> CheckFailure:
+        # 内部请求的栈帧可包含响应对象。只提取出错位置，不保留原异常及其因果链。
+        failure = cls(name)
+        if tb is not None:
+            while tb.tb_next is not None:
+                tb = tb.tb_next
+            code = tb.tb_frame.f_code
+            failure.location = (
+                f"{code.co_name}，{Path(code.co_filename).name}:{tb.tb_lineno}"
+            )
+        return failure
 
 
 class CheckCycleLogger:
@@ -81,25 +96,34 @@ class CheckCycleLogger:
         self._checked += 1
         self._failures.append(target_id)
 
-    def record_error(self, target_id: str, exc: Exception) -> None:
+    def record_error(self, target_id: str, exc: BaseException) -> None:
         self.record_failure(target_id)
-        if isinstance(exc, CheckFailure):
-            self._reasons[str(exc)] += 1
-            if exc.traceback is not None and not self._logged_exception:
-                self._logged_exception = True
-                # Preserve the failure site without the upstream exception's values or chain.
-                detail = CheckFailure(str(exc)).with_traceback(exc.traceback)
-                logger.opt(exception=detail).error(
-                    "{}检查 {} 异常: {}", self.label, target_id, str(exc)
-                )
+        if not isinstance(exc, CheckFailure):
+            exc = CheckFailure.internal(type(exc).__name__, exc.__traceback__)
+        self._reasons[str(exc)] += 1
+        if self._logged_exception:
             return
-        logger.error(f"{self.label}检查 {target_id} 失败: {exc}")
+        if exc.location:
+            self._logged_exception = True
+            logger.error(
+                "{}检查 {} 异常: {}（{}）",
+                self.label,
+                target_id,
+                str(exc),
+                exc.location,
+            )
+        elif exc.traceback is not None:
+            self._logged_exception = True
+            detail = CheckFailure(str(exc)).with_traceback(exc.traceback)
+            logger.opt(exception=detail).error(
+                "{}检查 {} 异常: {}", self.label, target_id, str(exc)
+            )
 
     def _failure_details(self) -> str:
-        if not self._reasons:
-            return ", ".join(self._failures)
-        reasons = "，".join(f"{reason} × {n}" for reason, n in self._reasons.items())
         samples = ", ".join(self._failures[:5])
+        if not self._reasons:
+            return samples if len(self._failures) <= 5 else f"失败目标示例 {samples}"
+        reasons = "，".join(f"{reason} × {n}" for reason, n in self._reasons.items())
         return f"{reasons}，失败目标示例 {samples}"
 
     @property

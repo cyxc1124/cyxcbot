@@ -187,6 +187,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         with x_poll_failures.collect() as poll:
             result = await self._check_user_tweets(target_id)
         if result is False and poll.reason:
+            if poll.traceback is not None:
+                raise CheckFailure.internal(poll.reason, poll.traceback)
             raise CheckFailure(poll.reason)
         return result
 
@@ -239,6 +241,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         cycle = CheckCycleLogger("X 监控初始化")
         deferred = 0
         results = await run_with_concurrency(usernames, self._check_target)
+        if not self.is_running:
+            return
         for username, result in zip(usernames, results):
             if isinstance(result, BaseException):
                 cycle.record_error(username, result)

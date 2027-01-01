@@ -133,6 +133,8 @@ class LiveMonitor(PollingMonitorMixin):
         return self._configured_room_ids()
 
     async def _check_target(self, target_id: str) -> bool:
+        if self._sessions is not None:
+            return await self._sessions.check(target_id, raise_errors=True)
         return await self._check_room_status(target_id)
 
     def _is_active_room(self, room_id: str) -> bool:
