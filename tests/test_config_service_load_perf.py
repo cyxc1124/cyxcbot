@@ -161,6 +161,60 @@ async def db_context():
 
 
 @pytest.mark.asyncio
+async def test_group_and_friend_first_display_patches_share_a_new_key(
+    tmp_path, monkeypatch
+):
+    ConfigService, Model, *_, SystemSetting = _ensure_real_db_modules()
+    from admin.api.v1 import groups, private
+    from admin.schemas.status_check import StatusCheckDisplayUpdateRequest
+
+    # 两个页面使用各自的事务和连接。旧逻辑在 INSERT 前可能同时查到缺失行。
+    missing = asyncio.Barrier(2)
+
+    class DisplaySession(AsyncSession):
+        async def get(self, entity, ident, **kwargs):
+            row = await super().get(entity, ident, **kwargs)
+            if (
+                entity is SystemSetting
+                and ident == "status_check_show_uptime"
+                and row is None
+            ):
+                await missing.wait()
+            return row
+
+    async def empty_roster():
+        return [], "ok"
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'display.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Model.metadata.create_all)
+        factory = async_sessionmaker(engine, class_=DisplaySession)
+        monkeypatch.setattr("shared.config.service.get_session", factory)
+        service = ConfigService()
+        for module in (groups, private):
+            monkeypatch.setattr(module, "get_config_service", lambda: service)
+        monkeypatch.setattr(groups, "get_group_list_with_status", empty_roster)
+        monkeypatch.setattr(private, "get_friend_list_with_availability", empty_roster)
+        patch = StatusCheckDisplayUpdateRequest(show_uptime=False)
+        async with asyncio.timeout(10):
+            results = await asyncio.gather(
+                groups.update_status_display(patch, None),
+                private.update_status_display(patch, None),
+            )
+        for result in results:
+            assert result.display.show_uptime is False
+            assert result.display.show_memory is True
+            assert result.revision == 0
+        async with AsyncSession(engine) as session:
+            uptime = await session.get(SystemSetting, "status_check_show_uptime")
+            assert uptime is not None and uptime.value == "false"
+            assert await session.get(SystemSetting, "status_check_show_memory") is None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_status_revisions_are_checked_in_the_write_transaction(
     db_context, monkeypatch
 ):

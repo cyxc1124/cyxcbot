@@ -668,6 +668,10 @@ class ConfigService:
                     if revision is None or revision.value != str(expected):
                         raise StatusPolicyConflict
                     revision.value = str(expected + 1)
+                # 群与好友共用显示项。按固定顺序补齐并锁定缺省行，防止首次并发保存争用主键。
+                for key in sorted(values):
+                    if key.startswith("status_check_show_"):
+                        await lock_setting(session, key, values[key])
                 if values.keys() & policy.FIELDS:
                     current = await policy.read_policy(session, lock=True)
                     self.observe_push_policy(current)
