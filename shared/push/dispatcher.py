@@ -368,19 +368,25 @@ class PushDispatcher:
         first_failure = last_warning = 0.0
         while not self._closing:
             try:
-                await self.reconcile()
+                failure = await self.reconcile()
             except Exception as exc:
+                failure = type(exc).__name__
+                if not failures:
+                    logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
+            else:
+                if failure and not failures:
+                    logger.warning("未结推送任务巡检异常，{}，稍后重试", failure)
+            if failure:
                 failures += 1
                 now = monotonic()
                 if failures == 1:
                     first_failure = last_warning = now
-                    logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
                 elif now - last_warning >= _SWEEP_WARNING_INTERVAL:
                     last_warning = now
                     logger.warning(
-                        "未结推送任务巡检连续失败 {} 次，最近异常为 {}",
+                        "未结推送任务巡检连续失败 {} 次，最近一轮为 {}",
                         failures,
-                        type(exc).__name__,
+                        failure,
                     )
             else:
                 if failures:
@@ -477,17 +483,20 @@ class PushDispatcher:
                 "记录批次 {} 截止失败，结算时重试", claim.batch_id
             )
 
-    async def _recover_due(self, bid, *, shutdown=False):
+    async def _recover_due(self, bid, *, shutdown=False, summarize=False) -> str | None:
         try:
             # Recovery revokes the old worker, which can cancel its own last
             # read. Finish the local settlement transaction before propagating it.
             await finish_handoff(
                 self._finalize_orphaned_aborted_batch(bid, staged_only=shutdown)
             )
-        except Exception:
+        except Exception as exc:
+            if summarize:
+                return type(exc).__name__
             logger.opt(exception=True).warning(
                 "回收推送批次 {} 失败，保留待后续恢复", bid
             )
+        return None
 
     def awaiting_predecessor(self, now: datetime):
         """Read-only SQL predicate for the current run's ordered handoffs."""
@@ -497,12 +506,14 @@ class PushDispatcher:
             .exists()
         )
 
-    async def reconcile(self, *, shutdown=False) -> None:
+    async def reconcile(self, *, shutdown=False) -> str | None:
+        """Return a bounded failure summary, without stopping at the first bad batch."""
         # A missed handoff is not permission to send history. A ready job
         # whose ticket was never presented is returned to manual review.
         # Advance even when one row cannot settle. Stop at this pass's high
         # water mark so new work cannot keep a shutdown scan open indefinitely.
         after = 0
+        failures = 0
         async with self.session() as db:
             if not shutdown:
                 await self.restore_deadlines(db)
@@ -516,9 +527,19 @@ class PushDispatcher:
                 break
             for bid in due:
                 if bid > last:
-                    return
-                await self._recover_due(bid, shutdown=shutdown)
+                    break
+                error = await self._recover_due(bid, shutdown=shutdown, summarize=True)
+                if error:
+                    failures += 1
+                    latest = f"批次 {bid}（{error}）"
             after = due[-1]
+
+        if not failures:
+            return None
+        summary = f"{failures} 个批次回收失败，最近失败的是{latest}"
+        if shutdown:
+            logger.warning("关闭时{}，保留待后续恢复", summary)
+        return summary
 
     async def _finalize_orphaned_aborted_batch(
         self, batch_id, *, staged_only=False, local_only=True
