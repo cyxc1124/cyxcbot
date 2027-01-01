@@ -143,6 +143,8 @@ SSE 接口为 `GET /api/v1/logs/stream`，与 OneBot 的 HTTP / WebSocket 接入
 
 OneBot 或官方 QQ 读取被引用消息失败时，日志保留平台、操作及可用的错误类别，省略协议端错误详情和被引用的消息正文。
 
+官方 QQ 接口调用可在 `DEBUG` 查看 API 名称，启动时省略服务地址。终端或文件设置为 `TRACE` 后，带跟踪标识的响应可查看 HTTP 状态码和跟踪标识的 SHA-256 前 12 位十六进制摘要。预签名上传地址和跟踪标识原文不会写入这两类日志。
+
 ## 开发约定
 
 提交前可运行 `./.venv/bin/python scripts/check_logging.py`。GitHub CI 同步检查运行时代码的直接输出、日志配置越界和直接记录敏感字段等问题。检查范围与局限见[测试说明](../development/testing#代码检查)。

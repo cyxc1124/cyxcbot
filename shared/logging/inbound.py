@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from nonebot.log import logger
@@ -150,6 +151,26 @@ def _normalize_inbound(record: Record) -> None:
     level.name, level.no, level.icon = target.name, target.no, target.icon
 
 
+def _omit_qq_api_urls(record: Record) -> None:
+    if record["name"] != "nonebot.utils":
+        return
+    message = record["message"]
+    if message.startswith("QQ | QQ api base url:"):
+        record["message"] = "QQ API 服务地址已省略"
+    elif message.startswith("QQ | Called API "):
+        # SDK 已将预签名地址拼入消息。格式变化时仍省略整段，只提取受控状态和跟踪摘要。
+        record["message"] = "QQ API 响应（地址已省略）"
+        status, _, trace = message.partition(" response ")[2].partition(
+            " with trace id "
+        )
+        if len(status) == 3 and status.isascii() and status.isdigit() and trace:
+            fingerprint = sha256(trace.encode(errors="replace")).hexdigest()[:12]
+            record["message"] = f"QQ API 响应 HTTP {status} 跟踪摘要={fingerprint}"
+    else:
+        return
+    record["exception"] = None
+
+
 def _omit_qq_auth_error(record: Record) -> None:
     # Webhook 首次获取身份及主动发送时，SDK 异常会跨过适配器，由 ASGI 或业务层记录。
     exc = record["exception"]
@@ -183,6 +204,7 @@ def install_inbound_log_policy() -> None:
 
     def patch(record: Record) -> None:
         _normalize_inbound(record)
+        _omit_qq_api_urls(record)
         _omit_qq_auth_error(record)
         if previous is not None:
             previous(record)
