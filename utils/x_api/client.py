@@ -299,28 +299,50 @@ class XApiClient:
             "media.fields": "url,preview_image_url,type,variants",
             "user.fields": "name,username",
         }
+
+        def unavailable(reason: str) -> None:
+            # 只用请求的数字 ID 定位，不回显响应错误对象或异常原文。
+            safe_id = (
+                tid if tid.isascii() and tid.isdecimal() and len(tid) <= 32 else "未知"
+            )
+            logger.warning("X API 拉取单条推文失败: tweet_id={} {}", safe_id, reason)
+
         try:
             async with self.session.get(
                 url, params=params, **self._request_kwargs()
             ) as response:
-                if response.status != 200:
-                    logger.warning(
-                        "X API 拉取单条推文失败: tweet_id={} HTTP {}",
-                        tid,
-                        response.status,
-                    )
-                    return None
+                status = response.status
+                if not isinstance(status, int) or not 100 <= status <= 599:
+                    return unavailable("响应格式异常，HTTP 状态无效")
+                if status != 200:
+                    if status == 429:
+                        return unavailable("HTTP 429 限流")
+                    if status in (403, 404, 410):
+                        return unavailable(f"HTTP {status} 内容不可用或无权访问")
+                    return unavailable(f"HTTP {status}")
                 payload = await response.json()
-        except Exception:
-            logger.opt(exception=True).error("X API 拉取单条推文异常: tweet_id={}", tid)
-            return None
+        except (aiohttp.ContentTypeError, ValueError) as exc:
+            return unavailable(f"响应格式异常 {type(exc).__name__}")
+        except (aiohttp.ClientError, OSError) as exc:
+            return unavailable(f"网络异常 {type(exc).__name__}")
+        except Exception as exc:
+            return unavailable(f"请求异常 {type(exc).__name__}")
 
-        if not isinstance(payload, dict):
-            return None
-        data = payload.get("data")
+        data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict) or not data.get("id"):
-            return None
+            if isinstance(payload, dict) and (
+                payload.get("errors") or payload.get("error")
+            ):
+                return unavailable("HTTP 200 内容不可用")
+            return unavailable("HTTP 200 响应格式异常，缺少推文 ID")
 
+        try:
+            return self._parse_single_tweet(data, payload)
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            return unavailable(f"HTTP 200 响应格式异常 {type(exc).__name__}")
+
+    @staticmethod
+    def _parse_single_tweet(data: dict, payload: dict) -> TweetItem:
         includes = (
             payload.get("includes") if isinstance(payload.get("includes"), dict) else {}
         )
