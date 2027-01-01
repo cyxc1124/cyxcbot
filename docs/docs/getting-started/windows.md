@@ -39,6 +39,7 @@ CI 在涉及代码、依赖或打包配置的 PR 上构建校验（纯文档及�
 
 ## 注意事项
 
+- Windows 包从解压目录下的 `_internal/plugins/` 发现业务模块。遇到“插件加载不完整”或“未发现业务插件”，请对照[插件启动日志](./local-dev#启动时检查插件)，核对版本并完整解压对应的 Release 包。
 - 当前源码构建的 Windows 包使用 Playwright 1.66.1，内置配套的完整 Chromium 161，用于动态截图和抖音扫码。升级时请用新包中的 `ms-playwright` 目录替换旧目录。该目录不含 headless shell 与 ffmpeg。
 - 数据文件默认保存在程序目录下的 `data/` 文件夹
 - 跨主机接入时按需放行 8080（OneBot / 官方 QQ Webhook）与 8081（Web Admin）端口；官方回调还需公网 HTTPS 转发

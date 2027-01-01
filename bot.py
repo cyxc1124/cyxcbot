@@ -1,6 +1,5 @@
 import logging
 import os
-import pkgutil
 import sys
 from pathlib import Path
 
@@ -214,6 +213,10 @@ with logger.contextualize(
         alembic_version_locations=_migrations_dir,
     )
 
+from shared.logging.inbound import install_inbound_log_policy, mark_websocket_shutdown
+
+install_inbound_log_policy()
+
 nonebot.load_plugin("nonebot_plugin_orm")
 from nonebot_plugin_orm.utils import LoguruHandler as ORMLoguruHandler
 
@@ -235,10 +238,6 @@ logger.info("终端日志级别: {}", _terminal_level)
 # 记录启动配置（在 NoneBot 初始化之后）
 log_startup_config()
 
-from shared.logging.inbound import install_inbound_log_policy, mark_websocket_shutdown
-
-install_inbound_log_policy()
-
 # 配置控制台适配器为无头模式
 nonebot.get_driver().config.console_headless_mode = True
 
@@ -248,22 +247,14 @@ driver.register_adapter(ConsoleAdapter)
 driver.register_adapter(OneBotAdapter)
 driver.register_adapter(OfficialQQAdapter)
 
-# 加载插件
+from shared.logging.plugin_loading import import_error_detail, load_runtime_plugins
+
 try:
-    nonebot.load_builtin_plugins("echo")  # 内置插件
-    if getattr(sys, "frozen", False):
-        # PyInstaller 下插件在 _MEIPASS/plugins；load_plugins(绝对路径) 会被
-        # nonebot 相对 CWD 转成 _internal.plugins.*，故按模块名显式加载。
-        _plugins_dir = Path(sys._MEIPASS) / "plugins"
-        for _module in pkgutil.iter_modules([str(_plugins_dir)]):
-            if not _module.name.startswith("_"):
-                nonebot.load_plugin(f"plugins.{_module.name}")
-    else:
-        nonebot.load_plugins("plugins")
-    logger.info("插件加载完成")
-except Exception:
-    logger.opt(exception=True).error("插件加载失败")
-    raise
+    load_runtime_plugins(_app_base if getattr(sys, "frozen", False) else None)
+except Exception as exc:
+    # 插件发现或注册本身中断时仍终止启动，避免未处理异常再次在 stderr 展开。
+    logger.error("插件加载中断（{}）", import_error_detail(exc))
+    raise SystemExit(1) from None
 
 # NoneBot 逆序执行关闭钩子，在协议适配器拆除连接前标记停机。
 driver.on_shutdown(mark_websocket_shutdown)
