@@ -9,7 +9,7 @@
 - 匹配日志在 DEBUG 级别记录用户 ID 和链接数，省略分享文案与链接原文。短链失败时记录 HTTP 状态、超时时长或异常类型，省略短链、跳转地址与异常原文。
 - 须先开启该会话的「群消息」/「好友消息」总开关。官方 QQ 缓存会话即使没有 OneBot 连接也可配置；OneBot 列表不可用或不完整时，数字 QQ 策略只读，未知 OpenID 不可配置。
 - 多个页面同时获取登录二维码时，以最后发起的请求为准。已过期的请求只释放自己的浏览器。
-- Cookie 独立于 B 站（抖音 → 账号）；**非硬性必填**，对齐 douyin-downloader：缺省仅 warning，仍尝试游客态；建议配置 `ttwid` / `odin_tt` / `passport_csrf_token` / `UIFID`（`msToken` 可缺省自动生成）。详情接口经 Argus 网关，缺 `UIFID` 会 403。
+- Cookie 独立于 B 站（抖音 → 账号）；**非硬性必填**，缺少必要字段时仍尝试游客解析，同一次缺失期间只提示一次。配置完整后再次缺失可重新提示；建议配置 `ttwid` / `odin_tt` / `passport_csrf_token` / `UIFID`（`msToken` 可缺省自动生成）。详情接口经 Argus 网关，缺 `UIFID` 会 403。
 - 支持 `aweme_type` 视频（0/4）与图集（2/68）；Live Photo 取 `images[].video.play_addr` 以视频发送
 - 每个图集只尝试下载最前面的 3 段实况视频。超出的实况不下载，在文案中提示剩余数量和原作品入口。
 - 文案模板键：`link_template_douyin`（占位符：`{video}` `{title}` `{author}` `{url}` `{aweme_id}`；`{video}` 会将已下载的图片和视频展开一次）

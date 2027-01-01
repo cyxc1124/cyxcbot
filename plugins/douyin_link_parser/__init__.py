@@ -40,6 +40,7 @@ from utils.douyin_api import (
     DouyinResolveError,
     extract_douyin_urls,
     resolve_and_download,
+    validate_cookie_header,
 )
 
 from .config import Config, get_config, reload_config
@@ -65,6 +66,18 @@ private_douyin_link_parser = on_message(priority=4, block=False)
 _PIPELINE_LIMIT = 2
 _PIPELINE_SEM = asyncio.Semaphore(_PIPELINE_LIMIT)
 _SEND_SEM = asyncio.Semaphore(1)
+_guest_notified = False
+
+
+def _note_cookie_status(cookie: str, *, notify: bool = True) -> None:
+    global _guest_notified
+    if validate_cookie_header(cookie):
+        _guest_notified = False
+    elif notify and not _guest_notified:
+        _guest_notified = True
+        logger.warning(
+            "抖音链接解析：Cookie 缺失或不完整，将尝试游客解析。可在「抖音 → 账号」配置登录态。"
+        )
 
 
 async def _handle_douyin_link_message(bot: Bot, event: Event) -> None:
@@ -98,9 +111,7 @@ async def _handle_douyin_link_message(bot: Bot, event: Event) -> None:
     if not urls:
         return
 
-    if not config.douyin_cookie:
-        # 对齐 douyin-downloader：无 Cookie 仅警告，仍尝试游客态解析
-        logger.warning("抖音链接解析：未配置 Cookie，将继续尝试（失败率可能较高）")
+    _note_cookie_status(config.douyin_cookie)
 
     logger.debug("抖音链接解析：匹配链接 user={} count={}", user_id, len(urls))
 
@@ -231,6 +242,7 @@ async def handle_private_douyin_link(bot: Bot, event: Event):
 async def _on_config_reload(_snapshot) -> None:
     reload_config()
     config = get_config()
+    _note_cookie_status(config.douyin_cookie, notify=False)
     logger.info(
         "抖音链接解析: 配置已热重载, Cookie={}",
         "已配置" if config.douyin_cookie else "未配置",
@@ -252,7 +264,4 @@ async def _douyin_link_parser_startup() -> None:
     _register_config_reload()
     config = get_config()
     logger.info("抖音链接解析插件已就绪")
-    if not config.douyin_cookie:
-        logger.warning(
-            "抖音链接解析: 未配置 Cookie，将以游客态尝试；建议在设置中配置以提高成功率"
-        )
+    _note_cookie_status(config.douyin_cookie)
