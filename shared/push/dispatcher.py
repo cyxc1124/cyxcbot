@@ -368,19 +368,25 @@ class PushDispatcher:
         first_failure = last_warning = 0.0
         while not self._closing:
             try:
-                await self.reconcile()
+                failure = await self.reconcile()
             except Exception as exc:
+                failure = type(exc).__name__
+                if not failures:
+                    logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
+            else:
+                if failure and not failures:
+                    logger.warning("未结推送任务巡检异常，{}，稍后重试", failure)
+            if failure:
                 failures += 1
                 now = monotonic()
                 if failures == 1:
                     first_failure = last_warning = now
-                    logger.opt(exception=True).warning("无法检查未结推送任务，稍后重试")
                 elif now - last_warning >= _SWEEP_WARNING_INTERVAL:
                     last_warning = now
                     logger.warning(
-                        "未结推送任务巡检连续失败 {} 次，最近异常为 {}",
+                        "未结推送任务巡检连续失败 {} 次，最近一轮为 {}",
                         failures,
-                        type(exc).__name__,
+                        failure,
                     )
             else:
                 if failures:
@@ -392,7 +398,9 @@ class PushDispatcher:
                     failures = 0
             await asyncio.sleep(3)
 
-    async def restore_deadlines(self, session: AsyncSession) -> None:
+    async def restore_deadlines(
+        self, session: AsyncSession, *, sweeping: bool = False
+    ) -> None:
         """Republish committed cutoffs even if the original commit reply was lost."""
         job = PushDispatchJob
         rows = await session.execute(
@@ -402,7 +410,16 @@ class PushDispatcher:
                 job.auto_deadline_at.is_not(None),
             )
         )
-        self.tighten_deadlines({batch_id: deadline for batch_id, deadline in rows})
+        deadlines = {}
+        for bid, deadline in rows:
+            if sweeping:
+                # 到期任务由本轮 due_jobs 按回执租约回收，避免再启动零延时回收。
+                # 活跃执行者仍需独立记录截止，不能接管尚在等待的回执。
+                active = self._active_batches.get(bid)
+                if not (active and active.claim) and ensure_utc(deadline) <= utcnow():
+                    continue
+            deadlines[bid] = deadline
+        self.tighten_deadlines(deadlines)
 
     def _cancel_deadline(self, bid):
         timer = self._deadlines.pop(bid, None)
@@ -477,17 +494,20 @@ class PushDispatcher:
                 "记录批次 {} 截止失败，结算时重试", claim.batch_id
             )
 
-    async def _recover_due(self, bid, *, shutdown=False):
+    async def _recover_due(self, bid, *, shutdown=False, summarize=False) -> str | None:
         try:
             # Recovery revokes the old worker, which can cancel its own last
             # read. Finish the local settlement transaction before propagating it.
             await finish_handoff(
                 self._finalize_orphaned_aborted_batch(bid, staged_only=shutdown)
             )
-        except Exception:
+        except Exception as exc:
+            if summarize:
+                return type(exc).__name__
             logger.opt(exception=True).warning(
                 "回收推送批次 {} 失败，保留待后续恢复", bid
             )
+        return None
 
     def awaiting_predecessor(self, now: datetime):
         """Read-only SQL predicate for the current run's ordered handoffs."""
@@ -497,28 +517,49 @@ class PushDispatcher:
             .exists()
         )
 
-    async def reconcile(self, *, shutdown=False) -> None:
+    async def reconcile(self, *, shutdown=False) -> str | None:
+        """Return a bounded failure summary, without stopping at the first bad batch."""
         # A missed handoff is not permission to send history. A ready job
         # whose ticket was never presented is returned to manual review.
         # Advance even when one row cannot settle. Stop at this pass's high
         # water mark so new work cannot keep a shutdown scan open indefinitely.
         after = 0
+        failures = 0
         async with self.session() as db:
             if not shutdown:
-                await self.restore_deadlines(db)
+                await self.restore_deadlines(db, sweeping=True)
             last = await db.scalar(select(func.max(PushDispatchJob.batch_id))) or 0
-        while after < last:
-            async with self.session() as db:
-                due = await outbox.due_jobs(
-                    db, self._run_id, shutdown=shutdown, after_id=after
-                )
-            if not due:
-                break
-            for bid in due:
-                if bid > last:
-                    return
-                await self._recover_due(bid, shutdown=shutdown)
-            after = due[-1]
+        summary = None
+        try:
+            while after < last:
+                async with self.session() as db:
+                    due = await outbox.due_jobs(
+                        db, self._run_id, shutdown=shutdown, after_id=after
+                    )
+                if not due:
+                    break
+                for bid in due:
+                    if bid > last:
+                        break
+                    error = await self._recover_due(
+                        bid, shutdown=shutdown, summarize=True
+                    )
+                    if error:
+                        failures += 1
+                        summary = f"{failures} 个批次回收失败，最近失败的是批次 {bid}（{error}）"
+                after = due[-1]
+        except (Exception, asyncio.CancelledError) as exc:
+            if not summary:
+                raise
+            summary += f"，后续扫描中断（{type(exc).__name__}）"
+            # A cancelled or closing scan has no next sweep to report its progress.
+            if shutdown or isinstance(exc, asyncio.CancelledError):
+                logger.warning("{}，保留待后续恢复", summary)
+                raise
+
+        if shutdown and summary:
+            logger.warning("关闭时{}，保留待后续恢复", summary)
+        return summary
 
     async def _finalize_orphaned_aborted_batch(
         self, batch_id, *, staged_only=False, local_only=True
