@@ -159,7 +159,7 @@ export function PrivatePage() {
 
   if (tab === 'message' && loading && users.length === 0 && !error) return <PageLoading />
 
-  const busy = togglingId !== null
+  const busy = loading || togglingId !== null
   const policyEditable = friendListAvailable
 
   return (

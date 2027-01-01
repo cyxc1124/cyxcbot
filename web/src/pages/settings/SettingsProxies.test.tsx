@@ -73,6 +73,24 @@ describe('shared proxies page', () => {
     expect(output.match(/aria-expanded="false"/g)).toHaveLength(2)
   })
 
+  it('keeps a newer edit when a different card returns an older list', () => {
+    const [first, second] = cards()
+    const changed = { ...hk, host: 'new.invalid' }
+    const changedLocal = { ...local, port: 8000 }
+    second.onProxiesChange({ id: local.id, proxies: [changed, changedLocal] })
+    first.onProxiesChange({ id: hk.id, proxies: [changed, local] })
+    expect(settings.proxies).toEqual([changed, changedLocal])
+  })
+
+  it('removes just the deleted proxy even when the response missed a creation', () => {
+    const [, second] = cards()
+    ;(elements(renderPage()).find(item => item.children === '添加代理')!.onClick as () => void)()
+    const created = { ...local, id: 'p3' }
+    cards()[2].onProxiesChange({ id: 'p3', proxies: [hk, created] })
+    second.onProxiesChange({ id: null, proxies: [hk] })
+    expect(settings.proxies).toEqual([hk, created])
+  })
+
   it('passes each card only the features that use it', () => {
     const [first, second] = cards()
     expect(first.usages.map((usage) => usage.label)).toEqual(['X（推文订阅、链接解析）', 'AI 图片检测 · 视觉模型「GPT」'])

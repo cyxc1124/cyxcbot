@@ -1,3 +1,4 @@
+import { decimalInteger } from '../utils/decimalInteger'
 import { fieldsChanged } from '../utils/formChanges'
 import { useCallback, useMemo, useState, type FormEvent } from 'react'
 import {
@@ -125,7 +126,7 @@ export function useRustRconBindings() {
       event.preventDefault()
       const alias = form.alias.trim()
       const host = form.host.trim()
-      const port = Number.parseInt(form.port, 10)
+      const port = decimalInteger(form.port)
       const name = form.name.trim()
 
       if (!alias) {
@@ -137,7 +138,7 @@ export function useRustRconBindings() {
         return
       }
       if (!Number.isFinite(port) || port < 1 || port > 65535) {
-        setSaveError('端口必须在 1–65535 之间')
+        setSaveError('端口须为 1–65535 的十进制整数')
         return
       }
       if (!editingId && !form.password.trim()) {

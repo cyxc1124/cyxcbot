@@ -64,9 +64,6 @@ describe('AI image detection sources', () => {
     submit()
     expect(savePartial).toHaveBeenCalledWith({
       ai_image_local_c2pa_enabled: false,
-      ai_image_openai_c2pa_enabled: true,
-      ai_image_openai_synthid_enabled: true,
-      ai_image_openai_proxy_id: '',
     })
   })
 
@@ -78,9 +75,7 @@ describe('AI image detection sources', () => {
     submit()
     expect(savePartial).toHaveBeenCalledWith({
       ai_image_local_c2pa_enabled: false,
-      ai_image_openai_c2pa_enabled: true,
       ai_image_openai_synthid_enabled: false,
-      ai_image_openai_proxy_id: '',
       ai_image_openai_api_key: 'sk-test-only',
     })
   })

@@ -1,7 +1,7 @@
 import { SaveActions } from '../../components/SaveActions'
 import { useId, useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
-import { fieldsChanged } from '../../utils/formChanges'
+import { changedFields, fieldsChanged } from '../../utils/formChanges'
 import { Link } from 'react-router-dom'
 import type { Settings } from '../../api/types'
 import { ConfirmButton } from '../../components/ConfirmButton'
@@ -76,11 +76,12 @@ export function SettingsAiImageSourcesPage() {
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
     if (!dirty || disabled) return
+    const changes = changedFields(sources, savedSources)
     void savePartial({
-      ai_image_local_c2pa_enabled: sources.local,
-      ai_image_openai_c2pa_enabled: sources.openaiC2pa,
-      ai_image_openai_synthid_enabled: sources.synthid,
-      ai_image_openai_proxy_id: sources.proxyId,
+      ...('local' in changes && { ai_image_local_c2pa_enabled: sources.local }),
+      ...('openaiC2pa' in changes && { ai_image_openai_c2pa_enabled: sources.openaiC2pa }),
+      ...('synthid' in changes && { ai_image_openai_synthid_enabled: sources.synthid }),
+      ...('proxyId' in changes && { ai_image_openai_proxy_id: sources.proxyId }),
       ...(openaiApiKey.trim() ? { ai_image_openai_api_key: openaiApiKey.trim() } : {}),
     })
   }

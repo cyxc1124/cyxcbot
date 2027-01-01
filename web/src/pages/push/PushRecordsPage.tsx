@@ -1,3 +1,4 @@
+import { PendingFilters } from './PendingFilters'
 import { useListState, useListScroll } from '../../hooks/useListState'
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
@@ -40,8 +41,9 @@ export function PushRecordsPage() {
   const [triggerMode, setTriggerMode] = useListState('records:triggerMode', '')
   const [outcome, setOutcome] = useListState('records:outcome', '')
   const [category, setCategory] = useListState<PushCategory>('records:category', 'all')
-  const [searchInput, setSearchInput] = useListState('records:searchInput', '')
   const [appliedSearch, setAppliedSearch] = useListState('records:appliedSearch', '')
+  const [searchInput, setSearchInput] = useState(appliedSearch)
+  const filtersPending = searchInput.trim() !== appliedSearch
   useListScroll('records')
   const [page, setPage] = useListState('records:page', 1)
 
@@ -68,7 +70,7 @@ export function PushRecordsPage() {
     detailRequest.current = null
     setLoadingRecordId(null)
   }, [])
-  useLayoutEffect(() => cancelDetail, [triggerMode, outcome, category, appliedSearch, page, cancelDetail])
+  useLayoutEffect(() => cancelDetail, [triggerMode, outcome, category, appliedSearch, filtersPending, page, cancelDetail])
   useLayoutEffect(() => {
     if (detailRequest.current && !detailRequest.current.current()) cancelDetail()
   }, [data, cancelDetail])
@@ -81,12 +83,13 @@ export function PushRecordsPage() {
   const handleSearch = (event: FormEvent) => {
     event.preventDefault()
     cancelDetail()
+    setSearchInput(searchInput.trim())
     setAppliedSearch(searchInput.trim())
     setPage(1)
   }
 
   const openReRelease = async (recordId: number, id: number | null) => {
-    if (!id || action.pending) return
+    if (!id || action.pending || filtersPending) return
     cancelDetail()
     const history = recordHistory(data, id)
     const listedVersion = data?.items.find(row => row.id === recordId)?.queue_item_version
@@ -285,6 +288,10 @@ export function PushRecordsPage() {
         </div>
       </form>
 
+      {filtersPending && (
+        <PendingFilters search={appliedSearch} onRestore={() => setSearchInput(appliedSearch)} />
+      )}
+
       {loading && <PageLoading />}
 
       {data && !listFailed && records.length === 0 ? (
@@ -353,7 +360,7 @@ export function PushRecordsPage() {
                       <button
                         type="button"
                         className="btn-primary btn-compact"
-                        disabled={listFailed || !settings || !!action.pending || loadingRecordId === rec.id}
+                        disabled={filtersPending || listFailed || !settings || !!action.pending || loadingRecordId === rec.id}
                         aria-busy={loadingRecordId === rec.id}
                         onClick={() => void openReRelease(rec.id, rec.queue_item_id)}
                       >

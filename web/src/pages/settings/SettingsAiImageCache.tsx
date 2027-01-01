@@ -24,6 +24,7 @@ export function SettingsAiImageCachePage() {
   const [error, setError] = useState('')
   const [confirmClear, setConfirmClear] = useState(false)
   const [clearing, setClearing] = useState(false)
+  const [trimming, setTrimming] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -81,39 +82,40 @@ export function SettingsAiImageCachePage() {
         </p>
       </div>
 
-      <AiImageCacheSettingsCard onSaved={() => void load()} />
+      <AiImageCacheSettingsCard onSaved={load} onTrimming={setTrimming} />
 
-      {error && <LoadErrorBanner message={error} onRetry={() => void load()} />}
+      <fieldset disabled={trimming} aria-busy={trimming} className="min-w-0 space-y-4">
+        {error && <LoadErrorBanner message={error} onRetry={() => void load()} />}
 
-      {data && data.items.length === 0 ? (
-        <div className="card py-8 text-center text-sm text-muted-foreground">
-          还没有缓存的检测结果。有人引用图片发送触发词并完成检测后，结果会出现在这里。
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {total > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <h3 className="section-title">缓存记录</h3>
-                <span className="count-chip">{total}</span>
+        {data && data.items.length === 0 ? (
+          <div className="card py-8 text-center text-sm text-muted-foreground">
+            还没有缓存的检测结果。有人引用图片发送触发词并完成检测后，结果会出现在这里。
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {total > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="section-title">缓存记录</h3>
+                  <span className="count-chip">{total}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+                  disabled={clearing}
+                  onClick={() => setConfirmClear(true)}
+                >
+                  清空全部缓存
+                </button>
               </div>
-              <button
-                type="button"
-                className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
-                disabled={clearing}
-                onClick={() => setConfirmClear(true)}
-              >
-                清空全部缓存
-              </button>
-            </div>
-          )}
-          {data?.items.map((entry) => (
-            <AiImageCacheCard key={entry.id} entry={entry} onSaved={replace} onDeleted={() => void load()} />
-          ))}
-        </div>
-      )}
+            )}
+            {data?.items.map((entry) => (
+              <AiImageCacheCard key={entry.id} entry={entry} onSaved={replace} onDeleted={() => void load()} />
+            ))}
+          </div>
+        )}
 
-      {total > 0 && (
+        {total > 0 && (
           <Pagination
             page={page}
             pageSize={PAGE_SIZE}
@@ -124,7 +126,8 @@ export function SettingsAiImageCachePage() {
               action: () => setPage(next),
             })}
           />
-      )}
+        )}
+      </fieldset>
 
       <ConfirmDialog
         open={confirmClear}

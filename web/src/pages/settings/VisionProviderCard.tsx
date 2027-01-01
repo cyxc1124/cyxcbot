@@ -1,7 +1,7 @@
 import { SaveActions } from '../../components/SaveActions'
 import { useRef, useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
-import { fieldsChanged } from '../../utils/formChanges'
+import { changedFields, fieldsChanged } from '../../utils/formChanges'
 import {
   createVisionProvider,
   deleteVisionProvider,
@@ -147,9 +147,18 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
     setSaveError('')
     setBusy('save')
     try {
-      const result = provider
-        ? await updateVisionProvider(provider.id, providerChanges(draft))
-        : await createVisionProvider(providerInput(draft))
+      let result: VisionProvidersResult
+      if (provider) {
+        const input = providerChanges(draft)
+        const changes = changedFields(input, providerChanges(draftFromProvider(provider)))
+        if (input.api_key) {
+          const { api_type, base_url, proxy_id } = input
+          Object.assign(changes, { api_type, base_url, proxy_id })
+        }
+        result = await updateVisionProvider(provider.id, changes)
+      } else {
+        result = await createVisionProvider(providerInput(draft))
+      }
       const saved = result.providers.find((item) => item.id === result.id)
       if (saved) update(draftFromProvider(saved))
       setExpanded(false)
