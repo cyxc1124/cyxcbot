@@ -52,10 +52,12 @@ function renderPolicy(
     return [value, vi.fn()]
   })
   vi.mocked(updateGroupStatusPolicy).mockResolvedValue({
+    revision: 0,
     restrict, enabled_group_ids: enabledIds, groups, display, group_list_available: available,
     onebot_list_status: available ? 'ok' : 'offline',
   })
   vi.mocked(updatePrivateStatusPolicy).mockResolvedValue({
+    revision: 0,
     restrict, enabled_user_ids: enabledIds, users, display, friend_list_available: available,
     onebot_list_status: available ? 'ok' : 'offline',
   })
@@ -97,6 +99,7 @@ describe.each(['group', 'friend'] as const)('official %s status policy', (scope)
     await Promise.resolve()
     const update = scope === 'group' ? updateGroupStatusPolicy : updatePrivateStatusPolicy
     expect(update).toHaveBeenCalledWith({
+      revision: 0,
       restrict: true,
       [scope === 'group' ? 'enabled_group_ids' : 'enabled_user_ids']: ['official'],
     })

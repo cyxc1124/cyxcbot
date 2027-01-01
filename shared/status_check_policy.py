@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 
+class StatusPolicyConflict(Exception):
+    """The status allowlist changed since the caller loaded it."""
+
+
 def is_status_check_enabled_for_group(
     group_id: str,
     *,

@@ -3,6 +3,7 @@ import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../hooks/useMountAsync'
 import { createRetryHandler } from '../utils/retryLoad'
 import {
+  ApiClientError,
   getGroupStatusPolicy,
   getPrivateStatusPolicy,
   updateGroupStatusPolicy,
@@ -46,7 +47,7 @@ function DisplayOptionsCard({
 }: {
   display: StatusCheckDisplayOptions
   disabled: boolean
-  onChange: (next: StatusCheckDisplayOptions) => void
+  onChange: (key: keyof StatusCheckDisplayOptions, checked: boolean) => void
 }) {
   return (
     <div className="card space-y-4">
@@ -64,7 +65,7 @@ function DisplayOptionsCard({
           <ToggleSwitch
             checked={display.show_detailed}
             disabled={disabled}
-            onChange={(checked) => onChange({ ...display, show_detailed: checked })}
+            onChange={(checked) => onChange('show_detailed', checked)}
           />
         </div>
         <div className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
@@ -72,7 +73,7 @@ function DisplayOptionsCard({
           <ToggleSwitch
             checked={display.show_uptime}
             disabled={disabled}
-            onChange={(checked) => onChange({ ...display, show_uptime: checked })}
+            onChange={(checked) => onChange('show_uptime', checked)}
           />
         </div>
         <div className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
@@ -80,7 +81,7 @@ function DisplayOptionsCard({
           <ToggleSwitch
             checked={display.show_memory}
             disabled={disabled}
-            onChange={(checked) => onChange({ ...display, show_memory: checked })}
+            onChange={(checked) => onChange('show_memory', checked)}
           />
         </div>
       </div>
@@ -107,6 +108,7 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
   const savingRef = useRef(false)
   const [listAvailable, setListAvailable] = useState(true)
   const [onebotListStatus, setOnebotListStatus] = useState<OneBotListStatus>('ok')
+  const [revision, setRevision] = useState(0)
 
   const items = isGroup
     ? groups.map((g) => ({ id: g.group_id, name: g.group_name, extra: g.member_count, source: g.source }))
@@ -114,25 +116,33 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
 
   const allIds = items.map((item) => item.id)
 
+  const applyGroupResponse = useCallback((data: Awaited<ReturnType<typeof getGroupStatusPolicy>>) => {
+    setGroups(data.groups)
+    setRevision(data.revision)
+    setRestrict(data.restrict)
+    setEnabledIds(data.enabled_group_ids)
+    setDisplay(data.display)
+    setListAvailable(data.group_list_available)
+    setOnebotListStatus(data.onebot_list_status ?? (data.group_list_available ? 'ok' : 'incomplete'))
+  }, [])
+
+  const applyFriendResponse = useCallback((data: Awaited<ReturnType<typeof getPrivateStatusPolicy>>) => {
+    setFriends(data.users)
+    setRevision(data.revision)
+    setRestrict(data.restrict)
+    setEnabledIds(data.enabled_user_ids)
+    setDisplay(data.display)
+    setListAvailable(data.friend_list_available)
+    setOnebotListStatus(data.onebot_list_status ?? (data.friend_list_available ? 'ok' : 'incomplete'))
+  }, [])
+
   const load = useCallback(async () => {
     try {
       await pendingSave?.catch(() => {})
       if (isGroup) {
-        const data = await getGroupStatusPolicy()
-        setGroups(data.groups)
-        setRestrict(data.restrict)
-        setEnabledIds(data.enabled_group_ids)
-        setDisplay(data.display)
-        setListAvailable(data.group_list_available)
-        setOnebotListStatus(data.onebot_list_status ?? (data.group_list_available ? 'ok' : 'incomplete'))
+        applyGroupResponse(await getGroupStatusPolicy())
       } else {
-        const data = await getPrivateStatusPolicy()
-        setFriends(data.users)
-        setRestrict(data.restrict)
-        setEnabledIds(data.enabled_user_ids)
-        setDisplay(data.display)
-        setListAvailable(data.friend_list_available)
-        setOnebotListStatus(data.onebot_list_status ?? (data.friend_list_available ? 'ok' : 'incomplete'))
+        applyFriendResponse(await getPrivateStatusPolicy())
       }
       setError('')
     } catch (err) {
@@ -140,128 +150,67 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
     } finally {
       setLoading(false)
     }
-  }, [isGroup, setLoading])
+  }, [isGroup, setLoading, applyGroupResponse, applyFriendResponse])
 
   const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load, setLoading])
 
   useMountAsync(load)
 
-  const applyGroupResponse = (data: Awaited<ReturnType<typeof getGroupStatusPolicy>>) => {
-    setGroups(data.groups)
-    setRestrict(data.restrict)
-    setEnabledIds(data.enabled_group_ids)
-    setDisplay(data.display)
-    setListAvailable(data.group_list_available)
-    setOnebotListStatus(data.onebot_list_status ?? (data.group_list_available ? 'ok' : 'incomplete'))
-  }
-
-  const applyFriendResponse = (data: Awaited<ReturnType<typeof getPrivateStatusPolicy>>) => {
-    setFriends(data.users)
-    setRestrict(data.restrict)
-    setEnabledIds(data.enabled_user_ids)
-    setDisplay(data.display)
-    setListAvailable(data.friend_list_available)
-    setOnebotListStatus(data.onebot_list_status ?? (data.friend_list_available ? 'ok' : 'incomplete'))
-  }
-
-  const handleToggle = async (itemId: string, enabled: boolean) => {
-    const next = computePolicyAfterToggle(itemId, enabled, allIds, restrict, enabledIds, listAvailable)
-
-    const prevRestrict = restrict
-    const prevEnabledIds = enabledIds
+  const saveAccess = async (next: ReturnType<typeof computePolicyAfterToggle>, success?: string) => {
     if (savingRef.current || pendingSave) return
     savingRef.current = true
-
     setRestrict(next.restrict)
     setEnabledIds(next.enabled_ids)
     setBusy(true)
 
     try {
       if (isGroup) {
-        const updated = await saveStatusPolicy(updateGroupStatusPolicy({
+        applyGroupResponse(await saveStatusPolicy(updateGroupStatusPolicy({
+          revision,
           restrict: next.restrict,
           enabled_group_ids: next.enabled_ids,
-        }))
-        applyGroupResponse(updated)
+        })))
       } else {
-        const updated = await saveStatusPolicy(updatePrivateStatusPolicy({
+        applyFriendResponse(await saveStatusPolicy(updatePrivateStatusPolicy({
+          revision,
           restrict: next.restrict,
           enabled_user_ids: next.enabled_ids,
-        }))
-        applyFriendResponse(updated)
+        })))
       }
+      if (success) showToast('success', success)
     } catch (err) {
-      setRestrict(prevRestrict)
-      setEnabledIds(prevEnabledIds)
+      setRestrict(restrict)
+      setEnabledIds(enabledIds)
       showToast('error', err instanceof Error ? err.message : '保存失败')
+      if (err instanceof ApiClientError && err.status === 409) await load()
     } finally {
       savingRef.current = false
       setBusy(false)
     }
   }
 
-  const handleToggleAll = async (enabled: boolean) => {
+  const handleToggle = (itemId: string, enabled: boolean) =>
+    saveAccess(computePolicyAfterToggle(itemId, enabled, allIds, restrict, enabledIds, listAvailable))
+
+  const handleToggleAll = (enabled: boolean) => saveAccess(
+    computeToggleAllPolicy(enabled),
+    `已${enabled ? '启用' : '关闭'}全部${isGroup ? '群组' : '好友'}`,
+  )
+
+  const handleDisplayChange = async (key: keyof StatusCheckDisplayOptions, checked: boolean) => {
     if (savingRef.current || pendingSave) return
     savingRef.current = true
-
-    const next = computeToggleAllPolicy(enabled)
-
-    const prevRestrict = restrict
-    const prevEnabledIds = enabledIds
-    setRestrict(next.restrict)
-    setEnabledIds(next.enabled_ids)
-    setBusy(true)
-
-    try {
-      if (isGroup) {
-        const updated = await saveStatusPolicy(updateGroupStatusPolicy({
-          restrict: next.restrict,
-          enabled_group_ids: next.enabled_ids,
-        }))
-        applyGroupResponse(updated)
-      } else {
-        const updated = await saveStatusPolicy(updatePrivateStatusPolicy({
-          restrict: next.restrict,
-          enabled_user_ids: next.enabled_ids,
-        }))
-        applyFriendResponse(updated)
-      }
-      showToast('success', enabled ? `已启用全部${isGroup ? '群组' : '好友'}` : `已关闭全部${isGroup ? '群组' : '好友'}`)
-    } catch (err) {
-      setRestrict(prevRestrict)
-      setEnabledIds(prevEnabledIds)
-      showToast('error', err instanceof Error ? err.message : '保存失败')
-    } finally {
-      savingRef.current = false
-      setBusy(false)
-    }
-  }
-
-  const handleDisplayChange = async (next: StatusCheckDisplayOptions) => {
-    if (savingRef.current || pendingSave) return
-    savingRef.current = true
-
-    const prev = display
-    setDisplay(next)
+    const patch = { [key]: checked }
+    setDisplay({ ...display, ...patch })
     setBusy(true)
     try {
       if (isGroup) {
-        const updated = await saveStatusPolicy(updateGroupStatusPolicy({
-          restrict,
-          enabled_group_ids: enabledIds,
-          display: next,
-        }))
-        applyGroupResponse(updated)
+        applyGroupResponse(await saveStatusPolicy(updateGroupStatusPolicy({ display: patch })))
       } else {
-        const updated = await saveStatusPolicy(updatePrivateStatusPolicy({
-          restrict,
-          enabled_user_ids: enabledIds,
-          display: next,
-        }))
-        applyFriendResponse(updated)
+        applyFriendResponse(await saveStatusPolicy(updatePrivateStatusPolicy({ display: patch })))
       }
     } catch (err) {
-      setDisplay(prev)
+      setDisplay(display)
       showToast('error', err instanceof Error ? err.message : '保存失败')
     } finally {
       savingRef.current = false
@@ -280,7 +229,7 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
       <DisplayOptionsCard
         display={display}
         disabled={busy}
-        onChange={(next) => void handleDisplayChange(next)}
+        onChange={(key, checked) => void handleDisplayChange(key, checked)}
       />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
