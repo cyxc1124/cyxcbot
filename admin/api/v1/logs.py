@@ -35,14 +35,14 @@ def _serialize(entries: list[LogEntry]) -> list[LogEntryResponse]:
 def _catch_up_entries(
     hub: LogBroadcastHub,
     *,
-    sent: set[int],
+    after_id: int,
     limit: int,
     min_level: str,
 ) -> list[LogEntry]:
     return [
         entry
         for entry in hub.recent(limit=limit, min_level=min_level)
-        if entry.entry_id not in sent
+        if entry.entry_id > after_id
     ]
 
 
@@ -64,35 +64,37 @@ async def recent_logs(
 async def _stream_logs(min_level: str) -> AsyncGenerator[dict[str, Any]]:
     hub = get_log_hub()
     threshold = min_level.upper()
-    sent: set[int] = set()
+    # The hub assigns IDs and appends to history and subscriber queues under
+    # the same lock. Both sources are ordered, even when levels skip IDs.
+    last_id = 0
 
     # Replay before subscribing so a slow history download cannot fill the live queue.
     for _ in range(1 + MAX_BUFFER_CATCH_UP_PASSES):
         catch_up = _catch_up_entries(
-            hub, sent=sent, limit=MAX_HISTORY, min_level=min_level
+            hub, after_id=last_id, limit=MAX_HISTORY, min_level=min_level
         )
         if not catch_up:
             break
         for entry in catch_up:
-            sent.add(entry.entry_id)
+            last_id = entry.entry_id
             yield entry.to_dict()
 
     queue = hub.subscribe(min_level=min_level)
     try:
         for _ in range(MAX_HANDOFF_PASSES):
             catch_up = _catch_up_entries(
-                hub, sent=sent, limit=MAX_HISTORY, min_level=min_level
+                hub, after_id=last_id, limit=MAX_HISTORY, min_level=min_level
             )
             progressed = False
             for entry in catch_up:
                 if not hub.is_subscribed(queue):
                     return
-                sent.add(entry.entry_id)
+                last_id = entry.entry_id
                 yield entry.to_dict()
                 progressed = True
 
-            # Merge queued entries with the ring delta before entering the live loop.
-            while True:
+            # Each yield can refill the queue. Only drain this pass's backlog.
+            for _ in range(queue.qsize()):
                 try:
                     entry = queue.get_nowait()
                 except asyncio.QueueEmpty:
@@ -101,27 +103,25 @@ async def _stream_logs(min_level: str) -> AsyncGenerator[dict[str, Any]]:
                     return
                 if not _level_gte(entry.level, threshold):
                     continue
-                if entry.entry_id in sent:
+                if entry.entry_id <= last_id:
                     continue
-                sent.add(entry.entry_id)
+                last_id = entry.entry_id
                 yield entry.to_dict()
                 progressed = True
             if not progressed:
                 break
 
         # Worker callbacks may enqueue replayed entries after handoff returns.
-        replay_end = max(sent, default=0)
+        del catch_up
         while True:
             entry = await queue.get()
             if entry is None:
                 return
             if not _level_gte(entry.level, threshold):
                 continue
-            if entry.entry_id in sent:
-                sent.remove(entry.entry_id)
+            if entry.entry_id <= last_id:
                 continue
-            if entry.entry_id > replay_end:
-                sent.clear()
+            last_id = entry.entry_id
             yield entry.to_dict()
     finally:
         hub.unsubscribe(queue)
