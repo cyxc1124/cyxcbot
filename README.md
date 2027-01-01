@@ -129,7 +129,7 @@ Windows 包在 [Releases](https://github.com/cyxc1124/cyxcbot/releases) 下载 `
 | `WEB_SECRET_KEY` | 登录签名与敏感配置加密密钥；使用 Web Admin 时必填，至少 32 个字符 |
 | `WEB_PUBLIC_ORIGIN` | 反向代理改写 Host 时，填写浏览器访问的源，如 `https://bot.example.com` |
 | `SQLALCHEMY_DATABASE_URL` | 数据库连接串（`env.example`：SQLite `data/cyxcbot.db`）；使用 PostgreSQL 需另装匹配的驱动 |
-| `LOG_LEVEL` | 初始终端级别，默认 `INFO`。Matcher 调度记录为 `DEBUG`，常规入站事件省略正文。详见[日志配置](docs/docs/configuration/logging.md) |
+| `LOG_LEVEL` | 终端默认级别为 `INFO`。启动时优先读取已保存的终端和文件级别，Docker 构建信息也遵循输出门槛。Matcher 调度记录为 `DEBUG`，常规入站事件省略正文。详见[日志配置](docs/docs/configuration/logging.md) |
 
 完整列表见 [`env.example`](env.example) 和 [环境变量](docs/docs/configuration/env-vars.md)。升级前备份数据库和 `.env`，并保留原有 `WEB_SECRET_KEY`。从 1.x 升级见 [2.0 迁移说明](docs/docs/configuration/migration-2.0.md)。
 

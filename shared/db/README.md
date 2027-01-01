@@ -4,6 +4,8 @@
 
 ## 历史版本修复
 
+启动时的 `before_repair` 回调复用同一连接，在保存点内只读查询两项日志级别。缺表或查询失败不影响原有修复和后续升级。SQLite 使用 `file:` 地址时需显式传入 `uri=true`。启动检查会识别实际文件路径和已打开的共享内存库，不为内存库创建目录。没有新增迁移。若未来移除修复入口，需保留 [启动级别读取](../logging/levels.py) 及其先于插件加载的顺序。
+
 启动前 `bot.py` 调用 [`alembic_repair.py`](alembic_repair.py) 的 `repair_alembic_version_if_needed()`，补救历史上 sync 模式（`alembic_startup_check=False`）留下的版本漂移。该模式会建表却把 `alembic_version` 清空，直接切到 upgrade 会因 `CREATE TABLE` 冲突失败。
 
 repair 在**核心表已存在、但 `alembic_version` 空或缺失**时，根据现有表结构推断并回填一次 revision。非空的健康版本号一律保留。SQLite 升级到 `6cf18ad7e0f9` 时中断，可能留下无法直接重试的建表结果，恢复条件见下文。它按数据库 URL 尝试已安装的同步/异步驱动：`postgresql+asyncpg` 优先 async、再回退 `psycopg`；SQLite 固定用内置 pysqlite。缺驱动时跳过 repair，不阻断启动。

@@ -10,13 +10,15 @@ alembic_version 非空的健康库一律不动。
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 from typing import Protocol
+from urllib.request import url2pathname
 
 from nonebot.log import logger
 from sqlalchemy import Connection, Inspector, Table, create_engine, inspect, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -132,16 +134,38 @@ def repair_url_candidates(url: str) -> list[tuple[str, bool]]:
     return [(url, False)]
 
 
+def sqlite_file_path(url: str) -> Path | None:
+    """Resolve the local file used by SQLAlchemy. SQLite memory URIs have no path."""
+    if not url.startswith(("sqlite:///", "sqlite+aiosqlite:///")):
+        return None
+    parsed = make_url(url)
+    name = parsed.database
+    if not name or name == ":memory:":
+        return None
+    if name.startswith("file:") and str(parsed.query.get("uri", "")).lower() in (
+        "true",
+        "yes",
+        "on",
+        "1",
+        "y",
+        "t",
+    ):
+        if parsed.query.get("mode") == "memory":
+            return None
+        name = url2pathname(name, require_scheme=True)
+        if not name or name == ":memory:":
+            return None
+    return Path(name)
+
+
 def _sqlite_file_missing(sync_url: str) -> bool:
     if not sync_url.startswith("sqlite:///"):
         return False
-    db_part = sync_url.removeprefix("sqlite:///").split("?", 1)[0]
-    if not db_part or db_part == ":memory:":
-        return True
-    db_path = Path(db_part)
-    if not db_path.is_absolute():
-        db_path = Path.cwd() / db_path
-    return not db_path.is_file()
+    path = sqlite_file_path(sync_url)
+    if path is None:
+        # A named shared memory URI can already have settings on another connection.
+        return not sync_url.startswith("sqlite:///file:")
+    return not path.is_file()
 
 
 def infer_alembic_revision(probe: SchemaProbe) -> str:
@@ -340,29 +364,37 @@ def _run_repair_on_connection(conn: Connection) -> None:
     )
 
 
-def _repair_sync(url: str) -> None:
+def _repair_sync(url: str, before_repair: Callable[[Connection], None] | None) -> None:
     engine: Engine | None = None
     try:
         engine = create_engine(url, pool_pre_ping=True)
         with engine.begin() as conn:
+            if before_repair:
+                before_repair(conn)
             _run_repair_on_connection(conn)
     finally:
         if engine is not None:
             engine.dispose()
 
 
-async def _repair_async(url: str) -> None:
+async def _repair_async(
+    url: str, before_repair: Callable[[Connection], None] | None
+) -> None:
     engine: AsyncEngine | None = None
     try:
         engine = create_async_engine(url, pool_pre_ping=True)
         async with engine.begin() as conn:
+            if before_repair:
+                await conn.run_sync(before_repair)
             await conn.run_sync(_run_repair_on_connection)
     finally:
         if engine is not None:
             await engine.dispose()
 
 
-def repair_alembic_version_if_needed(url: str) -> None:
+def repair_alembic_version_if_needed(
+    url: str, *, before_repair: Callable[[Connection], None] | None = None
+) -> None:
     """修复空版本标记或中断的 SQLite 调度迁移，避免升级时重复建表。"""
     sync_url = sync_database_url(url)
     if _sqlite_file_missing(sync_url):
@@ -372,23 +404,23 @@ def repair_alembic_version_if_needed(url: str) -> None:
     for index, (candidate_url, use_async) in enumerate(candidates):
         try:
             if use_async:
-                asyncio.run(_repair_async(candidate_url))
+                asyncio.run(_repair_async(candidate_url, before_repair))
             else:
-                _repair_sync(candidate_url)
+                _repair_sync(candidate_url, before_repair)
             return
         except (ImportError, ModuleNotFoundError, SQLAlchemyError) as exc:
             is_last = index == len(candidates) - 1
             if is_last:
-                logger.opt(exception=True).warning(
+                logger.warning(
                     "无法连接数据库或修复 alembic_version（最后尝试 {}），跳过自动标记: {}",
                     mask_database_url(candidate_url),
-                    exc,
+                    type(exc).__name__,
                 )
             else:
                 logger.debug(
                     "alembic repair 使用 {} 失败，尝试下一种连接方式: {}",
                     mask_database_url(candidate_url),
-                    exc,
+                    type(exc).__name__,
                 )
 
 

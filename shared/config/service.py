@@ -114,7 +114,7 @@ from shared.db.models import (
     XTimelineCapture,
 )
 from shared.db.setting_lock import lock_setting
-from shared.logging.levels import default_log_levels, normalize_log_level
+from shared.logging.levels import resolve_log_levels
 from shared.push import policy
 from shared.push.after_commit import on_commit
 from shared.push.command_store import PolicyCommand
@@ -392,15 +392,11 @@ class ConfigService:
                 "、".join(dangling),
             )
 
-        default_log_level, default_file_level = default_log_levels()
+        terminal_level, file_level = resolve_log_levels(settings)
         self._check_open()
         self._snapshot = AppConfigSnapshot(
-            log_level=normalize_log_level(
-                settings.get("log_level", ""), default_log_level
-            ),
-            log_file_level=normalize_log_level(
-                settings.get("log_file_level", ""), default_file_level
-            ),
+            log_level=terminal_level,
+            log_file_level=file_level,
             dynamic_monitor_mapping=dynamic_mapping,
             dynamic_monitor_user_mapping=dynamic_user_mapping,
             dynamic_subscription_mapping=dynamic_subscription_mapping,

@@ -71,12 +71,10 @@ def log_startup_config() -> None:
             "DRIVER",
             "COMMAND_START",
             "COMMAND_SEP",
-            "LOG_LEVEL",
         ],
         "日志文件": [
             "LOG_FILE_ENABLED",
             "LOG_FILE_PATH",
-            "LOG_FILE_LEVEL",
             "LOG_FILE_ROTATION",
             "LOG_FILE_RETENTION",
         ],
@@ -87,6 +85,7 @@ def log_startup_config() -> None:
             "GIT_BRANCH",
             "GIT_COMMIT",
             "BUILD_TIME",
+            "BUILD_NUMBER",
             "BUILD_VERSION",
         ],
     }
@@ -131,15 +130,11 @@ def _install_stdlib_log_bridge(*plugin_bridges: type[logging.Handler]) -> None:
 
 def _ensure_sqlite_parent_dir(url: str) -> None:
     """为相对路径的 SQLite 数据库自动创建父目录（如 data/）。"""
-    if not url.lower().startswith("sqlite") or "///" not in url:
-        return
-    db_part = url.split("///", 1)[1].split("?", 1)[0]
-    if not db_part or db_part == ":memory:":
-        return
-    db_path = Path(db_part)
-    if not db_path.is_absolute():
-        db_path = Path.cwd() / db_path
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    from shared.db.alembic_repair import sqlite_file_path
+
+    db_path = sqlite_file_path(url)
+    if db_path is not None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
 
 
 def _configure_alembic_auto_upgrade() -> None:
@@ -185,20 +180,35 @@ _app_base = (
 _migrations_dir = _app_base / "shared" / "db" / "migrations"
 
 from shared.db.alembic_repair import repair_alembic_version_if_needed
+from shared.logging.levels import read_startup_levels
 
-repair_alembic_version_if_needed(_db_url)
+
+def _prepare_database(url: str):
+    levels = default_log_levels()
+    logger.configure(extra={"nonebot_log_level": levels[0]})
+
+    def apply_saved_levels(conn):
+        nonlocal levels
+        levels = read_startup_levels(conn)
+        logger.configure(extra={"nonebot_log_level": levels[0]})
+
+    repair_alembic_version_if_needed(url, before_repair=apply_saved_levels)
+    return levels
+
+
+_terminal_level, _file_level = _prepare_database(_db_url)
 _configure_alembic_auto_upgrade()
 
 # NoneBot 初始化时会在 DEBUG 打印完整配置。此时只有终端 sink，临时限制到 INFO 及以上。
 # 插件可能再次解析 .env。NoneBot 2.5 的配置模块只记录带原值的解析 TRACE。
 logger.disable("nonebot.config")
-_terminal_level, _ = default_log_levels()
 with logger.contextualize(
     nonebot_log_level=max(logging.INFO, logger.level(_terminal_level).no)
 ):
     # alembic_startup_check=True：通过 Alembic upgrade 应用 migrations/ 中的迁移。
     # 勿用 False（sync）：模型与库不一致且 autogenerate 失败时会回退为删表重建，导致数据丢失。
     nonebot.init(
+        log_level=_terminal_level,
         sqlalchemy_database_url=_db_url,
         alembic_startup_check=True,
         alembic_version_locations=_migrations_dir,
@@ -212,7 +222,6 @@ import shared.db.models  # noqa: F401
 
 _install_stdlib_log_bridge(ORMLoguruHandler)
 configure_logging()
-logger.info("日志级别: {}", os.getenv("LOG_LEVEL", "INFO").upper())
 
 from admin.config import is_web_admin_enabled
 from shared.logging.broadcast import install_log_broadcast
@@ -220,7 +229,8 @@ from shared.logging.file_sink import install_file_log_sink
 
 if is_web_admin_enabled():
     install_log_broadcast()
-install_file_log_sink()
+install_file_log_sink(level=_file_level)
+logger.info("终端日志级别: {}", _terminal_level)
 
 # 记录启动配置（在 NoneBot 初始化之后）
 log_startup_config()
