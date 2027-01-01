@@ -155,6 +155,7 @@ class XPushHandler:
         self.m = monitor
         self.d = monitor.dispatcher
         self.downloads = {}
+        self._archive_waiters: dict[asyncio.Task, int] = {}
         self.slots = asyncio.Semaphore(_DOWNLOAD_LIMIT)
         self.background_slots = asyncio.Semaphore(_DOWNLOAD_LIMIT - 1)
 
@@ -185,6 +186,18 @@ class XPushHandler:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    def _report_unobserved(self, item_id, task):
+        # 完成回调与最后一个等待者退出可能以任意顺序发生。
+        if not task.done() or self._archive_waiters.get(task) != 0:
+            return
+        del self._archive_waiters[task]
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning(
+                "X 推送消息 {} 后台归档失败（{}）",
+                item_id,
+                type(error).__name__,
+            )
+
     def _download_task(self, item):
         if self.m._stopped:
             raise RuntimeError("X 监控已停止")
@@ -192,11 +205,11 @@ class XPushHandler:
         if task is None:
             task = asyncio.create_task(self._archive(item))
             self.downloads[item.id] = task
+            self._archive_waiters[task] = 0
 
             def done(t):
                 self.downloads.pop(item.id, None)
-                if not t.cancelled():
-                    t.exception()
+                self._report_unobserved(item.id, t)
 
             task.add_done_callback(done)
         return task
@@ -219,12 +232,27 @@ class XPushHandler:
                     task.add_done_callback(lambda _: self.background_slots.release())
         else:
             task = self._download_task(item)
+        if task in self._archive_waiters:
+            self._archive_waiters[task] += 1
         try:
             saved = await asyncio.shield(task)
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
+            if background and self.m._stopped:
+                return None
             raise RuntimeError("推文保存已中断") from None
+        except Exception:
+            if background:
+                # 历史归档没有上层批次。等所有等待者退出后再决定是否需要告警。
+                return None
+            # 前台准备任务收到失败，由所属批次记录。
+            self._archive_waiters.pop(task, None)
+            raise
+        finally:
+            if task in self._archive_waiters:
+                self._archive_waiters[task] -= 1
+                self._report_unobserved(item.id, task)
         if not saved and not background:
             raise ValueError("推文已处理")
         return saved
