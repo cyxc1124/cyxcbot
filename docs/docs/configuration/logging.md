@@ -192,6 +192,10 @@ Web Admin 的 Uvicorn 启动时使用 `log_config=None`、`access_log=False`，�
 | `bot.py` | stdlib → loguru 桥接、安装 sink |
 | `admin/api/v1/logs.py` | `/logs/recent` 与 `/logs/stream` SSE API |
 
+## 可选功能启动提示
+
+动态、直播和 X 监控在没有目标或已运行时以 `DEBUG` 记录跳过原因。视频查询、抖音与 X 链接解析仅在有可用会话时提示凭据缺失，判断时也会检查群或好友的消息总开关。这里的开关仅影响入站命令和解析，不影响监控主动推送。
+
 ## 故障排查
 
 - 视频查询接口初始化失败时，记录一次 `ERROR` 并停止本次批量查询。机器人最多尝试发送一次失败提示。若发送也失败，可按对应异常类型排查。

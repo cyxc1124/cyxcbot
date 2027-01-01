@@ -27,6 +27,7 @@ from shared.adapter.outbound import (
 from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.command_aliases import command_aliases_for_event, match_plain
 from shared.config.service import get_config_service
+from shared.group_policy import is_group_message_enabled_from_snapshot
 from shared.notify.message_template import safe_text
 
 from .config import get_cached_config, reload_config
@@ -54,7 +55,17 @@ async def _video_monitor_startup() -> None:
     config = get_cached_config()
     uid_count = len(config.dynamic_monitor_mapping)
     logger.info("视频查询插件已就绪: 监控映射含 {} 个UP主", uid_count)
-    if not config.bilibili_cookie:
+    if not uid_count or config.bilibili_cookie:
+        return
+    snapshot = get_config_service().get_snapshot()
+    command = snapshot.command_aliases.get("video_query_latest")
+    if command is not None and not command.enabled:
+        return
+    if any(
+        is_group_message_enabled_from_snapshot(group_id, snapshot)
+        for groups in config.dynamic_monitor_mapping.values()
+        for group_id in groups
+    ):
         logger.warning("视频查询: 未配置 B 站 Cookie，视频接口可能受限")
 
 

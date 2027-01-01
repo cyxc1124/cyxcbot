@@ -1064,7 +1064,7 @@ async def start_dynamic_monitor():
 
         if dynamic_monitor_instance is not None:
             if dynamic_monitor_instance.is_running:
-                logger.warning("动态监控已在运行中")
+                logger.debug("动态监控已在运行中")
                 return
             dynamic_monitor_instance = None
 
@@ -1072,7 +1072,7 @@ async def start_dynamic_monitor():
 
         # 检查是否有配置的用户
         if not config.dynamic_monitor_mapping:
-            logger.warning("未配置任何UP主动态监控，跳过启动")
+            logger.debug("未配置任何UP主动态监控，跳过启动")
             return
 
         group_count = sum(

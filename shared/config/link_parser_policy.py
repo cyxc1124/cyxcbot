@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from shared.group_policy import is_group_message_enabled_from_snapshot
+from shared.private_policy import is_private_message_enabled_from_snapshot
+
 if TYPE_CHECKING:
     from shared.config.types import AppConfigSnapshot
 
@@ -96,3 +99,16 @@ def resolve_link_parser_policy(
             )
 
     return LinkParserScopePolicy()
+
+
+def has_enabled_parser_session(
+    snapshot: AppConfigSnapshot, group_policies, user_policies
+) -> bool:
+    """Check the global allowlist too before warning about a missing X or Douyin account."""
+    return any(
+        policy.enabled and is_group_message_enabled_from_snapshot(group_id, snapshot)
+        for group_id, policy in group_policies.items()
+    ) or any(
+        policy.enabled and is_private_message_enabled_from_snapshot(user_id, snapshot)
+        for user_id, policy in user_policies.items()
+    )

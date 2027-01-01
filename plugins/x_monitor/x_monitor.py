@@ -1036,13 +1036,13 @@ async def start_x_monitor():
 
         if x_monitor_instance is not None:
             if x_monitor_instance.is_running:
-                logger.warning("X 监控已在运行中")
+                logger.debug("X 监控已在运行中")
                 return
             x_monitor_instance = None
 
         config = Config.from_service()
         if not config.x_monitor_mapping:
-            logger.warning("未配置任何 X 监控目标，跳过启动")
+            logger.debug("未配置任何 X 监控目标，跳过启动")
             return
 
         group_count = sum(len(groups) for groups in config.x_monitor_mapping.values())
