@@ -50,7 +50,7 @@ node ../scripts/secure_npm.cjs run build
 
 ## 保存、测试与重试
 
-B 站账号列表无法读取时，扫码和移除操作将暂停，旧页面提交的写入也会被拒绝。请核对原 `WEB_SECRET_KEY` 并重启，恢复读取后再操作。RCON 绑定会单独标出无法解密的密码，编辑时留空保留原密文。
+B 站账号列表无法读取时，仪表盘显示“已保存，无法读取”，扫码、逐账号验证和移除操作暂停。连接状态及登录测试用 `status: "unreadable"` 区分该情况与未登录，前端优先按 `status` 展示。请核对原 `WEB_SECRET_KEY` 并重启，恢复读取后再操作。RCON 绑定会单独标出无法解密的密码，编辑时留空保留原密文。
 
 设置中的 `configured`、`password_configured` 和 `api_key_configured` 沿用原来的配置状态。`unreadable`、`password_unreadable`、`api_key_unreadable` 和官方连接状态中的 `secret_unreadable` 是只读的失败提示，不参与保存。已保存的密码或密钥无法解密时，留空保留原值，可重新填写或明确清除。
 

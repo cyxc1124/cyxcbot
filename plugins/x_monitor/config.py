@@ -40,6 +40,7 @@ class Config(BaseModel):
     )
 
     x_api_bearer: str = Field(default="", description="X API Bearer Token")
+    x_api_bearer_unreadable: bool = False
 
     x_proxy: ProxyConfig = Field(
         default_factory=ProxyConfig, description="X API 出站代理"
@@ -60,5 +61,7 @@ class Config(BaseModel):
             use_stagger_poll=snap.x_monitor_use_stagger,
             message_templates=snap.x_message_templates,
             x_api_bearer=snap.x_api_bearer,
+            x_api_bearer_unreadable=not snap.x_api_bearer
+            and getattr(snap, "x_api_bearer_set", False),
             x_proxy=snap.x_proxy,
         )

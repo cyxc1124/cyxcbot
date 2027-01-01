@@ -9,6 +9,7 @@ from pydantic import BaseModel
 BilibiliConnectionStatusKind = Literal[
     "logged_in",
     "not_configured",
+    "unreadable",
     "session_expired",
     "verify_failed",
 ]

@@ -699,6 +699,7 @@ export interface SystemMonitorStatus {
 export type BilibiliConnectionStatusKind =
   | 'logged_in'
   | 'not_configured'
+  | 'unreadable'
   | 'session_expired'
   | 'verify_failed'
 

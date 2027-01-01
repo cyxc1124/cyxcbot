@@ -348,7 +348,7 @@ class ConfigService:
             bilibili_accounts = load_accounts(accounts_encrypted, cookie_encrypted)
         except ValueError:
             bilibili_accounts_unreadable = True
-            logger.error("B 站账号配置读取失败，请检查加密密钥或重新登录")
+            logger.error("B 站账号配置读取失败，请核对原 WEB_SECRET_KEY 并重启")
             bilibili_accounts = ()
         cookie = bilibili_accounts[0].cookie if bilibili_accounts else ""
 

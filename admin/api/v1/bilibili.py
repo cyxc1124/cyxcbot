@@ -124,6 +124,7 @@ async def list_bilibili_accounts(_: AdminUser):
 
 @router.post("/accounts/{uid}/test", response_model=BilibiliConnectionStatus)
 async def test_bilibili_account(uid: str, _: AdminUser):
+    _require_readable_accounts()
     account = next(
         (
             row

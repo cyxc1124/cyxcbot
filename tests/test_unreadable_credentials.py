@@ -2,7 +2,7 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from nonebot.log import logger
@@ -142,6 +142,54 @@ async def test_unreadable_does_not_reuse_or_clear_credentials(setup, monkeypatch
     assert valid not in "".join(records)
 
 
+async def test_x_plugins_distinguish_missing_and_unreadable_bearer(setup, monkeypatch):
+    from test_bilibili_official_links import _load_plugin
+
+    from shared.config import service
+
+    cfg, _, _, records = setup
+    monkeypatch.setattr(service, "get_config_service", lambda: cfg)
+    monitor = _load_plugin("unreadable_x_monitor", "x_monitor").x_monitor
+    links = _load_plugin("unreadable_x_link_parser", "x_link_parser")
+    monkeypatch.setattr(
+        monitor, "create_session", Mock(return_value=SimpleNamespace(closed=False))
+    )
+    assert not monitor.Config().x_api_bearer_unreadable
+    assert not links._check_bearer(links.Config())
+    assert "未配置 Bearer Token" in records[-1]
+    legacy = SimpleNamespace(**vars(cfg.snapshot))
+    del legacy.x_api_bearer_set
+    with monkeypatch.context() as old:
+        old.setattr(cfg, "get_snapshot", lambda: legacy)
+        for config in (monitor.Config, links.Config):
+            assert not config.from_service().x_api_bearer_unreadable
+
+    await cfg.set_settings({"x_api_bearer_encrypted": "private-invalid"})
+    await cfg.reload()
+    records.clear()
+    await links._on_config_reload(cfg.snapshot)
+    assert links.get_config().x_api_bearer_unreadable
+    assert not links._check_bearer(links.get_config())
+    assert not links._check_bearer(links.get_config())
+    instance = monitor.XMonitor(monitor.Config.from_service())
+    await instance._rebuild_session()
+    assert not instance.client.bearer
+    assert "未配置" not in "".join(records)
+    for label in ("X 监控", "X 链接解析"):
+        warnings = [
+            row
+            for row in records
+            if row.record["level"].name == "WARNING" and label in row
+        ]
+        assert len(warnings) == 1 and "无法解密" in warnings[0]
+
+    await cfg.set_settings({"x_api_bearer_encrypted": encrypt_value("private-token")})
+    await cfg.reload()
+    await links._on_config_reload(cfg.snapshot)
+    assert links._check_bearer(links.get_config())
+    assert not monitor.Config.from_service().x_api_bearer_unreadable
+
+
 async def test_other_unreadable_credentials_are_summarized_and_not_echoed(setup):
     from admin.api.v1 import douyin_link_parser, settings
     from shared.config.ai_image import VISION_PROVIDERS_KEY, probe_provider
@@ -227,6 +275,51 @@ async def test_rust_binding_distinguishes_unreadable_and_replaced_password(
     assert cfg.snapshot.rust_rcon_bindings[0].password == "replacement"
 
 
+async def test_bilibili_unreadable_is_distinct_from_cached_empty_login(
+    setup, monkeypatch
+):
+    from admin.api.v1 import connections, settings
+    from admin.services import connection_status
+
+    cfg, _, _, records = setup
+    monkeypatch.setattr(connection_status, "_bilibili_status_probe", None)
+    monkeypatch.setattr(connection_status, "iter_onebot_bots", lambda: [])
+    check = AsyncMock(wraps=connection_status.check_bilibili_cookie)
+    monkeypatch.setattr(connection_status, "check_bilibili_cookie", check)
+
+    assert (
+        await connections.connections_status(None)
+    ).bilibili.status == "not_configured"
+    check.assert_awaited_once_with("")
+    check.reset_mock()
+    await cfg.set_settings({"bilibili_accounts_encrypted": "private-broken"})
+    await cfg.reload()
+    account = (await connections.connections_status(None)).bilibili
+    assert account.status == "unreadable"
+    assert not account.configured and not account.logged_in
+    assert account.username is None and account.uid is None
+    result = await settings.test_cookie(None)
+    assert result.status == "unreadable" and not result.success
+    assert "WEB_SECRET_KEY" in result.message and "重新登录" not in result.message
+    assert "private-" not in result.model_dump_json()
+    assert all("重新登录" not in row for row in records if "B 站账号" in row)
+    check.assert_not_awaited()
+
+    # Restored credentials must replace the cached failure immediately.
+    check.return_value = dict(
+        status="logged_in", configured=True, logged_in=True, username="demo", uid="100"
+    )
+    await cfg.set_settings(
+        {
+            "bilibili_accounts_encrypted": "",
+            "bilibili_cookie_encrypted": encrypt_value("DedeUserID=100"),
+        }
+    )
+    await cfg.reload()
+    assert (await connections.connections_status(None)).bilibili.status == "logged_in"
+    check.assert_awaited_once_with("DedeUserID=100")
+
+
 async def test_bilibili_corrupt_accounts_block_login_and_preserve_ciphertext(
     setup, monkeypatch
 ):
@@ -261,6 +354,7 @@ async def test_bilibili_corrupt_accounts_block_login_and_preserve_ciphertext(
     for operation, args in (
         (bilibili.start_qrcode_login, (None,)),
         (bilibili.poll_qrcode_login, (body, None)),
+        (bilibili.test_bilibili_account, ("100", None)),
         (bilibili.logout_bilibili, (None,)),
         (bilibili.remove_bilibili_account, ("100", None)),
     ):

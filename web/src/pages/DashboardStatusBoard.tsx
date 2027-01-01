@@ -73,6 +73,8 @@ function bilibiliStatusInfo(b: BilibiliConnectionStatus | undefined): {
   switch (b.status) {
     case 'not_configured':
       return { badge: '未配置', tone: 'neutral', value: '未登录', detail: '前往 B 站账号登录', actionLabel: '登录' }
+    case 'unreadable':
+      return { badge: '凭据不可用', tone: 'warning', value: '已保存，无法读取', detail: '请核对原 WEB_SECRET_KEY' }
     case 'session_expired':
       return { badge: '已失效', tone: 'warning', value: '未登录', detail: '登录已失效 · 重新登录', actionLabel: '重新登录' }
     case 'verify_failed':

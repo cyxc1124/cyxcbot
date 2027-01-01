@@ -136,6 +136,19 @@ describe('Dashboard redesign', () => {
     expect(html).not.toContain('近 30 分钟')
   })
 
+  it('distinguishes unreadable Bilibili credentials from a missing login', () => {
+    const html = renderDashboard({
+      connections: {
+        ...defaultConnections,
+        bilibili: { status: 'unreadable', configured: false, logged_in: false, username: null, uid: null },
+      },
+    })
+    expect(html).toContain('已保存，无法读取')
+    expect(html).toContain('请核对原 WEB_SECRET_KEY')
+    expect(html).not.toContain('前往 B 站账号登录')
+    expect(html).not.toContain('重新登录')
+  })
+
   it('deduplicates Official Bot and QQ connection status cards across real backend payloads', () => {
     const html1 = renderDashboard({
       connections: {
