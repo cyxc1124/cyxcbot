@@ -68,6 +68,7 @@ export function LogsPage() {
   const [query, setQuery] = useListState('logs:query', '')
   const [showOptions, setShowOptions] = useListState('logs:showOptions', false)
   const [reloadKey, setReloadKey] = useState(0)
+  const [levelsKey, setLevelsKey] = useState(0)
   const [autoScroll, setAutoScroll] = useListState('logs:autoScroll', true)
   const [paused, setPaused] = useState(false)
   const [connection, setConnection] = useState<ConnectionState>('connecting')
@@ -259,6 +260,16 @@ export function LogsPage() {
     setLogs([])
   }
 
+  const toggleOptions = () => {
+    if (!showOptions) setLevelsKey((current) => current + 1)
+    setShowOptions((current) => !current)
+  }
+
+  const refreshLogs = () => {
+    setReloadKey((current) => current + 1)
+    setLevelsKey((current) => current + 1)
+  }
+
   const handleExport = () => {
     const url = URL.createObjectURL(new Blob([serializeLogs(visibleLogs)], { type: 'text/plain;charset=utf-8' }))
     const link = document.createElement('a')
@@ -325,7 +336,7 @@ export function LogsPage() {
         </div>
       </div>
 
-      {error && <LoadErrorBanner message={error} onRetry={() => setReloadKey((current) => current + 1)} />}
+      {error && <LoadErrorBanner message={error} onRetry={refreshLogs} />}
 
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="relative w-full sm:w-56 md:w-64">
@@ -375,10 +386,10 @@ export function LogsPage() {
           <button type="button" className="log-tool-button" aria-label="自动换行" aria-pressed={view.wrap} onClick={() => setView((current) => ({ ...current, wrap: !current.wrap }))}>
             <ArrowUturnLeftIcon aria-hidden="true" />
           </button>
-          <button type="button" className="log-tool-button" aria-label="显示选项" aria-expanded={showOptions} aria-controls="logs-options" aria-pressed={showOptions} onClick={() => setShowOptions((current) => !current)}>
+          <button type="button" className="log-tool-button" aria-label="显示选项" aria-expanded={showOptions} aria-controls="logs-options" aria-pressed={showOptions} onClick={toggleOptions}>
             <AdjustmentsHorizontalIcon aria-hidden="true" />
           </button>
-          <button type="button" className="log-tool-button" aria-label="刷新日志" onClick={() => setReloadKey((current) => current + 1)}>
+          <button type="button" className="log-tool-button" aria-label="刷新日志" onClick={refreshLogs}>
             <ArrowPathIcon aria-hidden="true" />
           </button>
           <button type="button" className="log-tool-button" aria-label="清空视图" onClick={handleClear}>
@@ -420,7 +431,7 @@ export function LogsPage() {
             </select>
           </div>
         </div>
-        <LogLevelSettings />
+        <LogLevelSettings refreshKey={levelsKey} />
       </div>
 
       <div
