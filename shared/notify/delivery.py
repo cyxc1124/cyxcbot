@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from nonebot.adapters.onebot.v11.exception import ActionFailed as OneBotActionFailed
 from nonebot.log import logger
 
 from shared.adapter.ids import is_numeric_qq_id, normalize_target_id
@@ -22,6 +23,23 @@ from shared.notify.pending_media import (
     externalize_segments,
     inline_segments,
 )
+from shared.onebot.diagnostics import api_error
+
+
+def delivery_error_summary(exc: Exception) -> str:
+    """回执判定后生成可记录的原因，保留旧投递器识别停止状态所需的标记。"""
+    from shared.adapter.outbound import (
+        OneBotDeliveryUncertainError,
+        reply_error_summary,
+    )
+
+    if isinstance(
+        exc, (LoggedQQApiError, QQDeliveryUncertainError, OneBotDeliveryUncertainError)
+    ):
+        return str(exc)
+    if isinstance(exc, OneBotActionFailed):
+        return api_error(exc)
+    return reply_error_summary(exc)
 
 
 class DeliveryCancelledError(RuntimeError):
@@ -437,11 +455,11 @@ async def send_pending_target(
     except Exception as exc:
         if saving:
             raise
-        result = TargetDelivery(kind, target, False, str(exc))
+        result = TargetDelivery(kind, target, False, delivery_error_summary(exc))
         if result.outcome == "uncertain":
             logger.warning("目标 {} 送达待核实，已停止自动重试", name)
         elif not isinstance(exc, LoggedQQApiError):
-            logger.opt(exception=True).error("发送通知到 {} 失败", name)
+            logger.error("发送通知到 {} 失败：{}", name, result.error)
     if journal is not None and journal.pending.in_flight:
         await journal.settle(kind, target, result.outcome if result else None)
     return result
