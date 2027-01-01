@@ -44,6 +44,24 @@ def parser(monkeypatch):
         (_MARKER, None, "HTTP 状态无效"),
         (200, {"errors": [{"message": _MARKER}]}, "内容不可用"),
         (200, {"data": {"text": _MARKER}}, "响应格式异常"),
+        (200, {"data": {"id": "44"}}, "响应格式异常"),
+        (200, {"data": {"id": {"text": _MARKER}}}, "响应格式异常"),
+        (
+            200,
+            {
+                "data": {"id": _MARKER, "attachments": {"media_keys": ["m"]}},
+                "includes": {
+                    "media": [
+                        {
+                            "media_key": "m",
+                            "type": "photo",
+                            "url": "https://example.invalid/image.jpg",
+                        }
+                    ]
+                },
+            },
+            "响应格式异常",
+        ),
         (200, {"data": {"id": "42", "attachments": _MARKER}}, "响应格式异常"),
         (200, ValueError(_MARKER), "响应格式异常"),
         (200, TimeoutError(_MARKER), "网络异常 TimeoutError"),
@@ -68,6 +86,8 @@ async def test_one_diagnostic_per_failure_and_next_link_still_works(
         "https://x.com/author/status/42 https://x.com/author/status/43",
     )
     assert session.get.call_count == 2
+    plugin.materialize_tweet_media.assert_awaited_once()
+    assert plugin.materialize_tweet_media.await_args.args[1].id == "43"
     plugin.send_event_message.assert_awaited_once()
     session.close.assert_awaited_once()
     (record,) = records
@@ -79,4 +99,24 @@ async def test_lookup_cancellation_is_not_a_failure(parser):
     session.get.side_effect = asyncio.CancelledError
     with pytest.raises(asyncio.CancelledError):
         await XApiClient(session, "sample").get_tweet_by_id("42")
+    assert not records
+
+
+@pytest.mark.parametrize("invalid", ["0", "042", "４２", "1" * 33, _MARKER])
+async def test_invalid_request_id_is_hidden_and_skips_lookup(parser, invalid):
+    _, session, records = parser
+    assert await XApiClient(session, "sample").get_tweet_by_id(invalid) is None
+    session.get.assert_not_called()
+    (record,) = records
+    assert "tweet_id=未知" in record
+
+
+@pytest.mark.parametrize("value", [42, "42", "1" * 32])
+async def test_matching_numeric_ids_are_preserved(parser, value):
+    _, session, records = parser
+    response = session.get.return_value.__aenter__.return_value
+    response.status = 200
+    response.json.return_value = {"data": {"id": value, "text": "sample"}}
+    tweet = await XApiClient(session, "sample").get_tweet_by_id(str(value))
+    assert tweet.id == str(value) and tweet.text == "sample"
     assert not records

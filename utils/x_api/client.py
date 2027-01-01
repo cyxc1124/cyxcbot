@@ -62,6 +62,15 @@ class TimelineCatchup:
     fetching: bool = False
 
 
+def _valid_tweet_id(value: str) -> bool:
+    return (
+        len(value) <= 32
+        and value.isascii()
+        and value.isdecimal()
+        and not value.startswith("0")
+    )
+
+
 def _valid_timeline_page(payload: Any) -> bool:
     """An error or incomplete page must never look like a successful final page."""
     if not isinstance(payload, dict) or payload.get("errors") or payload.get("error"):
@@ -83,13 +92,7 @@ def _valid_timeline_page(payload: Any) -> bool:
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("text", ""), str):
             return False
-        tweet_id = str(row.get("id", ""))
-        if (
-            not tweet_id.isascii()
-            or not tweet_id.isdecimal()
-            or len(tweet_id) > 32
-            or tweet_id.startswith("0")
-        ):
+        if not _valid_tweet_id(str(row.get("id", ""))):
             return False
     return True
 
@@ -291,6 +294,9 @@ class XApiClient:
         tid = str(tweet_id or "").strip()
         if not tid or not self.bearer:
             return None
+        if not _valid_tweet_id(tid):
+            logger.warning("X API 拉取单条推文失败: tweet_id=未知 请求 ID 无效")
+            return None
 
         url = f"{_API_BASE}/tweets/{tid}"
         params = {
@@ -302,10 +308,7 @@ class XApiClient:
 
         def unavailable(reason: str) -> None:
             # 只用请求的数字 ID 定位，不回显响应错误对象或异常原文。
-            safe_id = (
-                tid if tid.isascii() and tid.isdecimal() and len(tid) <= 32 else "未知"
-            )
-            logger.warning("X API 拉取单条推文失败: tweet_id={} {}", safe_id, reason)
+            logger.warning("X API 拉取单条推文失败: tweet_id={} {}", tid, reason)
 
         try:
             async with self.session.get(
@@ -335,6 +338,9 @@ class XApiClient:
             ):
                 return unavailable("HTTP 200 内容不可用")
             return unavailable("HTTP 200 响应格式异常，缺少推文 ID")
+        # 响应 ID 还会用于媒体文件名和日志，只有与已校验的请求 ID 一致才能继续。
+        if type(data["id"]) not in (int, str) or str(data["id"]) != tid:
+            return unavailable("HTTP 200 响应格式异常，推文 ID 与请求不符")
 
         try:
             return self._parse_single_tweet(data, payload)
