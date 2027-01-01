@@ -113,6 +113,8 @@ async def test_recheck_ignores_result_that_became_stale(
         mod = plugin("x_monitor", "x_monitor")
         target = "alice"
         monitor = mod.XMonitor(mod.Config(x_monitor_mapping={target: []}))
+        monitor.session = SimpleNamespace(closed=False)
+        monitor.client = SimpleNamespace(bearer="test")
     monitor.is_running = True
     monitor.last_check_at = "previous"
     started = asyncio.Event()

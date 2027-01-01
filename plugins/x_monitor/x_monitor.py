@@ -134,11 +134,25 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     def _is_active_username(self, username: str) -> bool:
         return username in self.config.x_monitor_mapping
 
+    def _can_check_tweets(self) -> bool:
+        return (
+            not self._stopped
+            and not (self.dispatcher and not self._timeline)
+            and self.session_ready
+            and bool(self.client.bearer)
+        )
+
     def _recheck_guard(self, key: tuple[str, int]):
-        # 更换凭据或代理会替换会话，但保留订阅代次。
+        # 更换凭据或代理会保留订阅代次。补查可能在会话重建失败后才开始。
         active = super()._recheck_guard(key)
-        config, client = self.config, self.client
-        return lambda: active() and self.config is config and self.client is client
+        config, client, session = self.config, self.client, self.session
+        return lambda: (
+            active()
+            and self._can_check_tweets()
+            and self.config is config
+            and self.client is client
+            and self.session is session
+        )
 
     def _is_active_target(self, target_id: str) -> bool:
         return self._is_active_username(target_id)
@@ -546,9 +560,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return await self._lookup_profile(key)
 
     async def _check_user_tweets(self, username: str) -> bool | None:
-        if self._stopped or (self.dispatcher and not self._timeline):
-            return False
-        if not self.session_ready or not self.client.bearer:
+        if not self._can_check_tweets():
             return False
         return await self._coalesce_delivery_check(
             username,
