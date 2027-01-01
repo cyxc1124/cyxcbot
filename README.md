@@ -169,7 +169,7 @@ cd web && node ../scripts/secure_npm.cjs ci && node ../scripts/secure_npm.cjs ru
 - Windows 下创建虚拟环境：`py -3.15 -m venv .venv`。
 - 要在 8081 直接使用管理页面，需要先构建 `web/dist`；开发时也可以只用 Vite 开发服务器。
 - `bot.py` 启动时会连接数据库并执行迁移，请使用单独的开发数据库。
-- 在开发测试机的隔离副本中运行 `bash scripts/test-dev.sh` 可依次执行 pytest 和 Vitest。CI 保留静态检查、CodeQL 和构建。按文件验证及环境准备见 [测试](docs/docs/development/testing.md)。
+- 在开发测试机的隔离副本中运行 `bash scripts/test-dev.sh` 可依次执行 pytest 和 Vitest。CI 执行[日志规范检查](docs/docs/development/testing.md#代码检查)、Ruff、CodeQL 和构建。按文件验证及环境准备见 [测试](docs/docs/development/testing.md)。
 - 目录说明见 [项目结构](docs/docs/development/project-structure.md)，文档站本地预览见 [docs/README.md](docs/README.md)。
 
 ## 参与贡献
