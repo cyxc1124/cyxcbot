@@ -187,6 +187,7 @@ class VideoApi:
         if not bvid and not aid:
             return None
 
+        identifier = bvid or f"av{aid}"
         api_url = "https://api.bilibili.com/x/web-interface/view"
         params: dict[str, str | int] = {}
         if bvid:
@@ -210,20 +211,24 @@ class VideoApi:
                 timeout=15,
             ) as response:
                 if response.status != 200:
-                    logger.warning("获取视频详情失败: HTTP {}", response.status)
+                    logger.warning(
+                        "获取视频 {} 详情失败: HTTP {}", identifier, response.status
+                    )
                     return None
 
                 payload = await response.json()
                 if payload.get("code") != 0:
                     logger.warning(
-                        "获取视频详情失败: {}", payload.get("message", "未知错误")
+                        "获取视频 {} 详情失败: {}",
+                        identifier,
+                        payload.get("message", "未知错误"),
                     )
                     return None
 
                 data = payload.get("data") or {}
                 return VideoInfo.from_api_data(data)
         except Exception:
-            logger.opt(exception=True).error("获取视频详情异常")
+            logger.opt(exception=True).error("获取视频 {} 详情异常", identifier)
             return None
 
 
@@ -243,11 +248,11 @@ class VideoApiManager:
         """初始化API管理器"""
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
-        if self._api is None:
+        if self._api is None or self._api.session is not self._session:
             self._api = VideoApi(self._session, cookie)
+            logger.info("视频API管理器已初始化")
         else:
             self._api.cookie = cookie
-        logger.info("视频API管理器已初始化")
 
     async def close(self):
         """关闭API管理器"""
