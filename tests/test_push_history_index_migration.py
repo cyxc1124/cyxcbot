@@ -1,6 +1,7 @@
 """Queue cleanup index upgrades preserve historical and duplicate audit rows."""
 
 from io import StringIO
+from unittest.mock import Mock
 
 import pytest
 from alembic import command
@@ -8,6 +9,7 @@ from sqlalchemy import inspect
 from test_alembic_upgrade import _config
 from test_alembic_upgrade import upgraded_dispatch_db as upgraded_dispatch_db
 
+from shared.db import alembic_repair, queue_history_schema
 from shared.db.alembic_repair import repair_alembic_version_if_needed
 
 _PREVIOUS = "ab239f12c805"
@@ -63,6 +65,7 @@ def test_history_index_preserves_audits_and_recovers_stamp(upgraded_dispatch_db)
         f"INDEX {_INDEX} ON {_TABLE}(batch_id,queue_item_id)",
         f"UNIQUE INDEX {_INDEX} ON {_TABLE}(queue_item_id,batch_id)",
         f"INDEX {_INDEX} ON {_TABLE}(queue_item_id,batch_id) WHERE batch_id IS NULL",
+        f"INDEX {_INDEX} ON {_TABLE}(queue_item_id,batch_id)WHERE batch_id IS NULL",
     ],
 )
 def test_history_index_rejects_conflicting_definition(upgraded_dispatch_db, definition):
@@ -79,6 +82,57 @@ def test_history_index_rejects_conflicting_definition(upgraded_dispatch_db, defi
         repair_alembic_version_if_needed(str(engine.url))
     with engine.connect() as db:
         assert not db.exec_driver_sql(_VERSION).first()
+
+
+@pytest.mark.parametrize(
+    "options,state",
+    [
+        ({"postgresql_invalid": True}, (True, True)),
+        ({}, (False, True)),
+        ({}, (True, False)),
+        ({}, None),
+    ],
+)
+def test_postgres_unusable_index_blocks_upgrade_and_repair(
+    upgraded_dispatch_db, monkeypatch, options, state
+):
+    cfg, engine = upgraded_dispatch_db
+    command.upgrade(cfg, _PREVIOUS)
+    pg = Mock()
+    pg.dialect.name = "postgresql"
+    pg.get_indexes.return_value = [
+        {
+            "name": _INDEX,
+            "column_names": ["queue_item_id", "batch_id"],
+            "unique": False,
+            "dialect_options": options,
+        }
+    ]
+    pg.bind.execute.return_value.one_or_none.return_value = state
+    validate = queue_history_schema.has_queue_history_index
+
+    def postgres_index(_inspector):
+        return validate(pg)
+
+    # 保留真实迁移与版本表，只替换索引所在数据库的反射结果。
+    monkeypatch.setattr(queue_history_schema, "has_queue_history_index", postgres_index)
+    monkeypatch.setattr(alembic_repair, "has_queue_history_index", postgres_index)
+    with pytest.raises(RuntimeError, match=_INDEX):
+        command.upgrade(cfg, _REVISION)
+    with engine.begin() as db:
+        assert db.exec_driver_sql(_VERSION).scalar_one() == _PREVIOUS
+        db.exec_driver_sql("DELETE FROM alembic_version")
+    with pytest.raises(RuntimeError, match=_INDEX):
+        repair_alembic_version_if_needed(str(engine.url))
+    with engine.connect() as db:
+        assert not db.exec_driver_sql(_VERSION).first()
+
+    pg.get_indexes.return_value[0]["dialect_options"] = {}
+    pg.bind.execute.return_value.one_or_none.return_value = (True, True)
+    assert validate(pg)
+    query, params = pg.bind.execute.call_args.args
+    assert "indisvalid" in str(query) and "indisready" in str(query)
+    assert params == {"table_name": _TABLE, "index_name": _INDEX}
 
 
 @pytest.mark.parametrize("name", ["", "secondary"])
