@@ -132,6 +132,10 @@ DEFAULT_DANMU_INFO: Dict[str, Any] = {
 }
 
 
+class _HandshakeFailure(ConnectionError):
+    """Safe to report without carrying upstream responses or addresses."""
+
+
 class DanmakuClient:
     """B站弹幕 WebSocket 客户端"""
 
@@ -241,10 +245,9 @@ class DanmakuClient:
         self._running = True
         logger.info("正在启动房间 {} 的弹幕客户端...", self.room_id)
         logger.debug(
-            "房间 {} Cookie配置: {}, UID={}, BUVID={}",
+            "房间 {} Cookie已配置: {}, BUVID已配置: {}",
             self.room_id,
             bool(self.cookie),
-            self._uid,
             bool(self._buvid),
         )
 
@@ -263,10 +266,12 @@ class DanmakuClient:
             if not self._running and not asyncio.current_task().cancelling():
                 return
             raise
-        except Exception:
-            logger.opt(exception=True).error("房间 {} 弹幕客户端启动失败", self.room_id)
+        except Exception as exc:
+            # 由启动或热重载的调用方统一记录一次，避免重复输出握手异常链。
             self._running = False
-            raise
+            if isinstance(exc, _HandshakeFailure):
+                raise
+            raise _HandshakeFailure(f"弹幕握手异常: {type(exc).__name__}") from None
         finally:
             self._startup_task = None
 
@@ -308,7 +313,12 @@ class DanmakuClient:
 
     async def _update_danmu_info(self) -> None:
         """获取弹幕服务器信息（带 WBI 签名）"""
-        await self._ensure_buvid()
+        try:
+            await self._ensure_buvid()
+        except Exception as exc:
+            raise _HandshakeFailure(
+                f"房间 {self.room_id} 获取弹幕 buvid 失败: {type(exc).__name__}"
+            ) from None
         try:
             base_url = (
                 "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo"
@@ -337,9 +347,7 @@ class DanmakuClient:
             else:
                 # 降级：不使用签名
                 url = base_url
-                logger.warning("房间 {} 无法获取WBI签名，尝试无签名请求", self.room_id)
-
-            logger.debug("房间 {} 请求URL: {}...", self.room_id, url[:100])
+                logger.debug("房间 {} 无法获取WBI签名，尝试无签名请求", self.room_id)
 
             # 如果使用了签名，不再传 params（已经在 URL 中）
             if signed_query:
@@ -351,174 +359,112 @@ class DanmakuClient:
                 ) as resp:
                     await self._handle_danmu_info_response(resp)
 
-        except Exception:
-            logger.opt(exception=True).warning(
-                "房间 {} 获取弹幕服务器信息异常", self.room_id
-            )
+        except Exception as exc:
+            self._log_info_fallback(type(exc).__name__)
+
+    def _log_info_fallback(self, reason: str) -> None:
+        if (
+            self._danmu_info is DEFAULT_DANMU_INFO
+            or "host_list" not in self._danmu_info
+        ):
+            source = "尝试默认服务器"
+        elif self._danmu_info.get("host_list"):
+            source = "尝试缓存服务器"
+        else:
+            source = "没有可用服务器"
+        logger.warning(
+            "房间 {} 获取弹幕服务器信息失败（{}），{}", self.room_id, reason, source
+        )
 
     async def _handle_danmu_info_response(self, resp: aiohttp.ClientResponse) -> None:
         """处理弹幕服务器信息响应"""
-        logger.debug("房间 {} HTTP状态码: {}", self.room_id, resp.status)
+        if resp.status != 200:
+            self._log_info_fallback(f"HTTP {resp.status}")
+            return
 
-        if resp.status == 200:
-            data = await resp.json()
-            logger.debug(
-                "房间 {} API响应code: {}, message: {}",
-                self.room_id,
-                data.get("code"),
-                data.get("message"),
+        data = await resp.json()
+        code = data.get("code") if isinstance(data, dict) else None
+        if type(code) is not int or code != 0:
+            self._log_info_fallback(
+                f"API code={code}" if type(code) is int else "响应无效"
             )
+            return
+        info = data.get("data")
+        if not isinstance(info, dict) or not isinstance(
+            info.get("host_list", []), list
+        ):
+            self._log_info_fallback("服务器信息无效")
+            return
 
-            if data.get("code") == 0:
-                self._danmu_info = data["data"]
-                host_list = self._danmu_info.get("host_list", [])
-                logger.debug(
-                    "房间 {} 获取弹幕服务器信息成功，服务器数量: {}, token已配置: {}",
-                    self.room_id,
-                    len(host_list),
-                    bool(self._danmu_info.get("token")),
-                )
-                return
-            else:
-                logger.warning(
-                    "房间 {} API返回错误: code={}, message={}",
-                    self.room_id,
-                    data.get("code"),
-                    data.get("message"),
-                )
-        else:
-            resp_text = await resp.text()
-            logger.warning(
-                "房间 {} HTTP请求失败: status={}, body={}",
-                self.room_id,
-                resp.status,
-                resp_text[:200],
-            )
-
-        logger.warning("房间 {} 获取弹幕服务器信息失败，使用默认服务器", self.room_id)
-
-    async def _connect(self) -> None:
-        """连接 WebSocket"""
-        host_list = self._danmu_info.get("host_list", DEFAULT_DANMU_INFO["host_list"])
-
+        self._danmu_info = info
         logger.debug(
-            "房间 {} 开始连接弹幕服务器，可用服务器数量: {}",
+            "房间 {} 获取弹幕服务器信息成功，服务器数量: {}, token已配置: {}",
             self.room_id,
-            len(host_list),
+            len(info.get("host_list", [])),
+            bool(info.get("token")),
         )
 
+    async def _connect(self) -> None:
+        """连接 WebSocket，单个服务器失败仅用于诊断，整轮失败由调用方报告。"""
+        host_list = self._danmu_info.get("host_list", DEFAULT_DANMU_INFO["host_list"])
+        reason = "没有可用服务器"
         for retry in range(len(host_list)):
+            stage = "连接"
             try:
                 host_info = host_list[self._host_index % len(host_list)]
                 url = f"wss://{host_info['host']}:{host_info['wss_port']}/sub"
-
-                logger.debug("房间 {} 尝试连接 #{}: {}", self.room_id, retry + 1, url)
-
-                # 连接 WebSocket
-                try:
-                    self._ws = await self.session.ws_connect(
-                        url, timeout=10, headers=self._get_headers(), heartbeat=30.0
-                    )
-                    logger.debug("房间 {} WebSocket 连接建立成功", self.room_id)
-                except Exception as ws_err:
-                    logger.error(
-                        "房间 {} WebSocket 连接失败: {}: {}",
-                        self.room_id,
-                        type(ws_err).__name__,
-                        ws_err,
-                    )
-                    self._host_index += 1
-                    continue
-
-                # 发送认证
-                logger.debug("房间 {} 正在发送认证...", self.room_id)
+                self._ws = await self.session.ws_connect(
+                    url, timeout=10, headers=self._get_headers(), heartbeat=30.0
+                )
+                stage = "发送认证"
                 await self._send_auth()
-                logger.debug("房间 {} 认证已发送，等待响应...", self.room_id)
-
-                # 等待认证结果
-                try:
-                    msg = await self._ws.receive(timeout=10)
-                    logger.debug("房间 {} 收到响应: type={}", self.room_id, msg.type)
-                except Exception as recv_err:
-                    logger.error(
-                        "房间 {} 接收认证响应失败: {}: {}",
-                        self.room_id,
-                        type(recv_err).__name__,
-                        recv_err,
-                    )
-                    self._host_index += 1
-                    if self._ws:
-                        await self._ws.close()
-                    continue
-
+                stage = "接收认证响应"
+                msg = await self._ws.receive(timeout=10)
                 if msg.type == aiohttp.WSMsgType.BINARY:
-                    try:
-                        op, result = Frame.decode(msg.data)
-                        logger.debug("房间 {} 认证响应: op={}", self.room_id, op)
-
-                        if op == WS.OP_CONNECT_SUCCESS:
-                            result_data = json.loads(result)
-                            code = result_data.get("code", -1)
+                    stage = "解码认证响应"
+                    op, result = Frame.decode(msg.data)
+                    if op != WS.OP_CONNECT_SUCCESS:
+                        reason = f"非预期响应 op={op}"
+                    else:
+                        code = json.loads(result).get("code")
+                        if type(code) is int and code == WS.AUTH_OK:
                             logger.debug(
-                                "房间 {} 认证结果: code={}, data={}",
-                                self.room_id,
-                                code,
-                                result_data,
+                                "房间 {} 认证成功，启动心跳和消息循环", self.room_id
                             )
-
-                            if code == WS.AUTH_OK:
-                                logger.debug(
-                                    "房间 {} 认证成功，启动心跳和消息循环",
-                                    self.room_id,
-                                )
-                                # 启动心跳和消息循环
-                                self._heartbeat_task = asyncio.create_task(
-                                    self._heartbeat_loop()
-                                )
-                                self._message_task = asyncio.create_task(
-                                    self._message_loop()
-                                )
-                                return
-                            else:
-                                logger.error(
-                                    "房间 {} 认证失败: code={}", self.room_id, code
-                                )
-                        else:
-                            logger.warning(
-                                "房间 {} 收到非预期的响应类型: op={}",
-                                self.room_id,
-                                op,
+                            self._heartbeat_task = asyncio.create_task(
+                                self._heartbeat_loop()
                             )
-                    except Exception as decode_err:
-                        logger.error(
-                            "房间 {} 解码认证响应失败: {}: {}",
-                            self.room_id,
-                            type(decode_err).__name__,
-                            decode_err,
+                            self._message_task = asyncio.create_task(
+                                self._message_loop()
+                            )
+                            return
+                        reason = (
+                            f"认证失败 code={code}"
+                            if type(code) is int
+                            else "认证响应无效"
                         )
                 elif msg.type == aiohttp.WSMsgType.CLOSED:
-                    logger.error("房间 {} WebSocket 被服务器关闭", self.room_id)
+                    reason = "服务器关闭连接"
                 elif msg.type == aiohttp.WSMsgType.ERROR:
-                    logger.error("房间 {} WebSocket 错误: {}", self.room_id, msg.data)
+                    reason = f"WebSocket 错误 {type(msg.data).__name__}"
                 else:
-                    logger.warning(
-                        "房间 {} 收到未知响应类型: {}", self.room_id, msg.type
-                    )
+                    reason = "非预期响应类型"
+            except Exception as exc:
+                reason = f"{stage}异常 {type(exc).__name__}"
 
-                # 连接失败，尝试下一个服务器
-                self._host_index += 1
-                if self._ws:
+            logger.debug(
+                "房间 {} 弹幕服务器第 {} 次尝试失败: {}",
+                self.room_id,
+                retry + 1,
+                reason,
+            )
+            self._host_index += 1
+            if self._ws:
+                with suppress(Exception):
                     await self._ws.close()
 
-            except Exception:
-                logger.opt(exception=True).error("房间 {} 连接过程异常", self.room_id)
-                self._host_index += 1
-                if self._ws:
-                    with suppress(Exception):
-                        await self._ws.close()
-
-        raise ConnectionError(
-            f"房间 {self.room_id} 无法连接到弹幕服务器（已尝试 {len(host_list)} 个服务器）"
+        raise _HandshakeFailure(
+            f"房间 {self.room_id} 无法连接到弹幕服务器（已尝试 {len(host_list)} 个服务器，{reason}）"
         )
 
     async def _send_auth(self) -> None:
@@ -536,9 +482,7 @@ class DanmakuClient:
 
         # 打印认证参数（隐藏敏感信息）
         logger.debug(
-            "房间 {} 认证参数: uid={}, roomid={}, buvid已配置={}, token已配置={}",
-            self.room_id,
-            self._uid,
+            "房间 {} 认证参数: buvid已配置={}, token已配置={}",
             self.room_id,
             bool(self._buvid),
             bool(token),
@@ -559,7 +503,9 @@ class DanmakuClient:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.warning("房间 {} 心跳发送失败: {}", self.room_id, e)
+                logger.warning(
+                    "房间 {} 心跳发送失败: {}", self.room_id, type(e).__name__
+                )
                 self.schedule_reconnect()
                 break
 
@@ -581,7 +527,9 @@ class DanmakuClient:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.warning("房间 {} 消息接收异常: {}", self.room_id, e)
+                logger.warning(
+                    "房间 {} 消息接收异常: {}", self.room_id, type(e).__name__
+                )
                 self.schedule_reconnect()
                 break
 
@@ -602,7 +550,7 @@ class DanmakuClient:
                 pass
 
         except Exception as e:
-            logger.debug("房间 {} 消息处理异常: {}", self.room_id, e)
+            logger.debug("房间 {} 消息处理异常: {}", self.room_id, type(e).__name__)
 
     async def _dispatch_command(self, msg: dict) -> None:
         """分发命令"""
@@ -696,7 +644,13 @@ class DanmakuClient:
                     logger.debug("房间 {} 重新连接成功", self.room_id)
                     break
                 except Exception as e:
-                    logger.warning("房间 {} 重新连接失败: {}", self.room_id, e)
+                    logger.warning(
+                        "房间 {} 重新连接失败: {}",
+                        self.room_id,
+                        str(e)
+                        if isinstance(e, _HandshakeFailure)
+                        else type(e).__name__,
+                    )
                     delay = min(
                         max(delay * 2, RECONNECT_FAILURE_DELAY), RECONNECT_MAX_DELAY
                     )
