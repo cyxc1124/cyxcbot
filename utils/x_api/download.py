@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import aiohttp
 from nonebot.log import logger
 
+from utils.media_cleanup import media_cleanup_scope, remove_media_files
 from utils.media_download import DownloadFailure
 
 from .models import TweetItem, TweetMediaItem
@@ -29,6 +30,7 @@ async def download_url(
 ) -> bool:
     failure = failure or DownloadFailure()
     tmp_path = save_path.with_suffix(save_path.suffix + ".tmp")
+    published = False
     try:
         async with session.get(
             url, timeout=aiohttp.ClientTimeout(total=300, sock_connect=15)
@@ -45,11 +47,13 @@ async def download_url(
         if written <= 0:
             return failure.record("空文件")
         os.replace(str(tmp_path), str(save_path))
+        published = True
         return True
     except Exception as exc:
         return failure.record(type(exc).__name__)
     finally:
-        tmp_path.unlink(missing_ok=True)
+        if not published:
+            remove_media_files("X 下载分片", [tmp_path])
 
 
 def _suffix_for_item(item: TweetMediaItem) -> str:
@@ -62,6 +66,7 @@ def _suffix_for_item(item: TweetMediaItem) -> str:
     return ".jpg"
 
 
+@media_cleanup_scope()
 async def materialize_tweet_media(
     session: aiohttp.ClientSession,
     tweet: TweetItem,
@@ -118,8 +123,4 @@ def cleanup_media_files(items: list[TweetMediaItem] | list[Path]) -> None:
             paths.append(item)
         elif item.file_path is not None:
             paths.append(item.file_path)
-    for path in paths:
-        try:
-            path.unlink(missing_ok=True)
-        except Exception:
-            logger.opt(exception=True).debug("清理 X 临时媒体失败: {}", path)
+    remove_media_files("X 临时媒体", paths)

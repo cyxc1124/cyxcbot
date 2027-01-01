@@ -16,6 +16,7 @@ import aiohttp
 import brotli
 import httpx
 
+from utils.media_cleanup import remove_media_files
 from utils.media_download import DownloadFailure
 
 _DOWNLOAD_CHUNK_BYTES = 256 * 1024
@@ -198,23 +199,22 @@ async def _persist_stream(
     failure = failure or DownloadFailure()
     tmp_path = save_path.with_suffix(save_path.suffix + ".tmp")
     written = 0
+    published = False
     try:
         with open(tmp_path, "wb") as f:
             async for chunk in chunk_iter:
                 written += len(chunk)
                 if written > max_bytes:
-                    tmp_path.unlink(missing_ok=True)
                     return failure.record(f"超过 {max_bytes} 字节上限")
                 f.write(chunk)
         if expected_size is not None and written != expected_size:
-            tmp_path.unlink(missing_ok=True)
             return failure.record(f"大小不匹配 expected={expected_size} got={written}")
         os.replace(str(tmp_path), str(save_path))
+        published = True
         return True
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
     finally:
+        if not published:
+            remove_media_files("下载分片", [tmp_path])
         if close := getattr(chunk_iter, "aclose", None):
             await close()
 
@@ -277,7 +277,6 @@ async def download_file(
 ) -> bool:
     """Download ``url`` to ``save_path``; on HTTP 403 retry via httpx."""
     failure = failure or DownloadFailure()
-    tmp_path = save_path.with_suffix(save_path.suffix + ".tmp")
     try:
         async with session.get(
             url,
@@ -344,5 +343,4 @@ async def download_file(
             )
         return failure.record(f"HTTP {status}")
     except Exception as exc:
-        tmp_path.unlink(missing_ok=True)
         return failure.record(type(exc).__name__)

@@ -34,6 +34,7 @@ from shared.config.service import get_config_service
 from shared.config.shared_media import chmod_shared_media_file, ensure_shared_media_dir
 from shared.config.x_link_parser_policy import resolve_x_link_parser_policy
 from shared.onebot.diagnostics import api_error, unconfirmed_segment
+from utils.media_cleanup import media_cleanup_scope
 from utils.x_api import XApiClient, create_session, extract_x_tweet_ids, extract_x_urls
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
 
@@ -122,6 +123,7 @@ async def _handle_x_link_message(bot: Bot, event: Event) -> None:
         await _fetch_and_reply(bot, event, config, message_text)
 
 
+@media_cleanup_scope()
 async def _fetch_and_reply(
     bot: Bot,
     event: Event,

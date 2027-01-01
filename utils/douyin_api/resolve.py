@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -11,6 +10,11 @@ from typing import Any, Literal, Optional
 
 from nonebot.log import logger
 
+from utils.media_cleanup import (
+    media_cleanup_scope,
+    remove_media_files,
+    remove_owned_directory,
+)
 from utils.media_download import DownloadFailure
 
 from .client import DouyinAPIClient, LoginRequiredError, RequestDiagnostics
@@ -122,12 +126,15 @@ async def _download_video(
     *,
     file_stem: str,
     max_bytes: int,
+    outputs: list[Path] | None = None,
 ) -> list[DouyinMediaItem]:
     candidates = build_video_url_candidates(client, detail)
     if not candidates:
         raise DouyinResolveError("未找到可下载的视频地址")
 
     save_path = work_dir / f"{file_stem}.mp4"
+    if outputs is not None:
+        outputs.append(save_path)
     session = await client.get_session()
     for url, headers in candidates:
         failure = DownloadFailure()
@@ -159,6 +166,7 @@ async def _download_album(
     *,
     file_stem: str,
     max_bytes: int,
+    outputs: list[Path] | None = None,
 ) -> tuple[list[DouyinMediaItem], int]:
     album_urls = extract_album_urls(detail)
     if not album_urls:
@@ -178,6 +186,8 @@ async def _download_album(
             remaining_live -= 1
         ext = guess_media_extension(media.url, kind=media.kind)
         save_path = work_dir / f"{file_stem}_{index:02d}{ext}"
+        if outputs is not None:
+            outputs.append(save_path)
         failure = DownloadFailure()
         ok = await download_file(
             media.url,
@@ -214,6 +224,7 @@ async def _download_album(
     return items, omitted_live_count
 
 
+@media_cleanup_scope()
 async def resolve_and_download(
     share_text: str,
     cookie_header: str,
@@ -275,6 +286,8 @@ async def resolve_and_download(
         )
         work_dir.mkdir(parents=True, exist_ok=True)
         file_stem = f"douyin_{aweme_id}_{uuid.uuid4().hex[:8]}"
+        # 共享目录中只清理本次分配的确切路径，不能按文件名前缀删除。
+        outputs: list[Path] = []
         succeeded = False
         omitted_live_count = 0
         try:
@@ -286,6 +299,7 @@ async def resolve_and_download(
                     work_dir,
                     file_stem=file_stem,
                     max_bytes=max_bytes,
+                    outputs=outputs,
                 )
             else:
                 items = await _download_video(
@@ -295,9 +309,9 @@ async def resolve_and_download(
                     work_dir,
                     file_stem=file_stem,
                     max_bytes=max_bytes,
+                    outputs=outputs,
                 )
-            succeeded = True
-            return _result(
+            result = _result(
                 aweme_id=aweme_id,
                 detail=detail,
                 resolved_url=resolved_url,
@@ -305,9 +319,10 @@ async def resolve_and_download(
                 items=items,
                 omitted_live_count=omitted_live_count,
             )
+            succeeded = True
+            return result
         finally:
             if owned_temp and not succeeded:
-                shutil.rmtree(work_dir, ignore_errors=True)
+                remove_owned_directory("抖音下载目录", work_dir)
             elif not owned_temp and not succeeded:
-                for path in work_dir.glob(f"{file_stem}*"):
-                    path.unlink(missing_ok=True)
+                remove_media_files("抖音下载产物", outputs)
