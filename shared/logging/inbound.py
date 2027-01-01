@@ -271,6 +271,8 @@ def _omit_qq_auth_error(record: Record) -> None:
 
 def install_inbound_log_policy() -> None:
     """Install once after nonebot.init(), independently of the Web and file sinks."""
+    from shared.logging.plugin_loading import sanitize_import_error
+
     for name in (
         "websockets.client",
         "websockets.server",
@@ -283,6 +285,7 @@ def install_inbound_log_policy() -> None:
     previous = logger._core.patcher
 
     def patch(record: Record) -> None:
+        sanitize_import_error(record)
         _normalize_inbound(record)
         _omit_qq_api_urls(record)
         _omit_qq_auth_error(record)

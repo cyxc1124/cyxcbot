@@ -29,13 +29,16 @@ sys.path.insert(0, sys.argv[1])
 import nonebot
 from nonebot.log import logger
 
+class StopAfterInit(BaseException):
+    pass
+
 with (
     patch("shared.db.alembic_repair.repair_alembic_version_if_needed"),
-    patch.object(nonebot, "load_plugin", side_effect=StopIteration),
+    patch.object(nonebot, "load_plugin", side_effect=StopAfterInit),
 ):
     try:
         runpy.run_path(os.path.join(sys.argv[1], "bot.py"))
-    except StopIteration:
+    except StopAfterInit:
         pass
 config = nonebot.get_driver().config
 assert config.web_secret_key == "dotenv-marker"
