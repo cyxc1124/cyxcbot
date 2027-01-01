@@ -97,6 +97,7 @@ export function PrivatePage() {
     const next = {
       restrict: nextPolicy.restrict,
       enabled_user_ids: nextPolicy.enabled_ids,
+      expected_roster_ids: nextPolicy.restrict ? undefined : allUserIds,
     }
 
     const prevRestrict = restrict

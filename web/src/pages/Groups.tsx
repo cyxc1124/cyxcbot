@@ -99,6 +99,7 @@ export function GroupsPage() {
     const next = {
       restrict: nextPolicy.restrict,
       enabled_group_ids: nextPolicy.enabled_ids,
+      expected_roster_ids: nextPolicy.restrict ? undefined : allGroupIds,
     }
 
     const prevRestrict = restrict

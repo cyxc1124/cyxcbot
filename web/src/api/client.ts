@@ -573,7 +573,7 @@ function messagePolicy<T, Patch>(path: string) {
       while (writes.size) await Promise.allSettled(writes)
       return request<T>(path)
     },
-    async write(payload: Patch) {
+    async write(payload: Patch & { expected_roster_ids?: string[] }) {
       const pending = request<T>(path, { method: 'PUT', body: JSON.stringify(payload) })
       writes.add(pending)
       try {

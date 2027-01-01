@@ -90,6 +90,7 @@ async def update_message_policy(
         fetch_status=fetch_status,
         rows=users,
         id_key="user_id",
+        expected_roster_ids=body.expected_roster_ids,
         current_restrict=snap.message_private_restrict,
         current_ids=snap.message_enabled_user_ids,
         restrict=body.restrict,
