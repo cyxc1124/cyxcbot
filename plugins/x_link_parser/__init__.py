@@ -151,7 +151,6 @@ async def _fetch_and_reply(
                 break
             tweet = await client.get_tweet_by_id(tweet_id)
             if tweet is None:
-                logger.warning("X 链接解析：拉取推文失败 tweet_id={}", tweet_id)
                 continue
 
             # CDN 可能较慢；下载不占发送锁（仍占流水线名额）。
