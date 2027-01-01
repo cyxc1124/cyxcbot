@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
+from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import urlencode
 
@@ -64,9 +64,7 @@ class LoginRequiredError(Exception):
         self.status_code = status_code
         self.status_msg = status_msg
         self.path = path
-        super().__init__(
-            f"login required (status_code={status_code}) at {path}: {status_msg}"
-        )
+        super().__init__(f"login required (status_code={status_code})")
 
 
 def _is_login_required(data: object) -> bool:
@@ -79,10 +77,12 @@ def _is_login_required(data: object) -> bool:
     )
 
 
-def _safe_error_text(exc: Exception) -> str:
-    text = " ".join(str(exc).split())
-    text = re.sub(r"(https?://[^?\s]+)\?\S+", r"\1?[redacted-query]", text)
-    return text[:500]
+@dataclass
+class RequestDiagnostics:
+    """调用方传入时由调用方汇总，避免一次解析的多轮尝试重复告警。"""
+
+    attempts: int = 0
+    reason: str = "未返回有效数据"
 
 
 class DouyinAPIClient:
@@ -260,7 +260,7 @@ class DouyinAPIClient:
             params_with_ab, _ab, ua, _body = signer.generate_abogus(query, body)
             return f"{base_url}?{params_with_ab}", ua
         except Exception as exc:
-            logger.warning("生成 a_bogus 失败，回退 X-Bogus: {}", exc)
+            logger.debug("生成 a_bogus 失败，回退 X-Bogus: {}", type(exc).__name__)
             return None
 
     async def _request_json(
@@ -270,6 +270,7 @@ class DouyinAPIClient:
         *,
         suppress_error: bool = False,
         max_retries: int = 3,
+        diagnostics: RequestDiagnostics | None = None,
         base_url: Optional[str] = None,
         request_headers: Optional[dict[str, str]] = None,
         method: str = "GET",
@@ -280,7 +281,7 @@ class DouyinAPIClient:
         if method not in {"GET", "POST"}:
             raise ValueError(f"unsupported request method: {method}")
         delays = [1, 2, 5]
-        last_exc: Optional[Exception] = None
+        report = diagnostics or RequestDiagnostics()
         assert self._session is not None
 
         for attempt in range(max_retries):
@@ -305,119 +306,94 @@ class DouyinAPIClient:
             }
             if method == "POST":
                 request_kwargs["data"] = data or {}
+            report.attempts += 1
             try:
                 async with request(signed_url, **request_kwargs) as response:
                     self._merge_response_cookies(response)
-                    if response.status == 200:
+                    status = response.status
+                    if not isinstance(status, int) or not 100 <= status <= 599:
+                        report.reason = "HTTP 状态无效"
+                        break
+                    if status == 200:
                         body = await response.read()
-                        if not body:
-                            last_exc = RuntimeError(
-                                f"Empty 200 response for {path} (anti-bot)"
-                            )
-                            logger.warning(
-                                "抖音 API 空 200 响应 path={} attempt={}/{}，疑似反爬",
-                                path,
-                                attempt + 1,
-                                max_retries,
-                            )
-                            if attempt < max_retries - 1:
-                                await asyncio.sleep(
-                                    delays[min(attempt, len(delays) - 1)]
-                                )
-                            continue
-                        try:
-                            parsed = await response.json(content_type=None)
-                        except Exception:
+                        if body:
                             try:
-                                parsed = json.loads(body)
+                                parsed = await response.json(content_type=None)
                             except Exception:
-                                logger.warning(
-                                    "抖音 API 非 JSON 响应 path={} length={}",
+                                try:
+                                    parsed = json.loads(body)
+                                except Exception:
+                                    report.reason = "HTTP 200 非 JSON 响应"
+                                    break
+                            if not isinstance(parsed, dict) or not parsed:
+                                report.reason = "HTTP 200 响应格式异常"
+                                break
+                            if _is_login_required(parsed):
+                                raise LoginRequiredError(
+                                    int(parsed.get("status_code") or 0),
+                                    str(parsed.get("status_msg") or ""),
                                     path,
-                                    len(body),
                                 )
-                                return {}
-                        result = parsed if isinstance(parsed, dict) else {}
-                        if _is_login_required(result):
-                            raise LoginRequiredError(
-                                int(result.get("status_code") or 0),
-                                str(result.get("status_msg") or ""),
-                                path,
-                            )
-                        return result
-                    if not _should_retry_http_status(response.status):
-                        log_fn = logger.info if suppress_error else logger.error
-                        log_fn(
-                            "抖音 API HTTP 失败 path={} status={} attempt={}/{}",
-                            path,
-                            response.status,
-                            attempt + 1,
-                            max_retries,
+                            return parsed
+                        report.reason = "HTTP 200 空响应"
+                    else:
+                        report.reason = f"HTTP {status}"
+                        if not _should_retry_http_status(status):
+                            break
+                        try:
+                            # 错误正文只用于匹配固定网关错误，保留读取上限和超时。
+                            async with asyncio.timeout(_GATEWAY_ERROR_READ_TIMEOUT):
+                                prefix = await response.content.read(
+                                    _GATEWAY_ERROR_READ_LIMIT
+                                )
+                        except Exception:
+                            prefix = b""
+                        snippet = _gateway_error_snippet(
+                            prefix.decode("utf-8", errors="replace")
                         )
-                        return {}
-                    try:
-                        # 错误正文只用于诊断，限制首字节等待且不为凑满前缀等后续分片。
-                        async with asyncio.timeout(_GATEWAY_ERROR_READ_TIMEOUT):
-                            prefix = await response.content.read(
-                                _GATEWAY_ERROR_READ_LIMIT
-                            )
-                    except Exception:
-                        prefix = b""
-                    snippet = _gateway_error_snippet(
-                        prefix.decode("utf-8", errors="replace")
-                    )
-                    if snippet:
-                        log_fn = logger.info if suppress_error else logger.error
-                        log_fn(
-                            "抖音 API 网关拒绝 path={} status={} reason={}",
-                            path,
-                            response.status,
-                            snippet,
-                        )
-                        return {}
-                    last_exc = RuntimeError(f"HTTP {response.status} for {path}")
-                    logger.warning(
-                        "抖音 API 可重试失败 path={} status={} attempt={}/{}",
-                        path,
-                        response.status,
-                        attempt + 1,
-                        max_retries,
-                    )
+                        if snippet:
+                            report.reason = f"HTTP {status} 网关拒绝 {snippet}"
+                            break
             except LoginRequiredError:
                 raise
             except Exception as exc:
-                last_exc = exc
-                logger.warning(
-                    "抖音 API 请求异常 path={} attempt={}/{} error={}",
-                    path,
-                    attempt + 1,
-                    max_retries,
-                    _safe_error_text(exc),
-                )
+                report.reason = type(exc).__name__
 
             if attempt < max_retries - 1:
+                logger.debug(
+                    "抖音 API 请求失败，准备重试 attempt={}/{} 原因={}",
+                    attempt + 1,
+                    max_retries,
+                    report.reason,
+                )
                 await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
 
-        log_fn = logger.info if suppress_error else logger.error
-        log_fn(
-            "抖音 API 重试耗尽 path={} error={}",
-            path,
-            _safe_error_text(last_exc) if last_exc else "-",
-        )
+        if diagnostics is None and not suppress_error:
+            logger.warning(
+                "抖音 API 请求失败 attempts={} 原因={}", report.attempts, report.reason
+            )
         return {}
 
     async def get_video_detail(
-        self, aweme_id: str, *, suppress_error: bool = False
+        self,
+        aweme_id: str,
+        *,
+        suppress_error: bool = False,
+        diagnostics: RequestDiagnostics | None = None,
     ) -> Optional[dict[str, Any]]:
-        for aid in self._DETAIL_AID_CANDIDATES:
+        report = diagnostics or RequestDiagnostics()
+        for index, aid in enumerate(self._DETAIL_AID_CANDIDATES):
+            if index:
+                logger.debug(
+                    "抖音作品详情切换 aid={}，此前尝试 {} 次，原因={}",
+                    aid,
+                    report.attempts,
+                    report.reason,
+                )
             params = await self._default_query()
             params.update({"aweme_id": aweme_id, "aid": aid})
             data = await self._request_json(
-                "/aweme/v1/web/aweme/detail/",
-                params,
-                suppress_error=(
-                    suppress_error or aid != self._DETAIL_AID_CANDIDATES[-1]
-                ),
+                "/aweme/v1/web/aweme/detail/", params, diagnostics=report
             )
             if not data:
                 continue
@@ -426,18 +402,24 @@ class DouyinAPIClient:
                 return detail
             filter_info = data.get("filter_detail")
             if isinstance(filter_info, dict) and filter_info.get("filter_reason"):
-                logger.info(
-                    "作品 {} 被 aid={} 过滤 (reason={})，重试",
-                    aweme_id,
-                    aid,
-                    filter_info["filter_reason"],
-                )
+                report.reason = "HTTP 200 作品被过滤"
                 continue
+            report.reason = "HTTP 200 缺少作品详情"
             break
+        if diagnostics is None and not suppress_error:
+            logger.warning(
+                "抖音作品详情获取失败 attempts={} 原因={}",
+                report.attempts,
+                report.reason,
+            )
         return None
 
     async def resolve_short_url(
-        self, short_url: str, *, timeout_seconds: float = 10.0
+        self,
+        short_url: str,
+        *,
+        timeout_seconds: float = 10.0,
+        diagnostics: RequestDiagnostics | None = None,
     ) -> Optional[str]:
         try:
             await self._ensure_session()
@@ -454,14 +436,15 @@ class DouyinAPIClient:
                 proxy=self.proxy or None,
             ) as response:
                 self._merge_response_cookies(response)
-                final_url = str(response.url)
-                if response.status >= 400:
-                    logger.warning("抖音短链解析失败: HTTP {}", response.status)
-                    return None
-                return final_url
+                if response.status < 400:
+                    return str(response.url)
+                reason = f"HTTP {response.status}"
         except TimeoutError:
-            logger.error("抖音短链解析超时 {:.1f}s", timeout_seconds)
-            return None
+            reason = f"超时 {timeout_seconds:.1f}s"
         except Exception as exc:
-            logger.error("抖音短链解析失败: {}", type(exc).__name__)
-            return None
+            reason = type(exc).__name__
+        if diagnostics is None:
+            logger.warning("抖音短链解析失败: {}", reason)
+        else:
+            diagnostics.reason = reason
+        return None
