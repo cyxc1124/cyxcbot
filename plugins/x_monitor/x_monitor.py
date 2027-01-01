@@ -78,7 +78,17 @@ async def sync_from_config_reload(snapshot) -> None:
 
 async def _on_config_reload(snapshot) -> bool:
     await sync_from_config_reload(snapshot)
-    return not snapshot.x_monitor_mapping or x_monitor_instance is not None
+    if not snapshot.x_monitor_mapping:
+        return True
+    monitor = x_monitor_instance
+    # 主动清除 Token 会按配置暂停轮询，不能把这种状态当作会话重建失败。
+    return (
+        monitor is not None
+        and monitor.is_running
+        and monitor.session_ready
+        and monitor.config.x_proxy == snapshot.x_proxy
+        and monitor.client.bearer == snapshot.x_api_bearer.strip()
+    )
 
 
 def _ensure_config_reload_registered() -> None:
@@ -345,6 +355,9 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         )
 
     async def reload_config(self):
+        was_polling = (
+            self.is_running and self.session_ready and bool(self.client.bearer)
+        )
         old_interval = self.config.monitor_interval
         old_use_stagger = self.config.use_stagger_poll
         old_bearer = self.config.x_api_bearer
@@ -362,7 +375,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             try:
                 await self._rebuild_session()
             except RuntimeError:
-                logger.warning("X 监控会话重建失败，暂停轮询，等待重新加载配置")
+                logger.warning("X 监控会话重建失败，暂停轮询，请检查代理后重新应用配置")
 
         removed = old_usernames - new_usernames_set
         for username in removed:
@@ -427,6 +440,11 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         if self.sender:
             self.sender.templates = self.config.message_templates
 
+        if not self.is_running or not self._target_ids():
+            return
+        if not was_polling:
+            logger.info("X 监控会话已恢复，下次调度将继续轮询")
+            return
         logger.info(
             "X 监控配置已热重载: {} 个博主, 间隔 {}秒, 模式={}",
             len(self.config.x_monitor_mapping),
