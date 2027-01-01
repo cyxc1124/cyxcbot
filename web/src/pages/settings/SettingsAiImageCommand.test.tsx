@@ -58,8 +58,21 @@ describe('AI image detection command', () => {
     ;(card().onTextChange as (text: string) => void)('鉴图\n 是AI吗 \n')
     submit()
     expect(savePartial).toHaveBeenCalledWith({
-      command_aliases: { ai_image_detect: { enabled: true, triggers: ['鉴图', '是AI吗'] } },
+      command_aliases: { ai_image_detect: { triggers: ['鉴图', '是AI吗'] } },
     })
+  })
+
+  it('does not overwrite a trigger edited in another tab when disabling the command', () => {
+    ;(card().onToggle as (enabled: boolean) => void)(false)
+    submit()
+    expect(savePartial).toHaveBeenCalledWith({ command_aliases: { ai_image_detect: { enabled: false } } })
+  })
+
+  it('ignores formatting-only edits for submission and navigation', () => {
+    ;(card().onTextChange as (text: string) => void)('  鉴图 \n')
+    expect(elements(renderPage()).find((props) => 'when' in props)?.when).toBe(false)
+    submit()
+    expect(savePartial).not.toHaveBeenCalled()
   })
 
   it('restores defaults, allows disabling and rejects an enabled empty trigger list', () => {
