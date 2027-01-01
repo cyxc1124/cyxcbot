@@ -62,11 +62,17 @@ async def get_group_list_with_status() -> tuple[List[dict], OneBotListFetchStatu
     - ``offline``: no OneBot connected, official group cache loaded
     - ``incomplete``: a OneBot or official group cache fetch failed
     """
+    groups, status = await get_onebot_groups()
+    return await _merge_official_sessions(groups, "group", status)
+
+
+async def get_onebot_groups() -> tuple[List[dict], OneBotListFetchStatus]:
+    """Return only the OneBot groups and their own completeness."""
     groups: List[dict] = []
     bots = _onebot_bots()
     if not bots:
         logger.warning("无已连接的 OneBot 机器人，无法获取群列表")
-        return await _merge_official_sessions(groups, "group", "offline")
+        return [], "offline"
 
     success_count = 0
     for bot in bots.values():
@@ -92,9 +98,7 @@ async def get_group_list_with_status() -> tuple[List[dict], OneBotListFetchStatu
             seen.add(gid)
             unique.append(g)
 
-    return await _merge_official_sessions(
-        unique, "group", "ok" if success_count == len(bots) else "incomplete"
-    )
+    return unique, "ok" if success_count == len(bots) else "incomplete"
 
 
 async def get_group_list_with_availability() -> tuple[List[dict], bool]:
@@ -172,13 +176,26 @@ async def get_friend_list_with_availability() -> tuple[
         # Bot set changed within TTL — do not trust the previous complete snapshot.
         _FRIEND_LIST_CACHE = None
 
+    friends, status = await _read_onebot_friends(bots)
+    result, status = await _merge_official_sessions(friends, "c2c", status)
+    if status == "ok":
+        _FRIEND_LIST_CACHE = (now, result, live_bot_ids)
+    return [dict(user) for user in result], status
+
+
+async def get_onebot_friends() -> tuple[List[dict], OneBotListFetchStatus]:
+    """Skip the mixed roster cache when checking OneBot-only permissions."""
+    return await _read_onebot_friends(_onebot_bots())
+
+
+async def _read_onebot_friends(bots: dict) -> tuple[List[dict], OneBotListFetchStatus]:
     users: dict[str, dict] = {}
     if not bots:
         logger.warning("无已连接的 OneBot 机器人，无法获取好友列表")
-        return await _merge_official_sessions([], "c2c", "offline")
+        return [], "offline"
 
     bot_list = list(bots.values())
-    self_ids = set(live_bot_ids)
+    self_ids = {str(bot.self_id) for bot in bot_list}
     success_count = 0
 
     for bot in bot_list:
@@ -193,20 +210,15 @@ async def get_friend_list_with_availability() -> tuple[
         except Exception as exc:
             logger.error("从机器人 {} 获取好友列表失败: {}", bot.self_id, exc)
 
-    result, status = await _merge_official_sessions(
-        sorted(users.values(), key=lambda item: item["user_id"]),
-        "c2c",
-        "ok" if success_count == len(bot_list) else "incomplete",
-    )
-    if status == "ok":
-        _FRIEND_LIST_CACHE = (now, result, live_bot_ids)
-    elif success_count != len(bot_list):
+    result = sorted(users.values(), key=lambda item: item["user_id"])
+    if success_count != len(bot_list):
         logger.warning(
             "好友列表获取不完整 ({}/{})，跳过缓存",
             success_count,
             len(bot_list),
         )
-    return [dict(user) for user in result], status
+        return result, "incomplete"
+    return result, "ok"
 
 
 async def get_friend_list() -> List[dict]:
