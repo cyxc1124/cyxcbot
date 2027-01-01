@@ -86,6 +86,89 @@ async def test_failed_lookup_logged_once_with_target(
         assert "503" in messages[0]
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        None,
+        {},
+        ["private-marker"],
+        {"title": "private-marker"},
+        {"aid": 0, "bvid": ""},
+        {"aid": -1, "bvid": "private-marker"},
+        {"aid": True},
+        {"aid": "0"},
+    ],
+)
+async def test_invalid_video_details_leave_next_candidate_available(
+    invalid, pipeline, messages
+):
+    plugin, _, manager = pipeline
+    session = manager.api.session
+    response = session.get.return_value.__aenter__.return_value
+    response.status = 200
+    response.json.side_effect = [
+        {"code": 0, "data": invalid},
+        {"code": 0, "data": {"aid": 202, "title": "第二条视频"}},
+    ]
+    manager.get_video_detail = VideoApi(session).get_video_detail
+    reply = await plugin._resolve_reply(
+        plugin.Config(),
+        "av101 av202",
+        LinkParserScopePolicy(video_enabled=True),
+        enable_dynamic_screenshot=False,
+    )
+    assert reply.video.aid == 202
+    assert "第二条视频" in reply.message.extract_plain_text()
+    assert messages == ["获取视频 av101 详情失败: 缺少有效视频编号"]
+
+
+@pytest.mark.parametrize(
+    ("ids", "suffix"),
+    [
+        ({"bvid": "BV1xx411c7mD"}, "BV1xx411c7mD"),
+        ({"aid": "123", "bvid": "invalid"}, "av123"),
+    ],
+)
+async def test_video_detail_preserves_valid_id_and_pages(ids, suffix, messages):
+    session = MagicMock()
+    response = session.get.return_value.__aenter__.return_value
+    response.status = 200
+    response.json.return_value = {
+        "code": 0,
+        "data": {**ids, "pages": [{"cid": 11}, {"cid": 22}]},
+    }
+    video = await VideoApi(session).get_video_detail(aid=123)
+    second = video.select_page(2)
+    assert second.cid == 22
+    assert second.get_video_url().endswith(f"/{suffix}?p=2")
+    assert not messages
+
+
+async def test_video_detail_does_not_log_response_or_exception_text(messages):
+    session = MagicMock()
+    response = session.get.return_value.__aenter__.return_value
+    response.status = 200
+    response.json.side_effect = [
+        {"code": -352, "message": "private-marker"},
+        {"code": "private-marker"},
+        ValueError("private-marker"),
+    ]
+    api = VideoApi(session)
+    rendered = []
+    sink = logger.add(rendered.append, level="WARNING", diagnose=False)
+    try:
+        for _ in range(3):
+            assert await api.get_video_detail(bvid="BV1xx411c7mD") is None
+    finally:
+        logger.remove(sink)
+    assert messages == [
+        "获取视频 BV1xx411c7mD 详情失败: API code=-352",
+        "获取视频 BV1xx411c7mD 详情失败: API code=未知",
+        "获取视频 BV1xx411c7mD 详情异常: ValueError",
+    ]
+    assert all("private-marker" not in line for line in rendered)
+
+
 async def test_exception_does_not_also_report_empty_response(pipeline, messages):
     plugin, _, manager = pipeline
     manager.get_video_detail.side_effect = TimeoutError()

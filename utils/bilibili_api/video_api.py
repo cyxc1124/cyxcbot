@@ -14,6 +14,7 @@ from nonebot.log import logger
 from shared.bilibili.accounts import bilibili_account_pool
 
 from . import wbi
+from .link_parser import BV_PATTERN
 from .video_models import VideoInfo
 
 # API 基础配置
@@ -23,6 +24,23 @@ BASE_HEADERS = {
     "Origin": "https://space.bilibili.com",
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 }
+
+
+def _parse_video_detail(data: object) -> VideoInfo | None:
+    if not isinstance(data, dict):
+        return None
+    # VideoInfo 也用于投稿列表，详情需额外保证回复中至少有一个可用的视频编号。
+    bvid = data.get("bvid")
+    if not isinstance(bvid, str) or not BV_PATTERN.fullmatch(bvid):
+        bvid = ""
+    aid = data.get("aid")
+    if isinstance(aid, str) and aid.isascii() and aid.isdigit():
+        aid = int(aid)
+    if type(aid) is not int or aid <= 0:
+        aid = 0
+    if not bvid and not aid:
+        return None
+    return VideoInfo.from_api_data({**data, "aid": aid, "bvid": bvid})
 
 
 class VideoApi:
@@ -217,18 +235,21 @@ class VideoApi:
                     return None
 
                 payload = await response.json()
-                if payload.get("code") != 0:
+                code = payload.get("code") if isinstance(payload, dict) else None
+                if type(code) is not int or code != 0:
                     logger.warning(
-                        "获取视频 {} 详情失败: {}",
+                        "获取视频 {} 详情失败: API code={}",
                         identifier,
-                        payload.get("message", "未知错误"),
+                        code if type(code) is int else "未知",
                     )
                     return None
 
-                data = payload.get("data") or {}
-                return VideoInfo.from_api_data(data)
-        except Exception:
-            logger.opt(exception=True).error("获取视频 {} 详情异常", identifier)
+                video = _parse_video_detail(payload.get("data"))
+                if video is None:
+                    logger.warning("获取视频 {} 详情失败: 缺少有效视频编号", identifier)
+                return video
+        except Exception as exc:
+            logger.error("获取视频 {} 详情异常: {}", identifier, type(exc).__name__)
             return None
 
 
