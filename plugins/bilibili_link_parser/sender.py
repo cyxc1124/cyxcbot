@@ -41,7 +41,7 @@ def _cover_parts(cover_url: str | None) -> Iterable[SegmentPart]:
     try:
         return [MessageSegment.image(cover_url)]
     except Exception as exc:
-        logger.warning(f"添加封面失败: {exc}")
+        logger.warning("添加封面失败: {}", type(exc).__name__)
         return []
 
 
@@ -50,13 +50,13 @@ def _video_parts(file_path: Path | None) -> Iterable[SegmentPart]:
         return []
     try:
         if file_path.stat().st_size <= 0:
-            logger.warning("B 站视频文件为空: {}", file_path)
+            logger.warning("B 站视频文件为空")
             return []
         # 传 Path → file://；协议端须与 bot 同路径可见（NAS / 共享目录）。
         # 不再 read_bytes → base64://，避免反向 WS 大包超时与内存峰值。
         return [MessageSegment.video(file_path.resolve())]
-    except Exception:
-        logger.opt(exception=True).warning("添加 B 站视频段失败: {}", file_path)
+    except Exception as exc:
+        logger.warning("添加 B 站视频段失败: {}", type(exc).__name__)
         return []
 
 
@@ -74,14 +74,14 @@ def _dynamic_cover_parts(
         for image_url in dynamic.images:
             try:
                 parts.append(MessageSegment.image(image_url))
-            except Exception:
-                logger.opt(exception=True).warning("添加动态图片失败: {}", image_url)
+            except Exception as exc:
+                logger.warning("添加动态图片失败: {}", type(exc).__name__)
         return parts
     if screenshot_image:
         try:
             return [MessageSegment.image(screenshot_image)]
-        except Exception:
-            logger.opt(exception=True).warning("添加动态截图失败")
+        except Exception as exc:
+            logger.warning("添加动态截图失败: {}", type(exc).__name__)
     return _cover_parts(dynamic.images[0] if dynamic.images else None)
 
 

@@ -16,6 +16,7 @@ from shared.adapter.sessions import (
     session_rows_as_friends,
     session_rows_as_groups,
 )
+from shared.onebot.diagnostics import api_error
 
 
 def _validated_roster(
@@ -117,7 +118,7 @@ async def get_onebot_groups() -> tuple[List[dict], OneBotListFetchStatus]:
                 )
             success_count += 1
         except Exception as exc:
-            logger.error("从机器人 {} 获取群列表失败: {}", bot.self_id, exc)
+            logger.error("从机器人 {} 获取群列表失败: {}", bot.self_id, api_error(exc))
 
     seen = set()
     unique = []
@@ -235,7 +236,9 @@ async def _read_onebot_friends(bots: dict) -> tuple[List[dict], OneBotListFetchS
                 _merge_user(users, str(item["user_id"]), nickname, self_ids=self_ids)
             success_count += 1
         except Exception as exc:
-            logger.error("从机器人 {} 获取好友列表失败: {}", bot.self_id, exc)
+            logger.error(
+                "从机器人 {} 获取好友列表失败: {}", bot.self_id, api_error(exc)
+            )
 
     result = sorted(users.values(), key=lambda item: item["user_id"])
     if success_count != len(bot_list):

@@ -24,11 +24,11 @@ def _video_parts(file_path: Path) -> Iterable[SegmentPart]:
         return []
     try:
         if file_path.stat().st_size <= 0:
-            logger.warning("X 视频文件为空: {}", file_path)
+            logger.warning("X 视频文件为空")
             return []
         return [MessageSegment.video(file_path.resolve())]
-    except Exception:
-        logger.opt(exception=True).warning("添加 X 视频段失败: {}", file_path)
+    except Exception as exc:
+        logger.warning("添加 X 视频段失败: {}", type(exc).__name__)
         return []
 
 
@@ -37,11 +37,11 @@ def _image_parts(file_path: Path) -> Iterable[SegmentPart]:
         return []
     try:
         if file_path.stat().st_size <= 0:
-            logger.warning("X 图片文件为空: {}", file_path)
+            logger.warning("X 图片文件为空")
             return []
         return [MessageSegment.image(file_path.resolve())]
-    except Exception:
-        logger.opt(exception=True).warning("添加推文图片失败: {}", file_path)
+    except Exception as exc:
+        logger.warning("添加推文图片失败: {}", type(exc).__name__)
         return []
 
 

@@ -25,12 +25,12 @@ def _video_parts(file_path: Path) -> Iterable[SegmentPart]:
         return []
     try:
         if file_path.stat().st_size <= 0:
-            logger.warning("抖音视频文件为空: {}", file_path)
+            logger.warning("抖音视频文件为空")
             return []
         # 传 Path → file://；协议端须与 bot 同路径可见（共享媒体目录）。
         return [MessageSegment.video(file_path.resolve())]
-    except Exception:
-        logger.opt(exception=True).warning("添加抖音视频段失败: {}", file_path)
+    except Exception as exc:
+        logger.warning("添加抖音视频段失败: {}", type(exc).__name__)
         return []
 
 
@@ -39,11 +39,11 @@ def _image_parts(file_path: Path) -> Iterable[SegmentPart]:
         return []
     try:
         if file_path.stat().st_size <= 0:
-            logger.warning("抖音图片文件为空: {}", file_path)
+            logger.warning("抖音图片文件为空")
             return []
         return [MessageSegment.image(file_path.resolve())]
-    except Exception:
-        logger.opt(exception=True).warning("添加抖音图片段失败: {}", file_path)
+    except Exception as exc:
+        logger.warning("添加抖音图片段失败: {}", type(exc).__name__)
         return []
 
 
