@@ -70,11 +70,8 @@ export function GroupSpecialTitlePolicyTab() {
     setGroupListAvailable(data.group_list_available)
   }
 
-  const savePolicy = async (payload: {
-    restrict: boolean
-    enabled_group_ids: string[]
-    daily_limit?: number
-  }) => applyResponse(await updateGroupSpecialTitlePolicy(payload), payload.daily_limit !== undefined)
+  const savePolicy = async (payload: Parameters<typeof updateGroupSpecialTitlePolicy>[0]) =>
+    applyResponse(await updateGroupSpecialTitlePolicy(payload), 'daily_limit' in payload)
 
   const handleToggle = async (itemId: string, enabled: boolean) => {
     const next = computePolicyAfterToggle(itemId, enabled, allIds, restrict, enabledIds)
@@ -137,11 +134,7 @@ export function GroupSpecialTitlePolicyTab() {
 
     setSavingDailyLimit(true)
     try {
-      await savePolicy({
-        restrict,
-        enabled_group_ids: enabledIds,
-        daily_limit: parsed,
-      })
+      await savePolicy({ daily_limit: parsed })
       showToast('success', '每日上限已保存')
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : '保存失败')

@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, status
 
 from admin.deps import AdminUser, RequireSetup
 from admin.schemas.group_special_title import (
+    GroupSpecialTitleLimitUpdateRequest,
     GroupSpecialTitlePolicyResponse,
     GroupSpecialTitlePolicyUpdateRequest,
 )
@@ -284,6 +285,16 @@ async def get_special_title_policy(_: AdminUser):
     )
 
 
+@router.patch("/special-title-policy", response_model=GroupSpecialTitlePolicyResponse)
+async def update_special_title_limit(
+    body: GroupSpecialTitleLimitUpdateRequest, admin: AdminUser
+):
+    svc = get_config_service()
+    await svc.set_settings({"group_special_title_daily_limit": str(body.daily_limit)})
+    await svc.reload()
+    return await get_special_title_policy(admin)
+
+
 @router.put("/special-title-policy", response_model=GroupSpecialTitlePolicyResponse)
 async def update_special_title_policy(
     body: GroupSpecialTitlePolicyUpdateRequest,
@@ -296,12 +307,17 @@ async def update_special_title_policy(
         raise HTTPException(400, "群头衔仅支持 OneBot 群，不支持官方 QQ 群")
 
     current = await get_special_title_policy(admin)
+    svc = get_config_service()
+    # 旧页面保存上限时回传可见名单。显式保存权限须比对完整名单，包括关闭群消息的群。
+    previous_ids = (
+        current.enabled_group_ids
+        if body.daily_limit is not None
+        else svc.get_snapshot().group_special_title_enabled_group_ids
+    )
     whitelist_changed = body.restrict != current.restrict or (
-        _normalized_group_ids(enabled_ids)
-        != _normalized_group_ids(current.enabled_group_ids)
+        _normalized_group_ids(enabled_ids) != _normalized_group_ids(previous_ids)
     )
 
-    # 保存上限时沿用页面拿到的名单，不能把暂时不可见的群从原配置中移除。
     updates: dict[str, str] = {}
     if whitelist_changed:
         if not current.group_list_available:
@@ -321,7 +337,6 @@ async def update_special_title_policy(
 
     if not updates:
         return current
-    svc = get_config_service()
     await svc.set_settings(updates)
     await svc.reload()
     return await get_special_title_policy(admin)

@@ -371,6 +371,12 @@ def check_drafts(page: Page):
     page.get_by_role("tab", name="群消息").click()
     cancel()
     expect(daily).to_have_value("23")
+    with page.expect_request("**/groups/special-title-policy") as saving:
+        page.get_by_role("button", name="保存上限").click()
+    assert saving.value.method == "PATCH"
+    assert saving.value.post_data_json == {"daily_limit": 23}
+    expect(daily).to_be_enabled()
+    assert not dirty()
     assert not errors, errors
 
 

@@ -7,7 +7,10 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
-from admin.schemas.group_special_title import GroupSpecialTitlePolicyUpdateRequest
+from admin.schemas.group_special_title import (
+    GroupSpecialTitleLimitUpdateRequest,
+    GroupSpecialTitlePolicyUpdateRequest,
+)
 from shared.config.types import AppConfigSnapshot
 from shared.group_special_title_policy import (
     filter_enabled_group_ids_to_visible_groups,
@@ -179,3 +182,51 @@ async def test_title_limit_save_preserves_existing_whitelist(title_api, mode):
             )
         assert failure.value.status_code == 503
         assert svc.set_settings.await_count == 1
+
+
+@pytest.mark.parametrize("remaining", [[], ["456"]])
+async def test_title_policy_revokes_group_hidden_after_page_load(title_api, remaining):
+    api, svc, *_ = title_api
+    snap = svc.get_snapshot()
+    snap.group_special_title_enabled_group_ids = ["123", *remaining]
+    original = await api.get_special_title_policy(None)
+    assert "123" in original.enabled_group_ids
+
+    # 另一页关闭了群消息，过滤后的名单恰好与本页随后提交的名单相同。
+    snap.message_enabled_group_ids.remove("123")
+    current = await api.get_special_title_policy(None)
+    assert current.group_list_available and current.enabled_group_ids == remaining
+    await api.update_special_title_policy(
+        GroupSpecialTitlePolicyUpdateRequest(
+            restrict=True, enabled_group_ids=remaining
+        ),
+        None,
+    )
+    snap.message_enabled_group_ids.append("123")
+    assert snap.group_special_title_enabled_group_ids == remaining
+    assert not is_group_special_title_enabled_from_snapshot("123", snap)
+    assert snap.group_special_title_daily_limit == 7
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_title_limit_preserves_hidden_group(title_api, legacy):
+    api, svc, *_ = title_api
+    snap = svc.get_snapshot()
+    snap.message_enabled_group_ids.remove("123")
+    current = await api.get_special_title_policy(None)
+    assert current.enabled_group_ids == []
+    if legacy:
+        saved = await api.update_special_title_policy(
+            GroupSpecialTitlePolicyUpdateRequest(
+                restrict=True, enabled_group_ids=[], daily_limit=12
+            ),
+            None,
+        )
+    else:
+        saved = await api.update_special_title_limit(
+            GroupSpecialTitleLimitUpdateRequest(daily_limit=12), None
+        )
+    assert saved.daily_limit == 12
+    svc.set_settings.assert_awaited_once_with({"group_special_title_daily_limit": "12"})
+    snap.message_enabled_group_ids.append("123")
+    assert is_group_special_title_enabled_from_snapshot("123", snap)

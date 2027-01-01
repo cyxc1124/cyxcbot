@@ -586,13 +586,12 @@ export const updateGroupStatusPolicy = (payload:
 export const getGroupSpecialTitlePolicy = () =>
   request<GroupSpecialTitlePolicy>('/groups/special-title-policy')
 
-export const updateGroupSpecialTitlePolicy = (payload: {
-  restrict: boolean
-  enabled_group_ids: string[]
-  daily_limit?: number
-}) =>
+export const updateGroupSpecialTitlePolicy = (payload:
+  | Pick<GroupSpecialTitlePolicy, 'restrict' | 'enabled_group_ids'>
+  | Pick<GroupSpecialTitlePolicy, 'daily_limit'>,
+) =>
   request<GroupSpecialTitlePolicy>('/groups/special-title-policy', {
-    method: 'PUT',
+    method: 'daily_limit' in payload ? 'PATCH' : 'PUT',
     body: JSON.stringify(payload),
   })
 
