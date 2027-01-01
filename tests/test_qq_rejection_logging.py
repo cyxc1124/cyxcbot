@@ -1,5 +1,6 @@
 """An official QQ refusal is logged once, at its protocol boundary."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,6 +13,7 @@ from test_plugin_message_logging import _plugin
 from test_push_dispatcher import dispatcher_env as dispatcher_env
 from test_push_protocol_boundary import _connect
 from test_push_transport import req
+from test_push_transport_gateway import qq as qq
 from test_video_query_reply_budget import _official_event, _video
 from test_video_query_reply_budget import pipeline as pipeline
 
@@ -70,7 +72,7 @@ def test_logged_error_uses_only_known_reason(records):
 async def test_status_reply_failure_never_retries_as_computation_error(
     pipeline, records, monkeypatch, unknown
 ):
-    from plugins.status_check import status_checker as status
+    status = _plugin("status_check", monkeypatch).status_checker
 
     _, bot, api, _ = pipeline
     api.side_effect = RuntimeError("private-platform-text") if unknown else Refused()
@@ -197,3 +199,81 @@ async def test_queue_refusal_still_settles_and_charges_once(
         assert await db.scalar(select(PushDeliveryRecord.target_rejected)) == 1
         assert await db.scalar(select(PushTargetClock.last_sent_at))
     _assert_refusal(records)
+
+
+async def test_empty_live_list_refusal_does_not_send_empty_summary(
+    pipeline, records, monkeypatch
+):
+    _, bot, api, _ = pipeline
+    plugin = _plugin("live_monitor", monkeypatch)
+    monkeypatch.setattr(plugin, "command_aliases_for_event", AsyncMock())
+    monkeypatch.setattr(plugin, "match_plain", lambda *a, **kwargs: True)
+    monkeypatch.setattr(
+        plugin.Config, "from_service", lambda: SimpleNamespace(live_monitor_mapping={})
+    )
+    api.side_effect = Refused()
+    await plugin.handle_list_monitor(bot, _official_event())
+    api.assert_awaited_once()
+    _assert_refusal(records)
+
+
+@pytest.mark.parametrize("status,code", [(429, 40034100), (401, 40054016)])
+async def test_managed_http_errors_preserve_retry_identity(qq, records, status, code):
+    guard, bots, _, posts, replies = qq
+    bots.pop()
+    attempts = 2 if status == 401 else 1
+    replies.extend(
+        [(status, {"code": code, "message": "private-platform-text"})] * attempts
+    )
+    with pytest.raises(LoggedQQApiError) as failure:
+        await outbound.send_group("OPENID_A", Message("body"), can_send=guard)
+    assert (failure.value.status_code, failure.value.code) == (status, code)
+    assert not is_terminal_qq_error_text(str(failure.value))
+    assert "private-platform-text" not in repr(failure.value)
+    assert guard.retry_account == ("1" if status == 429 else None)
+    assert guard.denied_accounts == ({"1"} if status == 401 else set())
+    assert len(posts) == guard.handoffs == attempts
+    assert not guard.in_flight
+
+
+@pytest.mark.parametrize(
+    "status,code", [(429, 40034100), (401, 40054016), (400, 999999)]
+)
+async def test_queue_http_errors_hide_sdk_payload(
+    dispatcher_env, monkeypatch, records, status, code
+):
+    store, dispatcher, _, _, clock = dispatcher_env
+    posts = []
+
+    def refuse(request):
+        posts.append(request.url.path)
+        payload = {
+            "code": code,
+            "message": "private-platform-text",
+            "data": {"detail": "private-platform-text"},
+        }
+        return Response(status, content=json.dumps(payload).encode())
+
+    _connect(dispatcher_env, monkeypatch, refuse, Message("body"))
+    item = (await store.enqueue(req())).item_id
+    await clock.drive_until(dispatcher.release_items([item], wait_for_completion=True))
+    target = (await store.get_item(item)).targets[0]
+    assert target.status == "failed" and target.part_progress == 0
+    attempts = 2 if status == 401 else 1
+    assert len(posts) == attempts and target.in_flight_part is None
+    async with dispatcher.session() as db:
+        assert (
+            list(await db.scalars(select(PushAttempt.status)))
+            == ["rejected"] * attempts
+        )
+        audit = await db.scalar(select(PushDeliveryRecord))
+        assert (audit.target_failed, audit.target_rejected) == (1, 0)
+        assert await db.scalar(select(PushTargetClock.last_sent_at))
+        assert "private-platform-text" not in f"{target.last_error} {audit.reason}"
+    failures = [
+        line.record
+        for line in records
+        if line.record["level"].no >= 30 and str(code) in line.record["message"]
+    ]
+    assert len(failures) == 1 and str(status) in failures[0]["message"]
+    assert all(line.record["exception"] is None for line in records)

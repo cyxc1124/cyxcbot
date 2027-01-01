@@ -1520,6 +1520,12 @@ async def _send_official_parts(
                         if not terminal and (
                             status == 401 or (managed and status == 429)
                         ):
+                            # 托管推送需保留 HTTP 状态决定换号或原号重试，不能把
+                            # 含响应体的异常带给执行器。低层非托管调用保留 SDK 401。
+                            if managed:
+                                noted = note_qq_api_error(exc, target=str(target))
+                                if noted is not None:
+                                    raise noted from None
                             raise
                         forbidden = not throttled and not final and code == 40054010
                     elif (

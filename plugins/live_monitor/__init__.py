@@ -219,6 +219,7 @@ async def handle_list_monitor(bot: Bot, event: Event):
         await send_matcher_reply(
             list_monitor_cmd, bot, event, "当前群组没有配置任何直播间监控"
         )
+        return
 
     message = f"📺 当前群组监控的直播间 ({len(monitored_rooms)} 个):\n"
 

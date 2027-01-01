@@ -123,10 +123,13 @@ class LoggedQQApiError(Exception):
         super().__init__(f"{status_code or code} {self.api_message}")
 
     def _safe_message(self) -> str:
-        if self.status_code == 429:
-            return "官方 QQ 频控" + (
-                f"（业务码 {self.code}）" if self.code is not None else ""
+        if self.status_code in (401, 429):
+            reason = (
+                "官方 QQ 频控"
+                if self.status_code == 429
+                else _WARNING.get(self.code, "官方 QQ 鉴权失败")
             )
+            return reason + (f"（业务码 {self.code}）" if self.code is not None else "")
         return _INFO.get(self.code) or _WARNING.get(self.code) or "官方 QQ 消息发送失败"
 
 
@@ -230,9 +233,14 @@ def note_qq_api_error(exc: BaseException, *, target: str) -> LoggedQQApiError | 
     if isinstance(exc, LoggedQQApiError):
         return exc
     code = qq_api_code(exc)
-    if getattr(exc, "status_code", None) == 429 and is_qq_throttled(exc):
-        noted = LoggedQQApiError(code, status_code=429)
-        logger.warning("官方消息未发出 {}：{}", target, noted.api_message)
+    status = getattr(exc, "status_code", None)
+    if (status == 429 and is_qq_throttled(exc)) or (
+        status == 401 and not is_terminal_qq_code(code)
+    ):
+        noted = LoggedQQApiError(code, status_code=status)
+        logger.warning(
+            "官方消息未发出 {}：HTTP {}，{}", target, status, noted.api_message
+        )
         return noted
     if code not in _INFO and code not in _WARNING:
         return None

@@ -14,12 +14,13 @@ from itertools import batched
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from nonebot.adapters.qq.exception import ActionFailed as QQActionFailed
 from nonebot.log import logger
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from shared.adapter.ids import normalize_target_id
-from shared.adapter.qq_errors import LoggedQQApiError
+from shared.adapter.qq_errors import LoggedQQApiError, qq_api_code
 from shared.db.defaults import utcnow
 from shared.db.models import PushBatch
 from shared.notify.delivery import DeliveryCancelledError
@@ -1111,6 +1112,13 @@ class BatchExecution:
             result = TargetSendResult(
                 success=False, error=str(exc), actually_attempted=False
             )
+        except QQActionFailed as exc:
+            # 未识别的 SDK 错误也可能携带完整响应体。
+            reason = f"官方 QQ 请求失败（HTTP {exc.status_code}）"
+            if (code := qq_api_code(exc)) is not None:
+                reason += f"（业务码 {code}）"
+            logger.error("发送消息 {} 失败：{}", item.id, reason)
+            result = TargetSendResult(success=False, error=reason)
         except Exception as exc:
             if not isinstance(exc, LoggedQQApiError):
                 logger.opt(exception=True).error("发送消息 {} 失败", item.id)
