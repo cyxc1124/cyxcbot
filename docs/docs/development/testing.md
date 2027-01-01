@@ -8,6 +8,17 @@ Python 和前端测试在开发测试机的隔离副本中运行。日常开发�
 
 PR 和镜像推送前的 CI 保留 Ruff、前端 ESLint、类型检查和构建。CodeQL、文档、Docker 和 Windows 构建按各自的触发条件执行。GitHub Actions 与 GitLab CI 均不运行 pytest 或 Vitest，也不连接开发测试机。
 
+## 日志测试隔离
+
+修改进程级日志配置的用例（如 Uvicorn 的 `dictConfig`、安装 Web 广播）应在独立的 Python 子进程中验证。直接恢复根日志器的级别和处理器列表无法重新打开已经关闭的处理器。
+
+复查测试顺序时，在隔离副本中分别执行下列命令。两种顺序都应通过，不应修改其他用例的脱敏断言。
+
+```bash
+bash scripts/test-dev.sh python -q tests/test_log_broadcast.py tests/test_forward_ws_logging.py tests/test_unreadable_credentials.py
+bash scripts/test-dev.sh python -q tests/test_unreadable_credentials.py tests/test_forward_ws_logging.py tests/test_log_broadcast.py
+```
+
 ## 开发测试机
 
 只同步本次需要的代码和测试文件，排除生产配置、凭据和运行数据。在仓库根目录按 [本地开发](../getting-started/local-dev) 准备 Python **3.15** 的 `.venv`、Node.js **26 LTS（26.13.0+，26.x）** 和 Chromium。Linux 环境需具备 Chromium 运行库及中文字体（如 `fonts-noto-cjk`）。安装前端依赖后即可运行测试，无需启动机器人。
