@@ -138,6 +138,8 @@
 | 表单与开关 | [ChoiceCardGroup](src/components/ChoiceCardGroup.tsx)、[ToggleSwitch](src/components/ToggleSwitch.tsx)、[ProxyPicker](src/components/ProxyPicker.tsx) | 模式互斥用原生单选，启停用开关，多选用复选框。下拉框选择对象。区分立即生效与待保存，开关不能承担未说明的保存操作。 |
 | 提示与确认 | [LoadErrorBanner](src/components/LoadErrorBanner.tsx)、[ConfirmButton](src/components/ConfirmButton.tsx)、[ConfirmDialog](src/components/ConfirmDialog.tsx)、[ToastContainer](src/components/ToastContainer.tsx) | 加载失败在受影响区说明与重试，字段错误就近显示。成功用短反馈。删除、清空写明对象和影响，确认动作使用危险色。 |
 
+**未保存的修改。** [统一离开提醒](src/components/UnsavedChanges.tsx) 复用站内确认框，默认聚焦「继续编辑」。Esc 和遮罩点击保留输入。危险色按钮「放弃修改并离开」用于跳转，「放弃修改并继续」用于页内切换等操作。说明只写影响，不显示输入内容。立即保存的开关、纯筛选以及保留草稿的收起操作不触发提醒。参见[手机端离开确认](../docs/design/web-admin/unsaved-changes-mobile.webp)（Chromium 模拟数据，深色，390 × 844）。
+
 **操作确认。** 清除检测密钥、恢复默认和批量关闭先展示作用对象、影响范围和生效时机。表格内的弹框也保持标题与正文左对齐。只覆盖草稿时说明仍需保存。调低缓存上限时仅在可能清理记录时确认，显示新旧上限和可核实的预计清理数。默认聚焦「取消」，提交期间禁止重复确认。普通单项开关不增加弹框。
 
 **表单。** 沿用 `setting-row`、`setting-input`、`settings-save`。宽屏左右对齐，窄屏标签在上。输入框和常规按钮最小高 40 px。每个独立保存范围只有一个明确的主动作，次要操作用白底描边或文字。保存中防重复提交，失败保留输入，成功后再更新显示。隐藏从属选项时不丢弃原值。密钥只显示配置状态，留空、替换和清除依接口分别表达。

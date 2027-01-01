@@ -1,4 +1,6 @@
 import { useMemo, useState } from 'react'
+import { UnsavedChanges } from './UnsavedChanges'
+import { useConfirmDiscard } from '../hooks/useConfirmDiscard'
 import { ConfirmDialog } from './ConfirmDialog'
 import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
@@ -14,11 +16,12 @@ export function RustShopItemsTab() {
     error,
     retryLoad,
     showForm,
+    dirty,
     editingId,
     form,
     setForm,
     saving,
-    togglingId,
+    togglingIds,
     deleteTarget,
     setDeleteTarget,
     deleting,
@@ -29,6 +32,10 @@ export function RustShopItemsTab() {
     handleToggleEnabled,
     handleDelete,
   } = useRustShopItems()
+  const confirmDiscard = useConfirmDiscard()
+  const cancelEdit = () => confirmDiscard({
+    action: resetForm, message: '取消编辑将丢失商城商品尚未保存的修改。',
+  })
 
   const [query, setQuery] = useState('')
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid')
@@ -49,6 +56,7 @@ export function RustShopItemsTab() {
 
   return (
     <div className="space-y-5">
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
           <div>
@@ -141,7 +149,7 @@ export function RustShopItemsTab() {
               <button type="submit" className="btn-primary" disabled={saving}>
                 {saving ? '保存中…' : '保存'}
               </button>
-              <button type="button" className="btn-secondary" disabled={saving} onClick={resetForm}>
+              <button type="button" className="btn-secondary" disabled={saving} onClick={cancelEdit}>
                 取消
               </button>
             </div>
@@ -209,7 +217,7 @@ export function RustShopItemsTab() {
             ) : viewMode === 'grid' ? (
               <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {filteredItems.map((item) => {
-                  const toggling = togglingId === item.id
+                  const toggling = togglingIds.has(item.id)
                   return (
                     <div key={item.id} className="record-card flex flex-col justify-between gap-3">
                       <div>
@@ -247,6 +255,7 @@ export function RustShopItemsTab() {
                           <button
                             type="button"
                             className="btn-secondary btn-compact"
+                            disabled={toggling}
                             onClick={() => openEdit(item)}
                           >
                             编辑
@@ -254,6 +263,7 @@ export function RustShopItemsTab() {
                           <button
                             type="button"
                             className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+                            disabled={toggling}
                             onClick={() => setDeleteTarget(item)}
                           >
                             删除
@@ -279,7 +289,7 @@ export function RustShopItemsTab() {
                   </thead>
                   <tbody className="divide-y divide-border">
                     {filteredItems.map((item) => {
-                      const toggling = togglingId === item.id
+                      const toggling = togglingIds.has(item.id)
                       return (
                         <tr key={item.id} className="transition-colors hover:bg-hover">
                           <td className="px-4 py-3 font-medium text-foreground">{item.name}</td>
@@ -302,6 +312,7 @@ export function RustShopItemsTab() {
                               <button
                                 type="button"
                                 className="btn-secondary btn-compact"
+                                disabled={toggling}
                                 onClick={() => openEdit(item)}
                               >
                                 编辑
@@ -309,6 +320,7 @@ export function RustShopItemsTab() {
                               <button
                                 type="button"
                                 className="btn-secondary btn-compact text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
+                                disabled={toggling}
                                 onClick={() => setDeleteTarget(item)}
                               >
                                 删除
