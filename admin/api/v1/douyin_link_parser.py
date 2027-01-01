@@ -19,6 +19,7 @@ from admin.schemas.douyin_link_parser import (
     DouyinLinkParserUserPolicyMutationResponse,
     DouyinLinkParserUserPolicyUpdateRequest,
 )
+from admin.services.douyin_login import replace_cookie
 from admin.services.link_parser_access import (
     ensure_link_parser_target_editable,
     link_parser_policy_rows,
@@ -31,7 +32,7 @@ from admin.services.onebot_bridge import (
 from shared.config.service import get_config_service
 from shared.group_policy import is_group_message_enabled_from_snapshot
 from shared.private_policy import is_private_message_enabled_from_snapshot
-from shared.security.crypto import encrypt_value, mask_secret
+from shared.security.crypto import mask_secret
 from utils.douyin_api import validate_cookie_header
 
 router = APIRouter(
@@ -335,8 +336,7 @@ async def save_cookie(body: DouyinCookieSaveRequest, _: AdminUser):
     # 对齐 douyin-downloader：字段不全可保存，仅提示；运行时也会 warning 后继续尝试
     keys_ok = validate_cookie_header(cookie)
     svc = get_config_service()
-    await svc.set_settings({"douyin_cookie_encrypted": encrypt_value(cookie)})
-    await svc.reload()
+    await replace_cookie(svc, cookie)
     snap = svc.get_snapshot()
     message = "抖音 Cookie 已保存"
     if not keys_ok:
@@ -353,10 +353,6 @@ async def save_cookie(body: DouyinCookieSaveRequest, _: AdminUser):
 
 @router.delete("/cookie", response_model=DouyinCookieClearResponse)
 async def clear_cookie(_: AdminUser):
-    svc = get_config_service()
-    snap = svc.get_snapshot()
-    if not snap.douyin_cookie_set:
+    if not await replace_cookie(get_config_service()):
         return DouyinCookieClearResponse(message="当前未配置抖音 Cookie")
-    await svc.set_settings({"douyin_cookie_encrypted": ""})
-    await svc.reload()
     return DouyinCookieClearResponse()

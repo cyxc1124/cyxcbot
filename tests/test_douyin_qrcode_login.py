@@ -348,3 +348,76 @@ async def test_poll_abort_after_refresh_claim_does_not_arm_deferred_close(
     assert session.session_id not in sessions
     assert session.closed is True
     session.browser.close.assert_awaited()
+
+
+@pytest.mark.parametrize("late_result", ["success", "timeout"])
+async def test_stale_poll_cannot_publish_or_close_new_poll(
+    isolated_qr_sessions, monkeypatch, late_result
+):
+    sessions, _ = isolated_qr_sessions
+    session = _make_fake_session()
+    sid = session.session_id
+    sessions[sid] = session
+    first, second = asyncio.Event(), asyncio.Event()
+    release_first, release_second = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_login(current, epoch, timeout):
+        if epoch == 1:
+            first.set()
+            await release_first.wait()
+            if late_result == "timeout":
+                raise DouyinQrcodeError("二维码已超时")
+            return "old"
+        second.set()
+        await release_second.wait()
+        return "new"
+
+    monkeypatch.setattr(qr_mod, "_wait_for_login", wait_for_login)
+    old = asyncio.create_task(poll_qrcode_login(sid))
+    await first.wait()
+    new = asyncio.create_task(poll_qrcode_login(sid))
+    await second.wait()
+    release_first.set()
+    with pytest.raises(DouyinQrcodeError, match="超时|失效"):
+        await old
+    assert sessions[sid] is session and session.poll_active
+    session.browser.close.assert_not_awaited()
+    release_second.set()
+    assert await new == "new"
+    assert sid not in sessions
+    session.browser.close.assert_awaited_once()
+
+
+async def test_poll_cookie_arriving_during_refresh_is_rejected(
+    isolated_qr_sessions, monkeypatch
+):
+    sessions, _ = isolated_qr_sessions
+    session = _make_fake_session()
+    sid = session.session_id
+    sessions[sid] = session
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def late_cookies():
+        started.set()
+        await release.wait()
+        return [{"name": "sessionid", "value": "old"}]
+
+    session.context.cookies.side_effect = late_cookies
+    monkeypatch.setattr(qr_mod, "_trigger_qr_refresh", AsyncMock())
+    monkeypatch.setattr(
+        qr_mod, "_qr_fingerprint", AsyncMock(side_effect=["old", "new", "new"])
+    )
+    element = SimpleNamespace(screenshot=AsyncMock(return_value=b"refreshed"))
+    monkeypatch.setattr(qr_mod, "_find_qr_element", AsyncMock(return_value=element))
+    poll = asyncio.create_task(poll_qrcode_login(sid))
+    await started.wait()
+    refresh = asyncio.create_task(refresh_qrcode_login(sid))
+    await asyncio.sleep(0)
+    assert session.epoch == 2
+    release.set()
+    with pytest.raises(DouyinQrcodeError, match="失效"):
+        await poll
+    assert (await refresh)["session_id"] == sid
+    assert not session.closed and not session.poll_active
+    await close_qr_session(sid)
