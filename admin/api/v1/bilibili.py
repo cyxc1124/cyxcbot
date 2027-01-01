@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
+
 from fastapi import APIRouter, HTTPException, status
+from nonebot.log import logger
 
 from admin.deps import AdminUser, RequireSetup
 from admin.schemas.bilibili import (
@@ -20,6 +23,7 @@ from admin.services.connection_status import (
 from shared.bilibili.accounts import BilibiliAccount
 from shared.bilibili.qrcode_login import (
     BilibiliQrcodeError,
+    BilibiliQrcodeExpired,
     cookie_info_to_header,
     get_tv_qrcode,
     poll_tv_qrcode_login,
@@ -33,14 +37,28 @@ router = APIRouter(
 )
 
 
+def _login_failure(stage: str, exc: Exception, status_code: int) -> HTTPException:
+    reference = uuid4().hex[:12]
+    code = exc.code if isinstance(exc, BilibiliQrcodeError) else None
+    logger.warning(
+        "B 站扫码失败 阶段={} 类型={} 平台码={} 编号={}",
+        stage,
+        type(exc).__name__,
+        code if code is not None else "未知",
+        reference,
+    )
+    return HTTPException(
+        status_code=status_code,
+        detail=f"B 站{stage}失败，请重新获取二维码。错误编号 {reference}",
+    )
+
+
 @router.get("/login/qrcode", response_model=QrcodeStartResponse)
 async def start_qrcode_login(_: AdminUser):
     try:
         qrcode = await get_tv_qrcode()
-    except BilibiliQrcodeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
-        ) from exc
+    except Exception as exc:
+        raise _login_failure("获取二维码", exc, status.HTTP_502_BAD_GATEWAY) from None
 
     url = qrcode["data"]["url"]
     return QrcodeStartResponse(url=url, qrcode=qrcode)
@@ -51,15 +69,15 @@ async def poll_qrcode_login(body: QrcodePollRequest, _: AdminUser):
     try:
         login_data = await poll_tv_qrcode_login(body.qrcode)
         cookie_header = cookie_info_to_header(login_data["cookie_info"])
-    except BilibiliQrcodeError as exc:
-        detail = str(exc)
-        if "超时" in detail:
-            raise HTTPException(
-                status_code=status.HTTP_408_REQUEST_TIMEOUT, detail=detail
-            ) from exc
+    except BilibiliQrcodeExpired:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=detail
-        ) from exc
+            status_code=status.HTTP_408_REQUEST_TIMEOUT,
+            detail="二维码已超时，请重新获取",
+        ) from None
+    except BilibiliQrcodeError as exc:
+        raise _login_failure("轮询登录状态", exc, status.HTTP_400_BAD_REQUEST) from None
+    except Exception as exc:
+        raise _login_failure("轮询登录状态", exc, status.HTTP_502_BAD_GATEWAY) from None
 
     conn = await check_bilibili_cookie(cookie_header)
 

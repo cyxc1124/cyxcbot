@@ -17,6 +17,7 @@ _AUTH_CODE_URL = "https://passport.bilibili.com/x/passport-tv-login/qrcode/auth_
 _POLL_URL = "https://passport.bilibili.com/x/passport-tv-login/qrcode/poll"
 
 _POLL_WAITING_CODE = 86039
+_POLL_EXPIRED_CODE = 86038
 
 _DEFAULT_HEADERS = {
     "User-Agent": (
@@ -28,7 +29,15 @@ _DEFAULT_HEADERS = {
 
 
 class BilibiliQrcodeError(Exception):
-    """QR login failed."""
+    """QR login failed. Keep the platform message out of the exception chain."""
+
+    def __init__(self, message: str, *, code: object = None):
+        super().__init__(message)
+        self.code = code if type(code) is int and abs(code) <= 999999 else None
+
+
+class BilibiliQrcodeExpired(BilibiliQrcodeError):
+    """Normal end of an unconfirmed login."""
 
 
 def _sign_params(params: dict[str, Any]) -> str:
@@ -78,12 +87,15 @@ async def get_tv_qrcode() -> dict[str, Any]:
         async with session.post(_AUTH_CODE_URL, data=params) as resp:
             payload = await resp.json(content_type=None)
 
-    if not payload or payload.get("code") != 0:
-        message = (payload or {}).get("message") or "获取二维码失败"
-        raise BilibiliQrcodeError(message)
+    if not isinstance(payload, dict):
+        raise BilibiliQrcodeError("二维码响应格式异常")
+    if payload.get("code") != 0:
+        raise BilibiliQrcodeError("获取二维码失败", code=payload.get("code"))
 
-    data = payload.get("data") or {}
-    if not data.get("url") or not data.get("auth_code"):
+    data = payload.get("data")
+    if not isinstance(data, dict) or not all(
+        isinstance(data.get(k), str) and data[k] for k in ("url", "auth_code")
+    ):
         raise BilibiliQrcodeError("二维码响应格式异常")
 
     return payload
@@ -95,8 +107,11 @@ async def poll_tv_qrcode_login(
     timeout_seconds: int = 120,
 ) -> dict[str, Any]:
     """Poll until the QR code is scanned or timeout. Returns login `data` dict."""
-    auth_code = (qrcode_payload.get("data") or {}).get("auth_code")
-    if not auth_code:
+    request_data = qrcode_payload.get("data")
+    auth_code = (
+        request_data.get("auth_code") if isinstance(request_data, dict) else None
+    )
+    if not isinstance(auth_code, str) or not auth_code:
         raise BilibiliQrcodeError("缺少 auth_code，请重新获取二维码")
 
     timeout = aiohttp.ClientTimeout(total=15)
@@ -108,13 +123,15 @@ async def poll_tv_qrcode_login(
             async with session.post(_POLL_URL, data=params) as resp:
                 payload = await resp.json(content_type=None)
 
-            if not payload:
+            if not isinstance(payload, dict):
                 raise BilibiliQrcodeError("轮询登录状态失败")
 
             code = payload.get("code")
             if code == 0:
                 data = payload.get("data") or {}
-                if not data.get("cookie_info"):
+                if not isinstance(data, dict) or not isinstance(
+                    data.get("cookie_info"), dict
+                ):
                     raise BilibiliQrcodeError("登录成功但未返回 Cookie")
                 return data
 
@@ -122,7 +139,8 @@ async def poll_tv_qrcode_login(
                 await asyncio.sleep(1)
                 continue
 
-            message = payload.get("message") or f"扫码登录失败（code={code}）"
-            raise BilibiliQrcodeError(message)
+            if code == _POLL_EXPIRED_CODE:
+                break
+            raise BilibiliQrcodeError("扫码登录失败", code=code)
 
-    raise BilibiliQrcodeError("二维码已超时，请重新获取")
+    raise BilibiliQrcodeExpired("二维码已超时，请重新获取")
