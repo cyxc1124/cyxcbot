@@ -110,6 +110,18 @@ async def test_short_link_timeout_is_reported_once(flow):
     assert "短链" in summary and "超时" in summary
 
 
+@pytest.mark.parametrize("path", ["abc", "second"])
+async def test_short_link_without_resolved_work_warns_once(flow, path):
+    plugin, _, get, lines = flow
+    url = f"https://v.douyin.com/{path}/?token={_MARKER}"
+    get.return_value = _FakeResp(200, b"", url=url)
+    await run(plugin, f"https://v.douyin.com/abc/?token={_MARKER}")
+    get.assert_called_once()
+    (summary,) = notices(lines)
+    assert "短链" in summary and "作品" in summary
+    assert lines[-1].record["level"].name == "WARNING"
+
+
 async def test_login_required_stops_immediately(flow):
     plugin, _, get, lines = flow
     get.return_value = _FakeResp(

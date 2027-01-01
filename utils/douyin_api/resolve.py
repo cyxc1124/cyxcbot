@@ -235,7 +235,8 @@ async def resolve_and_download(
 
     async with DouyinAPIClient(cookies) as client:
         resolved_url = urls[0]
-        if is_short_url(resolved_url):
+        short_link = is_short_url(resolved_url)
+        if short_link:
             short = RequestDiagnostics()
             final = await client.resolve_short_url(
                 normalize_short_url(resolved_url), diagnostics=short
@@ -246,6 +247,8 @@ async def resolve_and_download(
 
         parsed = parse_video_url(resolved_url)
         if not parsed or not parsed.get("aweme_id"):
+            if short_link:
+                raise DouyinResolveError("短链解析失败，未取得有效作品 ID")
             raise DouyinResolveError("无法从链接提取作品 ID")
 
         aweme_id = str(parsed["aweme_id"])

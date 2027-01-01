@@ -6,8 +6,6 @@ import re
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
-from nonebot.log import logger
-
 from .validators import parse_url_type
 
 
@@ -26,10 +24,7 @@ def extract_video_id(url: str) -> Optional[str]:
 
 def parse_video_url(url: str) -> Optional[dict[str, Any]]:
     """Parse a resolved Douyin URL into ``{type, aweme_id, original_url}``."""
-    url_type = parse_url_type(url)
-    if url_type not in {"video", "gallery"}:
-        if url_type == "short":
-            logger.warning("短链尚未解析，无法提取 aweme_id")
+    if parse_url_type(url) not in {"video", "gallery"}:
         return None
 
     aweme_id = extract_video_id(url)
