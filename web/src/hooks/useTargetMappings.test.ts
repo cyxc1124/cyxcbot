@@ -141,6 +141,25 @@ it('retains the completed write and its receipt through repeated list failures',
   expect(hooks.showToast).not.toHaveBeenCalled()
 })
 
+it('removes the previous retry while refreshing a more recent write', async () => {
+  let finish!: (response: Response) => void
+  let reads = 0
+  vi.stubGlobal('fetch', (url: string, options: RequestInit) => {
+    if (options.method) return Response.json(a)
+    if (url !== '/api/v1/dynamic-targets') return Response.json({})
+    if (++reads === 1) return Response.json({}, { status: 503 })
+    return new Promise<Response>(resolve => { finish = resolve })
+  })
+  await Editor().toggleEnabled(a, false)
+  expect(Editor().error).toContain('状态已更新')
+  const writing = Editor().toggleAtAll(a, true)
+  await vi.waitFor(() => expect(reads).toBe(2))
+  expect(Editor().error).toBe('')
+  finish(Response.json({}, { status: 503 }))
+  await writing
+  expect(Editor().error).toContain('@全体 设置已更新，订阅列表刷新失败')
+})
+
 it('keeps a newly opened draft when an earlier edit succeeds', async () => {
   const replies = delaySaves()
   Editor().openEdit(a)

@@ -102,6 +102,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   }, [listFailure?.completed, load, setLoading])
 
   const refreshAfterWrite = async (completed: string, refreshStatus = true) => {
+    // 新写入已完成，旧错误条上的重试不能再接管本次刷新。
+    setListFailure(null)
     const [listOK, statusOK] = await Promise.all([
       load(completed),
       refreshStatus && onTargetsChanged ? onTargetsChanged(completed) : true,
