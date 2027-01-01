@@ -216,12 +216,11 @@ class DynamicFetcher:
             cookie=cookie,
             referer=f"https://t.bilibili.com/{dynamic_id}",
         )
-        if request_headers.get("Cookie"):
-            logger.debug("使用 Cookie 进行 B 站动态详情请求: id={}", dynamic_id)
-        else:
-            logger.warning(
-                "获取动态 {} 未配置 Cookie，部分动态可能无法访问", dynamic_id
-            )
+        logger.debug(
+            "B 站动态详情请求: id={}, Cookie={}",
+            dynamic_id,
+            "已配置" if request_headers.get("Cookie") else "未配置",
+        )
 
         try:
             async with self.session.get(
@@ -237,11 +236,12 @@ class DynamicFetcher:
                     return None
 
                 data = await response.json()
-                if data.get("code") != 0:
+                code = data.get("code")
+                if code != 0:
                     logger.warning(
-                        "获取动态 {} 失败: {}",
+                        "获取动态 {} 失败: API code={}",
                         dynamic_id,
-                        data.get("message", "未知错误"),
+                        code if type(code) is int else "未知",
                     )
                     return None
 
@@ -251,13 +251,16 @@ class DynamicFetcher:
                     return None
 
                 return await self._parse_dynamic_item(
-                    item, uid="0", is_pinned=False, skip_live_dynamic=skip_live_dynamic
+                    item,
+                    uid="0",
+                    skip_live_dynamic=skip_live_dynamic,
+                    requested_id=dynamic_id,
                 )
         except asyncio.TimeoutError:
             logger.warning("获取动态 {} 超时", dynamic_id)
             return None
-        except Exception:
-            logger.opt(exception=True).error("获取动态 {} 异常", dynamic_id)
+        except Exception as exc:
+            logger.error("获取动态 {} 异常: {}", dynamic_id, type(exc).__name__)
             return None
 
     @staticmethod
@@ -329,13 +332,15 @@ class DynamicFetcher:
         is_pinned: bool = False,
         *,
         skip_live_dynamic: bool = True,
+        requested_id: str | None = None,
     ) -> Optional[DynamicItem]:
-        """解析单个动态项"""
+        """解析单个动态项。列表由调用方汇总失败，详情使用请求 ID 定位。"""
         try:
             # 提取基本信息
             dynamic_id = item.get("id_str")
             if not dynamic_id:
-                logger.warning("动态缺少ID: {}", item)
+                if requested_id is not None:
+                    logger.warning("解析动态 {} 失败: 缺少 id_str", requested_id)
                 return None
 
             dynamic_id = int(dynamic_id)
@@ -518,8 +523,9 @@ class DynamicFetcher:
 
             return dynamic_item
 
-        except Exception as e:
-            logger.warning("解析动态项异常: {}", e)
+        except Exception as exc:
+            if requested_id is not None:
+                logger.warning("解析动态 {} 失败: {}", requested_id, type(exc).__name__)
             return None
 
     @staticmethod

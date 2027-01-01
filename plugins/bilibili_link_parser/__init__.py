@@ -39,6 +39,8 @@ from shared.config.shared_media import (
     chmod_shared_media_file,
     ensure_shared_media_dir,
 )
+from shared.group_policy import is_group_message_enabled_from_snapshot
+from shared.private_policy import is_private_message_enabled_from_snapshot
 from utils.bilibili_api import (
     BilibiliVideoDownloadError,
     DynamicFetcher,
@@ -96,15 +98,7 @@ _PIPELINE_SEM = asyncio.Semaphore(_PIPELINE_LIMIT)
 _ENCODE_SEND_SEM = asyncio.Semaphore(1)
 _PAGE_SELECTION_CLEANUP_JOB_ID = "bilibili_link_parser_page_selection_cleanup"
 
-# 复用 extract_bilibili_refs 的匹配规则，普通聊天不排队、不初始化接口。
-_LINK_PATTERNS = (
-    BV_PATTERN,
-    AV_PATTERN,
-    BILIBILI_VIDEO_URL_PATTERN,
-    LIVE_URL_PATTERN,
-    DYNAMIC_URL_PATTERN,
-    BILIBILI_SHORT_URL_PATTERN,
-)
+_VIDEO_PATTERNS = (BV_PATTERN, AV_PATTERN, BILIBILI_VIDEO_URL_PATTERN)
 
 
 @dataclass
@@ -195,6 +189,18 @@ async def _video_reply(
     )
 
 
+async def _live_reply(room_id: int, config: Config) -> _ResolvedReply | None:
+    await live_api_manager.init(config.bilibili_cookie or None)
+    room, user = await live_api_manager.get_room_and_user_info(room_id)
+    if not room:
+        # 直播接口会静默尝试备用来源，全部失败后在这里记录一次。
+        logger.warning("B 站链接解析：未获取到直播间 {} 信息", room_id)
+        return None
+    return _ResolvedReply(
+        message=build_live_link_message(room, user, config.message_templates)
+    )
+
+
 async def _resolve_reply(
     config: Config,
     message_text: str,
@@ -205,13 +211,10 @@ async def _resolve_reply(
 ) -> _ResolvedReply:
     cookie = config.bilibili_cookie or None
     await video_api_manager.init(cookie)
-    await live_api_manager.init(cookie)
     session = video_api_manager.api.session
     refs = await extract_bilibili_refs(message_text, session, cookie=cookie)
     if not refs:
         return _ResolvedReply()
-    if not cookie:
-        logger.warning("B 站链接解析：未配置 Cookie，直播接口可能返回 -352 或解析失败")
 
     fetcher = DynamicFetcher(session, cookie)
     for ref in refs:
@@ -251,18 +254,9 @@ async def _resolve_reply(
                 )
                 if dynamic:
                     if dynamic.live_room_id and scope.live_enabled:
-                        (
-                            room_info,
-                            user_info,
-                        ) = await live_api_manager.get_room_and_user_info(
-                            dynamic.live_room_id
-                        )
-                        if room_info:
-                            return _ResolvedReply(
-                                message=build_live_link_message(
-                                    room_info, user_info, config.message_templates
-                                )
-                            )
+                        live = await _live_reply(dynamic.live_room_id, config)
+                        if live:
+                            return live
                     screenshot_image = await _fetch_dynamic_screenshot(
                         dynamic, enabled=enable_dynamic_screenshot
                     )
@@ -280,19 +274,13 @@ async def _resolve_reply(
             elif ref.room_id:
                 if not scope.live_enabled:
                     continue
-                room_info, user_info = await live_api_manager.get_room_and_user_info(
-                    ref.room_id
-                )
-                if room_info:
-                    return _ResolvedReply(
-                        message=build_live_link_message(
-                            room_info, user_info, config.message_templates
-                        )
-                    )
+                live = await _live_reply(ref.room_id, config)
+                if live:
+                    return live
         except Exception:
             logger.opt(exception=True).warning("B 站链接解析失败 ref={}", ref)
 
-    logger.warning("B 站链接解析：API 未返回有效内容 refs={}", refs)
+    # 视频和动态详情接口已记录具体失败。策略跳过和接口失败都无需再次汇总。
     return _ResolvedReply()
 
 
@@ -361,7 +349,13 @@ async def _handle_link_message(bot: Bot, event: Event) -> None:
             # 接收时消费并绑定选择，后续排队和清理不再影响这次请求。
             forget_video(key)
             selection = _ResolvedReply(video=video)
-    elif not any(pattern.search(message_text) for pattern in _LINK_PATTERNS):
+    elif not (
+        (scope.video_enabled and any(p.search(message_text) for p in _VIDEO_PATTERNS))
+        or (scope.live_enabled and LIVE_URL_PATTERN.search(message_text))
+        or (scope.dynamic_enabled and DYNAMIC_URL_PATTERN.search(message_text))
+        # 短链展开后才能确定类型，仍由 _resolve_reply 逐项检查权限。
+        or BILIBILI_SHORT_URL_PATTERN.search(message_text)
+    ):
         return
 
     logger.debug(
@@ -546,10 +540,19 @@ async def _link_parser_startup() -> None:
         max_instances=1,
         misfire_grace_time=30,
     )
-    config = get_config()
     logger.info("B 站链接解析插件已就绪")
-    if not config.bilibili_cookie:
-        logger.warning("B 站链接解析: 未登录 B 站，api接口可能返回 -352 或解析失败")
+    if not get_config().bilibili_cookie:
+        snapshot = get_config_service().get_snapshot()
+        if any(
+            (policy.live_enabled or policy.dynamic_enabled)
+            and is_group_message_enabled_from_snapshot(group_id, snapshot)
+            for group_id, policy in snapshot.link_parser_group_policies.items()
+        ) or any(
+            (policy.live_enabled or policy.dynamic_enabled)
+            and is_private_message_enabled_from_snapshot(user_id, snapshot)
+            for user_id, policy in snapshot.link_parser_user_policies.items()
+        ):
+            logger.warning("B 站链接解析：未登录 B 站，部分直播或动态内容可能无法访问")
 
 
 @driver.on_shutdown
