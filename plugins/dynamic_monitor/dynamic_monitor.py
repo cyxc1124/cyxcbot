@@ -20,7 +20,7 @@ from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
 from shared.monitor.check_cycle import CheckCycleLogger
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
-from shared.monitor.startup import log_monitor_failure
+from shared.monitor.startup import cleanup_monitor, log_monitor_failure
 from shared.notify.delivery import (
     DeliveryCapture,
     DeliveryJournal,
@@ -405,42 +405,43 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self.config.monitor_interval,
         )
 
-    async def _cleanup_resources(self):
-        """清理资源"""
-        try:
-            if self.session and not self.session.closed:
-                await self.session.close()
-            if (
-                self.config.enable_screenshot
-                and getattr(self.config, "image_mode", "screenshot") == "screenshot"
-            ):
-                await close_screenshot_service()
-        except Exception as exc:
-            log_monitor_failure("清理动态监控资源时出错", exc, level="WARNING")
+    async def _cleanup_resources(self) -> bool:
+        steps = []
+        if self.session and not self.session.closed:
+            steps.append(("关闭动态监控会话失败", self.session.close))
+        if (
+            self.config.enable_screenshot
+            and getattr(self.config, "image_mode", "screenshot") == "screenshot"
+        ):
+            steps.append(("关闭动态截图服务失败", close_screenshot_service))
+        return await cleanup_monitor(*steps)
 
-    async def stop_monitoring(self):
+    async def stop_monitoring(self) -> bool:
         """停止监控"""
-        logger.info("正在停止UP主动态监控...")
         self.is_running = False
         self._stopped = True
-        if (
-            self._handler is not None
-            and self.dispatcher.get_handler(PLUGIN_DYNAMIC_MONITOR) is self._handler
-        ):
-            self.dispatcher.unregister_handler(PLUGIN_DYNAMIC_MONITOR)
-        for task in list(self._poll_tasks):
-            task.cancel()
-        await asyncio.gather(*list(self._poll_tasks), return_exceptions=True)
 
-        remove_poll_job()
-        await self._cancel_reload_tasks()
+        def unregister():
+            if (
+                self._handler is not None
+                and self.dispatcher.get_handler(PLUGIN_DYNAMIC_MONITOR) is self._handler
+            ):
+                self.dispatcher.unregister_handler(PLUGIN_DYNAMIC_MONITOR)
 
-        # 等待后台投递完成后再关闭 session/截图服务，避免慢投递被中断后游标不前进
-        await self._drain_pending_deliveries()
+        async def cancel_polls():
+            for task in list(self._poll_tasks):
+                task.cancel()
+            await asyncio.gather(*list(self._poll_tasks), return_exceptions=True)
 
-        # 清理资源
-        await self._cleanup_resources()
-        logger.info("UP主动态监控已完全停止")
+        # 后台投递须在关闭会话和截图服务前排空，避免慢投递被中断。
+        return await cleanup_monitor(
+            ("注销动态推送处理器失败", unregister),
+            ("取消动态轮询失败", cancel_polls),
+            ("移除动态监控定时任务失败", remove_poll_job),
+            ("取消动态热重载任务失败", self._cancel_reload_tasks),
+            ("等待动态投递完成时出错", self._drain_pending_deliveries),
+            ("清理动态监控资源失败", self._cleanup_resources),
+        )
 
     async def _check_user_dynamic(self, uid: str) -> bool | None:
         if self._stopped:
@@ -1124,15 +1125,11 @@ async def stop_dynamic_monitor():
         if not dynamic_monitor_instance:
             return
 
-        logger.info("正在停止动态监控...")
-
         try:
-            # 停止监控实例（会移除APScheduler定时任务并清理资源）
-            await dynamic_monitor_instance.stop_monitoring()
-            dynamic_monitor_instance = None
-            logger.info("动态监控已完全停止")
-
+            complete = await dynamic_monitor_instance.stop_monitoring()
         except Exception as exc:
             log_monitor_failure("停止动态监控时出错", exc)
-            # 即使出错也要清理资源
-            dynamic_monitor_instance = None
+        else:
+            if complete is not False:
+                logger.info("动态监控已停止")
+        dynamic_monitor_instance = None

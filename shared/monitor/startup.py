@@ -1,5 +1,7 @@
 """Safe diagnostics for monitor startup and cleanup failures."""
 
+from collections.abc import Callable
+from inspect import isawaitable
 from pathlib import Path
 from typing import Literal
 
@@ -22,3 +24,19 @@ def log_monitor_failure(
     logger.opt(exception=detail, depth=1).log(
         level, "{}: {}{}", message, name, location
     )
+
+
+async def cleanup_monitor(*steps: tuple[str, Callable[[], object]]) -> bool:
+    """按顺序释放独立资源。已自行记录失败的步骤返回 False，取消仍向外传播。"""
+    complete = True
+    for message, action in steps:
+        try:
+            result = action()
+            if isawaitable(result):
+                result = await result
+            if result is False:
+                complete = False
+        except Exception as exc:
+            complete = False
+            log_monitor_failure(message, exc, level="WARNING")
+    return complete

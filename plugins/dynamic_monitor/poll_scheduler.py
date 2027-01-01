@@ -54,13 +54,15 @@ def register_poll_job(
         logger.warning(schedule["warning"])
 
 
-def remove_poll_job() -> None:
+def remove_poll_job() -> bool:
     """移除动态监控轮询定时任务。"""
     try:
         scheduler.remove_job(DYNAMIC_MONITOR_JOB_ID)
         logger.info("动态监控定时任务已从调度器移除")
     except JobLookupError:
         # 启动失败时轮询任务可能尚未注册。
-        return
+        return True
     except Exception as exc:
         log_monitor_failure("移除动态监控定时任务失败", exc, level="WARNING")
+        return False
+    return True

@@ -221,8 +221,7 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
         await getattr(mod, f"start_{kind}_monitor")()
     finally:
         logger.remove(sink)
-    if fault != "stop":
-        session.close.assert_awaited_once()
+    session.close.assert_awaited_once()
     assert not owners[0].is_running
     assert getattr(mod, instance) is None
     assert contexts and all(context is None for context in contexts)
@@ -294,3 +293,82 @@ async def test_live_reload_initializes_new_room_during_first_poll(
     register.assert_called_once()
     assert owner.initialized_rooms == {"1": True, "2": True}
     assert sum("直播监控已启动" in line for line in messages) == 1
+
+
+@pytest.mark.parametrize("kind", ["dynamic", "live"])
+@pytest.mark.parametrize("fault", ["none", "close", "remove", "cancel"])
+async def test_shutdown_reports_once_and_releases_independent_resources(
+    kind, fault, monkeypatch, messages
+):
+    plugin = _load_plugin(f"startup_logging_{kind}", f"{kind}_monitor")
+    mod = plugin.dynamic_monitor if kind == "dynamic" else plugin.live_monitor_mod
+    session = SimpleNamespace(closed=False, close=AsyncMock())
+    last = AsyncMock()
+    if kind == "dynamic":
+        owner = mod.DynamicMonitor(
+            mod.Config(enable_screenshot=True, image_mode="screenshot")
+        )
+        owner.session = session
+        monkeypatch.setattr(mod, "close_screenshot_service", last)
+    else:
+        owner = mod.LiveMonitor(mod.Config())
+        owner._ws_session = session
+        monkeypatch.setattr(mod, "close_card_image_downloader", last)
+        monkeypatch.setattr(plugin.api_manager, "close", AsyncMock())
+    owner.is_running = True
+    monkeypatch.setattr(mod, f"{kind}_monitor_instance", owner)
+    monkeypatch.setattr(mod, "_lifecycle_lock", asyncio.Lock())
+    scheduler = MagicMock()
+    monkeypatch.setattr(
+        sys.modules[mod.remove_poll_job.__module__], "scheduler", scheduler
+    )
+    if fault == "close":
+        session.close.side_effect = OSError("private-close")
+    elif fault == "remove":
+        scheduler.remove_job.side_effect = OSError("private-remove")
+    elif fault == "cancel":
+        session.close.side_effect = asyncio.CancelledError
+
+    messages.clear()
+    if fault == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await plugin._shutdown_monitor()
+    else:
+        await plugin._shutdown_monitor()
+        assert getattr(mod, f"{kind}_monitor_instance") is None
+        scheduler.remove_job.assert_called_once()
+        last.assert_awaited_once()
+        if kind == "live":
+            plugin.api_manager.close.assert_awaited_once()
+    session.close.assert_awaited_once()
+    assert not owner.is_running
+    assert sum("监控已停止" in line for line in messages) == int(fault == "none")
+    assert sum("OSError" in line for line in messages) == int(
+        fault in ("close", "remove")
+    )
+    assert not any("完全停止" in line or "private-" in line for line in messages)
+
+
+async def test_live_client_stop_failure_keeps_closing_other_clients(
+    monkeypatch, messages
+):
+    mod = _load_plugin("startup_logging_live", "live_monitor").live_monitor_mod
+    owner = mod.LiveMonitor(mod.Config())
+    first = AsyncMock(side_effect=OSError("private-client"))
+    second = AsyncMock()
+    owner._danmaku_clients.update(
+        {
+            "1": SimpleNamespace(stop=first),
+            "2": SimpleNamespace(stop=second),
+        }
+    )
+    monkeypatch.setattr(mod, "remove_poll_job", MagicMock())
+    monkeypatch.setattr(mod, "close_card_image_downloader", AsyncMock())
+    messages.clear()
+    assert await owner.stop_monitoring() is False
+    first.assert_awaited_once()
+    second.assert_awaited_once()
+    mod.close_card_image_downloader.assert_awaited_once()
+    assert not owner._danmaku_clients
+    assert len(messages) == 1 and "OSError" in messages[0]
+    assert "private-" not in messages[0]

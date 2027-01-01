@@ -41,24 +41,20 @@ async def _start_dynamic_on_connect(bot):
 async def _(bot):
     """机器人断开连接时，仅在没有其他 Bot 在线时停止监控"""
     try:
-        stopped = await stop_monitor_if_no_bots(
+        await stop_monitor_if_no_bots(
             dynamic_monitor.stop_dynamic_monitor,
             bot_self_id=bot.self_id,
             monitor_name="动态监控",
         )
-        if stopped:
-            logger.info("动态监控已停止")
     except Exception as exc:
         log_monitor_failure("动态监控停止失败", exc)
 
 
 @driver.on_shutdown
-async def _():
-    """应用关闭时确保监控完全停止"""
-    logger.info("应用关闭，确保动态监控完全停止...")
+async def _shutdown_monitor():
+    """应用关闭时释放监控资源。"""
     try:
         await dynamic_monitor.stop_dynamic_monitor()
-        logger.info("动态监控已在应用关闭时完全停止")
     except Exception as exc:
         log_monitor_failure("应用关闭时动态监控停止失败", exc)
 

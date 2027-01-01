@@ -63,15 +63,16 @@ async def _start_live_on_connect(bot):
 
 
 @driver.on_shutdown
-async def _():
-    """应用关闭时确保监控完全停止"""
-    logger.info("应用关闭，确保直播监控完全停止...")
+async def _shutdown_monitor():
+    """应用关闭时释放监控资源。"""
     try:
         await stop_live_monitor()
-        await api_manager.close()
-        logger.info("直播监控已在应用关闭时完全停止")
     except Exception as exc:
         log_monitor_failure("应用关闭时直播监控停止失败", exc)
+    try:
+        await api_manager.close()
+    except Exception as exc:
+        log_monitor_failure("关闭 B 站 API 会话失败", exc)
 
 
 # 查询直播状态命令（触发词可在 Web Admin 设置 → 命令 中自定义）
