@@ -7,6 +7,7 @@ import { LOG_LEVEL_CLASS, OUTPUT_LOG_LEVELS } from '../pages/logsDisplay'
 import { LoadErrorBanner } from './LoadErrorBanner'
 
 type OutputLevels = Pick<Settings, 'log_level' | 'log_file_level'>
+type SaveError = { attempted: LogLevel; message: string }
 
 export function LogLevelSettings({ refreshKey }: { refreshKey: number }) {
   const { showToast } = useToast()
@@ -14,7 +15,7 @@ export function LogLevelSettings({ refreshKey }: { refreshKey: number }) {
   const [pending, setPending] = useState<Partial<OutputLevels>>({})
   const [loadedKey, setLoadedKey] = useState<number | null>(null)
   const [error, setError] = useState('')
-  const [saveErrors, setSaveErrors] = useState<Partial<Record<keyof OutputLevels, string>>>({})
+  const [saveErrors, setSaveErrors] = useState<Partial<Record<keyof OutputLevels, SaveError>>>({})
 
   const loading = loadedKey !== refreshKey
   const saving = Boolean(pending.log_level || pending.log_file_level)
@@ -28,6 +29,11 @@ export function LogLevelSettings({ refreshKey }: { refreshKey: number }) {
         const data = await getSettings(signal)
         if (signal.aborted) return
         setSaved({ log_level: data.log_level, log_file_level: data.log_file_level })
+        // A timed-out save may have committed, or another tab may have applied it.
+        setSaveErrors((current) => ({
+          log_level: current.log_level?.attempted === data.log_level ? undefined : current.log_level,
+          log_file_level: current.log_file_level?.attempted === data.log_file_level ? undefined : current.log_file_level,
+        }))
         setError('')
       } catch (err) {
         if (signal.aborted) return
@@ -43,13 +49,13 @@ export function LogLevelSettings({ refreshKey }: { refreshKey: number }) {
   const handleChange = async (key: keyof OutputLevels, level: LogLevel) => {
     if (!saved || loading || pending[key] || saved[key] === level) return
     setPending((current) => ({ ...current, [key]: level }))
-    setSaveErrors((current) => ({ ...current, [key]: '' }))
+    setSaveErrors((current) => ({ ...current, [key]: undefined }))
     try {
       const data = await patchSettings({ [key]: level })
       setSaved((current) => current && ({ ...current, [key]: data[key] }))
       showToast('success', `${key === 'log_level' ? '终端' : '文件'}日志级别已切换为 ${data[key]}`)
     } catch (err) {
-      setSaveErrors((current) => ({ ...current, [key]: formatApiError(err, '保存日志设置失败，请重试') }))
+      setSaveErrors((current) => ({ ...current, [key]: { attempted: level, message: formatApiError(err, '保存日志设置失败，请重试') } }))
     } finally {
       setPending((current) => ({ ...current, [key]: undefined }))
     }
@@ -99,7 +105,7 @@ export function LogLevelSettings({ refreshKey }: { refreshKey: number }) {
                 ))}
               </div>
               {pending[key] && <p role="status" className="mt-2 text-xs text-muted-foreground">保存中…</p>}
-              {saveErrors[key] && <p role="alert" className="mt-2 text-xs text-[var(--status-danger-fg)]">{saveErrors[key]}</p>}
+              {saveErrors[key] && <p role="alert" className="mt-2 text-xs text-[var(--status-danger-fg)]">{saveErrors[key]?.message}</p>}
             </fieldset>
           ))}
         </div>

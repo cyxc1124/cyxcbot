@@ -130,6 +130,23 @@ describe('log output settings', () => {
     expect(renderToStaticMarkup(render())).not.toContain('终端保存失败，请重试')
   })
 
+  it('clears only the save error resolved by the latest refresh', async () => {
+    const original = { log_level: 'INFO', log_file_level: 'WARNING' } as Settings
+    await load(original)
+    vi.mocked(patchSettings)
+      .mockRejectedValueOnce(new Error('终端保存失败，请重试'))
+      .mockRejectedValueOnce(new Error('文件保存失败，请重试'))
+    await radio('log_level', 'DEBUG').props.onChange!()
+    await radio('log_file_level', 'TRACE').props.onChange!()
+    vi.mocked(getSettings).mockResolvedValueOnce({ ...original, log_level: 'DEBUG' })
+    await runLoad(1)
+    const html = renderToStaticMarkup(render())
+    expect(html).toContain('终端 DEBUG · 文件 WARNING')
+    expect(html).not.toContain('终端保存失败，请重试')
+    expect(html).toContain('文件保存失败，请重试')
+    expect(patchSettings).toHaveBeenCalledTimes(2)
+  })
+
   it('does not save before settings load and offers retry on load failure', async () => {
     vi.mocked(getSettings).mockRejectedValue(new Error('加载日志设置失败'))
     await radio('log_level', 'DEBUG').props.onChange!()

@@ -76,7 +76,7 @@ X Token 和抖音 Cookie 输入框使用 [PasswordInput](src/components/Password
 
 构建后运行 `./.venv/bin/python web/tests/editing_experience.py`，检查列表返回、刷新清空、固定保存栏、表单错误及并发开关回滚。使用 `web/tests/admin_interactions.py` 验证冲突时保留草稿、重新读取失败及同号订阅被重建的情况。
 
-在仓库根目录运行 `./.venv/bin/python web/tests/log_level_refresh.py`，用两个浏览器标签页和模拟接口检查日志输出级别的刷新与重新展开，确认搜索条件仍保留。
+在仓库根目录运行 `./.venv/bin/python web/tests/log_level_refresh.py`，用两个浏览器标签页和模拟接口检查日志输出级别的刷新与重新展开，确认搜索条件仍保留。刷新后仅清除已核实生效的级别所对应的保存错误。
 
 ## 外观与交互
 
