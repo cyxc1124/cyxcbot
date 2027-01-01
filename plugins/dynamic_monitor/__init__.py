@@ -26,16 +26,14 @@ driver = get_driver()
 
 
 @driver.on_bot_connect
-async def _(bot):
+async def _start_dynamic_on_connect(bot):
     """机器人连接后开始监控"""
     if is_console_bot(bot):
         return
-    logger.info("机器人 {} 已连接，开始初始化动态监控...", bot.self_id)
     try:
         await dynamic_monitor.start_dynamic_monitor()
-        logger.info("动态监控初始化完成")
-    except Exception:
-        logger.opt(exception=True).error("动态监控初始化失败")
+    except Exception as exc:
+        logger.error("动态监控初始化失败: {}", type(exc).__name__)
 
 
 @driver.on_bot_disconnect

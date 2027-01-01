@@ -226,8 +226,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self.config.enable_screenshot
             and getattr(self.config, "image_mode", "screenshot") == "screenshot"
         ):
-            await init_screenshot_service()
-            logger.info("动态截图服务已启动")
+            if not await init_screenshot_service():
+                logger.info("动态网页截图暂不可用，生成图片时将重试")
         else:
             logger.info("动态网页截图未启用，图片模式={}", self.config.image_mode)
 
@@ -385,7 +385,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self.sender.templates = self.config.message_templates
 
         logger.info(
-            "动态监控配置已热重载: {} 个UP主, 间隔 {}秒, 模式={}, 截图={}",
+            "动态监控配置已热重载: {} 个UP主, 间隔 {}秒, 模式={}, 动态图片配置={}",
             len(self.config.dynamic_monitor_mapping),
             self.config.monitor_interval,
             "分散检查" if self.config.use_stagger_poll else "批量检查",
@@ -396,16 +396,13 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         """启动监控 - 使用APScheduler定时任务"""
         self._stopped = False
         await self.init_resources()
+        self._schedule_poll_job()
         self.is_running = True
-
         logger.info(
             "UP主动态监控已启动，{}模式，目标周期: {}秒",
             "分散检查" if self.config.use_stagger_poll else "批量检查",
             self.config.monitor_interval,
         )
-
-        self._schedule_poll_job()
-        logger.info("动态监控定时任务已添加到调度器")
 
     async def _cleanup_resources(self):
         """清理资源"""
@@ -1098,13 +1095,13 @@ async def start_dynamic_monitor():
             # 启动监控（会添加APScheduler定时任务）
             await dynamic_monitor_instance.start_monitoring()
 
-            logger.info("UP主动态监控已启动")
-
-        except Exception:
-            logger.opt(exception=True).error("启动动态监控失败")
+        except (Exception, asyncio.CancelledError) as exc:
             failed, dynamic_monitor_instance = dynamic_monitor_instance, None
             if failed is not None:
                 await failed.stop_monitoring()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            logger.error("启动动态监控失败: {}", type(exc).__name__)
 
 
 async def stop_dynamic_monitor():

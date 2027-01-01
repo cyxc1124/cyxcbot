@@ -29,7 +29,6 @@ try:
     PLAYWRIGHT_AVAILABLE = True
 except ImportError:
     PLAYWRIGHT_AVAILABLE = False
-    logger.warning("playwright未安装，动态截图功能将被禁用")
 
 # 截图根节点（_find_dynamic_card）：按优先级 query_selector，命中第一个即 element.screenshot()。
 # .bili-opus-view  — opus 详情页内层视图（https://www.bilibili.com/opus/{id}）
@@ -310,7 +309,6 @@ async def _init_browser(
         else:
             logger.warning("未登录 B 站，截图可能触发验证码")
 
-        logger.info("浏览器初始化完成")
         return context, resources.pop_all()
 
 
@@ -341,8 +339,12 @@ class DynamicScreenshot:
                 self.browser_context, self._browser_resources = await _init_browser(
                     cookie_str=cookie
                 )
+                if not self.browser_alive:
+                    self.browser_context = None
+                    await self._browser_resources.aclose()
+                    raise RuntimeError("截图浏览器未连接")
                 self._cookie_digest = sha256(cookie.encode()).digest()
-                logger.info("浏览器初始化成功")
+                logger.info("动态截图服务已启动")
                 return True
             except Exception:
                 logger.opt(exception=True).error("浏览器初始化失败")
@@ -737,10 +739,10 @@ async def _all_screenshot_slots():
                 _screenshot_semaphore.release()
 
 
-async def init_screenshot_service():
+async def init_screenshot_service() -> bool:
     """（重新）初始化截图服务；浏览器由动态监控与链接解析共用，先等进行中的截图完成。"""
     async with _all_screenshot_slots():
-        await dynamic_screenshot.init_browser()
+        return await dynamic_screenshot.init_browser()
 
 
 async def close_screenshot_service():

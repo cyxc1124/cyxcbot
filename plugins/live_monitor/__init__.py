@@ -51,16 +51,14 @@ async def _start_live_collection():
 
 
 @driver.on_bot_connect
-async def _(bot):
+async def _start_live_on_connect(bot):
     """机器人连接后开始监控"""
     if is_console_bot(bot) or live_monitor_mod.live_monitor_instance is not None:
         return
-    logger.info(f"机器人 {bot.self_id} 已连接，开始初始化直播监控...")
     try:
         await start_live_monitor()
-        logger.info("直播监控初始化完成")
-    except Exception as e:
-        logger.error(f"直播监控初始化失败: {e}")
+    except Exception as exc:
+        logger.error("直播监控初始化失败: {}", type(exc).__name__)
 
 
 @driver.on_shutdown

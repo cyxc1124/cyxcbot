@@ -197,8 +197,6 @@ class LiveMonitor(PollingMonitorMixin):
         if not self.config.bilibili_cookie:
             logger.warning("直播监控: 未登录 B 站 直播间信息可能无法获取")
 
-        logger.info("直播监控已初始化，监控房间数: {}", len(self.room_states))
-
     async def _load_persisted_states(self):
         room_ids = list(self.config.live_monitor_mapping.keys())
         await self._state_store.load(self.room_states, room_ids)
@@ -400,42 +398,30 @@ class LiveMonitor(PollingMonitorMixin):
 
     async def start_monitoring(self):
         """启动监控"""
-        self.is_running = True
-
-        # 初始化资源
         await self.init_resources()
 
-        # 已有房间先复核持久化场次，只有首次订阅建立静默基准
+        # 已有房间先复核持久化场次，只有首次订阅建立静默基准。
         for room_id in self.room_states:
             self.initialized_rooms[room_id] = False
+        pending = await self._init_room_states()
 
-        # 首次检查，初始化各房间状态
-        logger.info("正在初始化各直播间状态...")
-        await self._init_room_states()
-
-        # 根据配置决定监控方式
+        poll_interval = self._scheduled_poll_interval_seconds()
+        register_poll_job(self._check_all_targets, poll_interval)
+        self.is_running = True
         if self.config.use_websocket:
-            # 启动 WebSocket 弹幕客户端（主要监控方式）
-            logger.info("正在启动 WebSocket 实时监控...")
-            # 逐房间间隔连接较慢，放后台以免拖住启动（保存配置）请求
+            # 连接在后台逐房间执行，任务创建不表示握手成功。
             spawn_background_task(
                 "直播监控弹幕客户端启动",
                 self._start_danmaku_clients(),
                 tasks=self._reload_tasks,
             )
-
-            # API 轮询作为备用，间隔较长
-            poll_interval = self._scheduled_poll_interval_seconds()
-            logger.info(
-                "直播监控已启动：WebSocket 实时监控 + API 轮询备用（间隔 {}秒）",
-                poll_interval,
-            )
-        else:
-            # 仅使用 API 轮询
-            poll_interval = self._scheduled_poll_interval_seconds()
-            logger.info("直播监控已启动：仅 API 轮询模式（间隔 {}秒）", poll_interval)
-
-        register_poll_job(self._check_all_targets, poll_interval)
+        logger.info(
+            "直播监控已启动，{} 个房间，轮询间隔 {} 秒，WebSocket {}{}",
+            len(self.room_states),
+            poll_interval,
+            "后台连接中" if self.config.use_websocket else "未启用",
+            f"，{pending} 个房间首次检查未完成，等待复查" if pending else "",
+        )
 
     async def stop_monitoring(self):
         """停止监控"""
@@ -779,9 +765,12 @@ class LiveMonitor(PollingMonitorMixin):
 
         return False
 
-    async def _init_room_states(self):
-        """初始化所有房间的状态（首次启动时）"""
-        await run_with_concurrency(list(self.room_states), self._initialize_room)
+    async def _init_room_states(self) -> int:
+        """首次检查后仍需复查的房间数。"""
+        results = await run_with_concurrency(
+            list(self.room_states), self._initialize_room
+        )
+        return sum(result is not True for result in results)
 
     async def _check_room_status(self, room_id: str) -> bool:
         """检查单个房间的直播状态，拉取失败返回 False。"""
@@ -1017,15 +1006,13 @@ async def start_live_monitor():
             # 启动监控
             await live_monitor_instance.start_monitoring()
 
-            logger.info("B站直播监控已启动")
-
         except (Exception, asyncio.CancelledError) as exc:
             instance, live_monitor_instance = live_monitor_instance, None
             if instance:
                 await instance.stop_monitoring()
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            logger.opt(exception=True).error("启动直播监控失败")
+            logger.error("启动直播监控失败: {}", type(exc).__name__)
 
 
 async def stop_live_monitor():

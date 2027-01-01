@@ -15,9 +15,7 @@ from utils.bilibili_api.config import BilibiliConfig
 
 def _runtime():
     context = SimpleNamespace(close=AsyncMock(), add_cookies=AsyncMock())
-    browser = SimpleNamespace(
-        close=AsyncMock(),
-    )
+    browser = SimpleNamespace(close=AsyncMock(), is_connected=Mock(return_value=True))
     context.browser = browser
     playwright = SimpleNamespace(
         stop=AsyncMock(),
