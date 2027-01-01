@@ -8,6 +8,8 @@ from nonebot_plugin_orm import get_session
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import delete, select, update
 
+from shared import ai_image_cache as cache_state
+from shared.config.service import get_config_service
 from shared.db.defaults import utcnow
 from shared.db.models import AiImageCache
 from utils.vision_api import preview_jpeg
@@ -70,7 +72,8 @@ async def store_result(
     media_type: str,
     result: str,
     fingerprint: str,
-    max_entries: int,
+    *,
+    generation: int,
 ) -> None:
     """Save a complete detection reply unless an admin has edited this image's result."""
     now = utcnow()
@@ -84,8 +87,12 @@ async def store_result(
         "created_at": now,
         "used_at": now,
     }
-    async with get_session() as session:
-        async with session.begin():
+    # 生成预览期间也可能清空缓存或更改容量。只在最后的写事务中与管理操作互斥。
+    async with cache_state.write_lock:
+        snapshot = get_config_service().get_snapshot()
+        if generation != cache_state.generation or not snapshot.ai_image_cache_enabled:
+            return
+        async with get_session() as session, session.begin():
             # 带条件更新：检测期间管理员改过的结果不会被覆盖。
             updated = await session.execute(
                 update(AiImageCache)
@@ -100,4 +107,4 @@ async def store_result(
             ):
                 session.add(AiImageCache(sha256=digest, **values))
                 await session.flush()
-            await _prune(session, max_entries)
+            await _prune(session, snapshot.ai_image_cache_max_entries)
