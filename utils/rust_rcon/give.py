@@ -54,24 +54,55 @@ def parse_give_rejection(response: str) -> str | None:
     return None
 
 
-def is_give_confirmation(
+def named_give_recipient(
     response: str, item_id: str, item_name: str, quantity: int
+) -> str | None:
+    """Only a candidate for a player lookup, never proof of delivery."""
+    text = response.strip()
+    if len(text.splitlines()) != 1 or parse_give_rejection(text):
+        return None
+    match = re.fullmatch(
+        rf"(?:giving|gave) ([\w.\[\] -]+) {quantity} x "
+        rf"(?:{re.escape(item_id)}|{re.escape(item_name)})",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    name = match[1]
+    if name.isdecimal() or name != name.strip():
+        return None
+    return name
+
+
+def is_give_confirmation(
+    response: str,
+    item_id: str,
+    item_name: str,
+    quantity: int,
+    *,
+    recipient: str | None = None,
 ) -> bool:
-    """Only confirm a single positive receipt that matches the purchased item and count."""
+    """Match an exact item/count, optionally preceded by a verified recipient."""
     text = response.strip().casefold()
     if len(text.splitlines()) != 1 or not text.startswith(("giving ", "gave ")):
         return False
     detail = text.split(maxsplit=1)[1]
     for item in (item_id.casefold(), item_name.casefold()):
-        if detail == f"{item} x{quantity}" or detail == f"{quantity} x {item}":
+        if detail in (f"{item} x{quantity}", f"{quantity} x {item}"):
             return True
-        if detail.endswith(f" {quantity} x {item}"):
+        if recipient and detail == f"{recipient.casefold()} {quantity} x {item}":
             return True
     return False
 
 
 def classify_give_receipt(
-    response: str, item_id: str, item_name: str, quantity: int
+    response: str,
+    item_id: str,
+    item_name: str,
+    quantity: int,
+    *,
+    recipient: str | None = None,
 ) -> tuple[Literal["confirmed", "rejected", "unknown"], str]:
     """Classify a shop receipt and return a refund reason only for a clear rejection."""
     text = response.strip().casefold()
@@ -82,6 +113,6 @@ def classify_give_receipt(
         if _GIVE_REJECTION_LINE.fullmatch(text):
             return "rejected", rejection
         return "unknown", ""
-    if is_give_confirmation(text, item_id, item_name, quantity):
+    if is_give_confirmation(text, item_id, item_name, quantity, recipient=recipient):
         return "confirmed", ""
     return "unknown", ""

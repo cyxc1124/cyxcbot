@@ -1,5 +1,7 @@
 """Rust 群积分、签到与 SteamID 绑定插件。"""
 
+import asyncio
+
 from nonebot import get_driver, on_message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot.log import logger
@@ -30,8 +32,8 @@ from utils.rust_rcon.client import (
     RconNotSentError,
     execute_rcon_command,
 )
-from utils.rust_rcon.give import classify_give_receipt
-from utils.rust_rcon.status import is_steam_id_online
+from utils.rust_rcon.give import classify_give_receipt, named_give_recipient
+from utils.rust_rcon.status import is_steam_id_online, matches_unique_player
 
 __plugin_meta__ = PluginMetadata(
     name="Rust 群积分",
@@ -456,8 +458,20 @@ async def _deliver_redemption(
     except RconError:
         outcome, rejection = "unknown", ""
     else:
+        recipient = row.steam_id
+        name = named_give_recipient(response, row.item_id, row.item_name, row.quantity)
+        if name:
+            # 发货已尝试。此处查询失败不能触发未发送退款。
+            try:
+                async with asyncio.timeout(5):
+                    status = await _fetch_status_text(server)
+            except RconError, TimeoutError:
+                pass
+            else:
+                if matches_unique_player(status, row.steam_id, name):
+                    recipient = name
         outcome, rejection = classify_give_receipt(
-            response, row.item_id, row.item_name, row.quantity
+            response, row.item_id, row.item_name, row.quantity, recipient=recipient
         )
 
     if outcome == "rejected":
