@@ -1,19 +1,19 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { getPushQueueItem } from '../../api/client'
-import type { PushQueueItem } from '../../api/types'
+import type { ActionItem } from '../../utils/pendingPushAction'
 import { PushCommandMessages } from './PushCommandMessages'
 import { channelLabel, mediaStatusMeta, summarizeSelection, targetStatusMeta, targetTypeLabel } from './pushHelpers'
 
-type MediaPreview = Pick<PushQueueItem, 'id' | 'media_status' | 'media_note' | 'release_blocked_reason'>
+type MediaPreview = Pick<ActionItem, 'id' | 'media_status' | 'media_note' | 'release_blocked_reason'>
 
-function mediaPreview({ id, media_status, media_note, release_blocked_reason }: PushQueueItem): MediaPreview {
+function mediaPreview({ id, media_status, media_note, release_blocked_reason }: ActionItem): MediaPreview {
   return { id, media_status, media_note, release_blocked_reason }
 }
 
 type ReleaseDialogProps = {
   notice?: string
-  selection: PushQueueItem[]
+  selection: ActionItem[]
   intervalSeconds: number
   submitting: boolean
   originalAllowUncertain?: boolean

@@ -221,12 +221,25 @@ def check_page(
     page.close()
 
 
-def check_stalled_write(page: Page, action: str, *, interval_conflict=False):
+def check_stalled_write(
+    page: Page,
+    action: str,
+    *,
+    interval_conflict=False,
+    reload=False,
+    switch_admin=False,
+):
     """Leave a pending POST, abort independently and replay only the original body."""
     records = action == "retry"
     ignore = action == "ignore"
+    admin = dict(id=1, username="review", is_admin=True)
     original = message(201, 2)
-    original["targets"][0]["status"] = "uncertain"
+    original["targets"][0].update(id=1, status="uncertain")
+    initial = [original]
+    if reload and not records:
+        # Preserve nonascending order even when the first message has since disappeared.
+        initial.insert(0, message(203, 5))
+        initial[0]["targets"][0]["id"] = 2
     batch = dict(
         id=7,
         status="running",
@@ -281,11 +294,11 @@ def check_stalled_write(page: Page, action: str, *, interval_conflict=False):
         visible = (
             [dict(original, version=3, summary="更新后的摘要"), message(202)]
             if writes
-            else [original]
+            else initial
         )
         data = {
             "setup/status": dict(initialized=True),
-            "auth/me": dict(username="review", is_admin=True),
+            "auth/me": admin,
             "connections/bots": dict(
                 qq=dict(connected=True), official_qq=dict(connected=False)
             ),
@@ -318,7 +331,12 @@ def check_stalled_write(page: Page, action: str, *, interval_conflict=False):
     dialog = page.get_by_role("dialog")
     title = "忽略" if ignore else "放行"
     confirm = dialog.get_by_text("确认" + title, exact=True)
-    page.get_by_text("再次放行" if records else title, exact=True).click()
+    if len(initial) > 1:
+        page.get_by_label("全选本页").check()
+        bulk = "忽略选中" if ignore else "批量放行"
+        page.get_by_text(f"{bulk} (2)", exact=True).click()
+    else:
+        page.get_by_text("再次放行" if records else title, exact=True).click()
     if not ignore:
         dialog.get_by_role("checkbox").check()
     with page.expect_request("**/push/queue/" + ("ignore" if ignore else "release")):
@@ -358,15 +376,41 @@ def check_stalled_write(page: Page, action: str, *, interval_conflict=False):
     page.get_by_text("刷新列表" if records else "刷新记录", exact=True).wait_for()
     if records:
         expect(keep).to_be_disabled()
+    if reload:
+        # Leave the push route entirely before testing a full document reload.
+        system = page.get_by_role("button", name="系统", exact=True)
+        if system.get_attribute("aria-expanded") != "true":
+            system.click()
+        page.locator('nav a[href="/about"]').click()
+        expect(page.get_by_role("heading", name="关于机器草")).to_be_visible()
+        expect(review).to_have_count(0)
+        page.go_back()
+        expect(review).to_be_visible()
+        assert len(writes) == 1
+        if switch_admin:
+            admin.update(id=2, username="other")
+        page.reload()
+        page.get_by_text("刷新列表" if records else "刷新记录", exact=True).wait_for()
+        if switch_admin:
+            expect(review).to_have_count(0)
+            assert len(writes) == 1 and not errors
+            page.close()
+            return
+        expect(review).to_be_visible()
+        expect(dialog).to_have_count(0)
     review.click()
     assert len(writes) == 1
     expect(dialog).to_contain_text("消息 #201")
-    expect(dialog).to_contain_text("消息 201")
+    if not reload:
+        expect(dialog).to_contain_text("消息 201")
+    elif not records:
+        expect(dialog).to_contain_text("消息 #203")
     expect(dialog).not_to_contain_text("更新后的摘要")
     expect(dialog).not_to_contain_text("消息 202")
     if not ignore:
         expect(dialog).to_contain_text("间隔为 15 秒")
         expect(confirm).to_be_disabled()
+        expect(dialog.get_by_role("checkbox")).not_to_be_checked()
         dialog.get_by_role("checkbox").check()
     confirm.click()
     expect(dialog).to_have_count(0)
@@ -375,12 +419,27 @@ def check_stalled_write(page: Page, action: str, *, interval_conflict=False):
         expect(page.get_by_text("原放行请求已拒绝", exact=False)).to_be_visible()
         expect(page.get_by_text("25 秒", exact=False)).to_have_count(0)
     assert len(writes) == 2 and writes[0] == writes[1]
-    assert writes[0][1]["command_id"] and writes[0][1]["items"] == [
-        dict(id=201, version=2)
+    endpoint, body = writes[0]
+    assert endpoint == "push/queue/" + ("ignore" if ignore else "release")
+    assert body["command_id"] and body["items"] == [
+        dict(id=item["id"], version=item["version"]) for item in initial
     ]
-    held[0].fulfill(
-        json=dict(results=[], accepted_ids=[201], batch=dict(batch, status="running"))
-    )
+    if ignore:
+        assert body["reason"] == ""
+    else:
+        assert body["allow_uncertain"] is True and body["at_all"] is False
+        assert body["expected_interval_seconds"] == 15
+    if reload:
+        page.reload()
+        page.get_by_text("刷新列表" if records else "刷新记录", exact=True).wait_for()
+        expect(review).to_have_count(0)
+        assert len(writes) == 2
+    else:
+        held[0].fulfill(
+            json=dict(
+                results=[], accepted_ids=[201], batch=dict(batch, status="running")
+            )
+        )
     page.wait_for_load_state("networkidle", timeout=4000)
     expect(abort).to_have_count(0)
     assert not errors, errors
@@ -395,8 +454,12 @@ if __name__ == "__main__":
                 check_page(browser.new_page(), action, opened=opened)
         for action in ["release", "ignore", "retry"]:
             check_stalled_write(browser.new_page(), action)
+            check_stalled_write(browser.new_page(), action, reload=True)
             check_page(browser.new_page(), action, fail=True)
             check_page(browser.new_page(), action, refresh=True)
+        check_stalled_write(
+            browser.new_page(), "release", reload=True, switch_admin=True
+        )
         check_page(browser.new_page(), "release", fail=True, skip_uncertain=True)
         check_stalled_write(browser.new_page(), "retry", interval_conflict=True)
         check_page(browser.new_page(), "retry", switch=True)
