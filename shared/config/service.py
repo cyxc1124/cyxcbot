@@ -69,7 +69,11 @@ from shared.config.proxies import (
     proxy_ids,
     resolve_proxy,
 )
-from shared.config.rust_player import MAX_RUST_PLAYER_POINTS
+from shared.config.rust_player import (
+    CHECKIN_RCON_BINDING_KEY,
+    MAX_RUST_PLAYER_POINTS,
+    MAX_SQL_INTEGER,
+)
 from shared.config.rust_rcon import (
     RustRconBindingRecord,
     warn_rust_rcon_command_alias_conflicts,
@@ -161,7 +165,7 @@ SETTING_KEYS = {
     "rust_checkin_points_max": ("10", int),
     "rust_checkin_online_bonus_points": ("50", int),
     "rust_steam_bind_bonus_points": ("200", int),
-    "rust_checkin_rcon_binding_id": ("0", int),
+    CHECKIN_RCON_BINDING_KEY: ("0", int),
     # 空字符串 = 运行时默认 data/tmp；与 LLBot 共用时在 Web Admin 设 QQ 路径
     "link_parser_shared_media_dir": ("", str),
     "x_monitor_interval": ("120", int),
@@ -483,9 +487,7 @@ class ConfigService:
             rust_steam_bind_bonus_points=settings.get(
                 "rust_steam_bind_bonus_points", 200
             ),
-            rust_checkin_rcon_binding_id=settings.get(
-                "rust_checkin_rcon_binding_id", 0
-            ),
+            rust_checkin_rcon_binding_id=settings.get(CHECKIN_RCON_BINDING_KEY, 0),
             link_parser_shared_media_dir=settings.get(
                 "link_parser_shared_media_dir", ""
             )
@@ -662,6 +664,22 @@ class ConfigService:
             raise ValueError("推送设置需独立保存")
         if policy.VERSION_KEY in values:
             raise ValueError("推送设置版本由系统维护")
+        if CHECKIN_RCON_BINDING_KEY in values:
+            if values.keys() & policy.FIELDS:
+                raise ValueError("推送设置需独立保存")
+            async with get_session() as session, session.begin():
+                await lock_setting(session, CHECKIN_RCON_BINDING_KEY, "0")
+                binding_id = int(values[CHECKIN_RCON_BINDING_KEY])
+                if binding_id:
+                    binding = (
+                        await session.get(RustRconBinding, binding_id)
+                        if 0 < binding_id <= MAX_SQL_INTEGER
+                        else None
+                    )
+                    if binding is None or not binding.enabled:
+                        raise ValueError("指定的 RCON 绑定不存在或未启用")
+                await self._write_settings(session, values)
+            return None
         async with get_session() as session:
             async with session.begin():
                 if status_revision is not None:
