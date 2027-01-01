@@ -102,3 +102,39 @@ async def test_startup_database_errors_are_not_reported_again_by_admin_or_reload
     finally:
         await channels.record_process_shutdown()
     assert not any("启动恢复完成" in row for row in records)
+
+
+@pytest.mark.parametrize(
+    ("leader", "joiner", "expected"),
+    [(True, False, 1), (False, True, 1), (False, False, 1), (True, True, 0)],
+)
+async def test_shared_read_failure_reports_once_if_any_regular_reload(
+    runtime, monkeypatch, leader, joiner, expected
+):
+    _, _, cfg, records = runtime
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def read():
+        started.set()
+        await release.wait()
+        raise OSError("private-marker")
+
+    load = AsyncMock(side_effect=read)
+    monkeypatch.setattr(cfg, "load", load)
+    async with asyncio.timeout(2):
+        first = asyncio.create_task(cfg.reload(startup_retry=leader))
+        await started.wait()
+        second = asyncio.create_task(cfg.reload(startup_retry=joiner))
+        await asyncio.sleep(0)
+        assert cfg._reload_pending
+        release.set()
+        results = await asyncio.gather(first, second, return_exceptions=True)
+    assert all(isinstance(result, OSError) for result in results)
+    assert load.await_count == 1
+
+    # 上次合并的普通请求不能让之后独立的启动重试也额外报错。
+    with pytest.raises(OSError):
+        await cfg.reload(startup_retry=True)
+    errors = [row for row in records if row.record["level"].name == "ERROR"]
+    assert len(errors) == expected
+    assert all("配置热重载，执行失败（OSError）" in row for row in errors)
