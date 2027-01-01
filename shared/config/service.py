@@ -229,6 +229,7 @@ class ConfigService:
         self._reload_lock = asyncio.Lock()
         self._reload_task: asyncio.Task[AppConfigSnapshot] | None = None
         self._reload_pending = False
+        self._startup_reload_only = False
         self._reload_closed = False
         self._bilibili_accounts_lock = asyncio.Lock()
         # 代理、视觉模型与各功能代理选择的写入共用一把锁，删除代理时的引用检查才可靠。
@@ -609,14 +610,17 @@ class ConfigService:
         self.pending_release_interval = 0
         self._wake_policy_waiters()
 
-    async def reload(self) -> AppConfigSnapshot:
+    async def reload(self, *, startup_retry: bool = False) -> AppConfigSnapshot:
         """Reload config and notify registered monitors (single-flight)."""
         async with self._reload_lock:
             self._check_open()
             if self._reload_task is None or self._reload_task.done():
+                self._startup_reload_only = startup_retry
                 self._reload_task = asyncio.create_task(self._run_reload_loop())
             else:
                 self._reload_pending = True
+                if not startup_retry:
+                    self._startup_reload_only = False
             task = self._reload_task
         return await asyncio.shield(task)
 
@@ -629,10 +633,12 @@ class ConfigService:
                 self._reload_pending = False
 
     async def _do_reload(self) -> AppConfigSnapshot:
-        logger.info("正在从数据库热重载配置…")
+        if not self._startup_reload_only:
+            logger.info("正在从数据库热重载配置…")
         failed: list[str] = []
         cancelled: list[str] = []
         degraded: list[str] = []
+        snapshot = None
         try:
             snapshot = await self.load()
             loaded = self._push_loaded
@@ -664,9 +670,11 @@ class ConfigService:
             self._log_reload_result(failed, cancelled, degraded, interrupted=True)
             raise
         except Exception as exc:
-            self._log_reload_result(
-                failed, cancelled, degraded, error=type(exc).__name__
-            )
+            # 仅启动恢复的读取失败由队列汇总。读取期间可能有普通重载加入。
+            if not self._startup_reload_only or snapshot is not None:
+                self._log_reload_result(
+                    failed, cancelled, degraded, error=type(exc).__name__
+                )
             raise
         self._log_reload_result(failed, cancelled, degraded)
         return snapshot
