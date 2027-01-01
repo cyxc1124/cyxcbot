@@ -22,6 +22,15 @@ def is_official_qq_bot(bot: Any) -> bool:
     return isinstance(bot, QQBot)
 
 
+def is_current_official_bot(bot: Any) -> bool:
+    # SDK 保留创建 Bot 时的 BotInfo 引用。每次换号或换密钥都会创建新对象，
+    # 即使切回同一 AppID，也不能接纳上一轮尚未完成的回调。
+    return is_official_qq_bot(bot) and any(
+        info is bot.bot_info and info.id == bot.self_id
+        for info in bot.adapter.qq_config.qq_bots
+    )
+
+
 def is_onebot_v11_bot(bot: Any) -> bool:
     if is_console_bot(bot) or is_official_qq_bot(bot):
         return False
@@ -34,6 +43,8 @@ def is_onebot_v11_bot(bot: Any) -> bool:
 
 def is_messaging_bot(bot: Any) -> bool:
     """Bots that may start monitors. Console is ignored."""
+    if is_official_qq_bot(bot):
+        return is_current_official_bot(bot)
     return not is_console_bot(bot)
 
 
@@ -58,7 +69,7 @@ def iter_onebot_bots() -> list[Any]:
 
 
 def iter_official_bots() -> list[Any]:
-    return [bot for bot in iter_connected_bots() if is_official_qq_bot(bot)]
+    return [bot for bot in iter_connected_bots() if is_current_official_bot(bot)]
 
 
 def messaging_bots() -> list[Any]:
