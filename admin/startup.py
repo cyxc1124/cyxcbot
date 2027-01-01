@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 
+import uvicorn
 from nonebot import get_driver
 from nonebot.log import logger
 
@@ -177,16 +179,79 @@ async def stop_system_metrics_sampler():
     await stop_system_metrics_sampler()
 
 
+class _WebAdminServer(uvicorn.Server):
+    def capture_signals(self):
+        # 进程信号由外层 NoneBot 驱动处理，面板通过 on_shutdown 退出。
+        return nullcontext()
+
+    async def startup(self, sockets=None) -> None:
+        await super().startup(sockets=sockets)
+        if self.started and not self.should_exit:
+            host = self.config.host
+            port = self.config.port or self.servers[0].sockets[0].getsockname()[1]
+            logger.info(
+                "Web Admin API 已启动: http://{}:{}",
+                f"[{host}]" if ":" in host else host,
+                port,
+            )
+
+
+_web_admin: tuple[_WebAdminServer, asyncio.Task[None]] | None = None
+
+
+async def _serve_web_admin(server: _WebAdminServer) -> None:
+    global _web_admin
+    try:
+        if server.should_exit:
+            return
+        await server.serve()
+        if not server.started:
+            logger.error("Web Admin 启动失败，服务在监听前退出")
+        elif not server.should_exit:
+            logger.error("Web Admin 服务意外退出")
+    except (SystemExit, Exception) as exc:
+        # Uvicorn 在端口绑定失败时调用 sys.exit，必须在当前任务内接收。
+        phase = "运行" if server.started else "启动"
+        logger.error(
+            "Web Admin {}失败: {}:{} ({})",
+            phase,
+            server.config.host,
+            server.config.port,
+            type(exc).__name__,
+        )
+    finally:
+        # Uvicorn 的主循环异常退出时会跳过自带的 shutdown。
+        try:
+            if any(
+                listener.is_serving() for listener in getattr(server, "servers", ())
+            ):
+                await server.shutdown()
+        except Exception as exc:
+            logger.warning("关闭 Web Admin 服务失败: {}", type(exc).__name__)
+        finally:
+            _web_admin = None
+
+
+@driver.on_shutdown
+async def stop_web_admin_server() -> None:
+    if _web_admin is None:
+        return
+    server, task = _web_admin
+    server.should_exit = True
+    await task
+
+
 @driver.on_startup
 async def start_web_admin_server():
     """Launch FastAPI on WEB_PORT alongside NoneBot."""
+    global _web_admin
+    if _web_admin is not None:
+        return
     if not is_web_admin_enabled():
         logger.info("已通过 WEB_ADMIN_ENABLED 禁用 Web Admin")
         return
 
     try:
-        import uvicorn
-
         from admin.app import create_app
         from admin.config import get_jwt_algorithm, get_web_host, get_web_port
         from shared.logging.broadcast import bridge_uvicorn_loggers
@@ -210,12 +275,12 @@ async def start_web_admin_server():
             log_config=None,
             access_log=False,
             loop="asyncio",
+            timeout_graceful_shutdown=5,
         )
         bridge_uvicorn_loggers()
-        server = uvicorn.Server(config)
-        asyncio.create_task(server.serve())
-
-        logger.info("Web Admin API 已启动: http://{}:{}", host, port)
+        server = _WebAdminServer(config)
+        task = asyncio.create_task(_serve_web_admin(server), name="web-admin")
+        _web_admin = (server, task)
     except ValueError as exc:
         logger.warning("Web Admin 未启动: {}", exc)
     except Exception as exc:
