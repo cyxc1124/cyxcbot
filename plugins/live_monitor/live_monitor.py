@@ -11,6 +11,7 @@ B站直播监控核心模块
 import asyncio
 from contextlib import suppress
 from datetime import datetime
+from time import monotonic
 from typing import Dict, Optional, Set
 
 import aiohttp
@@ -19,7 +20,7 @@ from nonebot.log import logger
 from shared.config.service import get_config_service
 from shared.monitor.background_task import spawn_background_task
 from shared.monitor.base import PollingMonitorMixin
-from shared.monitor.check_cycle import CheckCycleLogger
+from shared.monitor.check_cycle import CheckCycleLogger, CheckFailure
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import (
     LIVE_DANMAKU_CLIENT_START_GAP_SECONDS,
@@ -40,6 +41,8 @@ from .notification_delivery import LiveNotificationDelivery
 from .poll_scheduler import register_poll_job, remove_poll_job
 from .sender import LiveNotificationSender
 from .state_store import LiveMonitorStateStore
+
+_SIGNAL_WARNING_INTERVAL = 60
 
 # 全局监控实例
 live_monitor_instance: Optional["LiveMonitor"] = None
@@ -98,6 +101,7 @@ class LiveMonitor(PollingMonitorMixin):
         self._danmaku_clients: Dict[str, DanmakuClient] = {}
         # 重建或移除房间后，旧任务不得删除或恢复当前客户端。
         self._danmaku_client_epoch: Dict[str, object] = {}
+        self._signal_warnings: dict[str, float] = {}
         # 热重载/启动时的房间初始化与弹幕连接：放后台，避免拖住保存配置的请求
         self._reload_tasks: Set[asyncio.Task] = set()
         # aiohttp session for WebSocket
@@ -160,6 +164,7 @@ class LiveMonitor(PollingMonitorMixin):
                     "停止房间 {} 弹幕客户端时出错", room_id
                 )
         self._danmaku_client_epoch.pop(room_id, None)
+        self._signal_warnings.pop(room_id, None)
         if self._sessions:
             self._sessions.forget(room_id)
         self.room_states.pop(room_id, None)
@@ -267,6 +272,7 @@ class LiveMonitor(PollingMonitorMixin):
             try:
                 self.room_states.pop(room_id, None)
                 self.initialized_rooms.pop(room_id, None)
+                self._signal_warnings.pop(room_id, None)
                 stale_client = self._danmaku_clients.pop(room_id, None)
                 if stale_client:
                     try:
@@ -352,6 +358,38 @@ class LiveMonitor(PollingMonitorMixin):
             and self._is_active_room(room_id)
         )
 
+    async def _initialize_new_rooms(self, room_ids: list[str]) -> None:
+        config = self.config
+        states = {key: self.room_states.get(key) for key in room_ids}
+        sessions = self._sessions
+        if sessions is None:
+            # 队列尚未接管时，旧的初始化路径自行报告错误。
+            await run_with_concurrency(room_ids, self._initialize_room)
+            return
+
+        async def initialize(key: str) -> bool:
+            return await sessions.check(key, raise_errors=True)
+
+        results = await run_with_concurrency(room_ids, initialize)
+        if not self.is_running or self.config is not config:
+            return
+        cycle = CheckCycleLogger("直播监控新增房间初查")
+        for key, result in zip(room_ids, results):
+            if states[key] is None or not sessions.current(key, states[key]):
+                continue
+            if result is True:
+                cycle.record_success()
+            else:
+                reason = (
+                    type(result).__name__
+                    if isinstance(result, BaseException)
+                    else "场次未确认"
+                )
+                if not self.initialized_rooms.get(key):
+                    reason += "，待补查"
+                cycle.record_error(key, CheckFailure(reason))
+        cycle.emit_summary()
+
     async def _apply_reload_changes(
         self,
         new_room_ids: list[str],
@@ -361,7 +399,7 @@ class LiveMonitor(PollingMonitorMixin):
     ) -> None:
         """后台：先给新房间建基准，再按需重建/启动弹幕客户端（逐个间隔，避免同时连接过多）。"""
         if new_room_ids:
-            await run_with_concurrency(new_room_ids, self._initialize_room)
+            await self._initialize_new_rooms(new_room_ids)
 
         for room_id in restart_room_ids:
             if (
@@ -568,10 +606,39 @@ class LiveMonitor(PollingMonitorMixin):
 
         return room_info, user_info, prefetched
 
+    async def _recheck_signal(self, room_id: str, signal: str) -> bool:
+        config, state = self.config, self.room_states.get(room_id)
+        client = self._danmaku_clients.get(room_id)
+        sessions = self._sessions
+        reason = "场次未确认"
+        try:
+            if await sessions.check(room_id, raise_errors=True):
+                return True
+        except Exception as exc:
+            reason = type(exc).__name__
+        if (
+            self.is_running
+            and self.config is config
+            and state is not None
+            and sessions.current(room_id, state)
+            and self._danmaku_clients.get(room_id) is client
+        ):
+            now = monotonic()
+            last = self._signal_warnings.get(room_id)
+            if last is None or now - last >= _SIGNAL_WARNING_INTERVAL:
+                self._signal_warnings[room_id] = now
+                logger.warning(
+                    "直播间 {} {}信号复核未完成（{}），等待轮询复查",
+                    room_id,
+                    signal,
+                    reason,
+                )
+        return False
+
     async def _handle_live_signal(self, room_id: str):
         """处理开播信号（来自 WebSocket）"""
         if self._sessions is not None:
-            return await self._sessions.check(room_id)
+            return await self._recheck_signal(room_id, "开播")
         logger.debug("房间 {} 收到开播信号", room_id)
 
         if not self._is_active_room(room_id):
@@ -652,7 +719,7 @@ class LiveMonitor(PollingMonitorMixin):
     async def _handle_preparing_signal(self, room_id: str, round_status: Optional[int]):
         """处理关播信号（来自 WebSocket）"""
         if self._sessions is not None:
-            return await self._sessions.check(room_id)
+            return await self._recheck_signal(room_id, "关播")
         logger.debug("房间 {} 收到关播信号 (round={})", room_id, round_status)
 
         if not self._is_active_room(room_id):
