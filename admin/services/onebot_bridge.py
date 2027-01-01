@@ -92,16 +92,23 @@ async def get_group_list_with_status() -> tuple[List[dict], OneBotListFetchStatu
     - ``offline``: no OneBot connected, official group cache loaded
     - ``incomplete``: a OneBot or official group cache fetch failed
     """
-    groups, status = await get_onebot_groups()
+    groups, status = await _read_onebot_groups(_onebot_bots(), required=False)
     return await _merge_official_sessions(groups, "group", status)
 
 
 async def get_onebot_groups() -> tuple[List[dict], OneBotListFetchStatus]:
     """Return only the OneBot groups and their own completeness."""
+    return await _read_onebot_groups(_onebot_bots(), required=True)
+
+
+async def _read_onebot_groups(
+    bots: dict, *, required: bool
+) -> tuple[List[dict], OneBotListFetchStatus]:
     groups: List[dict] = []
-    bots = _onebot_bots()
     if not bots:
-        logger.warning("无已连接的 OneBot 机器人，无法获取群列表")
+        logger.log(
+            "WARNING" if required else "DEBUG", "OneBot 未连接，跳过获取 OneBot 群列表"
+        )
         return [], "offline"
 
     success_count = 0
@@ -199,14 +206,14 @@ async def get_friend_list_with_availability() -> tuple[
         _cached_ts, cached_users, cached_bot_ids = _FRIEND_LIST_CACHE
         if not bots:
             _FRIEND_LIST_CACHE = None
-            logger.warning("无已连接的 OneBot 机器人，丢弃过期好友列表缓存")
+            logger.debug("OneBot 未连接，清除旧好友列表缓存")
             return await _merge_official_sessions([], "c2c", "offline")
         if live_bot_ids == cached_bot_ids:
             return [dict(user) for user in cached_users], "ok"
         # Bot set changed within TTL — do not trust the previous complete snapshot.
         _FRIEND_LIST_CACHE = None
 
-    friends, status = await _read_onebot_friends(bots)
+    friends, status = await _read_onebot_friends(bots, required=False)
     result, status = await _merge_official_sessions(friends, "c2c", status)
     if status == "ok":
         _FRIEND_LIST_CACHE = (now, result, live_bot_ids)
@@ -215,13 +222,18 @@ async def get_friend_list_with_availability() -> tuple[
 
 async def get_onebot_friends() -> tuple[List[dict], OneBotListFetchStatus]:
     """Skip the mixed roster cache when checking OneBot-only permissions."""
-    return await _read_onebot_friends(_onebot_bots())
+    return await _read_onebot_friends(_onebot_bots(), required=True)
 
 
-async def _read_onebot_friends(bots: dict) -> tuple[List[dict], OneBotListFetchStatus]:
+async def _read_onebot_friends(
+    bots: dict, *, required: bool
+) -> tuple[List[dict], OneBotListFetchStatus]:
     users: dict[str, dict] = {}
     if not bots:
-        logger.warning("无已连接的 OneBot 机器人，无法获取好友列表")
+        logger.log(
+            "WARNING" if required else "DEBUG",
+            "OneBot 未连接，跳过获取 OneBot 好友列表",
+        )
         return [], "offline"
 
     bot_list = list(bots.values())
