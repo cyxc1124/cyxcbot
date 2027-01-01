@@ -19,6 +19,7 @@ from admin.schemas.ai_image import (
     VisionProvidersResponse,
     VisionTestResponse,
 )
+from shared.config import InvalidStoredList
 from shared.config.ai_image import (
     VisionProviderRecord,
     probe_provider,
@@ -60,6 +61,8 @@ async def _save(provider_id: str | None, changes: dict) -> VisionProvidersRespon
         )
     except KeyError:
         raise HTTPException(status_code=404, detail=_MISSING) from None
+    except InvalidStoredList as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     return _providers(saved_id)
@@ -89,6 +92,8 @@ async def update_vision_provider(
 async def delete_vision_provider(_: AdminUser, provider_id: str = ProviderId):
     try:
         await get_config_service().remove_vision_provider(provider_id)
+    except InvalidStoredList as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except KeyError:
         raise HTTPException(status_code=404, detail=_MISSING) from None
     return _providers()

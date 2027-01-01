@@ -10,6 +10,7 @@ from ipaddress import IPv6Address
 
 from nonebot.log import logger
 
+from shared.config import InvalidStoredList
 from shared.config.proxy import ProxyConfig
 from shared.security.crypto import decrypt_value, encrypt_value
 
@@ -58,12 +59,16 @@ def _valid_port(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 < value < 65536
 
 
-def _stored_entries(raw: str | None) -> list[dict]:
+def _stored_entries(
+    raw: str | None, *, diagnostics: list[str] | None = None
+) -> list[dict]:
     try:
         data = json.loads(raw or "[]")
     except ValueError:
-        return []
+        data = None
     if not isinstance(data, list):
+        if diagnostics is not None:
+            diagnostics.append("代理列表格式错误，按空列表加载")
         return []
     entries: list[dict] = []
     for item in data:
@@ -81,6 +86,10 @@ def _stored_entries(raw: str | None) -> list[dict]:
             and isinstance(item.get("password_encrypted", ""), str)
         ):
             entries.append(item)
+    if diagnostics is not None and len(entries) < len(data):
+        diagnostics.append(
+            f"代理列表跳过 {len(data) - len(entries)}/{len(data)} 条无效或重复记录"
+        )
     return entries
 
 
@@ -92,9 +101,11 @@ def proxy_ids(raw: str | None) -> frozenset[str]:
     return frozenset(entry["id"] for entry in _stored_entries(raw))
 
 
-def load_proxies(raw: str | None) -> tuple[ProxyRecord, ...]:
+def load_proxies(
+    raw: str | None, *, diagnostics: list[str] | None = None
+) -> tuple[ProxyRecord, ...]:
     records = []
-    for item in _stored_entries(raw):
+    for item in _stored_entries(raw, diagnostics=diagnostics):
         encrypted = item.get("password_encrypted", "")
         password = ""
         if encrypted:
@@ -201,6 +212,14 @@ def _host_changed(previous_host: str, host: str) -> bool:
     return previous_host.lower() != host.lower()
 
 
+def _editable_entries(raw: str | None) -> list[dict]:
+    diagnostics: list[str] = []
+    entries = _stored_entries(raw, diagnostics=diagnostics)
+    if diagnostics:
+        raise InvalidStoredList("代理")
+    return entries
+
+
 def apply_proxy(
     stored_raw: str | None, proxy_id: str | None, changes: dict
 ) -> tuple[str, str]:
@@ -210,7 +229,7 @@ def apply_proxy(
     变化后必须重新填写，避免把已保存但不可读回的密码发往新的主机。代理不存在时抛出
     KeyError。
     """
-    entries = _stored_entries(stored_raw)
+    entries = _editable_entries(stored_raw)
     previous = None
     if proxy_id is not None:
         previous = next((row for row in entries if row["id"] == proxy_id), None)
@@ -248,6 +267,7 @@ def apply_proxy(
         while any(row["id"] == saved_id for row in entries):
             saved_id = secrets.token_hex(6)
     entry = {
+        **(previous or {}),
         "id": saved_id,
         "name": name,
         "scheme": scheme,
@@ -263,7 +283,7 @@ def apply_proxy(
 
 
 def drop_proxy(stored_raw: str | None, proxy_id: str) -> str:
-    entries = _stored_entries(stored_raw)
+    entries = _editable_entries(stored_raw)
     remaining = [row for row in entries if row["id"] != proxy_id]
     if len(remaining) == len(entries):
         raise KeyError(proxy_id)

@@ -15,6 +15,7 @@ from admin.schemas.proxies import (
 )
 from admin.services.monitor_bridge import x_monitor_session_pending
 from admin.services.proxy_check import check_proxy
+from shared.config import InvalidStoredList
 from shared.config.proxies import ProxyInUseError, probe_proxy, proxies_for_api
 from shared.config.service import get_config_service
 
@@ -42,6 +43,8 @@ async def _save(proxy_id: str | None, changes: dict) -> ProxiesResponse:
         saved_id = await get_config_service().upsert_proxy(proxy_id, changes)
     except KeyError:
         raise HTTPException(status_code=404, detail=_MISSING) from None
+    except InvalidStoredList as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     return _proxies(saved_id)
@@ -69,7 +72,7 @@ async def delete_proxy(_: AdminUser, proxy_id: str = ProxyId):
         await get_config_service().remove_proxy(proxy_id)
     except KeyError:
         raise HTTPException(status_code=404, detail=_MISSING) from None
-    except ProxyInUseError as exc:
+    except (ProxyInUseError, InvalidStoredList) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     return _proxies()
 

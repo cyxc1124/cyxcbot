@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from nonebot.log import logger
 
+from shared.config import InvalidStoredList
 from shared.security.crypto import decrypt_value, encrypt_value
 
 if TYPE_CHECKING:
@@ -62,12 +63,16 @@ def _endpoint(api_type: str, base_url: str) -> str:
     return base_url or DEFAULT_VISION_BASE_URLS[api_type]
 
 
-def _stored_entries(raw: str | None) -> list[dict]:
+def _stored_entries(
+    raw: str | None, *, diagnostics: list[str] | None = None
+) -> list[dict]:
     try:
         data = json.loads(raw or "[]")
     except ValueError:
-        return []
+        data = None
     if not isinstance(data, list):
+        if diagnostics is not None:
+            diagnostics.append("视觉模型列表格式错误，按空列表加载")
         return []
     entries: list[dict] = []
     for item in data:
@@ -79,17 +84,24 @@ def _stored_entries(raw: str | None) -> list[dict]:
             and item.get("api_type") in VISION_API_TYPES
             and isinstance(item.get("name"), str)
             and isinstance(item.get("model"), str)
+            and isinstance(item.get("enabled", True), bool)
             and isinstance(item.get("base_url", ""), str)
             and isinstance(item.get("api_key_encrypted", ""), str)
             and isinstance(item.get("proxy_id", ""), str)
         ):
             entries.append(item)
+    if diagnostics is not None and len(entries) < len(data):
+        diagnostics.append(
+            f"视觉模型列表跳过 {len(data) - len(entries)}/{len(data)} 条无效或重复记录"
+        )
     return entries
 
 
-def load_vision_providers(raw: str | None) -> tuple[VisionProviderRecord, ...]:
+def load_vision_providers(
+    raw: str | None, *, diagnostics: list[str] | None = None
+) -> tuple[VisionProviderRecord, ...]:
     records = []
-    for item in _stored_entries(raw):
+    for item in _stored_entries(raw, diagnostics=diagnostics):
         encrypted = item.get("api_key_encrypted", "")
         api_key = ""
         if encrypted:
@@ -106,7 +118,7 @@ def load_vision_providers(raw: str | None) -> tuple[VisionProviderRecord, ...]:
                 api_type=item["api_type"],
                 model=item["model"],
                 base_url=item.get("base_url", ""),
-                enabled=bool(item.get("enabled", True)),
+                enabled=item.get("enabled", True),
                 proxy_id=item.get("proxy_id", ""),
                 api_key=api_key,
                 api_key_set=bool(encrypted),
@@ -205,9 +217,17 @@ def _entry_fields(entry: dict) -> dict:
         "api_type": entry["api_type"],
         "base_url": entry.get("base_url", ""),
         "model": entry["model"],
-        "enabled": bool(entry.get("enabled", True)),
+        "enabled": entry.get("enabled", True),
         "proxy_id": entry.get("proxy_id", ""),
     }
+
+
+def _editable_entries(raw: str | None) -> list[dict]:
+    diagnostics: list[str] = []
+    entries = _stored_entries(raw, diagnostics=diagnostics)
+    if diagnostics:
+        raise InvalidStoredList("视觉模型")
+    return entries
 
 
 def apply_vision_provider(
@@ -222,7 +242,7 @@ def apply_vision_provider(
     时保留已存密钥，但接口类型或地址变化后必须重新填写，避免把已保存但不可读回的
     密钥发往新的地址。供应商不存在时抛出 KeyError。
     """
-    entries = _stored_entries(stored_raw)
+    entries = _editable_entries(stored_raw)
     previous = None
     if provider_id is not None:
         previous = next((row for row in entries if row["id"] == provider_id), None)
@@ -238,6 +258,9 @@ def apply_vision_provider(
     api_type = fields.get("api_type")
     if api_type not in VISION_API_TYPES:
         raise ValueError("接口类型仅支持 OpenAI 或 Anthropic")
+    enabled = fields.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("视觉模型启用状态必须为布尔值")
     model = _clean_model(fields.get("model"), f"「{name}」的模型")
     base_url = normalize_base_url(fields.get("base_url"))
     proxy_id = str(fields.get("proxy_id") or "")
@@ -262,12 +285,13 @@ def apply_vision_provider(
         while any(row["id"] == saved_id for row in entries):
             saved_id = secrets.token_hex(6)
     entry = {
+        **(previous or {}),
         "id": saved_id,
         "name": name,
         "api_type": api_type,
         "base_url": base_url,
         "model": model,
-        "enabled": bool(fields.get("enabled", True)),
+        "enabled": enabled,
         "proxy_id": proxy_id,
         "api_key_encrypted": encrypted,
     }
@@ -278,7 +302,7 @@ def apply_vision_provider(
 
 
 def drop_vision_provider(stored_raw: str | None, provider_id: str) -> str:
-    entries = _stored_entries(stored_raw)
+    entries = _editable_entries(stored_raw)
     remaining = [row for row in entries if row["id"] != provider_id]
     if len(remaining) == len(entries):
         raise KeyError(provider_id)
