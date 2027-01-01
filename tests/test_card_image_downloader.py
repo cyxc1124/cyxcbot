@@ -124,7 +124,58 @@ async def test_concurrent_same_url_only_fetches_once(downloader: CardImageDownlo
     img1, img2 = await asyncio.gather(task1, task2)
 
     assert img1 is not None and img2 is not None
+    assert img1 is not img2
+    img1.putpixel((0, 0), (0, 0, 0, 0))
+    img1.close()
+    assert img2.getpixel((0, 0)) == (255, 0, 0, 255)
+    assert downloader._cache[url][0] == payload
     assert fetch_count == 1
+
+
+async def test_cancelling_one_waiter_does_not_cancel_shared_fetch(downloader):
+    url = "https://example.invalid/face.png"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def fetch(_):
+        entered.set()
+        await release.wait()
+        return _png_bytes()
+
+    downloader._fetch_bytes = AsyncMock(side_effect=fetch)
+    first = asyncio.create_task(downloader.download(url))
+    second = asyncio.create_task(downloader.download(url))
+    await entered.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert await second is not None
+    downloader._fetch_bytes.assert_awaited_once()
+    assert not downloader._inflight
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_unneeded_card_fetch_is_cancelled_and_drained(downloader, shutdown):
+    entered, stopped = asyncio.Event(), asyncio.Event()
+
+    async def fetch(_):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    downloader._fetch_bytes = fetch
+    waiter = asyncio.create_task(downloader.download("https://example.invalid/x.png"))
+    await entered.wait()
+    if shutdown:
+        await downloader.close()
+    else:
+        waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert stopped.is_set()
+    assert not downloader._cache and not downloader._inflight
 
 
 @pytest.mark.asyncio

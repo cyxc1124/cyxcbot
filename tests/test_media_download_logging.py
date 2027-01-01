@@ -1,5 +1,6 @@
 """Failed media requests should log once without disclosing signed URLs."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -159,3 +160,40 @@ async def test_live_card_download_omits_url_and_exception_details(logs):
     )
     assert await downloader.download(URL) is None
     assert len(logs) == 1 and "TimeoutError" in logs[0]
+
+
+@pytest.mark.parametrize(("status", "reason"), [(403, "HTTP 403"), (200, "解码失败")])
+async def test_live_card_shared_failure_logs_once_and_allows_retry(
+    logs, status, reason
+):
+    downloader = CardImageDownloader()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def chunks(_):
+        yield b"invalid image"
+
+    async def open_response():
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(
+            status=status, content=SimpleNamespace(iter_chunked=chunks)
+        )
+
+    request = MagicMock()
+    request.__aenter__.side_effect = open_response
+    get = MagicMock(return_value=request)
+    downloader._session = SimpleNamespace(closed=False, get=get, close=AsyncMock())
+    try:
+        waiters = [asyncio.create_task(downloader.download(URL)) for _ in range(3)]
+        await entered.wait()
+        release.set()
+        assert await asyncio.gather(*waiters) == [None, None, None]
+        get.assert_called_once()
+        assert URL not in downloader._cache
+        assert not downloader._inflight
+        warnings = [row for row in logs if row.record["level"].no >= 30]
+        assert len(warnings) == 1 and reason in warnings[0]
+        assert await downloader.download(URL) is None
+        assert get.call_count == 2
+    finally:
+        await downloader.close()
