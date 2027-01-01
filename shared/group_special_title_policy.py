@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from shared.adapter.ids import is_numeric_qq_id
+
 DEFAULT_DAILY_USAGE_LIMIT = 10
 
 
@@ -11,6 +13,8 @@ def is_group_special_title_enabled(
     restrict: bool,
     enabled_group_ids: list[str],
 ) -> bool:
+    if not is_numeric_qq_id(group_id):
+        return False
     if not restrict:
         return True
     gid = str(group_id).strip()
@@ -35,7 +39,7 @@ def _message_enabled_group_ids_from_snapshot(snapshot) -> list[str]:
         return [
             str(gid).strip()
             for gid in snapshot.message_enabled_group_ids
-            if str(gid).strip()
+            if is_numeric_qq_id(gid)
         ]
     return []
 
@@ -46,7 +50,7 @@ def special_title_relevant_group_ids(snapshot) -> list[str]:
         ids = [
             str(gid).strip()
             for gid in snapshot.group_special_title_enabled_group_ids
-            if str(gid).strip()
+            if is_numeric_qq_id(gid)
         ]
         if snapshot.message_group_restrict:
             message_enabled = set(_message_enabled_group_ids_from_snapshot(snapshot))

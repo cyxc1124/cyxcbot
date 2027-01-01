@@ -34,7 +34,9 @@ export function GroupSpecialTitlePolicyTab() {
   const [savingDailyLimit, setSavingDailyLimit] = useState(false)
   const [groupListAvailable, setGroupListAvailable] = useState(true)
 
-  const items = groups.map((g) => ({ id: g.group_id, name: g.group_name, extra: g.member_count }))
+  const items = groups
+    .filter((g) => g.source !== 'official')
+    .map((g) => ({ id: g.group_id, name: g.group_name, extra: g.member_count }))
   const allIds = items.map((item) => item.id)
 
   const load = useCallback(async () => {
@@ -69,11 +71,8 @@ export function GroupSpecialTitlePolicyTab() {
     setGroupListAvailable(data.group_list_available)
   }
 
-  const savePolicy = async (payload: {
-    restrict: boolean
-    enabled_group_ids: string[]
-    daily_limit?: number
-  }) => applyResponse(await updateGroupSpecialTitlePolicy(payload), payload.daily_limit !== undefined)
+  const savePolicy = async (payload: Parameters<typeof updateGroupSpecialTitlePolicy>[0]) =>
+    applyResponse(await updateGroupSpecialTitlePolicy(payload), 'daily_limit' in payload)
 
   const handleToggle = async (itemId: string, enabled: boolean) => {
     const next = computePolicyAfterToggle(itemId, enabled, allIds, restrict, enabledIds)
@@ -144,11 +143,7 @@ export function GroupSpecialTitlePolicyTab() {
     setSaveError('')
     setSavingDailyLimit(true)
     try {
-      await savePolicy({
-        restrict,
-        enabled_group_ids: enabledIds,
-        daily_limit: parsed,
-      })
+      await savePolicy({ daily_limit: parsed })
       showToast('success', '每日上限已保存')
     } catch (err) {
       setSaveError(formatApiError(err, '保存失败'))
@@ -204,7 +199,7 @@ export function GroupSpecialTitlePolicyTab() {
           配置哪些群可使用{' '}
           <code className="rounded bg-muted px-1 py-0.5 text-[11px]">/头衔</code>、
           <code className="rounded bg-muted px-1 py-0.5 text-[11px]">#头衔</code>{' '}
-          自助设置 QQ 专属头衔。仅显示已启用「群消息」的群；需机器人为群主且协议端支持设置头衔。成功或失败均不在群内回复。
+          自助设置 QQ 专属头衔。仅显示已启用「群消息」的 OneBot 群，官方 QQ Bot 不支持群头衔。需机器人为群主且协议端支持设置头衔。成功或失败均不在群内回复。
         </p>
         {items.length > 0 && (
           <div className="flex shrink-0 gap-2">
@@ -220,7 +215,7 @@ export function GroupSpecialTitlePolicyTab() {
               className="btn-secondary btn-compact"
               disabled={busy || !policyEditable || noneEnabled}
               dialogTitle="关闭全部群头衔权限"
-              message="所有群都将无法通过头衔命令自助设置专属头衔。已设置的头衔会保留。"
+              message="所有 OneBot 群都将无法通过头衔命令自助设置专属头衔。已设置的头衔会保留。"
               confirmLabel="确认关闭"
               onConfirm={() => handleToggleAll(false)}
             >
@@ -242,7 +237,7 @@ export function GroupSpecialTitlePolicyTab() {
         <div className="card py-10 text-center text-sm text-muted-foreground">
           {error
             ? '数据暂时无法加载'
-            : '暂无已启用群消息的群组。请先在「群消息」Tab 中启用对应群组，或确保机器人已连接 OneBot。'}
+            : '暂无已启用群消息的 OneBot 群。请先在「群消息」Tab 中启用对应群组，或确保机器人已连接 OneBot。'}
         </div>
       ) : (
         <div className="data-table-wrap">
