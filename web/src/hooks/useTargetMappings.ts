@@ -56,7 +56,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   const [friends, setFriends] = useState<Friend[]>([])
   const [targets, setTargets] = useState<SubscriptionTarget[]>([])
   const [loading, setLoading] = useLoadingOnKeyChange(type)
-  const [error, setError] = useState('')
+  const [listFailure, setListFailure] = useState<{ completed?: string; detail: string } | null>(null)
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [showForm, setShowForm] = useState(false)
   const [editingTarget, setEditingTarget] = useState<SubscriptionTarget | null>(null)
@@ -84,12 +84,11 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
         if (prev !== null && !items.some((t) => t.id === prev)) return null
         return prev
       })
-      setError('')
+      setListFailure(null)
       return true
     } catch (err) {
       if (request === latestLoad.current) {
-        const message = formatApiError(err, '加载失败')
-        setError(completed ? `${completed}，订阅列表刷新失败。${message}` : message)
+        setListFailure({ completed, detail: formatApiError(err, '加载失败') })
       }
       return false
     } finally {
@@ -99,8 +98,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const retryLoad = useCallback(() => {
     setLoading(true)
-    void load()
-  }, [load, setLoading])
+    void load(listFailure?.completed)
+  }, [listFailure?.completed, load, setLoading])
 
   const refreshAfterWrite = async (completed: string, refreshStatus = true) => {
     const [listOK, statusOK] = await Promise.all([
@@ -278,7 +277,9 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     friends,
     targets,
     loading,
-    error,
+    error: listFailure?.completed
+      ? `${listFailure.completed}，订阅列表刷新失败。${listFailure.detail}`
+      : listFailure?.detail ?? '',
     retryLoad,
     selectedId,
     selectedTarget,

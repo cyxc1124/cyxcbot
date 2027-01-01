@@ -1,14 +1,18 @@
 import type { FormEvent } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { getDynamicMonitorStatus, getLiveMonitorStatus, getXMonitorStatus } from '../api/client'
+import { useMonitorActions } from './useMonitorActions'
 import { useTargetMappings } from './useTargetMappings'
 
 const hooks = vi.hoisted(() => ({
   state: [] as unknown[],
   index: 0,
+  showToast: vi.fn(),
   beginRender() { this.index = 0 },
 }))
 vi.mock('react', () => ({
   useCallback: (callback: unknown) => callback,
+  useEffect: vi.fn(),
   useMemo: (create: () => unknown) => create(),
   useRef: (current: unknown) => hooks.state[hooks.index++] ??= { current },
   useState(initial: unknown) {
@@ -21,7 +25,7 @@ vi.mock('react', () => ({
 }))
 vi.mock('./useMountAsync', () => ({ useMountAsync: vi.fn() }))
 vi.mock('./useLoadingOnKeyChange', () => ({ useLoadingOnKeyChange: () => [false, vi.fn()] }))
-vi.mock('../contexts/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }))
+vi.mock('../contexts/ToastContext', () => ({ useToast: () => ({ showToast: hooks.showToast }) }))
 
 const a = {
   id: 1, uid: '101', name: 'A', enabled: true, at_all: false, group_ids: ['1'], user_ids: [],
@@ -49,7 +53,92 @@ function delaySaves() {
 
 afterEach(() => {
   hooks.state = []
+  hooks.showToast.mockClear()
   vi.unstubAllGlobals()
+})
+
+it.each([
+  ['dynamic', 'create', 'POST', '订阅已创建'],
+  ['live', 'edit', 'PATCH', '订阅已更新'],
+  ['x', 'toggle', 'PATCH', '状态已更新'],
+  ['x', 'profile', 'POST', '用户资料已更新'],
+  ['dynamic', 'delete', 'DELETE', '订阅已删除'],
+] as const)('keeps %s %s results when only the monitor refresh fails', async (type, action, method, completed) => {
+  const getStatus = { dynamic: getDynamicMonitorStatus, live: getLiveMonitorStatus, x: getXMonitorStatus }[type]
+  function Page() {
+    hooks.beginRender()
+    const monitor = useMonitorActions(getStatus, vi.fn())
+    const mappings = useTargetMappings({ type, onTargetsChanged: monitor.onTargetsChanged })
+    return { ...monitor, ...mappings }
+  }
+
+  const target = { ...a, username: 'old', x_user_id: '123', room_id: '101' }
+  const saved = { ...target, enabled: action !== 'toggle', name: '新版', updated_at: '2026-12-02T00:00:00Z' }
+  const items = action === 'delete' ? [] : [saved]
+  const writes: string[] = []
+  let lists = 0
+  let statuses = 0
+  vi.stubGlobal('fetch', (url: string, options: RequestInit) => {
+    if (options.method) {
+      writes.push(options.method)
+      return action === 'delete' ? new Response(null, { status: 204 }) : Response.json(saved)
+    }
+    if (url === `/api/v1/${type}-targets`) {
+      lists++
+      return Response.json(items)
+    }
+    if (url === `/api/v1/monitors/${type}`) {
+      statuses++
+      return statuses === 1 ? Response.json({}, { status: 503 }) : Response.json({ poll_schedule: null })
+    }
+    return Response.json({})
+  })
+
+  if (action === 'create' || action === 'edit') {
+    if (action === 'create') Page().openCreate()
+    else Page().openEdit(target)
+    Page().setForm(form => ({ ...form, name: saved.name, id: '101', group_ids: target.group_ids }))
+    await Page().handleSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
+  } else if (action === 'toggle') {
+    await Page().toggleEnabled(target, false)
+  } else if (action === 'profile') {
+    await Page().refreshProfile(target)
+  } else {
+    Page().requestDelete(target)
+    await Page().handleDelete()
+  }
+  expect(Page()).toMatchObject({ targets: items, saving: false, showForm: false, error: '', pendingDelete: null })
+  expect(Page().statusError).toContain(`${completed}，监控状态刷新失败`)
+  Page().retryStatus?.()
+  await vi.waitFor(() => expect(Page().statusError).toBe(''))
+  expect({ writes, lists, statuses }).toEqual({ writes: [method], lists: 1, statuses: 2 })
+  expect(hooks.showToast).not.toHaveBeenCalled()
+})
+
+it('retains the completed write and its receipt through repeated list failures', async () => {
+  const saved = { ...a, name: '新版', updated_at: '2026-12-02T00:00:00Z' }
+  const writes: string[] = []
+  let reads = 0
+  vi.stubGlobal('fetch', (url: string, options: RequestInit) => {
+    if (options.method) {
+      writes.push(options.method)
+      return Response.json(saved)
+    }
+    if (url !== '/api/v1/dynamic-targets') return Response.json({})
+    reads++
+    return reads < 3 ? Response.json({ detail: `读取失败 ${reads}` }, { status: 500 }) : Response.json([saved])
+  })
+  Editor().openEdit(a)
+  Editor().setForm(form => ({ ...form, name: saved.name }))
+  await submit()
+  expect(Editor().error).toBe('订阅已更新，订阅列表刷新失败。读取失败 1')
+  Editor().retryLoad()
+  await vi.waitFor(() => expect(Editor().error).toBe('订阅已更新，订阅列表刷新失败。读取失败 2'))
+  expect(Editor().selectedTarget).toEqual(saved)
+  Editor().retryLoad()
+  await vi.waitFor(() => expect(Editor().error).toBe(''))
+  expect({ reads, writes }).toEqual({ reads: 3, writes: ['PATCH'] })
+  expect(hooks.showToast).not.toHaveBeenCalled()
 })
 
 it('keeps a newly opened draft when an earlier edit succeeds', async () => {
