@@ -4,7 +4,7 @@
 
 ## 历史版本修复
 
-启动时的 `before_repair` 回调复用同一连接，在保存点内只读查询两项日志级别。缺表或查询失败不影响原有修复和后续升级。没有新增迁移。若未来移除修复入口，需保留 [启动级别读取](../logging/levels.py) 及其先于插件加载的顺序。
+启动时的 `before_repair` 回调复用同一连接，在保存点内只读查询两项日志级别。缺表或查询失败不影响原有修复和后续升级。SQLite 使用 `file:` 地址时需显式传入 `uri=true`。启动检查会识别实际文件路径和已打开的共享内存库，不为内存库创建目录。没有新增迁移。若未来移除修复入口，需保留 [启动级别读取](../logging/levels.py) 及其先于插件加载的顺序。
 
 启动前 `bot.py` 调用 [`alembic_repair.py`](alembic_repair.py) 的 `repair_alembic_version_if_needed()`，补救历史上 sync 模式（`alembic_startup_check=False`）留下的版本漂移。该模式会建表却把 `alembic_version` 清空，直接切到 upgrade 会因 `CREATE TABLE` 冲突失败。
 

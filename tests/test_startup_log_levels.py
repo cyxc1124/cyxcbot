@@ -42,8 +42,10 @@ from shared.logging.levels import read_startup_levels  # noqa: E402
         (("ERROR", "INFO"), {}, ("ERROR", "INFO")),
     ],
 )
-def test_levels_during_plugin_loading(tmp_path, env_levels, saved, expected):
-    db_path = tmp_path / "startup.db"
+@pytest.mark.parametrize("file_uri", [False, True])
+def test_levels_during_plugin_loading(tmp_path, env_levels, saved, expected, file_uri):
+    db_path = tmp_path / "startup db.sqlite"
+    database = db_path.as_uri() + "?uri=true" if file_uri else str(db_path)
     if saved:
         with sqlite3.connect(db_path) as db:
             db.execute(
@@ -61,7 +63,7 @@ def test_levels_during_plugin_loading(tmp_path, env_levels, saved, expected):
             "LOG_FILE_LEVEL": env_levels[1],
             "WEB_ADMIN_ENABLED": "false",
             "BUILD_NUMBER": "build-test",
-            "SQLALCHEMY_DATABASE_URL": f"sqlite+aiosqlite:///{db_path}",
+            "SQLALCHEMY_DATABASE_URL": f"sqlite+aiosqlite:///{database}",
         },
         capture_output=True,
         text=True,
@@ -82,6 +84,29 @@ def test_levels_during_plugin_loading(tmp_path, env_levels, saved, expected):
     )
     if not saved:
         assert not db_path.exists()
+    assert not (tmp_path / "file:").exists()
+
+
+def test_named_memory_uri_reads_existing_shared_settings(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOG_FILE_LEVEL", "WARNING")
+    uri = "file:level-probe?mode=memory&cache=shared"
+    keeper = sqlite3.connect(uri, uri=True)
+    try:
+        keeper.execute("CREATE TABLE shared_db_systemsetting (key TEXT, value TEXT)")
+        keeper.execute(
+            "INSERT INTO shared_db_systemsetting VALUES ('log_level', 'ERROR')"
+        )
+        keeper.commit()
+        seen = []
+        alembic_repair.repair_alembic_version_if_needed(
+            f"sqlite+aiosqlite:///{uri}&uri=true",
+            before_repair=lambda conn: seen.append(read_startup_levels(conn)),
+        )
+        assert seen == [("ERROR", "WARNING")]
+        assert not list(tmp_path.iterdir())
+    finally:
+        keeper.close()
 
 
 def test_missing_columns_do_not_abort_startup_transaction(monkeypatch):

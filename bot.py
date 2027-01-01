@@ -148,15 +148,11 @@ def configure_logging() -> None:
 
 def _ensure_sqlite_parent_dir(url: str) -> None:
     """为相对路径的 SQLite 数据库自动创建父目录（如 data/）。"""
-    if not url.lower().startswith("sqlite") or "///" not in url:
-        return
-    db_part = url.split("///", 1)[1].split("?", 1)[0]
-    if not db_part or db_part == ":memory:":
-        return
-    db_path = Path(db_part)
-    if not db_path.is_absolute():
-        db_path = Path.cwd() / db_path
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    from shared.db.alembic_repair import sqlite_file_path
+
+    db_path = sqlite_file_path(url)
+    if db_path is not None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
 
 
 def _configure_alembic_auto_upgrade() -> None:
