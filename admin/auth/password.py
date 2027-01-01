@@ -1,9 +1,17 @@
 """Password hashing with bcrypt."""
 
+from collections import OrderedDict
+from threading import Lock
+from time import monotonic
+
 import bcrypt
+from nonebot.log import logger
 
 # bcrypt only uses the first 72 bytes; 4.x truncated silently, 5.x raises ValueError.
 BCRYPT_MAX_PASSWORD_BYTES = 72
+_INVALID_HASH_INTERVAL = 60
+_last_invalid_hash: OrderedDict[int, float] = OrderedDict()
+_invalid_hash_lock = Lock()
 
 
 def ensure_password_byte_length(password: str) -> str:
@@ -22,10 +30,30 @@ def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
-def verify_password(password: str, password_hash: str) -> bool:
+def _report_invalid_hash(user_id: int) -> None:
+    # Login and password changes run in worker threads and share this limit.
+    with _invalid_hash_lock:
+        now = monotonic()
+        previous = _last_invalid_hash.get(user_id)
+        if previous is not None and now - previous < _INVALID_HASH_INTERVAL:
+            return
+        _last_invalid_hash[user_id] = now
+        _last_invalid_hash.move_to_end(user_id)
+        if len(_last_invalid_hash) > 1024:
+            _last_invalid_hash.popitem(last=False)
+    logger.error("Web Admin 已保存的密码校验数据格式异常，用户 ID {}", user_id)
+
+
+def verify_password(
+    password: str, password_hash: str, *, user_id: int | None = None
+) -> bool:
     try:
-        return bcrypt.checkpw(
-            _legacy_password_bytes(password), password_hash.encode("utf-8")
-        )
+        candidate = _legacy_password_bytes(password)
+    except UnicodeEncodeError:
+        return False
+    try:
+        return bcrypt.checkpw(candidate, password_hash.encode("utf-8"))
     except ValueError:
+        if user_id is not None:
+            _report_invalid_hash(user_id)
         return False

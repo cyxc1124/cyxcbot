@@ -61,7 +61,9 @@ async def login(body: LoginRequest, request: Request):
             is_admin = user.is_admin if user else False
 
     # bcrypt 约 0.2s，放到线程里避免阻塞事件循环（机器人消息处理与监控共用）。
-    password_ok = await asyncio.to_thread(verify_password, body.password, password_hash)
+    password_ok = await asyncio.to_thread(
+        verify_password, body.password, password_hash, user_id=user_id
+    )
     if not user_id or not password_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
@@ -105,10 +107,12 @@ async def change_password(
     body: ChangePasswordRequest, user: CurrentUser, request: Request
 ):
     if not await asyncio.to_thread(
-        verify_password, body.current_password, user.password_hash
+        verify_password, body.current_password, user.password_hash, user_id=user.id
     ):
         raise HTTPException(status_code=400, detail="当前密码不正确")
-    if await asyncio.to_thread(verify_password, body.new_password, user.password_hash):
+    if await asyncio.to_thread(
+        verify_password, body.new_password, user.password_hash, user_id=user.id
+    ):
         raise HTTPException(status_code=400, detail="新密码不能与当前密码相同")
 
     password_hash = await asyncio.to_thread(hash_password, body.new_password)
