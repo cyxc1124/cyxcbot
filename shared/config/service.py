@@ -126,6 +126,11 @@ from shared.status_check_policy import StatusPolicyConflict
 ReloadCallback = Callable[[AppConfigSnapshot], Awaitable[bool | None]]
 UnregisterReloadCallback: TypeAlias = Callable[[], None]
 
+
+class PermissionListConflict(Exception):
+    """A global permission list was edited after it was loaded."""
+
+
 SETTING_KEYS = {
     "log_level": ("", str),
     "log_file_level": ("", str),
@@ -158,6 +163,8 @@ SETTING_KEYS = {
     "group_special_title_enabled_group_ids": ("[]", "json_list"),
     "group_special_title_daily_limit": ("10", int),
     "nonebot_superusers": ("[]", "json_list"),
+    "nonebot_superusers_revision": ("0", int),
+    "status_check_allowed_qq_revision": ("0", int),
     "command_aliases": ("{}", "json_object"),
     "command_extra_prefixes": (
         json.dumps(list(DEFAULT_EXTRA_PREFIXES), ensure_ascii=False),
@@ -477,6 +484,10 @@ class ConfigService:
                 "group_special_title_daily_limit", 10
             ),
             nonebot_superusers=settings.get("nonebot_superusers", []),
+            nonebot_superusers_revision=settings.get("nonebot_superusers_revision", 0),
+            status_check_allowed_qq_revision=settings.get(
+                "status_check_allowed_qq_revision", 0
+            ),
             link_parser_group_policies=link_parser_group_policies,
             link_parser_user_policies=link_parser_user_policies,
             douyin_link_parser_group_policies=douyin_link_parser_group_policies,
@@ -935,7 +946,11 @@ class ConfigService:
         return updates
 
     async def set_settings_with_proxy_check(
-        self, values: dict[str, str], *, command_patch: dict | None = None
+        self,
+        values: dict[str, str],
+        *,
+        command_patch: dict | None = None,
+        permission_revisions: dict[str, int] | None = None,
     ) -> None:
         """Write settings; feature proxy ids in ``values`` must exist when written."""
         async with self._proxy_lock, ai_image_cache.settings_write(values):
@@ -945,14 +960,26 @@ class ConfigService:
                 for key in FEATURE_PROXY_KEYS
             ):
                 raise ValueError("所选代理不存在，请刷新页面后重新选择")
-            if not command_patch:
+            if not command_patch and not permission_revisions:
                 await self.set_settings(values)
                 return
             if values.keys() & policy.FIELDS or policy.VERSION_KEY in values:
                 raise ValueError("推送设置需独立保存")
             async with get_session() as session, session.begin():
-                commands = await self._merge_command_settings(session, command_patch)
-                await self._write_settings(session, {**values, **commands})
+                # 两份名单独立校验。热重载可能尚未完成，只能在写事务中比对已提交的版本。
+                for key, expected in sorted((permission_revisions or {}).items()):
+                    revision_key = f"{key}_revision"
+                    await lock_setting(session, revision_key, "0")
+                    revision = await session.get(SystemSetting, revision_key)
+                    if revision is None or revision.value != str(expected):
+                        raise PermissionListConflict
+                    revision.value = str(expected + 1)
+                if command_patch:
+                    commands = await self._merge_command_settings(
+                        session, command_patch
+                    )
+                    values = {**values, **commands}
+                await self._write_settings(session, values)
 
     async def _load_settings(self, session) -> tuple[dict, policy.Policy]:
         result: dict = {}
@@ -982,6 +1009,8 @@ class ConfigService:
                     "rust_checkin_rcon_binding_id",
                     "status_check_group_revision",
                     "status_check_private_revision",
+                    "nonebot_superusers_revision",
+                    "status_check_allowed_qq_revision",
                 ):
                     result[key] = max(0, parsed)
                 elif key == "ai_image_cache_max_entries":
@@ -1671,6 +1700,8 @@ class ConfigService:
             },
             "status_check_allowed_qq": snap.status_check_allowed_qq,
             "nonebot_superusers": snap.nonebot_superusers,
+            "nonebot_superusers_revision": snap.nonebot_superusers_revision,
+            "status_check_allowed_qq_revision": snap.status_check_allowed_qq_revision,
             "command_aliases": serialize_command_aliases(snap.command_aliases)
             if snap.command_aliases
             else serialize_command_aliases(normalize_command_aliases({})),

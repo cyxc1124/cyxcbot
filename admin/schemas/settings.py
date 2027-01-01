@@ -134,6 +134,8 @@ class SettingsResponse(PushSettingsResponse):
     )
     status_check_allowed_qq: list[str] = Field(default_factory=list)
     nonebot_superusers: list[str] = Field(default_factory=list)
+    status_check_allowed_qq_revision: int = 0
+    nonebot_superusers_revision: int = 0
     command_aliases: dict[str, CommandAliasEntryModel] = Field(default_factory=dict)
     command_extra_prefixes: list[str] = Field(default_factory=list)
     command_prefixes: list[str] = Field(default_factory=list)
@@ -198,6 +200,8 @@ class SettingsUpdateRequest(PushSettingsUpdateRequest):
     ai_image_openai_proxy_id: Optional[str] = Field(default=None, max_length=32)
     status_check_allowed_qq: Optional[list[str]] = None
     nonebot_superusers: Optional[list[str]] = None
+    status_check_allowed_qq_revision: int = Field(default=0, ge=0, strict=True)
+    nonebot_superusers_revision: int = Field(default=0, ge=0, strict=True)
     command_aliases: Optional[dict[str, CommandAliasEntryModel]] = None
     command_extra_prefixes: Optional[list[str]] = None
     link_parser_shared_media_dir: Optional[str] = Field(default=None, max_length=512)

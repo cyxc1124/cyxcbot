@@ -126,16 +126,52 @@ def check_saves(page: Page):
     expect(directory).to_have_value("/tmp/independent")
     assert dirty()
 
+    settings.update(nonebot_superusers_revision=3, status_check_allowed_qq_revision=5)
     page.goto(BASE + "/system/permissions")
+    users = page.locator("#nonebot_superusers")
     page.locator("#status_check_allowed_qq").fill("10005")
     before = reads["settings"]
-    settings["nonebot_superusers"].append("10006")
+    settings.update(nonebot_superusers=["10006"], nonebot_superusers_revision=4)
     update = submit("保存权限")
-    assert update.request.post_data_json == {"status_check_allowed_qq": ["10005"]}
-    settings.update(update.request.post_data_json)
+    assert update.request.post_data_json == {
+        "status_check_allowed_qq": ["10005"],
+        "status_check_allowed_qq_revision": 5,
+    }
+    settings.update(
+        status_check_allowed_qq=["10005"], status_check_allowed_qq_revision=6
+    )
     update.fulfill(json=settings)
-    expect(page.locator("#nonebot_superusers")).to_have_value("10001\n10006")
+    expect(users).to_have_value("10006")
     assert reads["settings"] == before
+
+    # Another tab revokes the user before this tab submits its draft.
+    users.fill("10006\n10007")
+    settings.update(nonebot_superusers=[], nonebot_superusers_revision=5)
+    update = submit("保存权限")
+    assert update.request.post_data_json == {
+        "nonebot_superusers": ["10006", "10007"],
+        "nonebot_superusers_revision": 4,
+    }
+    update.fulfill(status=409, json={"detail": "权限名单已变化"})
+    expect(main.get_by_role("alert")).to_contain_text("已保留草稿")
+    expect(users).to_have_value("10006\n10007")
+    expect(button(page, "保存权限")).to_be_disabled()
+    assert dirty() and reads["settings"] == before
+    button(page, "重新读取名单").click()
+    button(page, "取消").click()
+    assert dirty() and reads["settings"] == before
+    button(page, "重新读取名单").click()
+    pause.add("settings")
+    button(page, "放弃草稿并重新读取").click()
+    wait_for_writes(page, held)
+    held.pop().fulfill(status=503, json={})
+    expect(button(page, "重新读取名单")).to_be_enabled()
+    expect(users).to_have_value("10006\n10007")
+    assert dirty()
+    button(page, "重新读取名单").click()
+    button(page, "放弃草稿并重新读取").click()
+    expect(users).to_have_value("")
+    assert not dirty() and not writes
     page.locator('nav a[href="/system/advanced"]').click()
     directory.fill("/tmp/example")
     expect(directory).to_have_value("/tmp/example")

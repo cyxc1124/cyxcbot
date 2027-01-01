@@ -245,6 +245,8 @@ export interface Settings {
   official_qq: OfficialQQSettings
   status_check_allowed_qq: string[]
   nonebot_superusers: string[]
+  nonebot_superusers_revision: number
+  status_check_allowed_qq_revision: number
   command_aliases: Record<string, CommandAliasEntry>
   /** 习惯性前缀（如 !、。），与 COMMAND_START 无关，可编辑，保存后立即生效 */
   command_extra_prefixes: string[]

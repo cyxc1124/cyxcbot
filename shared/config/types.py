@@ -102,6 +102,8 @@ class AppConfigSnapshot:
     group_special_title_enabled_group_ids: List[str] = field(default_factory=list)
     group_special_title_daily_limit: int = 10
     nonebot_superusers: List[str] = field(default_factory=list)
+    status_check_allowed_qq_revision: int = 0
+    nonebot_superusers_revision: int = 0
     link_parser_group_policies: Dict[str, LinkParserGroupPolicyRecord] = field(
         default_factory=dict
     )
