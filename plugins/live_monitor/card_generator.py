@@ -281,7 +281,7 @@ class CardImageDownloader:
         async for chunk in resp.content.iter_chunked(8192):
             data.extend(chunk)
             if len(data) > self._max_bytes:
-                logger.warning("图片过大，已跳过 {} (>{})", resp.url, self._max_bytes)
+                logger.warning("直播卡片图片超过 {} 字节，已跳过", self._max_bytes)
                 return None
         return bytes(data)
 
@@ -296,7 +296,7 @@ class CardImageDownloader:
                     return None
                 return await self._read_response_bytes(resp)
         except Exception as e:
-            logger.warning("下载图片失败 {}: {}", url, e)
+            logger.warning("直播卡片图片下载失败 类型={}", type(e).__name__)
             return None
 
     def _pop_cached_bytes(self, url: str) -> None:
@@ -337,7 +337,7 @@ class CardImageDownloader:
             return None
         img = _bytes_to_rgba_image(data)
         if img is None:
-            logger.warning("图片解码失败，已跳过 {}", url)
+            logger.warning("直播卡片图片解码失败，已跳过")
             return None
         self._set_cached_bytes(url, data)
         return img

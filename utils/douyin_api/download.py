@@ -15,7 +15,8 @@ from typing import Optional
 import aiohttp
 import brotli
 import httpx
-from nonebot.log import logger
+
+from utils.media_download import DownloadFailure
 
 _DOWNLOAD_CHUNK_BYTES = 256 * 1024
 _DOWNLOAD_TOTAL_TIMEOUT_S = 300
@@ -192,7 +193,9 @@ async def _persist_stream(
     expected_size: Optional[int],
     *,
     max_bytes: int,
+    failure: DownloadFailure | None = None,
 ) -> bool:
+    failure = failure or DownloadFailure()
     tmp_path = save_path.with_suffix(save_path.suffix + ".tmp")
     written = 0
     try:
@@ -200,23 +203,12 @@ async def _persist_stream(
             async for chunk in chunk_iter:
                 written += len(chunk)
                 if written > max_bytes:
-                    logger.warning(
-                        "下载超过大小上限 {} bytes，中止: {}",
-                        max_bytes,
-                        save_path.name,
-                    )
                     tmp_path.unlink(missing_ok=True)
-                    return False
+                    return failure.record(f"超过 {max_bytes} 字节上限")
                 f.write(chunk)
         if expected_size is not None and written != expected_size:
-            logger.warning(
-                "大小不匹配 {}: expected={}, got={}",
-                save_path.name,
-                expected_size,
-                written,
-            )
             tmp_path.unlink(missing_ok=True)
-            return False
+            return failure.record(f"大小不匹配 expected={expected_size} got={written}")
         os.replace(str(tmp_path), str(save_path))
         return True
     except BaseException:
@@ -234,6 +226,7 @@ async def _download_via_httpx(
     headers: Optional[dict[str, str]] = None,
     proxy: Optional[str] = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    failure: DownloadFailure,
 ) -> bool:
     try:
         async with httpx.AsyncClient(
@@ -247,12 +240,7 @@ async def _download_via_httpx(
         ) as client:
             async with client.stream("GET", url, headers=headers) as response:
                 if response.status_code != 200:
-                    logger.debug(
-                        "httpx 回退失败 {}: status={}",
-                        save_path.name,
-                        response.status_code,
-                    )
-                    return False
+                    return failure.record(f"HTTP 403 回退 HTTP {response.status_code}")
                 expected_size: Optional[int] = None
                 encoding = response.headers.get("Content-Encoding", "").strip().lower()
                 if encoding in {"", "identity"}:
@@ -260,12 +248,7 @@ async def _download_via_httpx(
                     if content_length is not None and content_length.isdigit():
                         expected_size = int(content_length)
                         if expected_size > max_bytes:
-                            logger.warning(
-                                "Content-Length {} 超过上限 {}",
-                                expected_size,
-                                max_bytes,
-                            )
-                            return False
+                            return failure.record(f"超过 {max_bytes} 字节上限")
                 return await _persist_stream(
                     _decode_stream(
                         response.aiter_raw(chunk_size=_DOWNLOAD_CHUNK_BYTES),
@@ -276,10 +259,10 @@ async def _download_via_httpx(
                     save_path,
                     expected_size,
                     max_bytes=max_bytes,
+                    failure=failure,
                 )
     except Exception as exc:
-        logger.debug("httpx 回退异常 {}: {}", save_path.name, exc)
-        return False
+        return failure.record(f"HTTP 403 回退 {type(exc).__name__}")
 
 
 async def download_file(
@@ -290,8 +273,10 @@ async def download_file(
     headers: Optional[dict[str, str]] = None,
     proxy: Optional[str] = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    failure: DownloadFailure | None = None,
 ) -> bool:
     """Download ``url`` to ``save_path``; on HTTP 403 retry via httpx."""
+    failure = failure or DownloadFailure()
     tmp_path = save_path.with_suffix(save_path.suffix + ".tmp")
     try:
         async with session.get(
@@ -311,12 +296,7 @@ async def download_file(
                     response.content_length if encoding in {"", "identity"} else None
                 )
                 if expected_size is not None and expected_size > max_bytes:
-                    logger.warning(
-                        "Content-Length {} 超过上限 {}",
-                        expected_size,
-                        max_bytes,
-                    )
-                    return False
+                    return failure.record(f"超过 {max_bytes} 字节上限")
                 return await _persist_stream(
                     _decode_stream(
                         response.content.iter_chunked(_DOWNLOAD_CHUNK_BYTES),
@@ -327,31 +307,19 @@ async def download_file(
                     save_path,
                     expected_size,
                     max_bytes=max_bytes,
+                    failure=failure,
                 )
             if response.status == 206:
                 expected_size = _complete_content_range_size(response.headers)
                 if expected_size is None:
-                    logger.warning(
-                        "拒绝不完整 Range 响应 {}: {}",
-                        save_path.name,
-                        response.headers.get("Content-Range")
-                        if response.headers
-                        else None,
-                    )
-                    return False
+                    return failure.record("HTTP 206 Range 响应不完整")
                 if encoding not in {"", "identity"}:
                     # shortcut: 编码 Range 需 Content-Length，支持 chunked 206 时增加原始流计数。
                     if response.content_length != expected_size:
-                        logger.warning(
-                            "编码 Range 响应大小不匹配 {}: expected={}, got={}",
-                            save_path.name,
-                            expected_size,
-                            response.content_length,
-                        )
-                        return False
+                        return failure.record("HTTP 206 编码 Range 响应大小不匹配")
                     expected_size = None
                 if expected_size is not None and expected_size > max_bytes:
-                    return False
+                    return failure.record(f"超过 {max_bytes} 字节上限")
                 return await _persist_stream(
                     _decode_stream(
                         response.content.iter_chunked(_DOWNLOAD_CHUNK_BYTES),
@@ -362,9 +330,9 @@ async def download_file(
                     save_path,
                     expected_size,
                     max_bytes=max_bytes,
+                    failure=failure,
                 )
             status = response.status
-            logger.debug("下载失败 {}: status={}", save_path.name, status)
         if status == 403:
             return await _download_via_httpx(
                 url,
@@ -372,9 +340,9 @@ async def download_file(
                 headers=headers,
                 proxy=proxy,
                 max_bytes=max_bytes,
+                failure=failure,
             )
-        return False
+        return failure.record(f"HTTP {status}")
     except Exception as exc:
-        logger.debug("下载异常 {}: {}", save_path.name, exc)
         tmp_path.unlink(missing_ok=True)
-        return False
+        return failure.record(type(exc).__name__)

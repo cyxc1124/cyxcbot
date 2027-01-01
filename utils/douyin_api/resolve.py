@@ -11,6 +11,8 @@ from typing import Any, Literal, Optional
 
 from nonebot.log import logger
 
+from utils.media_download import DownloadFailure
+
 from .client import DouyinAPIClient, LoginRequiredError
 from .cookies import cookies_from_header, validate_cookies
 from .download import DEFAULT_MAX_BYTES, download_file
@@ -128,12 +130,14 @@ async def _download_video(
     save_path = work_dir / f"{file_stem}.mp4"
     session = await client.get_session()
     for url, headers in candidates:
+        failure = DownloadFailure()
         ok = await download_file(
             url,
             save_path,
             session,
             headers=headers,
             max_bytes=max_bytes,
+            failure=failure,
         )
         if ok and save_path.exists() and save_path.stat().st_size > 0:
             logger.info(
@@ -142,7 +146,9 @@ async def _download_video(
                 save_path.stat().st_size,
             )
             return [DouyinMediaItem(kind="video", file_path=save_path)]
-    raise DouyinResolveError("视频下载失败（全部候选地址不可用）")
+    raise DouyinResolveError(
+        f"视频下载失败 aweme_id={aweme_id} 全部候选地址不可用，最后原因={failure.reason}"
+    )
 
 
 async def _download_album(
@@ -161,6 +167,7 @@ async def _download_album(
     session = await client.get_session()
     headers = download_headers(client)
     items: list[DouyinMediaItem] = []
+    failures = []
     remaining_live = MAX_ALBUM_LIVE_VIDEOS
     omitted_live_count = 0
     for index, media in enumerate(album_urls):
@@ -171,25 +178,28 @@ async def _download_album(
             remaining_live -= 1
         ext = guess_media_extension(media.url, kind=media.kind)
         save_path = work_dir / f"{file_stem}_{index:02d}{ext}"
+        failure = DownloadFailure()
         ok = await download_file(
             media.url,
             save_path,
             session,
             headers=headers,
             max_bytes=max_bytes,
+            failure=failure,
         )
         if ok and save_path.exists() and save_path.stat().st_size > 0:
             items.append(DouyinMediaItem(kind=media.kind, file_path=save_path))
         else:
-            logger.warning(
-                "抖音图集单项下载失败 aweme_id={} index={} kind={}",
-                aweme_id,
-                index,
-                media.kind,
-            )
+            failures.append(f"index={index} kind={media.kind} 原因={failure.reason}")
 
-    if not items:
-        raise DouyinResolveError("图集下载失败（全部媒体不可用）")
+    if failures:
+        summary = (
+            f"抖音图集下载失败 aweme_id={aweme_id} 共 {len(failures)} 项，"
+            + "，".join(failures[:5])
+        )
+        if not items:
+            raise DouyinResolveError(summary)
+        logger.warning("{}", summary)
 
     live_count = sum(1 for item in items if item.kind == "video")
     image_count = sum(1 for item in items if item.kind == "image")
