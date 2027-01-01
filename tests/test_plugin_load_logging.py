@@ -65,6 +65,31 @@ def test_discovery_failure_still_aborts_without_printing_exception(tmp_path):
     assert "private-" not in result.stdout + result.stderr
 
 
+def test_orm_import_failure_is_not_retried_or_exposed(tmp_path):
+    package = tmp_path / "nonebot_plugin_orm"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "with open('attempts', 'a') as f: f.write('1')\n"
+        "raise RuntimeError('private-orm-import')\n",
+        encoding="utf-8",
+    )
+    result = _boot(tmp_path, "orm-import")
+    assert result.returncode == 1
+    assert (tmp_path / "attempts").read_text() == "1"
+    assert result.stdout.count("插件导入失败 nonebot_plugin_orm") == 1
+    assert "RuntimeError" in result.stdout
+    assert "private-" not in result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_orm_discovery_error_aborts_safely(tmp_path):
+    result = _boot(tmp_path, "orm-discovery")
+    assert result.returncode == 1
+    assert "数据库插件加载中断（RuntimeError" in result.stdout
+    assert "private-" not in result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+
+
 @pytest.mark.parametrize("echo", [True, False])
 def test_summary_tracks_builtin_and_skips_hidden_names(monkeypatch, echo):
     from types import SimpleNamespace
@@ -116,12 +141,15 @@ if __name__ == "__main__":
     sys.path[:0] = [str(package_root), str(repo)]
     from shared.logging.broadcast import get_log_hub
 
-    if sys.argv[1] == "fatal":
+    if sys.argv[1] in ("fatal", "orm-discovery"):
 
         def fail(_):
             raise RuntimeError("private-discovery")
 
-        nonebot.load_plugins = fail
+        if sys.argv[1] == "orm-discovery":
+            nonebot.load_plugin = fail
+        else:
+            nonebot.load_plugins = fail
 
     with patch("shared.db.alembic_repair.repair_alembic_version_if_needed"):
         runpy.run_path(str(repo / "bot.py"))

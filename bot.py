@@ -214,11 +214,18 @@ with logger.contextualize(
     )
 
 from shared.logging.inbound import install_inbound_log_policy, mark_websocket_shutdown
+from shared.logging.plugin_loading import import_error_detail, load_runtime_plugins
 
 install_inbound_log_policy()
 
-nonebot.load_plugin("nonebot_plugin_orm")
-from nonebot_plugin_orm.utils import LoguruHandler as ORMLoguruHandler
+try:
+    if nonebot.load_plugin("nonebot_plugin_orm") is None:
+        # NoneBot 已记录失败。继续导入 utils 会再次执行失败的插件代码。
+        raise SystemExit(1)
+    from nonebot_plugin_orm.utils import LoguruHandler as ORMLoguruHandler
+except Exception as exc:
+    logger.error("数据库插件加载中断（{}）", import_error_detail(exc))
+    raise SystemExit(1) from None
 
 import admin.startup  # noqa: F401
 import shared.db.models  # noqa: F401
@@ -246,8 +253,6 @@ driver = nonebot.get_driver()
 driver.register_adapter(ConsoleAdapter)
 driver.register_adapter(OneBotAdapter)
 driver.register_adapter(OfficialQQAdapter)
-
-from shared.logging.plugin_loading import import_error_detail, load_runtime_plugins
 
 try:
     load_runtime_plugins(_app_base if getattr(sys, "frozen", False) else None)
