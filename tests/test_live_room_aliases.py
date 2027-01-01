@@ -238,8 +238,9 @@ async def test_legacy_short_room_stop_only_blocks_the_same_recipient(
 @pytest.mark.parametrize(
     "metadata", ["both", "zero_short_id", "segments_only", "rejoined"]
 )
+@pytest.mark.parametrize("cleanup", [False, True])
 async def test_existing_short_and_real_queue_keep_independent_bodies(
-    feed, plugin, monkeypatch, metadata
+    feed, plugin, monkeypatch, metadata, cleanup
 ):
     stamp = start_at()
     room = broadcast(stamp)
@@ -304,10 +305,19 @@ async def test_existing_short_and_real_queue_keep_independent_bodies(
             )
             await update_subscriptions(db, "live_monitor", REAL, keep)
             del expected[rejoined]
+    if cleanup:
+        await feed.d.store.cleanup_terminal_items(now=utcnow() + timedelta(days=31))
     m, source = await monitor_aliases(feed, plugin, monkeypatch, [REAL])
     await observe(m, source, broadcast(), [REAL])
     (end,) = await queue(feed)
     assert end["event_type"] == "live_end"
+    if cleanup:
+        deleted, _ = await feed.d.store.cleanup_terminal_items(
+            now=utcnow() + timedelta(days=31)
+        )
+        assert deleted > 0
+        m, source = await monitor_aliases(feed, plugin, monkeypatch, [REAL])
+        source.room = broadcast()
     await release(feed, end)
     assert Counter((kind, tid) for kind, tid, _ in feed.posts) == expected
 

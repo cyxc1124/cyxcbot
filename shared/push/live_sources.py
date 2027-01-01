@@ -370,8 +370,9 @@ async def confirmed_live_starts(
     data: dict,
     *,
     member: str | None = None,
+    remember_aliases: bool = False,
 ) -> dict[str, str]:
-    """Return only same-session receipts in the polling key's subscription space."""
+    """Verify start receipts, optionally retaining their source identities for release."""
     identities = data.get("start_subscriptions") or {}
     confirmed = {}
     for kind in ("group", "user"):
@@ -422,6 +423,13 @@ async def confirmed_live_starts(
             for name, identity in continuous.items():
                 if identity == originals[name] and claims[name].sent:
                     confirmed.setdefault(name, identity)
+                    if remember_aliases:
+                        # 下播待放行期间，终态清理会删掉未实际发包的本侧原目标。
+                        # 保留两侧订阅身份；放行仍需核实对侧的真实送达回执。
+                        data.setdefault("start_alias_subscriptions", {})[name] = [
+                            identity,
+                            claims[name].subscription,
+                        ]
     return confirmed
 
 

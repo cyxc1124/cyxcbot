@@ -438,7 +438,9 @@ class LiveSessions:
             }
             members = {name: sub for name, sub in members.items() if name in saved}
         if not live:
-            confirmed = await confirmed_live_starts(db, key, session, data)
+            confirmed = await confirmed_live_starts(
+                db, key, session, data, remember_aliases=True
+            )
             ends = await self.d.store.get_by_dedupe_key(
                 dedupe_key_for(PLATFORM_BILIBILI, END, key, session), session=db
             )
