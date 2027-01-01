@@ -35,6 +35,14 @@ describe('choosing a proxy for a feature', () => {
     }) as unknown as ReturnType<typeof useSettingsForm>)
   })
 
+  it('does not present an unreadable saved proxy password as a working connection', () => {
+    settings = { proxies: [{ ...proxy, password_configured: true, password_unreadable: true }], x_proxy_id: 'px' }
+    const html = renderToStaticMarkup(<MemoryRouter>{render()}</MemoryRouter>)
+    expect(html).toContain('密码无法解密')
+    expect(html).not.toContain('经代理「香港」')
+    expect(html).not.toContain('直接连接，未使用代理')
+  })
+
   it('shows direct connection and saves a choice immediately by default', () => {
     const html = renderToStaticMarkup(<MemoryRouter>{render()}</MemoryRouter>)
     expect(html).toContain('直接连接，未使用代理')

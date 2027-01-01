@@ -112,9 +112,9 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
                         {binding.host}:{binding.port}
                       </td>
                       <td className="px-3 py-3 text-xs text-muted-foreground">
-                        {binding.password.configured
-                          ? binding.password.preview ?? '已配置'
-                          : '未配置'}
+                        {binding.password.unreadable
+                          ? <span className="badge-warning">无法解密</span>
+                          : binding.password.configured ? binding.password.preview ?? '已配置' : '未配置'}
                       </td>
                       <td className="px-3 py-3 font-mono text-xs whitespace-pre-line text-muted-foreground">
                         {binding.allowed_qq_ids.length > 0
@@ -262,6 +262,11 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
               <label className="label" htmlFor="rcon-password">
                 远控密码
               </label>
+              {bindings.some((row) => row.id === editingId && row.password.unreadable) && (
+                <p className="mb-1.5 text-xs text-[var(--status-warning-fg)]">
+                  已保存的密码无法解密，请检查 WEB_SECRET_KEY 或重新填写密码。留空保留原密文。
+                </p>
+              )}
               <input
                 id="rcon-password"
                 type="password"

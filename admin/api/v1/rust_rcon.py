@@ -50,9 +50,13 @@ async def _lock_checkin_selection(session: AsyncSession) -> int:
         return 0
 
 
-def _password_status(encrypted: str, decrypted: str = "") -> RustRconPasswordStatus:
+def _password_status(
+    encrypted: str, decrypted: str, *, unreadable: bool
+) -> RustRconPasswordStatus:
     if not encrypted:
         return RustRconPasswordStatus(configured=False, preview=None)
+    if unreadable:
+        return RustRconPasswordStatus(configured=True, unreadable=True)
     preview = mask_secret(decrypted) if decrypted else None
     return RustRconPasswordStatus(configured=True, preview=preview or "****")
 
@@ -64,13 +68,17 @@ def _allowed_qq_ids(row: RustRconBinding) -> list[str]:
     )
 
 
-def _to_response(row: RustRconBinding, decrypted: str = "") -> RustRconBindingResponse:
+def _to_response(
+    row: RustRconBinding, decrypted: str = "", *, unreadable: bool = False
+) -> RustRconBindingResponse:
     return RustRconBindingResponse(
         id=row.id,
         alias=row.alias,
         host=row.host,
         port=row.port,
-        password=_password_status(row.password_encrypted, decrypted),
+        password=_password_status(
+            row.password_encrypted, decrypted, unreadable=unreadable
+        ),
         enabled=row.enabled,
         name=row.name,
         allowed_qq_ids=_allowed_qq_ids(row),
@@ -145,8 +153,13 @@ async def list_rust_rcon_bindings(_: AdminUser):
             )
             rows = (await session.scalars(stmt)).all()
             snap = get_config_service().get_snapshot()
-            by_id = {item.id: item.password for item in snap.rust_rcon_bindings}
-            return [_to_response(row, by_id.get(row.id, "")) for row in rows]
+            by_id = {item.id: item for item in snap.rust_rcon_bindings}
+            return [
+                _to_response(row, item.password, unreadable=item.password_unreadable)
+                if (item := by_id.get(row.id))
+                else _to_response(row)
+                for row in rows
+            ]
 
 
 @router.post(
@@ -238,10 +251,12 @@ async def update_rust_rcon_binding(
             alias_changed = False
 
             decrypted = ""
+            unreadable = False
             snap = get_config_service().get_snapshot()
             for item in snap.rust_rcon_bindings:
                 if item.id == binding_id:
                     decrypted = item.password
+                    unreadable = item.password_unreadable
                     break
 
             if body.alias is not None:
@@ -274,6 +289,7 @@ async def update_rust_rcon_binding(
 
             if body.password is not None and body.password.strip():
                 decrypted = body.password
+                unreadable = False
                 row.password_encrypted = encrypt_value(body.password)
 
             if body.enabled is not None:
@@ -297,7 +313,7 @@ async def update_rust_rcon_binding(
 
             await session.flush()
             await session.refresh(row, ["allowed_users"])
-            response = _to_response(row, decrypted)
+            response = _to_response(row, decrypted, unreadable=unreadable)
 
     await get_config_service().reload()
     return response

@@ -50,6 +50,8 @@ node ../scripts/secure_npm.cjs run build
 
 ## 保存、测试与重试
 
+B 站账号列表无法读取时，扫码和移除操作将暂停，旧页面提交的写入也会被拒绝。请核对原 `WEB_SECRET_KEY` 并重启，恢复读取后再操作。RCON 绑定会单独标出无法解密的密码，编辑时留空保留原密文。
+
 设置中的 `configured`、`password_configured` 和 `api_key_configured` 沿用原来的配置状态。`unreadable`、`password_unreadable`、`api_key_unreadable` 和官方连接状态中的 `secret_unreadable` 是只读的失败提示，不参与保存。已保存的密码或密钥无法解密时，留空保留原值，可重新填写或明确清除。
 
 登录后手动保存的表单使用 [SaveActions](src/components/SaveActions.tsx)。保存按钮、修改标记、放弃操作和离开保护共用同一份修改判断。未修改时禁用保存，提交失败时在编辑区保留错误。长表单用 `sticky` 将操作栏固定在所属编辑区底部。放弃只还原当前表单或行，不提交请求。推送设置保留单独的冲突核实、命令重试和撤销流程。

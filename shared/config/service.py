@@ -15,6 +15,7 @@ from shared import ai_image_cache
 from shared.adapter.ids import live_room_number, normalize_target_ids
 from shared.bilibili.accounts import (
     BilibiliAccount,
+    BilibiliAccountsUnreadable,
     bilibili_account_pool,
     encrypt_accounts,
     load_accounts,
@@ -786,10 +787,12 @@ class ConfigService:
                 session.add(SystemSetting(key=key, value=value))
 
     async def _read_bilibili_accounts(self) -> tuple[BilibiliAccount, ...]:
-        return load_accounts(
-            await self.get_setting("bilibili_accounts_encrypted") or "",
-            await self.get_setting("bilibili_cookie_encrypted") or "",
-        )
+        accounts = await self.get_setting("bilibili_accounts_encrypted") or ""
+        legacy = await self.get_setting("bilibili_cookie_encrypted") or ""
+        try:
+            return load_accounts(accounts, legacy)
+        except ValueError:
+            raise BilibiliAccountsUnreadable("已保存的 B 站账号无法读取") from None
 
     async def _save_bilibili_accounts(
         self, accounts: tuple[BilibiliAccount, ...]
@@ -817,11 +820,14 @@ class ConfigService:
 
     async def remove_bilibili_account(self, uid: str | None = None) -> None:
         async with self._bilibili_accounts_lock:
-            accounts = await self._read_bilibili_accounts() if uid is not None else ()
+            # 旧页面也可能发来清空请求，写入前在锁内确认账号仍可读取。
+            accounts = await self._read_bilibili_accounts()
             if uid is not None and not any(row.uid == uid for row in accounts):
                 raise KeyError(uid)
             await self._save_bilibili_accounts(
                 tuple(row for row in accounts if row.uid != uid)
+                if uid is not None
+                else ()
             )
         await self.reload()
 

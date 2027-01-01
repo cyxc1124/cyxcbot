@@ -796,6 +796,7 @@ export interface ApiError {
 // Rust RCON
 export interface RustRconPasswordStatus {
   configured: boolean
+  unreadable?: boolean
   preview: string | null
 }
 

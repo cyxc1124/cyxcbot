@@ -187,3 +187,139 @@ async def test_other_unreadable_credentials_are_summarized_and_not_echoed(setup)
         probe_provider(
             snap.ai_image_vision_providers, provider_id="provider", api_type="openai"
         )
+
+
+async def test_rust_binding_distinguishes_unreadable_and_replaced_password(
+    setup, monkeypatch
+):
+    from admin.api.v1 import rust_rcon
+    from admin.schemas.rust_rcon import RustRconBindingUpdate
+    from shared.db.models import RustRconBinding
+
+    cfg, factory, _, _ = setup
+    monkeypatch.setattr(rust_rcon, "get_session", factory)
+    monkeypatch.setattr(rust_rcon, "get_config_service", lambda: cfg)
+    async with factory() as db, db.begin():
+        db.add(
+            RustRconBinding(
+                alias="server",
+                host="example.invalid",
+                password_encrypted="private-broken",
+            )
+        )
+    await cfg.reload()
+    (binding,) = await rust_rcon.list_rust_rcon_bindings(None)
+    assert binding.password.configured and binding.password.unreadable
+    assert binding.password.preview is None
+    assert "private-" not in binding.model_dump_json()
+    untouched = await rust_rcon.update_rust_rcon_binding(
+        binding.id, RustRconBindingUpdate(name="new"), None
+    )
+    assert untouched.password.unreadable
+    async with factory() as db:
+        assert (
+            await db.get(RustRconBinding, binding.id)
+        ).password_encrypted == "private-broken"
+    replaced = await rust_rcon.update_rust_rcon_binding(
+        binding.id, RustRconBindingUpdate(password="replacement"), None
+    )
+    assert not replaced.password.unreadable and replaced.password.configured
+    assert cfg.snapshot.rust_rcon_bindings[0].password == "replacement"
+
+
+async def test_bilibili_corrupt_accounts_block_login_and_preserve_ciphertext(
+    setup, monkeypatch
+):
+    from fastapi import HTTPException
+
+    from admin.api.v1 import bilibili
+    from admin.schemas.bilibili import QrcodePollRequest
+
+    cfg, _, _, _ = setup
+    monkeypatch.setattr(bilibili, "get_config_service", lambda: cfg)
+    start = AsyncMock()
+    poll = AsyncMock(
+        return_value={
+            "cookie_info": {"cookies": [{"name": "SESSDATA", "value": "private-new"}]}
+        }
+    )
+    monkeypatch.setattr(bilibili, "get_tv_qrcode", start)
+    monkeypatch.setattr(bilibili, "poll_tv_qrcode_login", poll)
+    monkeypatch.setattr(
+        bilibili,
+        "check_bilibili_cookie",
+        AsyncMock(return_value={"logged_in": True, "uid": "100"}),
+    )
+    body = QrcodePollRequest(qrcode={})
+    await cfg.set_settings({"bilibili_accounts_encrypted": "private-broken"})
+    # 扫码完成前存储变化，旧快照尚未反映损坏，写入时也必须拒绝覆盖。
+    with pytest.raises(HTTPException) as error:
+        await bilibili.poll_qrcode_login(body, None)
+    assert error.value.status_code == 409
+    poll.assert_awaited_once()
+    await cfg.reload()
+    for operation, args in (
+        (bilibili.start_qrcode_login, (None,)),
+        (bilibili.poll_qrcode_login, (body, None)),
+        (bilibili.logout_bilibili, (None,)),
+        (bilibili.remove_bilibili_account, ("100", None)),
+    ):
+        with pytest.raises(HTTPException) as error:
+            await operation(*args)
+        assert error.value.status_code == 409
+        assert (
+            "WEB_SECRET_KEY" in error.value.detail
+            and "private-" not in error.value.detail
+        )
+    start.assert_not_awaited()
+    poll.assert_awaited_once()
+    assert await cfg.get_setting("bilibili_accounts_encrypted") == "private-broken"
+
+
+async def test_unreadable_proxy_blocks_manual_probes_without_network(
+    setup, monkeypatch
+):
+    from fastapi import HTTPException
+
+    from admin.api.v1 import ai_image, x
+    from admin.schemas.ai_image import VisionProbeRequest
+    from admin.schemas.x import XBearerTestRequest
+
+    cfg, _, _, _ = setup
+    monkeypatch.setattr(ai_image, "get_config_service", lambda: cfg)
+    await cfg.set_settings(
+        {
+            "x_api_bearer_encrypted": encrypt_value("test"),
+            "x_proxy_id": "demo",
+            "proxies": json.dumps(
+                [
+                    dict(
+                        id="demo",
+                        name="demo",
+                        host="example.invalid",
+                        port=8080,
+                        scheme="http",
+                        password_encrypted="private-broken",
+                    )
+                ]
+            ),
+        }
+    )
+    await cfg.reload()
+    request = VisionProbeRequest(api_type="openai", proxy_id="demo", model="model")
+    for operation, client in (
+        (ai_image.list_vision_models, "list_models"),
+        (ai_image.run_vision_test, "judge_image"),
+        (ai_image.get_vision_balance, "query_balance"),
+    ):
+        send = AsyncMock()
+        monkeypatch.setattr(ai_image, client, send)
+        with pytest.raises(HTTPException) as exc:
+            await operation(request, None)
+        assert exc.value.status_code == 400 and "代理" in exc.value.detail
+        send.assert_not_awaited()
+    lookup = AsyncMock()
+    monkeypatch.setattr(x, "resolve_x_user", lookup)
+    response = await x.test_x_bearer(XBearerTestRequest(), None)
+    assert not response.success and "代理" in response.message
+    lookup.assert_not_awaited()

@@ -14,6 +14,7 @@ export function SettingsAccountPage() {
   const { settings, formDisabled, load, loggingOut, setShowLogoutConfirm } = useSettingsForm()
   // 保持 accounts 为首个 useState，与 SettingsAccount.test.tsx 断言顺序一致
   const [accounts, setAccounts] = useState<BilibiliAccount[] | null>(null)
+  const unreadable = settings?.bilibili_cookie?.unreadable
   const [error, setError] = useState('')
   const [busyUid, setBusyUid] = useState<string | null>(null)
   const [pendingRemove, setPendingRemove] = useState<BilibiliAccount | null>(null)
@@ -71,7 +72,7 @@ export function SettingsAccountPage() {
               截图与弹幕连接使用列表首账号。轮换不能保证避免风控，请保持合理的监控间隔。
             </p>
           </div>
-          {settings?.bilibili_cookie?.configured && (
+          {!unreadable && settings?.bilibili_cookie?.configured && (
             <button
               type="button"
               className="btn-secondary btn-compact shrink-0 text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
@@ -85,11 +86,15 @@ export function SettingsAccountPage() {
 
         {error && <LoadErrorBanner message={error} onRetry={() => void loadAccounts()} />}
 
-        {accounts === null ? (
+        {unreadable ? (
+          <p role="alert" className="text-sm text-[var(--status-warning-fg)]">
+            已保存的 B 站账号无法解密或读取，已暂停扫码和移除操作。请核对原 WEB_SECRET_KEY 并重启，原记录未修改。
+          </p>
+        ) : accounts === null ? (
           <p className="py-4 text-sm text-muted-foreground" role="status">正在加载账号…</p>
         ) : accounts.length === 0 ? (
           <p className="rounded-[10px] border border-dashed border-border py-6 text-center text-sm text-muted-foreground">
-            {settings?.bilibili_cookie?.unreadable ? '已保存的 B 站账号无法读取，请检查加密密钥。' : '尚未添加 B 站账号'}
+            尚未添加 B 站账号
           </p>
         ) : (
           <div className="space-y-3">
@@ -140,7 +145,7 @@ export function SettingsAccountPage() {
         )}
       </div>
 
-      {!formDisabled && (
+      {!formDisabled && !unreadable && (
         <BilibiliQrLogin
           onSuccess={() => {
             showToast('success', 'B 站账号已保存')
@@ -151,7 +156,7 @@ export function SettingsAccountPage() {
       )}
 
       <ConfirmDialog
-        open={pendingRemove !== null}
+        open={!unreadable && pendingRemove !== null}
         title="移除 B 站账号"
         message={`确定移除 ${pendingRemove?.username || pendingRemove?.uid}？其余账号继续参与请求轮换。`}
         confirmLabel="移除账号"
