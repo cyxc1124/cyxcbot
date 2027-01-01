@@ -34,6 +34,8 @@ node ../scripts/secure_npm.cjs run dev
 
 开发服务器默认运行在 http://localhost:5173，API 请求通过 Vite 代理转发到 `http://localhost:8081`。面板开始监听后，后端才会记录 `Web Admin API 已启动`。若日志提示启动失败，请检查 `WEB_HOST` 和 `WEB_PORT`，排除端口冲突后重启机器人。正常关停时面板先停止监听，等待在途请求完成配置重载（最多 5 秒），再关闭配置和推送服务。
 
+若面板未能打开，可在终端或文件日志查找 `ASGI 启动失败`。启动和关停钩子的失败摘要会尽量保留异常类型、源文件名和行号，省略框架拼入消息的原始堆栈。
+
 ## 测试与构建
 
 在开发测试机安装依赖后，从仓库根目录运行 `bash scripts/test-dev.sh web`。只验证部分页面时可追加相对 `web/` 的测试文件路径。CI 运行 ESLint、TypeScript 类型检查和 Vite 构建，Vitest 在开发测试机运行。详见 [测试说明](../docs/docs/development/testing.md)。
