@@ -315,6 +315,13 @@ def _run_repair_on_connection(conn: Connection) -> None:
         return
 
     inferred = infer_alembic_revision(probe)
+    if conn.dialect.name == "sqlite" and inferred in ("e1f2g3h4i5j6", "f2g3h4i5j6k7"):
+        # 队列主表仅是本次迁移的第三张表，不能据此跳过其余 DDL。
+        migration = import_module(
+            "shared.db.migrations.f2g3h4i5j6k7_add_push_queue_tables"
+        )
+        if migration.pending_sqlite_ddl(conn):
+            inferred = "e1f2g3h4i5j6"
     if not has_version:
         conn.execute(
             text(

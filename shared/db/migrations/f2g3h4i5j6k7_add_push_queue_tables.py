@@ -11,6 +11,8 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 
 revision: str = "f2g3h4i5j6k7"
 down_revision: str | Sequence[str] | None = "e1f2g3h4i5j6"
@@ -21,7 +23,58 @@ depends_on: str | Sequence[str] | None = None
 def upgrade(name: str = "") -> None:
     if name:
         return
+    db = op.get_bind()
+    if op.get_context().as_sql or db.dialect.name != "sqlite":
+        _create_queue(op)
+        return
 
+    # SQLite 旧事务模式不会为 CREATE 自动发出 BEGIN。与版本标记一同提交。
+    if not db.connection.driver_connection.in_transaction:
+        db.exec_driver_sql("BEGIN")
+    for statement in pending_sqlite_ddl(db):
+        db.execute(statement)
+
+
+def pending_sqlite_ddl(
+    db: sa.Connection,
+) -> list[sa.schema.CreateTable | sa.schema.CreateIndex]:
+    """Compare the original DDL before resuming any part of an interrupted upgrade."""
+    # 复用历史迁移的列、约束、索引定义，不能用后续版本已变更的 ORM 模型。
+    statements = []
+    recorder = sa.create_mock_engine(
+        "sqlite://", lambda ddl, *_: statements.append(ddl)
+    )
+    _create_queue(Operations(MigrationContext.configure(recorder)))
+    existing = dict(
+        db.exec_driver_sql(
+            "SELECT lower(name), sql FROM sqlite_master WHERE type IN ('table','index','view')"
+        ).all()
+    )
+    pending = []
+    for statement in statements:
+        name = statement.element.name
+        if name not in existing:
+            pending.append(statement)
+            continue
+        sql = str(statement.compile(dialect=db.dialect))
+        if (existing[name] or "").split() != sql.split():
+            raise RuntimeError(
+                f"{name} 与迁移 {revision} 的定义不符，请先备份并核对结构"
+            )
+        if isinstance(statement, sa.schema.CreateTable):
+            # 单独创建的唯一索引不会出现在表的 CREATE 语句里。
+            extra = db.exec_driver_sql(
+                "SELECT name FROM pragma_index_list(?) WHERE origin = 'c' AND \"unique\"",
+                (name,),
+            ).first()
+            if extra:
+                raise RuntimeError(
+                    f"{name} 存在迁移 {revision} 之外的唯一索引 {extra[0]}"
+                )
+    return pending
+
+
+def _create_queue(op) -> None:
     op.create_table(
         "shared_db_pushchannelstate",
         sa.Column("channel", sa.String(length=32), nullable=False),
