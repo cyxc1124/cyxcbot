@@ -387,25 +387,32 @@ class ConfigService:
             except ValueError:
                 logger.error("官方 Bot AppSecret 解密失败")
 
-        proxies = load_proxies(settings.get(PROXIES_KEY, "[]"))
+        list_diagnostics: list[str] = []
+        proxies = load_proxies(
+            settings.get(PROXIES_KEY, "[]"), diagnostics=list_diagnostics
+        )
         vision_providers = load_vision_providers(
-            settings.get(VISION_PROVIDERS_KEY, "[]")
+            settings.get(VISION_PROVIDERS_KEY, "[]"), diagnostics=list_diagnostics
         )
         known_proxies = {proxy.id for proxy in proxies}
         dangling = [
             label
             for key, label in FEATURE_PROXY_KEYS.items()
             if settings.get(key) and settings.get(key) not in known_proxies
-        ] + [
-            f"视觉模型「{provider.name}」"
+        ]
+        affected_models = sum(
+            1
             for provider in vision_providers
             if provider.proxy_id and provider.proxy_id not in known_proxies
-        ]
+        )
+        if affected_models:
+            dangling.append(f"视觉模型 {affected_models} 个")
         if dangling:
-            logger.warning(
-                "{} 选择的代理已不存在，暂时直接连接，请在 Web Admin 重新选择",
-                "、".join(dangling),
+            list_diagnostics.append(
+                "、".join(dangling) + " 所选代理不存在，配置回退直连，请核对代理选择"
             )
+        elif list_diagnostics:
+            list_diagnostics.append("无直连回退")
 
         terminal_level, file_level = resolve_log_levels(settings)
         self._check_open()
@@ -531,6 +538,7 @@ class ConfigService:
             ),
             ai_image_vision_enabled=settings.get("ai_image_vision_enabled", True),
             ai_image_vision_providers=vision_providers,
+            list_load_warning="；".join(list_diagnostics),
             proxies=proxies,
             x_proxy_id=settings.get(X_PROXY_KEY, ""),
             x_proxy=resolve_proxy(proxies, settings.get(X_PROXY_KEY, "")),
@@ -558,6 +566,9 @@ class ConfigService:
         )
         self._push_loaded = push
         if asyncio.current_task() is not self._reload_task:
+            # 热重载会合并报告所有降级原因。独立加载（例如启动）需在这里提示。
+            if self._snapshot.list_load_warning:
+                logger.warning("配置加载降级：{}", self._snapshot.list_load_warning)
             self._apply_push_policy(push)
         return self._snapshot
 
@@ -642,6 +653,8 @@ class ConfigService:
         try:
             snapshot = await self.load()
             loaded = self._push_loaded
+            if issue := getattr(snapshot, "list_load_warning", ""):
+                degraded.append(issue)
             unreadable = getattr(snapshot, "unreadable_credentials", ())
             if unreadable:
                 degraded.append("已保存凭据无法读取（" + "、".join(unreadable) + "）")

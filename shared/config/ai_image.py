@@ -62,12 +62,16 @@ def _endpoint(api_type: str, base_url: str) -> str:
     return base_url or DEFAULT_VISION_BASE_URLS[api_type]
 
 
-def _stored_entries(raw: str | None) -> list[dict]:
+def _stored_entries(
+    raw: str | None, *, diagnostics: list[str] | None = None
+) -> list[dict]:
     try:
         data = json.loads(raw or "[]")
     except ValueError:
-        return []
+        data = None
     if not isinstance(data, list):
+        if diagnostics is not None:
+            diagnostics.append("视觉模型列表格式错误，按空列表加载")
         return []
     entries: list[dict] = []
     for item in data:
@@ -84,12 +88,18 @@ def _stored_entries(raw: str | None) -> list[dict]:
             and isinstance(item.get("proxy_id", ""), str)
         ):
             entries.append(item)
+    if diagnostics is not None and len(entries) < len(data):
+        diagnostics.append(
+            f"视觉模型列表跳过 {len(data) - len(entries)}/{len(data)} 条无效或重复记录"
+        )
     return entries
 
 
-def load_vision_providers(raw: str | None) -> tuple[VisionProviderRecord, ...]:
+def load_vision_providers(
+    raw: str | None, *, diagnostics: list[str] | None = None
+) -> tuple[VisionProviderRecord, ...]:
     records = []
-    for item in _stored_entries(raw):
+    for item in _stored_entries(raw, diagnostics=diagnostics):
         encrypted = item.get("api_key_encrypted", "")
         api_key = ""
         if encrypted:

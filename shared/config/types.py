@@ -177,6 +177,9 @@ class AppConfigSnapshot:
     push_auto_rate_limit_enabled: bool = False
     dynamic_online_push_timeout_minutes: int = 0
 
+    # 本次加载的代理和模型解析诊断，仅保留受控类别及计数。
+    list_load_warning: str = ""
+
     @property
     def unreadable_credentials(self) -> tuple[str, ...]:
         """只按类别汇总当前快照的读取失败，不携带凭据、别名或代理地址。"""

@@ -58,12 +58,16 @@ def _valid_port(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 < value < 65536
 
 
-def _stored_entries(raw: str | None) -> list[dict]:
+def _stored_entries(
+    raw: str | None, *, diagnostics: list[str] | None = None
+) -> list[dict]:
     try:
         data = json.loads(raw or "[]")
     except ValueError:
-        return []
+        data = None
     if not isinstance(data, list):
+        if diagnostics is not None:
+            diagnostics.append("代理列表格式错误，按空列表加载")
         return []
     entries: list[dict] = []
     for item in data:
@@ -81,6 +85,10 @@ def _stored_entries(raw: str | None) -> list[dict]:
             and isinstance(item.get("password_encrypted", ""), str)
         ):
             entries.append(item)
+    if diagnostics is not None and len(entries) < len(data):
+        diagnostics.append(
+            f"代理列表跳过 {len(data) - len(entries)}/{len(data)} 条无效或重复记录"
+        )
     return entries
 
 
@@ -92,9 +100,11 @@ def proxy_ids(raw: str | None) -> frozenset[str]:
     return frozenset(entry["id"] for entry in _stored_entries(raw))
 
 
-def load_proxies(raw: str | None) -> tuple[ProxyRecord, ...]:
+def load_proxies(
+    raw: str | None, *, diagnostics: list[str] | None = None
+) -> tuple[ProxyRecord, ...]:
     records = []
-    for item in _stored_entries(raw):
+    for item in _stored_entries(raw, diagnostics=diagnostics):
         encrypted = item.get("password_encrypted", "")
         password = ""
         if encrypted:
