@@ -21,6 +21,7 @@ from shared.adapter.bots import is_official_qq_bot
 from shared.adapter.inbound import group_id_of, is_group_event, is_tome, plaintext_of
 from shared.adapter.outbound import (
     official_reply_remaining,
+    reply_error_summary,
     send_event_message,
     send_event_text,
 )
@@ -147,38 +148,47 @@ async def handle_video_commands(bot: Bot, event: Event):
                 logger.info("为UP主 {} 获取最新视频", uid)
 
                 if videos:
-                    message = video_sender.build_video_message(videos)
-                    if official:
-                        official_messages.append(message)
-                    else:
-                        await send_event_message(bot, event, message)
-                        logger.info("UP主 {} 最新视频已回复到群 {}", uid, group_id)
+                    reply = video_sender.build_video_message(videos)
                 else:
                     logger.warning("无法获取UP主 {} 的视频", uid)
-                    text = f"无法获取UP主 {uid} 的视频，请检查UID是否正确"
-                    if official:
-                        official_messages.append(Message(safe_text(text)))
-                    else:
-                        await send_event_text(bot, event, text)
+                    reply = f"无法获取UP主 {uid} 的视频，请检查UID是否正确"
+            except Exception as exc:
+                logger.error("获取UP主 {} 最新视频失败: {}", uid, type(exc).__name__)
+                reply = f"UP主 {uid} 视频查询失败，请稍后重试"
 
-            except Exception:
-                logger.opt(exception=True).error("获取UP主 {} 最新视频失败", uid)
-                try:
-                    text = f"UP主 {uid} 视频查询失败，请稍后重试"
-                    if official:
-                        official_messages.append(Message(safe_text(text)))
-                    else:
-                        await send_event_text(bot, event, text)
-                except Exception:
-                    logger.opt(exception=True).error("发送失败提示消息失败")
+            if official:
+                official_messages.append(
+                    Message(safe_text(reply)) if isinstance(reply, str) else reply
+                )
+                continue
 
-        if official:
-            await video_sender.send_official_reply(bot, event, official_messages)
-            logger.info("最新视频汇总已回复到官方群 {}", group_id)
+            try:
+                if isinstance(reply, str):
+                    await send_event_text(bot, event, reply)
+                else:
+                    await send_event_message(bot, event, reply)
+                    logger.info("UP主 {} 最新视频已回复到群 {}", uid, group_id)
+            except Exception as exc:
+                logger.error(
+                    "回复UP主 {} 最新视频失败: {}", uid, reply_error_summary(exc)
+                )
 
-    except Exception:
-        logger.opt(exception=True).error("处理视频查询命令失败")
+    except Exception as exc:
+        logger.error("处理视频查询命令失败: {}", type(exc).__name__)
         try:
             await send_event_text(bot, event, "系统错误，请稍后重试")
-        except Exception:
-            logger.opt(exception=True).error("发送系统错误消息失败")
+        except LoggedQQApiError:
+            return
+        except Exception as send_exc:
+            logger.error("发送系统错误消息失败: {}", reply_error_summary(send_exc))
+        return
+
+    if official:
+        try:
+            await video_sender.send_official_reply(bot, event, official_messages)
+        except LoggedQQApiError:
+            return
+        except Exception as exc:
+            logger.error("回复最新视频汇总失败: {}", reply_error_summary(exc))
+        else:
+            logger.info("最新视频汇总已回复到官方群 {}", group_id)

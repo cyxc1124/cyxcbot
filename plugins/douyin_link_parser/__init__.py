@@ -170,7 +170,9 @@ async def _download_and_reply(
             len(send_results),
             reply_scope,
         )
-    except LoggedQQApiError, OfficialReplyLimitError:
+    except LoggedQQApiError:
+        return
+    except OfficialReplyLimitError:
         logger.warning(
             "抖音链接解析：官方消息未完成 user={} aweme_id={}",
             user_id,

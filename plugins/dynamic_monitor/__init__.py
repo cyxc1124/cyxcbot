@@ -10,7 +10,12 @@ from nonebot.log import logger
 
 from shared.adapter.bots import is_console_bot
 from shared.adapter.inbound import group_id_of, is_group_event, is_tome, plaintext_of
-from shared.adapter.outbound import send_event_message, send_event_text
+from shared.adapter.outbound import (
+    OfficialReplyLimitError,
+    send_event_message,
+    send_event_text,
+)
+from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.command_aliases import command_aliases_for_event, match_plain
 from shared.config.service import get_config_service
 from shared.onebot.lifecycle import stop_monitor_if_no_bots
@@ -103,61 +108,44 @@ async def handle_dynamic_commands(bot: Bot, event: Event):
     from .dynamic_monitor import dynamic_monitor_instance
 
     if not dynamic_monitor_instance:
-        await send_event_text(bot, event, "动态查询服务暂不可用，请稍后重试")
+        try:
+            await send_event_text(bot, event, "动态查询服务暂不可用，请稍后重试")
+        except LoggedQQApiError:
+            return
         return
 
-    try:
-        logger.info(
-            "动态查询: group={} type={} targets={}",
-            group_id,
-            "latest" if is_latest else "pinned",
-            len(uids),
-        )
-
-        if is_latest:
-            # 为每个UP主获取最新动态
-            for uid in uids:
-                try:
-                    logger.info("为UP主 {} 获取最新动态", uid)
-                    message = await dynamic_monitor_instance.get_latest_dynamic(uid)
-                    await send_event_message(bot, event, message)
-                    logger.info("UP主 {} 最新动态获取完成", uid)
-                except Exception:
-                    logger.opt(exception=True).error("获取UP主 {} 最新动态失败", uid)
-                    try:
-                        await send_event_text(
-                            bot, event, f"UP主 {uid} 查询失败，请稍后重试"
-                        )
-                        logger.info("已发送失败提示消息给UP主 {}", uid)
-                    except Exception:
-                        logger.opt(exception=True).error("发送失败提示消息失败")
-
-        elif is_pinned:
-            # 为每个UP主获取置顶动态
-            for uid in uids:
-                try:
-                    logger.info("为UP主 {} 获取置顶动态", uid)
-                    message = await dynamic_monitor_instance.get_pinned_dynamic(uid)
-                    await send_event_message(bot, event, message)
-                    logger.info("UP主 {} 置顶动态获取完成", uid)
-                except Exception:
-                    logger.opt(exception=True).error("获取UP主 {} 置顶动态失败", uid)
-                    try:
-                        await send_event_text(
-                            bot, event, f"UP主 {uid} 查询失败，请稍后重试"
-                        )
-                        logger.info("已发送失败提示消息给UP主 {}", uid)
-                    except Exception:
-                        logger.opt(exception=True).error("发送失败提示消息失败")
-
-        # 事件已处理，阻止继续传播
-
-    except Exception:
-        logger.opt(exception=True).error("处理动态查询命令失败")
+    logger.info(
+        "动态查询: group={} type={} targets={}",
+        group_id,
+        "latest" if is_latest else "pinned",
+        len(uids),
+    )
+    label = "最新动态" if is_latest else "置顶动态"
+    fetch = (
+        dynamic_monitor_instance.get_latest_dynamic
+        if is_latest
+        else dynamic_monitor_instance.get_pinned_dynamic
+    )
+    for uid in uids:
         try:
-            await send_event_text(bot, event, "系统错误，请稍后重试")
+            message = await fetch(uid)
         except Exception:
-            logger.opt(exception=True).error("发送系统错误消息失败")
+            logger.opt(exception=True).error("获取UP主 {} {}失败", uid, label)
+            message = None
+
+        try:
+            if message is None:
+                await send_event_text(bot, event, f"UP主 {uid} 查询失败，请稍后重试")
+            else:
+                await send_event_message(bot, event, message)
+                logger.info("UP主 {} {}已回复", uid, label)
+        except LoggedQQApiError:
+            return
+        except OfficialReplyLimitError:
+            logger.warning("动态查询：本条官方消息的被动回复次数已用完")
+            return
+        except Exception as exc:
+            logger.error("回复UP主 {} {}失败: {}", uid, label, type(exc).__name__)
 
 
 __plugin_meta__ = {

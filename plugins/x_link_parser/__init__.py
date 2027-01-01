@@ -183,7 +183,9 @@ async def _fetch_and_reply(
                 len(send_results),
                 reply_scope,
             )
-    except LoggedQQApiError, OfficialReplyLimitError:
+    except LoggedQQApiError:
+        return
+    except OfficialReplyLimitError:
         logger.warning("X 链接解析：官方消息未完成 user={}", user_id)
     except ActionFailed as exc:
         logger.warning(

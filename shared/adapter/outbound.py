@@ -51,6 +51,7 @@ from shared.adapter.inbound import (
     user_id_of,
 )
 from shared.adapter.qq_errors import (
+    LoggedQQApiError,
     QQDeliveryUncertainError,
     QQPreparationThrottledError,
     can_switch_qq_account,
@@ -1014,7 +1015,7 @@ class _QQPostAdapter:
                 if response.status_code == 429 or code == 40034100:
                     self._selection.remember_throttle()
                     self._preparation_failure = QQPreparationThrottledError(
-                        code, "官方 QQ 鉴权或上传频控", status_code=response.status_code
+                        code, status_code=response.status_code
                     )
                     logger.warning(
                         "官方 QQ 鉴权或上传频控，HTTP {}，业务码 {}",
@@ -1519,6 +1520,12 @@ async def _send_official_parts(
                         if not terminal and (
                             status == 401 or (managed and status == 429)
                         ):
+                            # 托管推送需保留 HTTP 状态决定换号或原号重试，不能把
+                            # 含响应体的异常带给执行器。低层非托管调用保留 SDK 401。
+                            if managed:
+                                noted = note_qq_api_error(exc, target=str(target))
+                                if noted is not None:
+                                    raise noted from None
                             raise
                         forbidden = not throttled and not final and code == 40054010
                     elif (
@@ -1918,6 +1925,16 @@ async def send_user(
     )
 
 
+def reply_error_summary(exc: Exception) -> str:
+    """Describe a failed passive reply without copying the SDK response or classifying delivery."""
+    reason = type(exc).__name__
+    if isinstance(exc, QQActionFailed):
+        reason += f" HTTP {exc.status_code}"
+        if (code := qq_api_code(exc)) is not None:
+            reason += f"（业务码 {code}）"
+    return reason
+
+
 async def send_event_message(bot: Any, event: Any, message: Message) -> Any:
     """Reply on the event's adapter. Official path converts OneBot Message."""
     if is_official_qq_bot(bot):
@@ -1943,16 +1960,20 @@ async def send_event_text(bot: Any, event: Any, text: str) -> Any:
 
 async def send_matcher_reply(
     matcher: Any, bot: Any, event: Any, message: str | Message, *, finish: bool = True
-) -> None:
-    """官方 QQ 经统一协议入口发送，保留其他适配器的 Matcher 行为。"""
+) -> bool:
+    """已记录官方拒绝时返回 False，让多步命令停止后续回复。"""
     if is_official_qq_bot(bot):
-        if isinstance(message, str):
-            await send_event_text(bot, event, message)
-        else:
-            await send_event_message(bot, event, message)
+        try:
+            if isinstance(message, str):
+                await send_event_text(bot, event, message)
+            else:
+                await send_event_message(bot, event, message)
+        except LoggedQQApiError:
+            return False
         if finish:
             await matcher.finish()
     elif finish:
         await matcher.finish(message)
     else:
         await matcher.send(message)
+    return True
