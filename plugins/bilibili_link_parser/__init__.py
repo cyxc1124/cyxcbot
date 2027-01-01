@@ -59,6 +59,7 @@ from utils.bilibili_api.link_parser import (
     DYNAMIC_URL_PATTERN,
     LIVE_URL_PATTERN,
 )
+from utils.media_cleanup import media_cleanup_scope, remove_media_files
 from utils.screenshot import get_dynamic_screenshot
 
 from .config import Config, get_config, reload_config
@@ -301,10 +302,7 @@ def _cleanup_temp(file_path: Path | None) -> None:
     """发送端只拥有本次下载的文件，父目录由其他任务共享。"""
     if file_path is None:
         return
-    try:
-        file_path.unlink(missing_ok=True)
-    except Exception:
-        logger.opt(exception=True).debug("清理 B 站临时文件失败: {}", file_path)
+    remove_media_files("B 站回复视频", [file_path])
 
 
 async def _handle_link_message(bot: Bot, event: Event) -> None:
@@ -401,6 +399,7 @@ async def _handle_link_message(bot: Bot, event: Event) -> None:
         )
 
 
+@media_cleanup_scope()
 async def _resolve_and_reply(
     bot: Bot,
     event: Event,

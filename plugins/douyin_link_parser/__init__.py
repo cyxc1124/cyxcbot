@@ -43,6 +43,7 @@ from utils.douyin_api import (
     resolve_and_download,
     validate_cookie_header,
 )
+from utils.media_cleanup import media_cleanup_scope, remove_media_files
 
 from .config import Config, get_config, reload_config
 from .message_text import collect_message_text
@@ -123,6 +124,7 @@ async def _handle_douyin_link_message(bot: Bot, event: Event) -> None:
         await _download_and_reply(bot, event, config, message_text)
 
 
+@media_cleanup_scope()
 async def _download_and_reply(
     bot: Bot,
     event: Event,
@@ -209,8 +211,7 @@ async def _download_and_reply(
         # 失败路径同样清理，避免临时文件泄漏（共享根目录本身不删）。
         if result is not None:
             _cleanup_result_files(result)
-        for path in generated:
-            path.unlink(missing_ok=True)
+        remove_media_files("抖音预览", generated)
 
 
 def _cleanup_result_files(result) -> None:
@@ -219,11 +220,7 @@ def _cleanup_result_files(result) -> None:
         paths.extend(item.file_path for item in result.items)
     elif result.file_path:
         paths.append(result.file_path)
-    for path in paths:
-        try:
-            path.unlink(missing_ok=True)
-        except Exception:
-            logger.opt(exception=True).debug("清理抖音临时文件失败: {}", path)
+    remove_media_files("抖音回复媒体", paths)
 
 
 @group_douyin_link_parser.handle()

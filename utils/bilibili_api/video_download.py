@@ -14,6 +14,11 @@ from nonebot.log import logger
 
 from shared.bilibili.accounts import bilibili_account_pool
 from utils.douyin_api.download import download_file
+from utils.media_cleanup import (
+    media_cleanup_scope,
+    remove_media_files,
+    remove_owned_directory,
+)
 from utils.media_download import DownloadFailure
 
 from . import wbi
@@ -37,7 +42,7 @@ class BilibiliVideoDownloadError(Exception):
 
 def _reject_if_too_large(path: Path, max_bytes: int) -> Path:
     if path.stat().st_size > max_bytes:
-        path.unlink(missing_ok=True)
+        remove_media_files("B 站超限视频", [path])
         raise BilibiliVideoDownloadError(_ERR_TOO_LARGE)
     return path
 
@@ -286,15 +291,7 @@ async def _try_durl(
     return dest
 
 
-def _cleanup_work_dir(work: Path, *, owned: bool) -> None:
-    if not owned:
-        return
-    try:
-        shutil.rmtree(work, ignore_errors=True)
-    except Exception:
-        logger.opt(exception=True).debug("清理 B 站下载临时目录失败: {}", work)
-
-
+@media_cleanup_scope()
 async def download_bilibili_video(
     session: aiohttp.ClientSession,
     *,
@@ -336,8 +333,10 @@ async def download_bilibili_video(
             max_bytes=max_bytes,
         )
     except Exception, asyncio.CancelledError:
-        final.unlink(missing_ok=True)
-        _cleanup_work_dir(work, owned=owned_work)
+        if owned_work:
+            remove_owned_directory("B 站下载目录", work)
+        else:
+            remove_media_files("B 站下载产物", [final])
         raise
 
 
@@ -414,5 +413,4 @@ async def _download_bilibili_video_into(
         )
         return final
     finally:
-        for path in (tmp_video, tmp_audio):
-            path.unlink(missing_ok=True)
+        remove_media_files("B 站音视频分轨", [tmp_video, tmp_audio])

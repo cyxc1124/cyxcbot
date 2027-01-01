@@ -9,6 +9,8 @@ from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from nonebot.log import logger
 from PIL import Image, ImageDraw, ImageOps
 
+from utils.media_cleanup import remove_media_files
+
 
 def _image_path(segment: MessageSegment) -> Path:
     value = str(segment.data.get("file", ""))
@@ -37,7 +39,7 @@ def _album_preview(images: list[MessageSegment], directory: Path) -> Path:
     try:
         preview.save(path, "JPEG", quality=85)
     except BaseException:
-        path.unlink(missing_ok=True)
+        remove_media_files("抖音预览", [path])
         raise
     return path
 
@@ -70,7 +72,7 @@ async def prepare_official_reply(
                             await asyncio.shield(render)
                         except asyncio.CancelledError:
                             continue
-                    render.result().unlink(missing_ok=True)
+                    remove_media_files("抖音预览", [render.result()])
                 except Exception:
                     logger.warning("取消抖音预览渲染时清理失败")
                 raise
