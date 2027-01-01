@@ -1,5 +1,6 @@
 """直播监控 APScheduler 轮询任务注册。"""
 
+from apscheduler.jobstores.base import JobLookupError
 from nonebot.log import logger
 from nonebot_plugin_apscheduler import scheduler
 
@@ -26,5 +27,8 @@ def remove_poll_job() -> None:
     try:
         scheduler.remove_job(LIVE_MONITOR_JOB_ID)
         logger.info("直播监控定时任务已移除")
-    except Exception:
-        logger.opt(exception=True).warning("移除定时任务时出错")
+    except JobLookupError:
+        # 启动失败时轮询任务可能尚未注册。
+        return
+    except Exception as exc:
+        logger.warning("移除直播监控定时任务失败: {}", type(exc).__name__)

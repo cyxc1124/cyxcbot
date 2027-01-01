@@ -414,8 +414,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                 and getattr(self.config, "image_mode", "screenshot") == "screenshot"
             ):
                 await close_screenshot_service()
-        except Exception:
-            logger.opt(exception=True).warning("清理资源时出错")
+        except Exception as exc:
+            logger.warning("清理动态监控资源时出错: {}", type(exc).__name__)
 
     async def stop_monitoring(self):
         """停止监控"""
@@ -1086,6 +1086,7 @@ async def start_dynamic_monitor():
             config.monitor_interval,
         )
 
+        cancelled = None
         try:
             # 创建监控实例
             dynamic_monitor_instance = DynamicMonitor(
@@ -1094,14 +1095,22 @@ async def start_dynamic_monitor():
 
             # 启动监控（会添加APScheduler定时任务）
             await dynamic_monitor_instance.start_monitoring()
-
-        except (Exception, asyncio.CancelledError) as exc:
-            failed, dynamic_monitor_instance = dynamic_monitor_instance, None
-            if failed is not None:
-                await failed.stop_monitoring()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception as exc:
             logger.error("启动动态监控失败: {}", type(exc).__name__)
+        else:
+            return
+
+        # 退出异常处理块后再清理，防止次生异常携带原始启动错误。
+        failed, dynamic_monitor_instance = dynamic_monitor_instance, None
+        if failed is not None:
+            try:
+                await failed.stop_monitoring()
+            except Exception as exc:
+                logger.warning("动态监控启动失败后清理资源出错: {}", type(exc).__name__)
+        if cancelled is not None:
+            raise cancelled
 
 
 async def stop_dynamic_monitor():

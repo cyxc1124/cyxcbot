@@ -999,20 +999,29 @@ async def start_live_monitor():
             config.monitor_interval,
         )
 
+        cancelled = None
         try:
             # 创建监控实例
             live_monitor_instance = LiveMonitor(config)
 
             # 启动监控
             await live_monitor_instance.start_monitoring()
-
-        except (Exception, asyncio.CancelledError) as exc:
-            instance, live_monitor_instance = live_monitor_instance, None
-            if instance:
-                await instance.stop_monitoring()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception as exc:
             logger.error("启动直播监控失败: {}", type(exc).__name__)
+        else:
+            return
+
+        # 退出异常处理块后再清理，防止次生异常携带原始启动错误。
+        failed, live_monitor_instance = live_monitor_instance, None
+        if failed is not None:
+            try:
+                await failed.stop_monitoring()
+            except Exception as exc:
+                logger.warning("直播监控启动失败后清理资源出错: {}", type(exc).__name__)
+        if cancelled is not None:
+            raise cancelled
 
 
 async def stop_live_monitor():

@@ -1,11 +1,13 @@
 """Startup logs describe the polling service and the optional browser independently."""
 
 import asyncio
+import sys
 from contextlib import AsyncExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from nonebot.log import logger
 from test_bilibili_official_links import _load_plugin
 
@@ -144,3 +146,66 @@ async def test_screenshot_readiness_does_not_block_monitor(mode, monkeypatch, me
             assert any("playwright" in line.lower() for line in messages)
         else:
             closed.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind", ["dynamic", "live"])
+@pytest.mark.parametrize("removal_fails", [False, True])
+async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
+    monkeypatch, kind, removal_fails
+):
+    plugin = _load_plugin(f"startup_logging_{kind}", f"{kind}_monitor")
+    mod = plugin.dynamic_monitor if kind == "dynamic" else plugin.live_monitor_mod
+    cls = mod.DynamicMonitor if kind == "dynamic" else mod.LiveMonitor
+    instance = f"{kind}_monitor_instance"
+    monkeypatch.setattr(mod, instance, None)
+    monkeypatch.setattr(mod, "_lifecycle_lock", asyncio.Lock())
+    monkeypatch.setattr(mod, "_ensure_config_reload_registered", MagicMock())
+    if kind == "dynamic":
+        monkeypatch.setattr(mod, "get_push_dispatcher", MagicMock())
+        config = mod.Config(
+            dynamic_monitor_mapping={"1": ["2"]}, enable_screenshot=False
+        )
+    else:
+        monkeypatch.setattr(mod, "close_card_image_downloader", AsyncMock())
+        config = mod.Config(live_monitor_mapping={"1": ["2"]})
+    monkeypatch.setattr(mod.Config, "from_service", lambda: config)
+
+    session = SimpleNamespace(closed=False, close=AsyncMock())
+
+    async def fail_after_open(owner):
+        if kind == "dynamic":
+            owner.session = session
+        else:
+            owner._ws_session = session
+        raise RuntimeError("private-init-marker")
+
+    monkeypatch.setattr(cls, "init_resources", fail_after_open)
+    scheduler = AsyncIOScheduler()
+    remove_job = scheduler.remove_job
+    contexts = []
+
+    def remove(job_id):
+        contexts.append(sys.exception())
+        if removal_fails:
+            raise OSError("private-cleanup-marker")
+        remove_job(job_id)  # 没有已注册任务，真实调度器会抛 JobLookupError。
+
+    monkeypatch.setattr(scheduler, "remove_job", remove)
+    monkeypatch.setattr(
+        sys.modules[mod.remove_poll_job.__module__], "scheduler", scheduler
+    )
+    output = []
+    sink = logger.add(output.append, level="WARNING", diagnose=False)
+    try:
+        await getattr(mod, f"start_{kind}_monitor")()
+    finally:
+        logger.remove(sink)
+    session.close.assert_awaited_once()
+    assert getattr(mod, instance) is None
+    assert contexts == [None]
+    assert "private-" not in "".join(output)
+    assert len(output) == 1 + int(removal_fails)
+    assert "RuntimeError" in output[0].record["message"]
+    if removal_fails:
+        assert "OSError" in output[1].record["message"]
+    assert all(line.record["exception"] is None for line in output)
