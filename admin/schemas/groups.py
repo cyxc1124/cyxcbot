@@ -27,5 +27,6 @@ class GroupMessagePolicyResponse(BaseModel):
 
 
 class GroupMessagePolicyUpdateRequest(BaseModel):
+    expected_roster_ids: Optional[List[str]] = None
     restrict: bool
     enabled_group_ids: List[str] = []

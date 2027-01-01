@@ -26,5 +26,6 @@ class PrivateMessagePolicyResponse(BaseModel):
 
 
 class PrivateMessagePolicyUpdateRequest(BaseModel):
+    expected_roster_ids: Optional[List[str]] = None
     restrict: bool
     enabled_user_ids: List[str] = []

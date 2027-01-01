@@ -1,4 +1,4 @@
-"""Message allowlist edits when the OneBot roster is unavailable."""
+"""Guard message allowlist edits against changed or unavailable rosters."""
 
 from fastapi import HTTPException
 
@@ -20,8 +20,14 @@ def ensure_message_policy_edit_allowed(
     current_ids: list[str],
     restrict: bool,
     enabled_ids: list[str],
+    expected_roster_ids: list[str] | None = None,
 ) -> None:
     if fetch_status == "ok":
+        # 逐项开启最后一个会话时，不能把页面打开后才出现的群或好友一并放开。
+        if expected_roster_ids is not None and (
+            not rows or set(expected_roster_ids) != {str(row[id_key]) for row in rows}
+        ):
+            raise HTTPException(409, "会话名单已变化，未保存。请刷新页面核对后重试。")
         return
     changed_ids = set(current_ids) ^ set(enabled_ids)
     official_ids = {str(row[id_key]) for row in rows if row.get("source") == "official"}
