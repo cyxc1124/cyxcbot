@@ -44,15 +44,32 @@ def _report_invalid_hash(user_id: int) -> None:
     logger.error("Web Admin 已保存的密码校验数据格式异常，用户 ID {}", user_id)
 
 
+def stored_password_hash_bytes(
+    password_hash: object, *, user_id: int | None
+) -> bytes | None:
+    # SQLite can return a BLOB for a text column. Never accept it as a credential.
+    if isinstance(password_hash, str):
+        try:
+            return password_hash.encode("utf-8")
+        except UnicodeEncodeError:
+            pass
+    if user_id is not None:
+        _report_invalid_hash(user_id)
+    return None
+
+
 def verify_password(
-    password: str, password_hash: str, *, user_id: int | None = None
+    password: str, password_hash: object, *, user_id: int | None = None
 ) -> bool:
     try:
         candidate = _legacy_password_bytes(password)
     except UnicodeEncodeError:
         return False
+    stored = stored_password_hash_bytes(password_hash, user_id=user_id)
+    if stored is None:
+        return False
     try:
-        return bcrypt.checkpw(candidate, password_hash.encode("utf-8"))
+        return bcrypt.checkpw(candidate, stored)
     except ValueError:
         if user_id is not None:
             _report_invalid_hash(user_id)
