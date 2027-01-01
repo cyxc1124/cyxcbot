@@ -232,7 +232,6 @@ async def _serve_web_admin(server: _WebAdminServer) -> None:
             _web_admin = None
 
 
-@driver.on_shutdown
 async def stop_web_admin_server() -> None:
     if _web_admin is None:
         return
@@ -279,6 +278,9 @@ async def start_web_admin_server():
         )
         bridge_uvicorn_loggers()
         server = _WebAdminServer(config)
+        # NoneBot 倒序关停。推送钩子在共享服务启动时注册，面板须后注册，
+        # 让在途请求先完成配置重载，再关闭重载入口和推送服务。
+        driver.on_shutdown(stop_web_admin_server)
         task = asyncio.create_task(_serve_web_admin(server), name="web-admin")
         _web_admin = (server, task)
     except ValueError as exc:

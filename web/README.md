@@ -32,7 +32,7 @@ node ../scripts/secure_npm.cjs run dev
 
 或从仓库根目录：`cd web && node ../scripts/secure_npm.cjs run dev`
 
-开发服务器默认运行在 http://localhost:5173，API 请求通过 Vite 代理转发到 `http://localhost:8081`。面板开始监听后，后端才会记录 `Web Admin API 已启动`。若日志提示启动失败，请检查 `WEB_HOST` 和 `WEB_PORT`，排除端口冲突后重启机器人。
+开发服务器默认运行在 http://localhost:5173，API 请求通过 Vite 代理转发到 `http://localhost:8081`。面板开始监听后，后端才会记录 `Web Admin API 已启动`。若日志提示启动失败，请检查 `WEB_HOST` 和 `WEB_PORT`，排除端口冲突后重启机器人。正常关停时面板先停止监听，等待在途请求完成配置重载（最多 5 秒），再关闭配置和推送服务。
 
 ## 测试与构建
 

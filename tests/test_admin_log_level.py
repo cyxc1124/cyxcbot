@@ -16,14 +16,19 @@ import httpx
 import nonebot
 import pytest
 from fastapi import FastAPI
+from nonebot.internal.driver._lifespan import Lifespan
 
 from shared.logging.levels import LogLevel
 
 
 @pytest.fixture
 def startup(monkeypatch):
-    driver = MagicMock()
-    driver.on_startup = driver.on_shutdown = lambda func: func
+    lifespan = Lifespan()
+    driver = SimpleNamespace(
+        _lifespan=lifespan,
+        on_startup=lambda func: func,
+        on_shutdown=lifespan.on_shutdown,
+    )
     monkeypatch.setattr(nonebot, "get_driver", lambda: driver)
     spec = importlib.util.spec_from_file_location(
         "test_admin_startup", Path(__file__).resolve().parents[1] / "admin/startup.py"
@@ -95,6 +100,52 @@ async def test_web_admin_announces_bound_socket_and_shuts_down(startup, monkeypa
     assert task.done() and not listener.is_serving() and closed.is_set()
     assert startup._web_admin is None
     startup.logger.error.assert_not_called()
+
+
+@pytest.mark.parametrize("push_ready", [True, False])
+async def test_web_admin_drains_before_config_closes(startup, monkeypatch, push_ready):
+    ready, entered = asyncio.Event(), asyncio.Event()
+    channels = MagicMock()
+    dispatcher = AsyncMock()
+    app = FastAPI()
+
+    @app.post("/save")
+    async def save():
+        entered.set()
+        # 让写请求跨过停止监听的时刻，再检查能否重载配置。
+        while listener.is_serving():
+            await asyncio.sleep(0.01)
+        return {"reload_open": not channels.begin_shutdown.called}
+
+    monkeypatch.setattr(sys.modules["admin.app"], "create_app", lambda: app)
+    monkeypatch.setattr(
+        "shared.monitor.system_metrics.stop_system_metrics_sampler", AsyncMock()
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "nonebot_plugin_apscheduler",
+        SimpleNamespace(scheduler=MagicMock()),
+    )
+    startup.logger.info.side_effect = lambda *args: ready.set()
+    async with asyncio.timeout(10), httpx.AsyncClient(trust_env=False) as client:
+        async with startup.driver._lifespan:
+            if push_ready:
+                startup._register_push_shutdown_hook(
+                    startup.driver, channels, dispatcher
+                )
+            await startup.start_web_admin_server()
+            server, task = startup._web_admin
+            await asyncio.wait_for(ready.wait(), 5)
+            listener = server.servers[0]
+            port = listener.sockets[0].getsockname()[1]
+            request = asyncio.create_task(client.post(f"http://127.0.0.1:{port}/save"))
+            await entered.wait()
+        assert (await request).json() == {"reload_open": True}
+        assert task.done() and startup._web_admin is None
+        if push_ready:
+            channels.begin_shutdown.assert_called_once()
+            dispatcher.shutdown.assert_awaited_once()
+        await startup.stop_web_admin_server()
 
 
 async def test_busy_admin_port_does_not_exit_bot_or_announce_success(
