@@ -499,18 +499,16 @@ async def due_jobs(
 
 
 def queue_clock():
-    """The source clock for filtering, approval and execution of a queue item."""
+    """Filter and dispatch by publication time, or discovery for pins and undated items."""
     item = PushQueueItem
     return case(
         (item.event_type == EVENT_TYPE_PINNED, item.observed_at),
-        else_=item.event_time,
+        else_=func.coalesce(item.event_time, item.observed_at),
     )
 
 
 async def plan_items(db: AsyncSession, batch_id: int) -> list[int]:
     """Only members explicitly approved in the persisted plan, never a caller's list."""
-    clock = queue_clock()
-
     ids = (
         select(PushQueueTarget.item_id)
         .join(PushPlanTarget, PushPlanTarget.target_pk == PushQueueTarget.id)
@@ -520,10 +518,6 @@ async def plan_items(db: AsyncSession, batch_id: int) -> list[int]:
         await db.scalars(
             select(PushQueueItem.id)
             .where(PushQueueItem.id.in_(ids))
-            .order_by(
-                clock.is_not(None),
-                func.coalesce(clock, PushQueueItem.observed_at),
-                PushQueueItem.id,
-            )
+            .order_by(queue_clock(), PushQueueItem.id)
         )
     )
