@@ -25,7 +25,9 @@ interface TargetMappingSectionProps {
   pollSchedule: MonitorPollSchedule | null
   checking: boolean
   onCheck: () => void
-  onTargetsChanged?: () => void | Promise<void>
+  onTargetsChanged?: (completed: string) => Promise<boolean>
+  statusError?: string
+  retryStatus?: () => void
 }
 
 type StatusFilter = 'all' | 'enabled' | 'disabled'
@@ -48,6 +50,8 @@ export function TargetMappingSection({
   checking,
   onCheck,
   onTargetsChanged,
+  statusError,
+  retryStatus,
 }: TargetMappingSectionProps) {
   const {
     groups,
@@ -181,27 +185,24 @@ export function TargetMappingSection({
     </ul>
   )
 
+  const schedulePlaceholder = statusError ? '调度状态暂不可用' : '等待读取调度状态'
   const subscriptionStatus = (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
-      <details className="min-w-0 flex-1 text-muted-foreground">
-        <summary className="cursor-pointer list-none font-medium text-body hover:text-foreground [&::-webkit-details-marker]:hidden">
-          <span className="inline-flex items-center gap-1.5">
-            <Icon name="clock" className="size-3.5 text-icon-muted" />
-            {pollSchedule
-              ? `${pollSchedule.target_count} 个启用目标 · ${
-                  pollSchedule.strategy === 'websocket_primary'
-                    ? 'WebSocket 实时检测'
-                    : `约每 ${Math.round(pollSchedule.per_target_cycle_seconds)} 秒轮询`
-                }`
-              : '查看当前检查频率与调度详情'}
-          </span>
-        </summary>
-        {pollSchedule && (
+      {pollSchedule ? (
+        <details className="min-w-0 flex-1 text-muted-foreground">
+          <summary className="cursor-pointer list-none font-medium text-body hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span className="inline-flex items-center gap-1.5">
+              <Icon name="clock" className="size-3.5 text-icon-muted" />
+              {pollSchedule.target_count} 个启用目标 · {pollSchedule.strategy === 'websocket_primary'
+                ? 'WebSocket 实时检测'
+                : `约每 ${Math.round(pollSchedule.per_target_cycle_seconds)} 秒轮询`}
+            </span>
+          </summary>
           <div className="mt-3">
             <MonitorPollScheduleCard title="当前 API 请求频率" schedule={pollSchedule} />
           </div>
-        )}
-      </details>
+        </details>
+      ) : <span className="text-muted-foreground">{schedulePlaceholder}</span>}
       <Link to={settingsPath} className="link-inline shrink-0 text-xs">
         订阅参数
       </Link>
@@ -238,7 +239,8 @@ export function TargetMappingSection({
         </div>
       </div>
 
-      {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
+      {error && <LoadErrorBanner message={error} onRetry={loading ? undefined : retryLoad} />}
+      {statusError && <LoadErrorBanner message={statusError} onRetry={retryStatus} />}
 
       {targets.length > 0 && (
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3">
@@ -274,7 +276,7 @@ export function TargetMappingSection({
                 ? pollSchedule.strategy === 'websocket_primary'
                   ? 'WebSocket 实时监听为主'
                   : `单目标约每 ${Math.round(pollSchedule.per_target_cycle_seconds)} 秒`
-                : '等待读取调度状态'}
+                : schedulePlaceholder}
             </p>
           </div>
         </div>

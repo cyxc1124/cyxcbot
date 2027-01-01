@@ -49,3 +49,20 @@ export function computeToggleAllPolicy(enabled: boolean): {
     ? { restrict: false, enabled_ids: [] }
     : { restrict: true, enabled_ids: [] }
 }
+
+/** 只调整搜索命中的 ID，即使匹配整份名册，也不放开未来的新会话。 */
+export function computeFilteredPolicy(
+  enabled: boolean,
+  matchedIds: string[],
+  allIds: string[],
+  restrict: boolean,
+  enabledIds: string[],
+) {
+  if (!matchedIds.length || (enabled && !restrict)) return { restrict, enabled_ids: enabledIds }
+  const next = new Set(restrict ? enabledIds : allIds)
+  for (const id of matchedIds) {
+    if (enabled) next.add(id)
+    else next.delete(id)
+  }
+  return { restrict: true, enabled_ids: [...next] }
+}

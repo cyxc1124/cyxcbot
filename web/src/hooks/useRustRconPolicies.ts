@@ -10,6 +10,13 @@ export interface RustRconPolicyRow {
   enabled: boolean
 }
 
+export interface RustBatchResult {
+  enabled: boolean
+  succeeded: number
+  failed: number
+  failedIds: Set<string>
+}
+
 interface UseRustRconPoliciesOptions<T extends RustRconPolicyRow> {
   loadingKey: string
   loadItems: () => Promise<T[]>
@@ -35,6 +42,7 @@ export function useRustRconPolicies<T extends RustRconPolicyRow>({
   const [error, setError] = useState('')
   const [savingIds, setSavingIds] = useState<Set<string>>(new Set())
   const [togglingAll, setTogglingAll] = useState(false)
+  const [batch, setBatch] = useState<RustBatchResult | null>(null)
 
   const markSaving = (id: string, saving: boolean) => {
     setSavingIds((current) => {
@@ -47,6 +55,12 @@ export function useRustRconPolicies<T extends RustRconPolicyRow>({
 
   const applyItem = useCallback(
     (item: T) => {
+      setBatch((current) => {
+        if (!current?.failedIds.has(getItemId(item))) return current
+        const failedIds = new Set(current.failedIds)
+        failedIds.delete(getItemId(item))
+        return failedIds.size ? { ...current, failedIds } : null
+      })
       setItems((current) =>
         current.map((row) => (getItemId(row) === getItemId(item) ? mergeItem(row, item) : row)),
       )
@@ -54,12 +68,13 @@ export function useRustRconPolicies<T extends RustRconPolicyRow>({
     [getItemId, mergeItem],
   )
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (afterBatch = false) => {
     try {
       setItems(await loadItems())
       setError('')
     } catch (err) {
-      setError(formatApiError(err, '加载失败'))
+      const message = formatApiError(err, '加载失败')
+      setError(afterBatch ? `权限列表刷新失败，请先重试读取列表。${message}` : message)
     } finally {
       setLoading(false)
     }
@@ -112,38 +127,43 @@ export function useRustRconPolicies<T extends RustRconPolicyRow>({
     }
   }
 
-  const handleToggleAll = async (enabled: boolean) => {
-    if (items.length === 0) return
-
-    const prevItems = items
+  const busy = loading || togglingAll || savingIds.size > 0
+  const saveBatch = async (rows: T[], enabled: boolean, successMessage: string) => {
+    if (busy || rows.length === 0) return
     setTogglingAll(true)
-    setItems((current) =>
-      current.map((item) => ({
-        ...item,
-        enabled,
-        customized: enabled,
-      })),
-    )
-
+    setSavingIds(new Set(rows.map(getItemId)))
     try {
-      await Promise.all(
-        items.map((item) =>
+      const results = await Promise.allSettled(
+        rows.map((item) =>
           enabled ? updateItem(getItemId(item), true, item) : resetItem(getItemId(item)),
         ),
       )
-      await load()
-      showToast('success', toggleAllSuccessMessage(enabled))
-    } catch (err) {
-      setItems(prevItems)
-      showToast('error', formatApiError(err, '批量保存失败'))
+      const saved = new Map<string, T>()
+      const failedIds = new Set<string>()
+      results.forEach((result, index) => {
+        const id = getItemId(rows[index])
+        if (result.status === 'fulfilled') saved.set(id, result.value.item)
+        else failedIds.add(id)
+      })
+      // 先应用每条成功回执，即使随后重读列表失败也不回退已保存的权限。
+      setItems((current) => current.map((row) => {
+        const updated = saved.get(getItemId(row))
+        return updated ? mergeItem(row, updated) : row
+      }))
+      setBatch(failedIds.size ? { enabled, succeeded: saved.size, failed: failedIds.size, failedIds } : null)
+      await load(true)
+      if (!failedIds.size) showToast('success', successMessage)
     } finally {
+      setSavingIds(new Set())
       setTogglingAll(false)
     }
   }
 
   const allEnabled = items.length > 0 && items.every((item) => item.enabled)
   const noneEnabled = items.length > 0 && items.every((item) => !item.enabled)
-  const busy = togglingAll || savingIds.size > 0
+  const retryItems = batch ? items.filter((item) =>
+    batch.failedIds.has(getItemId(item)) && (batch.enabled ? !item.enabled : item.enabled || item.customized),
+  ) : []
 
   return {
     items,
@@ -154,7 +174,12 @@ export function useRustRconPolicies<T extends RustRconPolicyRow>({
     togglingAll,
     patchItem,
     handleReset,
-    handleToggleAll,
+    handleToggleAll: (enabled: boolean) => saveBatch(items, enabled, toggleAllSuccessMessage(enabled)),
+    batch,
+    retryCount: retryItems.length,
+    retryFailed: () => {
+      if (batch && !error) return saveBatch(retryItems, batch.enabled, `重试成功 ${retryItems.length} 项`)
+    },
     allEnabled,
     noneEnabled,
     busy,

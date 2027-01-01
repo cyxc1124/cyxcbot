@@ -6,7 +6,7 @@ import { createRetryHandler } from '../utils/retryLoad'
 import { getMessagePolicy, updateMessagePolicy } from '../api/client'
 import type { Group, OneBotListStatus } from '../api/types'
 import { resolveOneBotListStatus } from '../utils/rosterStatus'
-import { ConfirmButton } from '../components/ConfirmButton'
+import { MessagePolicyActions } from '../components/MessagePolicyActions'
 import { GroupSpecialTitlePolicyTab } from '../components/GroupSpecialTitlePolicyTab'
 import { DouyinLinkParserGroupPolicyTab } from '../components/DouyinLinkParserPolicyTabs'
 import { LinkParserGroupPolicyTab } from '../components/LinkParserPolicyTabs'
@@ -20,6 +20,7 @@ import { ToggleSwitch } from '../components/ToggleSwitch'
 import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
 import {
+  computeFilteredPolicy,
   computePolicyAfterToggle,
   computeToggleAllPolicy,
   isItemEnabled,
@@ -120,8 +121,12 @@ export function GroupsPage() {
     }
   }
 
+  const matchingIds = query.trim() ? filteredGroups.map((row) => row.group_id) : null
   const handleToggleAll = async (enabled: boolean) => {
-    const nextPolicy = computeToggleAllPolicy(enabled)
+    if (!groupListAvailable || togglingId !== null || matchingIds?.length === 0) return
+    const nextPolicy = matchingIds
+      ? computeFilteredPolicy(enabled, matchingIds, allGroupIds, restrict, enabledIds)
+      : computeToggleAllPolicy(enabled)
     const next = {
       restrict: nextPolicy.restrict,
       enabled_group_ids: nextPolicy.enabled_ids,
@@ -140,7 +145,8 @@ export function GroupsPage() {
       setEnabledIds(updated.enabled_group_ids)
       setGroupListAvailable(updated.group_list_available)
       setOnebotListStatus(resolveOneBotListStatus(updated.onebot_list_status, updated.group_list_available))
-      showToast('success', enabled ? '已启用全部群组' : '已关闭全部群组')
+      const scope = matchingIds ? `匹配的 ${matchingIds.length} 个群组` : '全部群组'
+      showToast('success', `${enabled ? '已启用' : '已关闭'}${scope}`)
     } catch (err) {
       setRestrict(prevRestrict)
       setEnabledIds(prevEnabledIds)
@@ -152,8 +158,6 @@ export function GroupsPage() {
 
   if (tab === 'message' && loading && groups.length === 0 && !error) return <PageLoading />
 
-  const allEnabled = !restrict
-  const noneEnabled = restrict && enabledIds.length === 0
   const busy = togglingId !== null
   const policyEditable = groupListAvailable
 
@@ -167,26 +171,16 @@ export function GroupsPage() {
           </p>
         </div>
         {tab === 'message' && groups.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              className="btn-secondary btn-compact"
-              disabled={busy || !policyEditable || allEnabled}
-              onClick={() => void handleToggleAll(true)}
-            >
-              全部启用
-            </button>
-            <ConfirmButton
-              className="btn-secondary btn-compact"
-              disabled={busy || !policyEditable || noneEnabled}
-              dialogTitle="关闭全部群消息"
-              message="机器人将停止响应所有群的消息，包括当前搜索结果以外的群。监控主动推送不受影响。"
-              confirmLabel="确认关闭"
-              onConfirm={() => handleToggleAll(false)}
-            >
-              全部关闭
-            </ConfirmButton>
-          </div>
+          <MessagePolicyActions
+            scope="群组"
+            total={allGroupIds.length}
+            matchingIds={matchingIds}
+            restrict={restrict}
+            enabledIds={enabledIds}
+            disabled={busy || !policyEditable}
+            onApply={handleToggleAll}
+            onClearSearch={() => setQuery('')}
+          />
         )}
       </div>
 
@@ -214,7 +208,7 @@ export function GroupsPage() {
           {groups.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                <h3 className="section-title">全部群组</h3>
+                <h3 className="section-title">{matchingIds ? '匹配群组' : '全部群组'}</h3>
                 <span className="count-chip">
                   {filteredGroups.length === groups.length
                     ? groups.length

@@ -1,10 +1,31 @@
 import { describe, expect, it } from 'vitest'
-import { computePolicyAfterToggle, computeToggleAllPolicy, isItemEnabled } from './restrictPolicy'
+import { computeFilteredPolicy, computePolicyAfterToggle, computeToggleAllPolicy, isItemEnabled } from './restrictPolicy'
 
 describe.each([
   { scope: 'group', selected: '1001', other: '1002', stale: '1003' },
   { scope: 'friend', selected: 'OFFICIAL_A', other: 'OFFICIAL_B', stale: '2003' },
 ])('$scope message allowlist', ({ selected, other, stale }) => {
+  it('changes only search matches and preserves hidden or stale IDs', () => {
+    const all = [selected, other]
+    const enabled = computeFilteredPolicy(true, [selected], all, true, [stale, other])
+    expect(enabled).toEqual({ restrict: true, enabled_ids: [stale, other, selected] })
+    expect(computeFilteredPolicy(false, [selected], all, true, enabled.enabled_ids))
+      .toEqual({ restrict: true, enabled_ids: [stale, other] })
+  })
+
+  it('keeps unmatched sessions enabled when switching from unrestricted mode', () => {
+    const all = [selected, other]
+    expect(computeFilteredPolicy(false, [selected], all, false, []))
+      .toEqual({ restrict: true, enabled_ids: [other] })
+    expect(computeFilteredPolicy(false, [], all, false, []))
+      .toEqual({ restrict: false, enabled_ids: [] })
+  })
+
+  it('does not enable future sessions even when the search matches every row', () => {
+    expect(computeFilteredPolicy(true, [selected, other], [selected, other], true, []))
+      .toEqual({ restrict: true, enabled_ids: [selected, other] })
+  })
+
   it.each([true, false])('does not count a stale ID towards full coverage (complete=%s)', (complete) => {
     const next = computePolicyAfterToggle(selected, true, [selected, other], true, [stale], complete)
     expect(next).toEqual({ restrict: true, enabled_ids: [stale, selected] })

@@ -21,6 +21,7 @@ export function SettingsXAccountPage() {
   const [showClearConfirm, setShowClearConfirm] = useState(false)
 
   const configured = Boolean(settings?.x_api_bearer?.configured)
+  const busy = formDisabled || savingBearer || clearingBearer || testingBearer
 
   const handleSaveBearer = async () => {
     const value = bearerText.trim()
@@ -56,6 +57,7 @@ export function SettingsXAccountPage() {
   }
 
   const handleTestBearer = async () => {
+    if (!configured || busy) return
     setTestingBearer(true)
     try {
       const result = await testXBearer('X')
@@ -113,13 +115,16 @@ export function SettingsXAccountPage() {
             disabled={formDisabled || savingBearer}
             onChange={(e) => setBearerText(e.target.value)}
           />
+          <p className="text-xs leading-5 text-muted-foreground">
+            测试只使用已保存的 Token。要验证新输入的 Token，请先保存。
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             className="btn-primary"
-            disabled={formDisabled || savingBearer || !bearerText.trim()}
+            disabled={busy || !bearerText.trim()}
             onClick={() => void handleSaveBearer()}
           >
             {savingBearer ? '保存中…' : '保存 Token'}
@@ -127,16 +132,16 @@ export function SettingsXAccountPage() {
           <button
             type="button"
             className="btn-secondary"
-            disabled={formDisabled || testingBearer || !configured}
+            disabled={busy || !configured}
             onClick={() => void handleTestBearer()}
           >
-            {testingBearer ? '测试中…' : '测试连接'}
+            {testingBearer ? '测试中…' : '测试已保存的 Token'}
           </button>
           {configured && (
             <button
               type="button"
               className="btn-secondary text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
-              disabled={formDisabled || clearingBearer}
+              disabled={busy}
               onClick={() => setShowClearConfirm(true)}
             >
               {clearingBearer ? '清除中…' : '清除 Token'}

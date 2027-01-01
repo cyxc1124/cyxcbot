@@ -884,12 +884,12 @@ export const clearAiImageCache = () =>
 // Monitors
 export const getMonitorStatus = () => request<MonitorStatus>('/monitors/status')
 
-export const getDynamicMonitorStatus = () =>
-  request<DynamicMonitorStatus>('/monitors/dynamic')
+export const getDynamicMonitorStatus = (signal?: AbortSignal) =>
+  request<DynamicMonitorStatus>('/monitors/dynamic', { signal })
 
-export const getLiveMonitorStatus = () => request<LiveMonitorStatus>('/monitors/live')
+export const getLiveMonitorStatus = (signal?: AbortSignal) => request<LiveMonitorStatus>('/monitors/live', { signal })
 
-export const getXMonitorStatus = () => request<XMonitorStatus>('/monitors/x')
+export const getXMonitorStatus = (signal?: AbortSignal) => request<XMonitorStatus>('/monitors/x', { signal })
 
 export const getSystemMonitorStatus = () =>
   request<SystemMonitorStatus>('/monitors/system')

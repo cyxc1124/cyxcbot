@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { fieldsChanged } from '../../utils/formChanges'
 import {
@@ -70,15 +70,26 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
   const [models, setModels] = useState<VisionModelInfo[]>([])
   const [outcomes, setOutcomes] = useState<Partial<Record<Probe, Outcome>>>({})
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const probeVersion = useRef(0)
 
   const id = (field: string) => `vision-${draft.key}-${field}`
-  const update = (patch: Partial<VisionProviderDraft>) => setDraft({ ...draft, ...patch })
+  const update = (patch: Partial<VisionProviderDraft>) => {
+    const connectionChanged = 'api_type' in patch || 'base_url' in patch || 'api_key' in patch ||
+      'clear_key' in patch || 'proxy_id' in patch
+    if (connectionChanged || 'model' in patch) {
+      probeVersion.current++
+      setOutcomes({})
+      if (connectionChanged) setModels([])
+    }
+    setDraft({ ...draft, ...patch })
+  }
   const record = (action: Probe, outcome: Outcome) => setOutcomes((current) => ({ ...current, [action]: outcome }))
   const reentry = needsKeyReentry(draft, provider)
   const dirty = isDirty(draft, provider)
   const enabled = provider ? provider.enabled : draft.enabled
   const balanceProvider = balanceProviderName(draft)
   const locked = disabled || busy !== null
+  const editingDisabled = disabled || busy === 'save'
   const title = (provider ? provider.name : draft.name.trim()) || `新视觉模型 ${index + 1}`
   const proxyName = (proxyId: string) => proxies.find((proxy) => proxy.id === proxyId)?.name ?? ''
   const summary = provider
@@ -86,25 +97,33 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
     : providerSummary(draft, draft.api_key.trim() !== '', proxyName(draft.proxy_id))
 
   const run = async (action: Probe) => {
+    if (locked) return
     if (reentry) {
       record(action, { success: false, lines: ['已修改接口类型或地址，请先重新填写 API Key。'] })
       return
     }
+    const version = ++probeVersion.current
     setBusy(action)
+    setOutcomes((current) => ({ ...current, [action]: undefined }))
+    if (action === 'models') setModels([])
     try {
       const payload = probePayload(draft)
       if (action === 'models') {
         const result = await listVisionModels(payload)
+        if (version !== probeVersion.current) return
         if (result.success) setModels(sortModels(result.models))
         record(action, { success: result.success, lines: [result.message] })
       } else if (action === 'test') {
         const result = await testVisionProvider(payload)
+        if (version !== probeVersion.current) return
         record(action, { success: result.success, lines: describeTest(result) })
       } else {
         const result = await getVisionBalance(payload)
+        if (version !== probeVersion.current) return
         record(action, { success: result.success, lines: describeBalance(result) })
       }
     } catch (err) {
+      if (version !== probeVersion.current) return
       record(action, { success: false, lines: [formatApiError(err, '请求失败')] })
     } finally {
       setBusy(null)
@@ -112,6 +131,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
   }
 
   const save = async () => {
+    if (locked || !dirty) return
     const error = validateDraft(draft, provider)
     if (error) {
       showToast('error', error)
@@ -123,7 +143,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
         ? await updateVisionProvider(provider.id, providerChanges(draft))
         : await createVisionProvider(providerInput(draft))
       const saved = result.providers.find((item) => item.id === result.id)
-      if (saved) setDraft(draftFromProvider(saved))
+      if (saved) update(draftFromProvider(saved))
       setExpanded(false)
       showToast('success', `已保存「${saved?.name ?? draft.name.trim()}」`)
       onProvidersChange(result)
@@ -215,8 +235,8 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
             label="接口类型"
             value={draft.api_type}
             options={API_TYPE_OPTIONS}
-            disabled={disabled}
-            onChange={(apiType) => setDraft(switchApiType(draft, apiType))}
+            disabled={editingDisabled}
+            onChange={(apiType) => update(switchApiType(draft, apiType))}
           />
 
           <div className="grid gap-4 sm:grid-cols-2">
@@ -228,7 +248,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
                 maxLength={32}
                 value={draft.name}
                 placeholder="回复中显示的名称"
-                disabled={disabled}
+                disabled={editingDisabled}
                 onChange={(event) => update({ name: event.target.value })}
               />
             </div>
@@ -250,7 +270,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
                 maxLength={128}
                 value={draft.model}
                 placeholder={MODEL_PLACEHOLDERS[draft.api_type]}
-                disabled={disabled}
+                disabled={editingDisabled}
                 onChange={(event) => update({ model: event.target.value })}
               />
               {models.length > 0 && (
@@ -259,7 +279,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
                   aria-label="从获取的模型中选择"
                   className="input mt-2 text-sm"
                   value=""
-                  disabled={disabled}
+                  disabled={editingDisabled}
                   onChange={(event) => { if (event.target.value) update({ model: event.target.value }) }}
                 >
                   <option value="">从获取的 {models.length} 个模型中选择…</option>
@@ -280,7 +300,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
                 maxLength={256}
                 value={draft.base_url}
                 placeholder={DEFAULT_VISION_BASE_URLS[draft.api_type]}
-                disabled={disabled}
+                disabled={editingDisabled}
                 onChange={(event) => update({ base_url: event.target.value })}
               />
               <p className="mt-1.5 text-xs text-muted-foreground">
@@ -297,7 +317,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
                 autoComplete="new-password"
                 className="input font-mono text-sm"
                 value={draft.api_key}
-                disabled={disabled}
+                disabled={editingDisabled}
                 placeholder={draft.clear_key ? '保存后清除密钥' : draft.api_key_configured ? '已配置，留空保留原密钥' : '未配置；无需鉴权的本地服务可留空'}
                 onChange={(event) => update({ api_key: event.target.value })}
               />
@@ -308,7 +328,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
                 <button
                   type="button"
                   className="link-inline mt-1.5 text-xs disabled:opacity-50"
-                  disabled={disabled}
+                  disabled={editingDisabled}
                   onClick={() => update({ api_key: '', clear_key: !draft.clear_key })}
                 >
                   {draft.clear_key ? '撤销清除密钥' : '清除密钥'}
@@ -323,7 +343,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
               id={id('proxy')}
               value={draft.proxy_id}
               proxies={proxies}
-              disabled={disabled}
+              disabled={editingDisabled}
               onChange={(proxyId) => update({ proxy_id: proxyId })}
             />
             <p className="mt-1.5 text-xs text-muted-foreground">
@@ -372,7 +392,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
                 type="button"
                 className="btn-secondary"
                 disabled={locked || !dirty}
-                onClick={() => setDraft(draftFromProvider(provider))}
+                onClick={() => update(draftFromProvider(provider))}
               >
                 放弃修改
               </button>
