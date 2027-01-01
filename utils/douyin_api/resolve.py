@@ -13,7 +13,7 @@ from nonebot.log import logger
 
 from utils.media_download import DownloadFailure
 
-from .client import DouyinAPIClient, LoginRequiredError
+from .client import DouyinAPIClient, LoginRequiredError, RequestDiagnostics
 from .cookies import cookies_from_header
 from .download import DEFAULT_MAX_BYTES, download_file
 from .media_urls import extract_album_urls, get_content_type, guess_media_extension
@@ -235,23 +235,34 @@ async def resolve_and_download(
 
     async with DouyinAPIClient(cookies) as client:
         resolved_url = urls[0]
-        if is_short_url(resolved_url):
-            final = await client.resolve_short_url(normalize_short_url(resolved_url))
+        short_link = is_short_url(resolved_url)
+        if short_link:
+            short = RequestDiagnostics()
+            final = await client.resolve_short_url(
+                normalize_short_url(resolved_url), diagnostics=short
+            )
             if not final:
-                raise DouyinResolveError("短链解析失败")
+                raise DouyinResolveError(f"短链解析失败，原因={short.reason}")
             resolved_url = final
 
         parsed = parse_video_url(resolved_url)
         if not parsed or not parsed.get("aweme_id"):
+            if short_link:
+                raise DouyinResolveError("短链解析失败，未取得有效作品 ID")
             raise DouyinResolveError("无法从链接提取作品 ID")
 
         aweme_id = str(parsed["aweme_id"])
+        report = RequestDiagnostics()
         try:
-            detail = await client.get_video_detail(aweme_id)
-        except LoginRequiredError as exc:
-            raise DouyinResolveError("抖音登录已失效，请更新 Cookie") from exc
+            detail = await client.get_video_detail(aweme_id, diagnostics=report)
+        except LoginRequiredError:
+            raise DouyinResolveError(
+                f"获取作品详情失败 aweme_id={aweme_id} attempts={report.attempts} 抖音登录已失效，请更新 Cookie"
+            ) from None
         if not detail:
-            raise DouyinResolveError("获取作品详情失败")
+            raise DouyinResolveError(
+                f"获取作品详情失败 aweme_id={aweme_id} attempts={report.attempts} 最后原因={report.reason}"
+            )
 
         kind = get_content_type(detail)
         content_type: ContentTypeLabel = "album" if kind == "image" else "video"

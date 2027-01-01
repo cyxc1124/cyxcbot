@@ -199,11 +199,10 @@ async def test_request_json_does_not_retry_argus_missing(reason, suffix):
     assert calls["n"] == 1
     sleep.assert_not_called()
     assert "dummy-secret" not in str(log.mock_calls)
-    log.error.assert_called_once_with(
-        "抖音 API 网关拒绝 path={} status={} reason={}",
-        "/aweme/v1/web/aweme/detail/",
-        403,
-        f"Blocked by ArgusSecurityPlugin {reason}",
+    log.warning.assert_called_once_with(
+        "抖音 API 请求失败 attempts={} 原因={}",
+        1,
+        f"HTTP 403 网关拒绝 Blocked by ArgusSecurityPlugin {reason}",
     )
 
 
@@ -348,7 +347,9 @@ async def test_request_json_retries_unknown_gateway_body_without_logging_secret(
     assert calls["n"] == 2
     sleep.assert_awaited_once()
     assert secret not in str(log.mock_calls)
-    assert log.warning.call_count == 2
+    log.warning.assert_called_once_with(
+        "抖音 API 请求失败 attempts={} 原因={}", 2, "HTTP 403"
+    )
 
 
 @pytest.mark.asyncio

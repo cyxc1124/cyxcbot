@@ -133,7 +133,7 @@ class MsTokenManager:
                 logger.warning("生成的 msToken 长度异常: {}", len(token.strip()))
             return None
         except Exception as exc:
-            logger.warning("生成真实 msToken 失败: {}", exc)
+            logger.debug("生成真实 msToken 失败，使用回退值: {}", type(exc).__name__)
             return None
 
     def _load_ms_token_conf(self) -> Optional[dict[str, Any]]:
@@ -158,7 +158,7 @@ class MsTokenManager:
                 self._cached_conf = data
             return data
         except Exception as exc:
-            logger.warning("加载 msToken 配置失败: {}", exc)
+            logger.warning("加载 msToken 配置失败: {}", type(exc).__name__)
             return None
 
     @staticmethod
