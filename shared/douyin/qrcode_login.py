@@ -87,6 +87,7 @@ class DouyinQrSession:
 _sessions: dict[str, DouyinQrSession] = {}
 _deferred_close_tasks: dict[str, asyncio.Task] = {}
 _lock = asyncio.Lock()
+_start_generation = 0
 
 
 def cookies_to_header(cookies: list[dict[str, Any]]) -> str:
@@ -321,6 +322,7 @@ async def start_qrcode_login() -> dict[str, str]:
 
     Returns ``{"session_id", "image_base64"}``.
     """
+    global _start_generation
     if async_playwright is None:
         raise DouyinQrcodeError(
             "未安装 Playwright，请在项目环境运行 python scripts/secure_pip.py install -r requirements.txt，"
@@ -331,6 +333,9 @@ async def start_qrcode_login() -> dict[str, str]:
     resources = AsyncExitStack()
     try:
         async with _lock:
+            # 浏览器启动在锁外进行。仅最后一次请求有权发布二维码。
+            _start_generation += 1
+            generation = _start_generation
             await _cleanup_stale_sessions_locked()
             # 同时只保留一个扫码会话，避免堆积 Chromium
             for sid in list(_sessions):
@@ -382,6 +387,8 @@ async def start_qrcode_login() -> dict[str, str]:
             page=page,
         )
         async with _lock:
+            if generation != _start_generation:
+                raise DouyinQrcodeError("已有更新的扫码请求，请使用最新二维码")
             _sessions[session_id] = session
             session.resources = resources.pop_all()
         logger.info("抖音扫码会话已创建 session_id={}", session_id[:8])

@@ -762,8 +762,9 @@ export const clearDouyinCookie = () =>
     method: 'DELETE',
   })
 
-export const getDouyinQrcode = () =>
-  request<DouyinQrcodeStart>('/douyin/login/qrcode')
+// 获取二维码会创建独立的浏览器会话，不能合并请求或复用 HTTP 缓存。
+export const getDouyinQrcode = (signal: AbortSignal) =>
+  request<DouyinQrcodeStart>('/douyin/login/qrcode', { signal, cache: 'no-store' })
 
 export const refreshDouyinQrcode = (sessionId: string) =>
   request<DouyinQrcodeStart>('/douyin/login/qrcode/refresh', {
