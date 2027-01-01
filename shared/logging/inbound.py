@@ -8,7 +8,9 @@ import sys
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
+from nonebot.exception import WebSocketClosed
 from nonebot.log import logger
+from websockets.exceptions import ConnectionClosed
 
 if TYPE_CHECKING:
     from loguru import Record
@@ -123,6 +125,11 @@ def _keep_service_log(record: logging.LogRecord) -> bool:
     )
 
 
+_QQ_SEND_STAGES = {
+    "QQ | Error while sending Identify event": "Identify",
+    "QQ | Error while sending Resume event": "Resume",
+    "QQ | Error while sending heartbeat, Ignored!": "心跳",
+}
 _shutting_down = False
 
 
@@ -164,19 +171,38 @@ def _normalize_inbound(record: Record) -> None:
                 message.partition(" | ")[0] + " | WebSocket Connection established"
             )
             return
-        if message in ("OneBot V11 | WebSocket Closed", "QQ | WebSocket Closed"):
+        stage = _QQ_SEND_STAGES.get(message)
+        if stage or message in (
+            "OneBot V11 | WebSocket Closed",
+            "QQ | WebSocket Closed",
+        ):
             exc = record["exception"]
-            code = getattr(exc.value, "code", None) if exc else None
-            if not isinstance(code, int) or not 1000 <= code <= 4999:
-                code = "unknown"
-            else:
-                code = int(code)
+            error = exc.value if exc else None
+            record["exception"] = None
             # 1000 也可能是运行中被对端断开。只有本机停止连接时才降级。
             stopping = _forward_websocket_stopping()
-            status = "停止连接" if stopping else "等待重连"
-            adapter = message.partition(" | ")[0]
-            record["message"] = f"{adapter} | WebSocket 断开（关闭码 {code}），{status}"
-            record["exception"] = None
+            if stage and not isinstance(error, (WebSocketClosed, ConnectionClosed)):
+                reason = exc.type.__name__ if exc else "unknown"
+                record["message"] = f"QQ | WebSocket 发送{stage}失败（{reason}）"
+                if not stopping:
+                    return
+                record["message"] += "，停止连接"
+            else:
+                # NoneBot 的接收端包装关闭异常，发送端可能直接抛出 websockets 原始异常。
+                if isinstance(error, ConnectionClosed):
+                    code = error.rcvd.code if error.rcvd else 1006
+                else:
+                    code = getattr(error, "code", None)
+                if not isinstance(code, int) or not 1000 <= code <= 4999:
+                    code = "unknown"
+                else:
+                    code = int(code)
+                status = "停止连接" if stopping else "等待重连"
+                adapter = message.partition(" | ")[0]
+                phase = f"发送{stage}时" if stage else ""
+                record["message"] = (
+                    f"{adapter} | WebSocket {phase}断开（关闭码 {code}），{status}"
+                )
             target = logger.level("DEBUG" if stopping else "WARNING")
             level.name, level.no, level.icon = target.name, target.no, target.icon
             return
