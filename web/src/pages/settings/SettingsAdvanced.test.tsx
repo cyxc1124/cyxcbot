@@ -45,6 +45,11 @@ describe('advanced settings', () => {
     expect(html).not.toContain('type="password"')
     const form = elements(renderPage()).find((props) => props.onSubmit)!
     ;(form.onSubmit as (event: unknown) => void)({ preventDefault: vi.fn() })
-    expect(savePartial).toHaveBeenCalledWith({ link_parser_shared_media_dir: '/media' })
+    expect(savePartial).not.toHaveBeenCalled()
+    const input = elements(renderPage()).find((props) => props.id === 'link_parser_shared_media_dir')!
+    ;(input.onChange as (event: unknown) => void)({ target: { value: '  /media/new ' } })
+    const edited = elements(renderPage()).find((props) => props.onSubmit)!
+    ;(edited.onSubmit as (event: unknown) => void)({ preventDefault: vi.fn() })
+    expect(savePartial).toHaveBeenCalledWith({ link_parser_shared_media_dir: '/media/new' })
   })
 })

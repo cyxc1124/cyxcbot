@@ -207,7 +207,7 @@ async def get_wbi_key(
 
     # 检查缓存（非强制刷新时）
     if not force_refresh and _wbi_key_cache and time.time() < _wbi_key_expire:
-        logger.debug("使用缓存的WBI Key: {}...", _wbi_key_cache[:8])
+        logger.debug("使用缓存的WBI Key")
         return _wbi_key_cache
 
     try:
@@ -230,7 +230,11 @@ async def get_wbi_key(
             data = await resp.json()
 
             if data.get("code") != 0:
-                logger.warning("获取WBI Key失败: {}", data.get("message"))
+                code = data.get("code")
+                logger.warning(
+                    "获取WBI Key失败: API code={}",
+                    code if type(code) is int else "未知",
+                )
                 return None
 
             wbi_img = data.get("data", {}).get("wbi_img", {})
@@ -250,11 +254,11 @@ async def get_wbi_key(
             _wbi_key_cache = wbi_key
             _wbi_key_expire = time.time() + 600
 
-            logger.debug("获取WBI Key成功: {}...", wbi_key[:8])
+            logger.debug("获取WBI Key成功")
             return wbi_key
 
-    except Exception:
-        logger.opt(exception=True).warning("获取WBI Key异常")
+    except Exception as exc:
+        logger.warning("获取WBI Key异常: {}", type(exc).__name__)
         return None
 
 

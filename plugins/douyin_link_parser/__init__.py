@@ -30,15 +30,18 @@ from shared.adapter.outbound import (
 )
 from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.douyin_link_parser_policy import resolve_douyin_link_parser_policy
+from shared.config.link_parser_policy import has_enabled_parser_session
 from shared.config.service import get_config_service
 from shared.config.shared_media import (
     chmod_shared_media_file,
     ensure_shared_media_dir,
 )
+from shared.onebot.diagnostics import api_error, unconfirmed_segment
 from utils.douyin_api import (
     DouyinResolveError,
     extract_douyin_urls,
     resolve_and_download,
+    validate_cookie_header,
 )
 
 from .config import Config, get_config, reload_config
@@ -64,6 +67,18 @@ private_douyin_link_parser = on_message(priority=4, block=False)
 _PIPELINE_LIMIT = 2
 _PIPELINE_SEM = asyncio.Semaphore(_PIPELINE_LIMIT)
 _SEND_SEM = asyncio.Semaphore(1)
+_guest_notified = False
+
+
+def _note_cookie_status(cookie: str, *, notify: bool = True) -> None:
+    global _guest_notified
+    if validate_cookie_header(cookie):
+        _guest_notified = False
+    elif notify and not _guest_notified:
+        _guest_notified = True
+        logger.warning(
+            "抖音链接解析：Cookie 缺失或不完整，将尝试游客解析。可在「抖音 → 账号」配置登录态。"
+        )
 
 
 async def _handle_douyin_link_message(bot: Bot, event: Event) -> None:
@@ -97,9 +112,7 @@ async def _handle_douyin_link_message(bot: Bot, event: Event) -> None:
     if not urls:
         return
 
-    if not config.douyin_cookie:
-        # 对齐 douyin-downloader：无 Cookie 仅警告，仍尝试游客态解析
-        logger.warning("抖音链接解析：未配置 Cookie，将继续尝试（失败率可能较高）")
+    _note_cookie_status(config.douyin_cookie)
 
     logger.debug("抖音链接解析：匹配链接 user={} count={}", user_id, len(urls))
 
@@ -150,14 +163,12 @@ async def _download_and_reply(
                 await send_event_message(bot, event, batch) for batch in batches
             ]
 
-        if not send_results or not all(
-            is_onebot_send_success(item) for item in send_results
-        ):
+        problem = unconfirmed_segment(send_results, is_onebot_send_success)
+        if problem:
             logger.warning(
-                "抖音链接解析发送未确认成功 user={} aweme_id={} results={!r}",
-                user_id,
-                result.aweme_id,
-                send_results,
+                "抖音链接解析发送未确认成功 target={} {}",
+                "group" if is_group_event(event) else "private",
+                problem,
             )
             return
 
@@ -165,13 +176,15 @@ async def _download_and_reply(
             f"group={group_id_of(event)}" if is_group_event(event) else "private"
         )
         logger.info(
-            "已回复抖音链接解析: user={}, aweme_id={}, message_ids={}, {}",
+            "已回复抖音链接解析: user={}, aweme_id={}, batches={}, {}",
             user_id,
             result.aweme_id,
-            [_message_id_of(item) for item in send_results],
+            len(send_results),
             reply_scope,
         )
-    except LoggedQQApiError, OfficialReplyLimitError:
+    except LoggedQQApiError:
+        return
+    except OfficialReplyLimitError:
         logger.warning(
             "抖音链接解析：官方消息未完成 user={} aweme_id={}",
             user_id,
@@ -180,19 +193,17 @@ async def _download_and_reply(
     except DouyinResolveError as exc:
         logger.warning("抖音链接解析失败: {}", exc)
     except ActionFailed as exc:
-        # NapCat 常把整段 invoke payload 塞进 message，避免 ERROR 刷屏
-        detail = str(
-            getattr(exc, "wording", None) or getattr(exc, "message", None) or exc
-        )
         logger.warning(
-            "抖音链接解析发送失败 user={} aweme_id={} retcode={} detail={!r}",
-            user_id,
-            getattr(result, "aweme_id", None),
-            getattr(exc, "retcode", None),
-            detail[:200],
+            "抖音链接解析发送失败 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
         )
-    except Exception:
-        logger.opt(exception=True).error("抖音链接解析处理异常")
+    except Exception as exc:
+        logger.error(
+            "抖音链接解析处理异常 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
+        )
     finally:
         # send_* 返回有效 message_id 表示协议端已接受，可立即清理；
         # 失败路径同样清理，避免临时文件泄漏（共享根目录本身不删）。
@@ -200,12 +211,6 @@ async def _download_and_reply(
             _cleanup_result_files(result)
         for path in generated:
             path.unlink(missing_ok=True)
-
-
-def _message_id_of(send_result: object) -> object:
-    if isinstance(send_result, dict):
-        return send_result.get("message_id")
-    return getattr(send_result, "message_id", send_result)
 
 
 def _cleanup_result_files(result) -> None:
@@ -238,6 +243,7 @@ async def handle_private_douyin_link(bot: Bot, event: Event):
 async def _on_config_reload(_snapshot) -> None:
     reload_config()
     config = get_config()
+    _note_cookie_status(config.douyin_cookie, notify=False)
     logger.info(
         "抖音链接解析: 配置已热重载, Cookie={}",
         "已配置" if config.douyin_cookie else "未配置",
@@ -257,9 +263,14 @@ driver = get_driver()
 @driver.on_startup
 async def _douyin_link_parser_startup() -> None:
     _register_config_reload()
+    snapshot = get_config_service().get_snapshot()
+    if not has_enabled_parser_session(
+        snapshot,
+        snapshot.douyin_link_parser_group_policies,
+        snapshot.douyin_link_parser_user_policies,
+    ):
+        logger.debug("抖音链接解析：没有启用的会话")
+        return
     config = get_config()
     logger.info("抖音链接解析插件已就绪")
-    if not config.douyin_cookie:
-        logger.warning(
-            "抖音链接解析: 未配置 Cookie，将以游客态尝试；建议在设置中配置以提高成功率"
-        )
+    _note_cookie_status(config.douyin_cookie)

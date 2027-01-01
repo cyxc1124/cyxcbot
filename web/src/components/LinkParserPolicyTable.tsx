@@ -25,7 +25,7 @@ function PolicyToggleRow({
       >
         {checked ? '已启用' : '已关闭'}
       </span>
-      <ToggleSwitch checked={checked} disabled={disabled} busy={busy} onChange={onChange} ariaLabelledBy={labelId} />
+      <ToggleSwitch immediate checked={checked} disabled={disabled} busy={busy} onChange={onChange} ariaLabelledBy={labelId} />
     </div>
   )
 }
@@ -119,7 +119,7 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
                     disabled={disabled}
                     busy={saving}
                     onChange={(checked) =>
-                      void onPatch(
+                      onPatch(
                         itemId,
                         checked
                           ? { video_enabled: true }
@@ -135,7 +135,7 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
                     disabled={disabled}
                     busy={saving}
                     onChange={(checked) =>
-                      void onPatch(
+                      onPatch(
                         itemId,
                         checked
                           ? { send_video_enabled: true, video_enabled: true }
@@ -150,7 +150,7 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
                     checked={item.live_enabled}
                     disabled={disabled}
                     busy={saving}
-                    onChange={(checked) => void onPatch(itemId, { live_enabled: checked })}
+                    onChange={(checked) => onPatch(itemId, { live_enabled: checked })}
                   />
                 </td>
                 <td className="px-3 py-3">
@@ -160,7 +160,7 @@ export function LinkParserPolicyTable<T extends LinkParserPolicyRow>({
                     disabled={disabled}
                     busy={saving}
                     onChange={(checked) =>
-                      void onPatch(itemId, { dynamic_enabled: checked })
+                      onPatch(itemId, { dynamic_enabled: checked })
                     }
                   />
                 </td>

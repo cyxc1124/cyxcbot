@@ -17,6 +17,7 @@ from shared.adapter.inbound import (
     user_id_of,
 )
 from shared.adapter.outbound import send_event_message
+from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.command_aliases import (
     command_aliases_for_event,
     parse_extract_dynamic_id,
@@ -105,9 +106,13 @@ async def _fetch_dynamic_images(dynamic_id: str, cookie: str | None) -> list[str
         return dynamic.images
 
 
-async def _send_reply(bot: Bot, event: Event, message: Message | str) -> None:
+async def _send_reply(bot: Bot, event: Event, message: Message | str) -> bool:
     payload = message if isinstance(message, Message) else Message(str(message))
-    await send_event_message(bot, event, payload)
+    try:
+        await send_event_message(bot, event, payload)
+    except LoggedQQApiError:
+        return False
+    return True
 
 
 def _quoted_dynamic_id(bot: Bot, event: Event) -> str | None:
@@ -191,8 +196,8 @@ async def _handle_extract(bot: Bot, event: Event) -> None:
             templates, dynamic_id, images, kind="success"
         )
 
-    await _send_reply(bot, event, reply)
-    logger.info(f"已回复动态 {dynamic_id} 图片提取: count={len(images)}")
+    if await _send_reply(bot, event, reply):
+        logger.info(f"已回复动态 {dynamic_id} 图片提取: count={len(images)}")
 
 
 @group_dynamic_extract.handle()

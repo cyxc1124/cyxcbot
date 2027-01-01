@@ -6,10 +6,11 @@ import { SettingsBilibiliMonitorPage, SettingsXMonitorPage } from './SettingsMon
 import { useSettingsForm } from './SettingsContext'
 
 const setDraft = vi.hoisted(() => vi.fn())
+let draft: Partial<Settings> = {}
 
 vi.mock('react', async (original) => ({
   ...await original<typeof import('react')>(),
-  useState: (value: unknown) => [value, setDraft],
+  useState: (value: unknown) => [typeof value === 'object' ? draft : value, setDraft],
   useMemo: (fn: () => unknown) => fn(),
   useCallback: (fn: unknown) => fn,
 }))
@@ -22,6 +23,7 @@ function elements(node: ReactNode): Record<string, unknown>[] {
 }
 
 function setup(mode: 'card' | 'screenshot' = 'card', stagger = true, imagesEnabled = true) {
+  draft = {}
   setDraft.mockClear()
   const settings = {
     dynamic_image_mode: mode, dynamic_card_color_source: 'image',
@@ -38,7 +40,7 @@ describe('monitor card choices', () => {
     setup()
     const page = component()
     const save = elements(page).find((props) => props.type === 'submit')!
-    expect(save.disabled).toBe(false)
+    expect(save.disabled).toBe(true)
     expect(save.className).not.toContain('hidden')
   })
   it('keeps conditional palette choices and saves their values with existing settings', () => {
@@ -50,9 +52,10 @@ describe('monitor card choices', () => {
     ;(choice.onChange as (value: string) => void)('avatar')
     expect(context.setSettings).not.toHaveBeenCalled()
     const updater = setDraft.mock.calls[0][0]
-    expect(updater(settings).dynamic_card_color_source).toBe('avatar')
-    page.props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
-    expect(context.savePartial).toHaveBeenCalledWith(settings)
+    draft = updater(draft)
+    expect(draft.dynamic_card_color_source).toBe('avatar')
+    SettingsBilibiliMonitorPage().props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
+    expect(context.savePartial).toHaveBeenCalledWith({ ...settings, dynamic_card_color_source: 'avatar' })
   })
 
   it('hides palette choices for webpage screenshots without losing the saved source', () => {
@@ -68,18 +71,20 @@ describe('monitor card choices', () => {
     expect(html).not.toContain('动态图片模式')
     expect(html).not.toContain('卡片取色来源')
     expect(html).not.toContain('type="radio"')
-    page.props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
-    expect(context.savePartial).toHaveBeenCalledWith(settings)
+    draft = { dynamic_monitor_interval: 100 }
+    SettingsBilibiliMonitorPage().props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
+    expect(context.savePartial).toHaveBeenCalledWith({ ...settings, ...draft })
   })
 
   it('defaults an unset palette source to the author avatar when displaying and saving', () => {
     const { settings, context } = setup()
     delete settings.dynamic_card_color_source
+    draft = { live_monitor_interval: 90 }
     const page = SettingsBilibiliMonitorPage()
     const choice = elements(page).find((props) => props.label === '卡片取色来源')!
     expect(choice.value).toBe('avatar')
     page.props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
-    expect(context.savePartial).toHaveBeenCalledWith({ ...settings, dynamic_card_color_source: 'avatar' })
+    expect(context.savePartial).toHaveBeenCalledWith({ ...settings, ...draft, dynamic_card_color_source: 'avatar' })
   })
 
   it('describes the actual polling strategy when staggered checks are disabled', () => {

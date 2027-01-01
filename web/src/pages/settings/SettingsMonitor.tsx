@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useCallback, useId, useMemo, useState, type FormEvent } from 'react'
 import { fieldsChanged } from '../../utils/formChanges'
 import type { Settings, SettingsUpdate } from '../../api/types'
@@ -43,21 +44,25 @@ function SettingToggleRow({
 
 // 两个平台共用设置上下文，但编辑中的参数只属于当前页面。
 function useMonitorDraft<T extends SettingsUpdate>(select: (settings: Settings) => T) {
-  const { settings: saved, formDisabled, saving, savePartial } = useSettingsForm()
+  const { settings: saved, formDisabled, saving, savePartial, saveError, setSaveError } = useSettingsForm()
   const [draft, setDraft] = useState<Partial<T>>({})
   const original = saved && select(saved)
   const settings = original && { ...original, ...draft }
   const dirty = !!settings && !!original && fieldsChanged(settings, original)
   const update = (patch: Partial<T>) => setDraft((current) => ({ ...current, ...patch }))
+  const discard = () => {
+    setDraft({})
+    setSaveError('')
+  }
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
-    if (settings && await savePartial(settings)) setDraft({})
+    if (settings && dirty && !saving && !formDisabled && await savePartial(settings)) setDraft({})
   }
-  return { settings, update, dirty, formDisabled, saving, handleSubmit }
+  return { settings, update, dirty, formDisabled, saving, handleSubmit, saveError, discard }
 }
 
 export function SettingsBilibiliMonitorPage() {
-  const { settings, update, dirty, formDisabled, saving, handleSubmit } = useMonitorDraft((s) => ({
+  const { settings, update, dirty, formDisabled, saving, handleSubmit, saveError, discard } = useMonitorDraft((s) => ({
     dynamic_monitor_interval: s.dynamic_monitor_interval,
     dynamic_monitor_use_stagger: s.dynamic_monitor_use_stagger,
     dynamic_enable_screenshot: s.dynamic_enable_screenshot,
@@ -237,15 +242,17 @@ export function SettingsBilibiliMonitorPage() {
         {liveSchedule && <MonitorPollScheduleCard compact title="API 请求频率预估（直播）" schedule={liveSchedule} />}
       </section>
 
-      <button type="submit" className="settings-save" disabled={saving || formDisabled}>
-        {saving ? '保存中…' : '保存设置'}
-      </button>
+      <SaveActions sticky dirty={dirty} busy={saving || formDisabled} error={saveError} onDiscard={discard}>
+        <button type="submit" className="settings-save" disabled={saving || formDisabled || !dirty}>
+          {saving ? '保存中…' : '保存设置'}
+        </button>
+      </SaveActions>
     </ValidatedForm>
   )
 }
 
 export function SettingsXMonitorPage() {
-  const { settings, update, dirty, formDisabled, saving, handleSubmit } = useMonitorDraft((s) => ({
+  const { settings, update, dirty, formDisabled, saving, handleSubmit, saveError, discard } = useMonitorDraft((s) => ({
     x_monitor_interval: s.x_monitor_interval,
     x_monitor_use_stagger: s.x_monitor_use_stagger,
   }))
@@ -315,9 +322,11 @@ export function SettingsXMonitorPage() {
         </div>
       </div>
 
-      <button type="submit" className="settings-save" disabled={saving || formDisabled}>
-        {saving ? '保存中…' : '保存设置'}
-      </button>
+      <SaveActions sticky dirty={dirty} busy={saving || formDisabled} error={saveError} onDiscard={discard}>
+        <button type="submit" className="settings-save" disabled={saving || formDisabled || !dirty}>
+          {saving ? '保存中…' : '保存设置'}
+        </button>
+      </SaveActions>
     </ValidatedForm>
   )
 }

@@ -66,7 +66,8 @@ export function DouyinLinkParserGroupPolicyTab() {
   const retryLoad = createRetryHandler(load, setLoading)
 
   const handleToggle = async (groupId: string, enabled: boolean) => {
-    const prev = items
+    const prev = items.find((row) => row.group_id === groupId)
+    if (!prev) return
     setItems((current) =>
       current.map((row) =>
         row.group_id === groupId ? { ...row, enabled, customized: enabled } : row,
@@ -81,8 +82,9 @@ export function DouyinLinkParserGroupPolicyTab() {
         current.map((row) => (row.group_id === groupId ? data.item : row)),
       )
     } catch (err) {
-      setItems(prev)
+      setItems((current) => current.map((row) => row.group_id === groupId ? prev : row))
       showToast('error', formatApiError(err, '保存失败'))
+      return false
     } finally {
       setSavingIds((s) => {
         const next = new Set(s)
@@ -143,11 +145,11 @@ export function DouyinLinkParserGroupPolicyTab() {
                         >
                           {item.enabled ? '已启用' : '已关闭'}
                         </span>
-                        <ToggleSwitch
+                        <ToggleSwitch immediate
                           checked={item.enabled}
                           disabled={!(item.editable ?? listAvailable)}
                           busy={saving}
-                          onChange={(checked) => void handleToggle(item.group_id, checked)}
+                          onChange={(checked) => handleToggle(item.group_id, checked)}
                         />
                       </div>
                     </td>
@@ -189,7 +191,8 @@ export function DouyinLinkParserUserPolicyTab() {
   const retryLoad = createRetryHandler(load, setLoading)
 
   const handleToggle = async (userId: string, enabled: boolean) => {
-    const prev = items
+    const prev = items.find((row) => row.user_id === userId)
+    if (!prev) return
     setItems((current) =>
       current.map((row) =>
         row.user_id === userId ? { ...row, enabled, customized: enabled } : row,
@@ -204,8 +207,9 @@ export function DouyinLinkParserUserPolicyTab() {
         current.map((row) => (row.user_id === userId ? data.item : row)),
       )
     } catch (err) {
-      setItems(prev)
+      setItems((current) => current.map((row) => row.user_id === userId ? prev : row))
       showToast('error', formatApiError(err, '保存失败'))
+      return false
     } finally {
       setSavingIds((s) => {
         const next = new Set(s)
@@ -266,11 +270,11 @@ export function DouyinLinkParserUserPolicyTab() {
                         >
                           {item.enabled ? '已启用' : '已关闭'}
                         </span>
-                        <ToggleSwitch
+                        <ToggleSwitch immediate
                           checked={item.enabled}
                           disabled={!(item.editable ?? listAvailable)}
                           busy={saving}
-                          onChange={(checked) => void handleToggle(item.user_id, checked)}
+                          onChange={(checked) => handleToggle(item.user_id, checked)}
                         />
                       </div>
                     </td>

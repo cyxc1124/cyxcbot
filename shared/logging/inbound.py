@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import TYPE_CHECKING
 
 from nonebot.log import logger
@@ -11,8 +12,12 @@ if TYPE_CHECKING:
     from loguru import Record
 
 
+_ONEBOT_REPLY_ERROR = "OneBot V11 | Error when getting message reply info:"
+
 # 只处理 NoneBot 适配器内带原始事件、连接地址或校验异常的日志。
 _ADAPTER_ERRORS = (
+    _ONEBOT_REPLY_ERROR,
+    "QQ | Error when getting message reply info:",
     "OneBot V11 | Bad url",
     "OneBot V11 | Error while setup websocket",
     "OneBot V11 | Event Parser Error",
@@ -25,6 +30,8 @@ _ADAPTER_ERRORS = (
     "QQ | Error while setup websocket",
     "QQ | Error while process data from websocket",
     "QQ | Error while receiving server hello event",
+    "QQ | Failed to get gateway info.",
+    "QQ | Failed to establish connection to QQ because of session start limit.",
     "QQ | Received unexpected payload while authenticating",
     "QQ | Received unexpected event while authenticating",
 )
@@ -70,6 +77,10 @@ def _keep_service_log(record: logging.LogRecord) -> bool:
     )
 
 
+def is_ignored_event(message: str) -> bool:
+    return message.startswith("Event ") and message.endswith(" is ignored")
+
+
 def is_matcher_dispatch(message: str) -> bool:
     return message.startswith("Event will be handled by Matcher(") or (
         message.startswith("Matcher(") and message.endswith(" running complete")
@@ -92,7 +103,16 @@ def _normalize_inbound(record: Record) -> None:
             if message.startswith(prefix):
                 # Pydantic 校验异常的正文也会包含输入，不能交给输出端再次格式化。
                 exc = record["exception"]
-                record["message"] = prefix + (f" ({exc.type.__name__})" if exc else "")
+                error_type = exc.type if exc else None
+                # OneBot 2.4.6 在 except 中只传入 repr(e)，此时还未异步入队。
+                if (
+                    prefix == _ONEBOT_REPLY_ERROR
+                    and (current := sys.exception()) is not None
+                ):
+                    error_type = type(current)
+                record["message"] = prefix + (
+                    f" ({error_type.__name__})" if error_type else ""
+                )
                 record["exception"] = None
                 return
 
@@ -118,13 +138,34 @@ def _normalize_inbound(record: Record) -> None:
     elif (
         source in ("nonebot.message", "nonebot.internal.matcher.matcher")
         and level.name == "INFO"
-        and is_matcher_dispatch(message)
+        and (
+            is_matcher_dispatch(message)
+            or (source == "nonebot.message" and is_ignored_event(message))
+        )
     ):
         target = logger.level("DEBUG")
     else:
         return
 
     level.name, level.no, level.icon = target.name, target.no, target.icon
+
+
+def _omit_qq_auth_error(record: Record) -> None:
+    # Webhook 首次获取身份及主动发送时，SDK 异常会跨过适配器，由 ASGI 或业务层记录。
+    exc = record["exception"]
+    if not exc:
+        return
+    tb = exc.traceback
+    while tb is not None:
+        frame = tb.tb_frame
+        if frame.f_globals.get("__name__") == "nonebot.adapters.qq.bot":
+            stage = frame.f_code.co_name
+            if stage in ("me", "get_access_token"):
+                label = "身份查询" if stage == "me" else "鉴权"
+                record["message"] = f"官方 QQ {label}失败 ({exc.type.__name__})"
+                record["exception"] = None
+                return
+        tb = tb.tb_next
 
 
 def install_inbound_log_policy() -> None:
@@ -142,6 +183,7 @@ def install_inbound_log_policy() -> None:
 
     def patch(record: Record) -> None:
         _normalize_inbound(record)
+        _omit_qq_auth_error(record)
         if previous is not None:
             previous(record)
 

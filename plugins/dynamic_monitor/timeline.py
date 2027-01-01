@@ -32,6 +32,7 @@ from shared.push.types import (
     PushEnqueueRequest,
     from_unix_timestamp,
 )
+from utils.bilibili_api.dynamic_api import dynamic_poll_failures
 from utils.bilibili_api.dynamic_models import DynamicItem
 
 from .check_logic import compute_first_baseline_last_id
@@ -426,11 +427,11 @@ class DynamicTimeline:
                             )
                 except StalePoll:
                     raise
-                except Exception:
+                except Exception as exc:
                     pin_ok = False
-                    logger.opt(exception=True).warning(
-                        "UP 主 {} 置顶变更未确认，重试前暂停旧轮次", uid
-                    )
+                    reason = f"置顶变更未确认 {type(exc).__name__}"
+                    if not dynamic_poll_failures.record(reason, exc.__traceback__):
+                        logger.warning("UP 主 {} {}，重试前暂停旧轮次", uid, reason)
             await self._capture_page(uid, generation, originals)
 
         result = await m.fetcher.fetch_user_dynamics(

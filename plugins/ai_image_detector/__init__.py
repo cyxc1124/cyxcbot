@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from time import monotonic
 
 import aiohttp
 from nonebot import on_message
@@ -44,6 +45,8 @@ __plugin_meta__ = PluginMetadata(
 
 COMMAND_ID = "ai_image_detect"
 _detection_lock = asyncio.Lock()
+_WARNING_INTERVAL = 60
+_last_warnings: dict[str | None, dict[str, float]] = {}
 _CACHED_NOTES = {
     False: "（同一图片此前已检测过，本次直接返回保存的结果。）",
     True: "（同一图片此前已检测过，本次返回管理员复核后的结果。）",
@@ -69,6 +72,27 @@ async def is_ai_image_command(bot: Bot, event: MessageEvent) -> bool:
 ai_image_command = on_message(rule=Rule(is_ai_image_command), priority=5, block=True)
 
 
+def _source_label(provider_id: str | None) -> str:
+    return "OpenAI 来源检测" if provider_id is None else f"视觉模型 id={provider_id}"
+
+
+def _warn_failure(provider_id: str | None, reason: str | None) -> None:
+    # 只记录本地分类和状态码，避免把上游返回、签名地址或密钥带入日志。
+    if reason is None:
+        return
+    warnings = _last_warnings.setdefault(provider_id, {})
+    now = monotonic()
+    if reason in warnings and now - warnings[reason] < _WARNING_INTERVAL:
+        return
+    warnings[reason] = now
+    logger.warning("AI 图片检测失败，{}，{}", _source_label(provider_id), reason)
+
+
+def _note_recovery(provider_id: str | None) -> None:
+    if _last_warnings.pop(provider_id, None):
+        logger.info("AI 图片检测已恢复，{}", _source_label(provider_id))
+
+
 async def _openai_outcome(
     data: bytes, media_type: str, snapshot: AppConfigSnapshot, kinds: frozenset[str]
 ) -> tuple[dict[str, dict] | None, str]:
@@ -76,19 +100,19 @@ async def _openai_outcome(
     if not kinds or not key:
         return None, ""
     try:
-        return (
-            await check_openai(
-                data, media_type, key, proxy=snapshot.ai_image_openai_proxy
-            ),
-            "",
+        result = await check_openai(
+            data, media_type, key, proxy=snapshot.ai_image_openai_proxy
         )
     except ImageDetectionError as exc:
+        _warn_failure(None, exc.log_reason)
         return None, str(exc)
     except Exception as exc:
         logger.opt(exception=RuntimeError(type(exc).__name__)).error(
             "OpenAI 图片来源检测失败"
         )
         return None, "OpenAI 检测失败，外部检测未完成。"
+    _note_recovery(None)
+    return result, ""
 
 
 async def _vision_outcome(
@@ -99,12 +123,14 @@ async def _vision_outcome(
             provider, image, proxy=snapshot.proxy(provider.proxy_id)
         )
     except VisionAPIError as exc:
+        _warn_failure(provider.id, exc.log_reason)
         return VisionResult(provider.name, error=exc.message)
     except Exception as exc:
         logger.opt(exception=RuntimeError(type(exc).__name__)).error(
             "视觉模型「{}」检测失败", provider.name
         )
         return VisionResult(provider.name, error="检测失败，本次未完成。")
+    _note_recovery(provider.id)
     return VisionResult(
         provider.name, verdict.verdict, verdict.confidence, verdict.reason
     )
@@ -157,7 +183,7 @@ async def _remember(
         logger.opt(exception=True).warning("保存 AI 图片检测缓存失败")
 
 
-async def _apply_cache_limit(snapshot: AppConfigSnapshot) -> None:
+async def _apply_cache_limit(snapshot: AppConfigSnapshot) -> bool:
     # 调低上限后立即清理，不必等下一次保存新结果。
     try:
         async with cache_state.write_lock:
@@ -166,6 +192,8 @@ async def _apply_cache_limit(snapshot: AppConfigSnapshot) -> None:
             await prune(snapshot.ai_image_cache_max_entries)
     except Exception:
         logger.opt(exception=True).warning("按上限清理 AI 图片检测缓存失败")
+        return False
+    return True
 
 
 def _register_config_reload() -> None:
@@ -180,6 +208,10 @@ _register_config_reload()
 
 async def detect_quoted_image(bot: Bot, event: MessageEvent) -> str:
     snapshot = get_config_service().get_snapshot()
+    if _last_warnings:
+        configured = {provider.id for provider in snapshot.ai_image_vision_providers}
+        for removed in _last_warnings.keys() - configured - {None}:
+            del _last_warnings[removed]
     generation = cache_state.generation
     openai_kinds = frozenset(
         kind

@@ -53,7 +53,7 @@ OneBot 心跳明确报告账号离线或不可用时，该实例暂停推送。�
 
 在 Web Admin 提交表单时，若必填项为空、长度不符或数值越界，页面会在对应字段下方显示提示并聚焦第一处错误。修正后可直接重新提交。
 
-编辑配置后切换页面，若有未保存的修改，Web Admin 会先询问是否放弃。选择「继续编辑」可保留输入。立即保存的开关仍按原方式生效。详见[未保存的修改](docs/docs/web-admin/pages.md#未保存的修改)。
+Web Admin 的手动保存区会标出「有未保存修改」。可在长表单底部保存或放弃当前修改，保存失败时保留输入和错误提示。离开页面前仍会确认。即时开关单独显示保存结果。返回列表时会恢复本次登录中使用的筛选、页码和位置。详见[未保存的修改](docs/docs/web-admin/pages.md#未保存的修改)。
 
 在 Web Admin 的 B 站动态、直播或 X 推文订阅列表和详情中都可点击「删除」。在弹框中核对 UP 主 UID、直播间房间号或 X 用户名及推送范围后，点击「确认删除」。
 
@@ -124,7 +124,7 @@ Windows 包在 [Releases](https://github.com/cyxc1124/cyxcbot/releases) 下载 `
 |------|------|
 | `HOST`、`PORT` | 机器人监听地址和端口，供 OneBot 与官方 Webhook 使用（`env.example`：`0.0.0.0`、`8080`） |
 | `COMMAND_START`、`COMMAND_SEP` | 命令前缀与分隔符（`env.example`：`["/"]`、`["."]`） |
-| `WEB_HOST`、`WEB_PORT` | Web Admin 监听地址和端口（默认 `0.0.0.0`、`8081`） |
+| `WEB_HOST`、`WEB_PORT` | Web Admin 监听地址和端口（默认 `0.0.0.0`、`8081`）。成功监听后才记录面板已启动。端口被占用时面板启动失败，机器人继续运行 |
 | `WEB_ADMIN_ENABLED` | 设为 `false` 可禁用 Web Admin 及其日志广播和历史缓冲 |
 | `WEB_SECRET_KEY` | 登录签名与敏感配置加密密钥；使用 Web Admin 时必填，至少 32 个字符 |
 | `WEB_PUBLIC_ORIGIN` | 反向代理改写 Host 时，填写浏览器访问的源，如 `https://bot.example.com` |

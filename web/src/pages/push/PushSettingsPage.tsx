@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import type { PushSettingsValues } from '../../api/types'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
@@ -34,7 +35,7 @@ export function PushSettingsPage() {
   const saveLabel = editor.retry
     ? editor.reloading ? '重试重新加载' : '重试原请求'
     : pending ? cancelLabel : conflict === 'confirm' ? '确认覆盖并保存' : '保存设置'
-  const saveDisabled = busy || (!(pending && !editor.retry) && (conflict === 'read' || !!loadError))
+  const saveDisabled = busy || (!pending && !editor.dirty && !conflict) || (!(pending && !editor.retry) && (conflict === 'read' || !!loadError))
 
   return (
     <div className="max-w-4xl space-y-5">
@@ -207,16 +208,26 @@ export function PushSettingsPage() {
           </p>
         )}
 
-        <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-border pt-4">
+        <SaveActions
+          sticky
+          dirty={editor.dirty}
+          busy={busy}
+          onDiscard={!pending && !conflict ? editor.discard : undefined}
+        >
           {!pending && conflict && conflict !== 'read' && (
             <button type="button" className="btn-secondary" disabled={busy || !!loadError} onClick={editor.discard}>
-              采用已保存值
+              放弃修改并采用已保存值
+            </button>
+          )}
+          {!pending && conflict && (
+            <button type="button" className="btn-secondary" disabled={busy} onClick={editor.verify}>
+              保留当前草稿并核实
             </button>
           )}
           <button type="submit" className="settings-save" disabled={saveDisabled}>
             {busy ? '处理中…' : saveLabel}
           </button>
-        </div>
+        </SaveActions>
       </form>
     </div>
   )

@@ -1,3 +1,4 @@
+import { ListSession } from './ListSession'
 import { useState, useEffect, useRef } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
@@ -65,8 +66,6 @@ export function Layout() {
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() =>
     expandActiveSection(loadCollapsedSections(), location.pathname),
   )
-
-  useEffect(() => { window.scrollTo(0, 0) }, [location.pathname])
 
   useEffect(() => {
     if (!sidebarOpen) return
@@ -434,7 +433,9 @@ export function Layout() {
         </header>
 
         <main className="mx-auto w-full max-w-[1650px] min-w-0 flex-1 px-[var(--shell-px)] pt-5 pb-8">
-          <LazyRouteOutlet />
+          <ListSession key={user?.username}>
+            <LazyRouteOutlet />
+          </ListSession>
         </main>
         <AppFooter />
       </div>

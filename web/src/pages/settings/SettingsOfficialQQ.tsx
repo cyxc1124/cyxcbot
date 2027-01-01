@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { patchSettings } from '../../api/client'
@@ -22,16 +23,27 @@ export function SettingsOfficialQQPage() {
   const currentAppId = settings?.official_qq?.app_id ?? ''
   const useWebsocket = websocketDraft ?? settings?.official_qq?.use_websocket ?? false
 
+  const [saveError, setSaveError] = useState('')
+  const dirty = (appId.trim() !== '' && appId.trim() !== currentAppId) ||
+    secret.trim() !== '' || useWebsocket !== (settings?.official_qq?.use_websocket ?? false)
+  const discard = () => {
+    setAppId('')
+    setSecret('')
+    setWebsocketDraft(null)
+    setSaveError('')
+  }
+
   const handleSave = async () => {
     const nextAppId = appId.trim() || currentAppId
     if (!nextAppId) {
-      showToast('error', '请填写 AppID')
+      setSaveError('请填写 AppID')
       return
     }
     if (!configured && !secret.trim()) {
-      showToast('error', '请填写 AppSecret')
+      setSaveError('请填写 AppSecret')
       return
     }
+    setSaveError('')
     setSaving(true)
     try {
       const payload: Parameters<typeof patchSettings>[0] = {
@@ -50,7 +62,7 @@ export function SettingsOfficialQQPage() {
       showToast('success', useWebsocket ? '设置已保存，将尝试旧版 WebSocket 连接' : '设置已保存，等待官方 Webhook 回调')
       await load()
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -78,10 +90,7 @@ export function SettingsOfficialQQPage() {
 
   return (
     <div className="space-y-5">
-      <UnsavedChanges when={
-        (appId.trim() !== '' && appId.trim() !== currentAppId) ||
-        secret.trim() !== '' || useWebsocket !== (settings?.official_qq?.use_websocket ?? false)
-      } />
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
           <div>
@@ -141,7 +150,7 @@ export function SettingsOfficialQQPage() {
               className="input w-full font-mono text-sm"
               placeholder={currentAppId || '开放平台 AppID'}
               value={appId}
-              disabled={formDisabled || saving}
+              disabled={formDisabled || saving || clearing}
               onChange={(e) => setAppId(e.target.value)}
               autoComplete="off"
             />
@@ -157,7 +166,7 @@ export function SettingsOfficialQQPage() {
               className="input w-full font-mono text-sm"
               placeholder={configured ? '已配置，留空则不修改' : '开放平台 AppSecret'}
               value={secret}
-              disabled={formDisabled || saving}
+              disabled={formDisabled || saving || clearing}
               onChange={(e) => setSecret(e.target.value)}
               autoComplete="new-password"
             />
@@ -167,7 +176,7 @@ export function SettingsOfficialQQPage() {
         <ChoiceCardGroup
           label="事件接入方式"
           value={useWebsocket ? 'websocket' : 'webhook'}
-          disabled={formDisabled || saving}
+          disabled={formDisabled || saving || clearing}
           onChange={(value) => setWebsocketDraft(value === 'websocket')}
           options={[
             { value: 'webhook', label: 'Webhook（推荐）', description: '通过公网 HTTPS 接收事件回调。', icon: <Icon name="cloud" className="size-4" /> },
@@ -175,11 +184,11 @@ export function SettingsOfficialQQPage() {
           ]}
         />
 
-        <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
+        <SaveActions sticky dirty={dirty} busy={saving || clearing} error={saveError} onDiscard={discard}>
           <button
             type="button"
             className="btn-primary"
-            disabled={formDisabled || saving}
+            disabled={formDisabled || saving || clearing || !dirty}
             onClick={() => void handleSave()}
           >
             {saving ? '保存中…' : '保存设置'}
@@ -188,13 +197,13 @@ export function SettingsOfficialQQPage() {
             <button
               type="button"
               className="btn-danger"
-              disabled={formDisabled || clearing}
+              disabled={formDisabled || saving || clearing}
               onClick={() => setShowClearConfirm(true)}
             >
               {clearing ? '清除中…' : '清除凭证'}
             </button>
           )}
-        </div>
+        </SaveActions>
       </div>
 
       <section className="card space-y-2">

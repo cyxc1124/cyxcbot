@@ -91,15 +91,20 @@ async def _execute_and_reply(
         )
     except RconAuthError:
         logger.warning("Rust RCON 认证失败: binding={}", binding.id)
-        await rust_rcon_cmd.finish("RCON 认证失败，请检查 Web Admin 中的密码配置")
+        reply = "RCON 认证失败，请检查 Web Admin 中的密码配置"
     except RconError:
         logger.warning("Rust RCON 失败: binding={}", binding.id)
-        await rust_rcon_cmd.finish("RCON 执行失败，请检查绑定配置或稍后重试")
-    except Exception:
-        logger.opt(exception=True).error("Rust RCON 未预期错误: binding={}", binding.id)
-        await rust_rcon_cmd.finish("RCON 执行失败，请稍后重试")
+        reply = "RCON 执行失败，请检查绑定配置或稍后重试"
+    except Exception as exc:
+        logger.error(
+            "Rust RCON 未预期错误: binding={} type={}", binding.id, type(exc).__name__
+        )
+        reply = "RCON 执行失败，请稍后重试"
+    else:
+        reply = safe_text_message(f"[{label}]\n{result}")
 
-    await rust_rcon_cmd.finish(safe_text_message(f"[{label}]\n{result}"))
+    # 先退出异常处理，避免 QQ 回复失败时把带密码的 WebRCON 地址串进异常链。
+    await rust_rcon_cmd.finish(reply)
 
 
 async def _handle_custom_command(

@@ -17,9 +17,10 @@ from nonebot.log import logger
 from shared.config.service import get_config_service
 from shared.monitor.background_task import spawn_background_task
 from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
-from shared.monitor.check_cycle import CheckCycleLogger
+from shared.monitor.check_cycle import CheckCycleLogger, CheckFailure
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
+from shared.monitor.startup import cleanup_monitor, log_monitor_failure
 from shared.notify.delivery import (
     DeliveryCapture,
     DeliveryJournal,
@@ -31,6 +32,7 @@ from shared.push.dispatcher import PushDispatcher, get_push_dispatcher
 from shared.push.execution import can_prepare_push
 from shared.push.types import PLUGIN_DYNAMIC_MONITOR
 from utils.bilibili_api import DynamicFetcher
+from utils.bilibili_api.dynamic_api import dynamic_poll_failures
 from utils.screenshot import (
     close_screenshot_service,
     get_dynamic_screenshot,
@@ -78,8 +80,9 @@ async def sync_from_config_reload(snapshot) -> None:
     await dynamic_monitor_instance.reload_config()
 
 
-async def _on_config_reload(snapshot):
+async def _on_config_reload(snapshot) -> bool:
     await sync_from_config_reload(snapshot)
+    return not snapshot.dynamic_monitor_mapping or dynamic_monitor_instance is not None
 
 
 def _ensure_config_reload_registered() -> None:
@@ -94,6 +97,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
     _monitor_label = "动态监控"
     _delivery_task_name = "动态投递"
+    _recheck_failures = dynamic_poll_failures
 
     def __init__(self, config: Config, *, dispatcher: PushDispatcher | None = None):
         super().__init__()
@@ -156,7 +160,14 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     async def _check_target(self, target_id: str) -> bool | None:
         if self._timeline is None or self._stopped:
             return False
-        return await self._check_user_dynamic(target_id)
+        return await self._poll_for_summary(target_id)
+
+    async def _poll_for_summary(self, uid: str) -> bool | None:
+        with dynamic_poll_failures.collect() as poll:
+            result = await self._check_user_dynamic(uid)
+        if result is False and poll.reason:
+            raise CheckFailure(poll.reason, poll.traceback)
+        return result
 
     def _remove_uid(self, uid: str) -> None:
         """从运行时状态中移除不再配置的 UP 主。"""
@@ -172,10 +183,31 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self._pending_targets.pop(key, None)
 
     async def _init_new_uids(self, uids: List[str]) -> None:
-        results = await run_with_concurrency(uids, self._check_user_dynamic)
+        generation = {uid: self._check_generation.get(uid, 0) for uid in uids}
+        cycle = CheckCycleLogger("动态监控初始化")
+
+        async def initialize(uid: str):
+            if self._stopped or not self._check_still_valid(uid, generation[uid]):
+                return False
+            return await self._poll_for_summary(uid)
+
+        results = await run_with_concurrency(uids, initialize)
         for uid, result in zip(uids, results):
-            if isinstance(result, BaseException):
-                logger.opt(exception=result).error("初始化UP主 {} 动态监控失败", uid)
+            if self._stopped or not self._check_still_valid(uid, generation[uid]):
+                logger.debug("动态监控初始化已失效，忽略 UP 主 {} 的结果", uid)
+            elif isinstance(result, CheckFailure):
+                cycle.record_error(uid, result)
+            elif isinstance(result, BaseException):
+                cycle.record_error(
+                    uid, CheckFailure(type(result).__name__, result.__traceback__)
+                )
+            elif result is None:
+                cycle.record_deferred()
+            elif result is False:
+                cycle.record_error(uid, CheckFailure("采集未完成"))
+            else:
+                cycle.record_success()
+        cycle.emit_summary()
 
     async def drain_reload_tasks(self) -> None:
         """等待热重载触发的后台初始化完成。"""
@@ -226,8 +258,8 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self.config.enable_screenshot
             and getattr(self.config, "image_mode", "screenshot") == "screenshot"
         ):
-            await init_screenshot_service()
-            logger.info("动态截图服务已启动")
+            if not await init_screenshot_service():
+                logger.info("动态网页截图暂不可用，生成图片时将重试")
         else:
             logger.info("动态网页截图未启用，图片模式={}", self.config.image_mode)
 
@@ -385,7 +417,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             self.sender.templates = self.config.message_templates
 
         logger.info(
-            "动态监控配置已热重载: {} 个UP主, 间隔 {}秒, 模式={}, 截图={}",
+            "动态监控配置已热重载: {} 个UP主, 间隔 {}秒, 模式={}, 动态图片配置={}",
             len(self.config.dynamic_monitor_mapping),
             self.config.monitor_interval,
             "分散检查" if self.config.use_stagger_poll else "批量检查",
@@ -396,53 +428,51 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         """启动监控 - 使用APScheduler定时任务"""
         self._stopped = False
         await self.init_resources()
+        self._schedule_poll_job()
         self.is_running = True
-
         logger.info(
             "UP主动态监控已启动，{}模式，目标周期: {}秒",
             "分散检查" if self.config.use_stagger_poll else "批量检查",
             self.config.monitor_interval,
         )
 
-        self._schedule_poll_job()
-        logger.info("动态监控定时任务已添加到调度器")
+    async def _cleanup_resources(self) -> bool:
+        steps = []
+        if self.session and not self.session.closed:
+            steps.append(("关闭动态监控会话失败", self.session.close))
+        if (
+            self.config.enable_screenshot
+            and getattr(self.config, "image_mode", "screenshot") == "screenshot"
+        ):
+            steps.append(("关闭动态截图服务失败", close_screenshot_service))
+        return await cleanup_monitor(*steps)
 
-    async def _cleanup_resources(self):
-        """清理资源"""
-        try:
-            if self.session and not self.session.closed:
-                await self.session.close()
-            if (
-                self.config.enable_screenshot
-                and getattr(self.config, "image_mode", "screenshot") == "screenshot"
-            ):
-                await close_screenshot_service()
-        except Exception:
-            logger.opt(exception=True).warning("清理资源时出错")
-
-    async def stop_monitoring(self):
+    async def stop_monitoring(self) -> bool:
         """停止监控"""
-        logger.info("正在停止UP主动态监控...")
         self.is_running = False
         self._stopped = True
-        if (
-            self._handler is not None
-            and self.dispatcher.get_handler(PLUGIN_DYNAMIC_MONITOR) is self._handler
-        ):
-            self.dispatcher.unregister_handler(PLUGIN_DYNAMIC_MONITOR)
-        for task in list(self._poll_tasks):
-            task.cancel()
-        await asyncio.gather(*list(self._poll_tasks), return_exceptions=True)
 
-        remove_poll_job()
-        await self._cancel_reload_tasks()
+        def unregister():
+            if (
+                self._handler is not None
+                and self.dispatcher.get_handler(PLUGIN_DYNAMIC_MONITOR) is self._handler
+            ):
+                self.dispatcher.unregister_handler(PLUGIN_DYNAMIC_MONITOR)
 
-        # 等待后台投递完成后再关闭 session/截图服务，避免慢投递被中断后游标不前进
-        await self._drain_pending_deliveries()
+        async def cancel_polls():
+            for task in list(self._poll_tasks):
+                task.cancel()
+            await asyncio.gather(*list(self._poll_tasks), return_exceptions=True)
 
-        # 清理资源
-        await self._cleanup_resources()
-        logger.info("UP主动态监控已完全停止")
+        # 后台投递须在关闭会话和截图服务前排空，避免慢投递被中断。
+        return await cleanup_monitor(
+            ("注销动态推送处理器失败", unregister),
+            ("取消动态轮询失败", cancel_polls),
+            ("移除动态监控定时任务失败", remove_poll_job),
+            ("取消动态热重载任务失败", self._cancel_reload_tasks),
+            ("等待动态投递完成时出错", self._drain_pending_deliveries),
+            ("清理动态监控资源失败", self._cleanup_resources),
+        )
 
     async def _check_user_dynamic(self, uid: str) -> bool | None:
         if self._stopped:
@@ -469,10 +499,11 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             raise
         except StalePoll:
             return False
-        except Exception:
-            logger.opt(exception=True).warning(
-                "UP 主 {} 采集未完成，保留未提交的进度", uid
-            )
+        except Exception as exc:
+            if not dynamic_poll_failures.record(type(exc).__name__, exc.__traceback__):
+                logger.warning(
+                    "UP 主 {} 采集未完成，保留未提交的进度: {}", uid, type(exc).__name__
+                )
             return False
         finally:
             self._poll_tasks.discard(task)
@@ -758,15 +789,17 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     ) = await get_dynamic_screenshot(
                         dynamic.id, is_article=dynamic.is_article
                     )
-                    if screenshot_error:
-                        logger.warning(
-                            "获取动态{}截图失败: {}", dynamic.id, screenshot_error
-                        )
-                    elif page_url and dynamic.url.startswith("https://t.bilibili.com/"):
+                    if (
+                        not screenshot_error
+                        and page_url
+                        and dynamic.url.startswith("https://t.bilibili.com/")
+                    ):
                         dynamic.url = page_url
                     return screenshot_image
-                except Exception:
-                    logger.opt(exception=True).warning("动态图片生成异常")
+                except Exception as exc:
+                    logger.warning(
+                        "动态 {} 图片生成异常: {}", dynamic.id, type(exc).__name__
+                    )
                     return None
 
     async def _resolve_author_name(self, dynamic) -> str:
@@ -1064,7 +1097,7 @@ async def start_dynamic_monitor():
 
         if dynamic_monitor_instance is not None:
             if dynamic_monitor_instance.is_running:
-                logger.warning("动态监控已在运行中")
+                logger.debug("动态监控已在运行中")
                 return
             dynamic_monitor_instance = None
 
@@ -1072,7 +1105,7 @@ async def start_dynamic_monitor():
 
         # 检查是否有配置的用户
         if not config.dynamic_monitor_mapping:
-            logger.warning("未配置任何UP主动态监控，跳过启动")
+            logger.debug("未配置任何UP主动态监控，跳过启动")
             return
 
         group_count = sum(
@@ -1089,6 +1122,7 @@ async def start_dynamic_monitor():
             config.monitor_interval,
         )
 
+        cancelled = None
         try:
             # 创建监控实例
             dynamic_monitor_instance = DynamicMonitor(
@@ -1097,14 +1131,24 @@ async def start_dynamic_monitor():
 
             # 启动监控（会添加APScheduler定时任务）
             await dynamic_monitor_instance.start_monitoring()
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception as exc:
+            log_monitor_failure("启动动态监控失败", exc)
+        else:
+            return
 
-            logger.info("UP主动态监控已启动")
-
-        except Exception:
-            logger.opt(exception=True).error("启动动态监控失败")
-            failed, dynamic_monitor_instance = dynamic_monitor_instance, None
-            if failed is not None:
+        # 退出异常处理块后再清理，防止次生异常携带原始启动错误。
+        failed, dynamic_monitor_instance = dynamic_monitor_instance, None
+        if failed is not None:
+            try:
                 await failed.stop_monitoring()
+            except Exception as exc:
+                log_monitor_failure(
+                    "动态监控启动失败后清理资源出错", exc, level="WARNING"
+                )
+        if cancelled is not None:
+            raise cancelled
 
 
 async def stop_dynamic_monitor():
@@ -1115,15 +1159,11 @@ async def stop_dynamic_monitor():
         if not dynamic_monitor_instance:
             return
 
-        logger.info("正在停止动态监控...")
-
         try:
-            # 停止监控实例（会移除APScheduler定时任务并清理资源）
-            await dynamic_monitor_instance.stop_monitoring()
-            dynamic_monitor_instance = None
-            logger.info("动态监控已完全停止")
-
-        except Exception:
-            logger.opt(exception=True).error("停止动态监控时出错")
-            # 即使出错也要清理资源
-            dynamic_monitor_instance = None
+            complete = await dynamic_monitor_instance.stop_monitoring()
+        except Exception as exc:
+            log_monitor_failure("停止动态监控时出错", exc)
+        else:
+            if complete is not False:
+                logger.info("动态监控已停止")
+        dynamic_monitor_instance = None

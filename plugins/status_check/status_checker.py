@@ -69,18 +69,17 @@ async def handle_status_command(bot: Bot, event: Event):
         return
 
     try:
-        # 构建状态信息
         status_info = await get_bot_status()
-        await send_matcher_reply(status_cmd, bot, event, status_info)
-
-    except FinishedException:
-        # FinishedException是NoneBot内部异常，用于结束处理器，不应该处理
-        raise
     except Exception:
         logger.opt(exception=True).error("获取机器人状态失败")
-        await send_matcher_reply(
-            status_cmd, bot, event, "❌ 获取状态信息失败，请稍后重试"
-        )
+        status_info = "❌ 获取状态信息失败，请稍后重试"
+
+    try:
+        await send_matcher_reply(status_cmd, bot, event, status_info)
+    except FinishedException:
+        raise
+    except Exception as exc:
+        logger.error("回复机器人状态失败: {}", type(exc).__name__)
 
 
 async def get_bot_status() -> str:

@@ -29,9 +29,11 @@ from shared.adapter.outbound import (
     send_event_message,
 )
 from shared.adapter.qq_errors import LoggedQQApiError
+from shared.config.link_parser_policy import has_enabled_parser_session
 from shared.config.service import get_config_service
 from shared.config.shared_media import chmod_shared_media_file, ensure_shared_media_dir
 from shared.config.x_link_parser_policy import resolve_x_link_parser_policy
+from shared.onebot.diagnostics import api_error, unconfirmed_segment
 from utils.x_api import XApiClient, create_session, extract_x_tweet_ids, extract_x_urls
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
 
@@ -56,6 +58,22 @@ private_x_link_parser = on_message(priority=4, block=False)
 _PIPELINE_LIMIT = 2
 _PIPELINE_SEM = asyncio.Semaphore(_PIPELINE_LIMIT)
 _SEND_SEM = asyncio.Semaphore(1)
+
+
+_missing_bearer_reported = False
+
+
+def _check_bearer(config: Config) -> bool:
+    global _missing_bearer_reported
+    if config.x_api_bearer:
+        _missing_bearer_reported = False
+        return True
+    if not _missing_bearer_reported:
+        _missing_bearer_reported = True
+        logger.warning(
+            "X 链接解析：未配置 Bearer Token，跳过解析。请在「X → 账号与代理」配置"
+        )
+    return False
 
 
 async def _handle_x_link_message(bot: Bot, event: Event) -> None:
@@ -89,8 +107,7 @@ async def _handle_x_link_message(bot: Bot, event: Event) -> None:
     if not urls:
         return
 
-    if not config.x_api_bearer:
-        logger.warning("X 链接解析：未配置 Bearer Token，跳过")
+    if not _check_bearer(config):
         return
 
     logger.debug("X 链接解析：匹配链接 user={} count={}", user_id, len(urls))
@@ -163,14 +180,12 @@ async def _fetch_and_reply(
                     await send_event_message(bot, event, batch) for batch in batches
                 ]
 
-            if not send_results or not all(
-                is_onebot_send_success(item) for item in send_results
-            ):
+            problem = unconfirmed_segment(send_results, is_onebot_send_success)
+            if problem:
                 logger.warning(
-                    "X 链接解析发送未确认成功 user={} tweet_id={} results={!r}",
-                    user_id,
-                    tweet_id,
-                    send_results,
+                    "X 链接解析发送未确认成功 target={} {}",
+                    "group" if is_group_event(event) else "private",
+                    problem,
                 )
                 continue
 
@@ -178,35 +193,31 @@ async def _fetch_and_reply(
                 f"group={group_id_of(event)}" if is_group_event(event) else "private"
             )
             logger.info(
-                "已回复 X 链接解析: user={}, tweet_id={}, message_ids={}, {}",
+                "已回复 X 链接解析: user={}, tweet_id={}, batches={}, {}",
                 user_id,
                 tweet_id,
-                [_message_id_of(item) for item in send_results],
+                len(send_results),
                 reply_scope,
             )
-    except LoggedQQApiError, OfficialReplyLimitError:
+    except LoggedQQApiError:
+        return
+    except OfficialReplyLimitError:
         logger.warning("X 链接解析：官方消息未完成 user={}", user_id)
     except ActionFailed as exc:
-        detail = str(
-            getattr(exc, "wording", None) or getattr(exc, "message", None) or exc
-        )
         logger.warning(
-            "X 链接解析发送失败 user={} retcode={} detail={!r}",
-            user_id,
-            getattr(exc, "retcode", None),
-            detail[:200],
+            "X 链接解析发送失败 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
         )
-    except Exception:
-        logger.opt(exception=True).error("X 链接解析处理异常")
+    except Exception as exc:
+        logger.error(
+            "X 链接解析处理异常 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
+        )
     finally:
         cleanup_media_files(downloaded)
         await session.close()
-
-
-def _message_id_of(send_result: object) -> object:
-    if isinstance(send_result, dict):
-        return send_result.get("message_id")
-    return getattr(send_result, "message_id", send_result)
 
 
 @group_x_link_parser.handle()
@@ -226,6 +237,8 @@ async def handle_private_x_link(bot: Bot, event: Event):
 async def _on_config_reload(_snapshot) -> None:
     reload_config()
     config = get_config()
+    if config.x_api_bearer:
+        _check_bearer(config)
     logger.info(
         "X 链接解析: 配置已热重载, Bearer={}",
         "已配置" if config.x_api_bearer else "未配置",
@@ -245,7 +258,14 @@ driver = get_driver()
 @driver.on_startup
 async def _x_link_parser_startup() -> None:
     _register_config_reload()
+    snapshot = get_config_service().get_snapshot()
+    if not has_enabled_parser_session(
+        snapshot,
+        snapshot.x_link_parser_group_policies,
+        snapshot.x_link_parser_user_policies,
+    ):
+        logger.debug("X链接解析：没有启用的会话")
+        return
     config = get_config()
     logger.info("X 链接解析插件已就绪")
-    if not config.x_api_bearer:
-        logger.warning("X 链接解析: 未配置 Bearer Token；请在设置 → X 账号中配置")
+    _check_bearer(config)

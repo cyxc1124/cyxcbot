@@ -1,3 +1,4 @@
+import { SaveActions } from './SaveActions'
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { ApiClientError, putPassword } from '../api/client'
 import { useToast } from '../contexts/ToastContext'
@@ -22,6 +23,13 @@ export function ChangePasswordDialog({ username, onClose }: { username: string; 
     return () => { document.body.style.overflow = previousOverflow }
   }, [])
 
+  const dirty = Boolean(currentPassword || newPassword || confirm)
+  const discard = () => {
+    setCurrentPassword('')
+    setNewPassword('')
+    setConfirm('')
+    setError('')
+  }
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
     if (loading) return
@@ -108,10 +116,10 @@ export function ChangePasswordDialog({ username, onClose }: { username: string; 
             {error}
           </p>
         )}
-        <div className="flex justify-end gap-2.5 pt-2">
+        <SaveActions dirty={dirty} busy={loading} onDiscard={discard}>
           <button type="button" className="btn-secondary" disabled={loading} onClick={() => dialogRef.current?.close()}>取消</button>
-          <button type="submit" className="btn-primary" disabled={loading}>{loading ? '保存中…' : '保存密码'}</button>
-        </div>
+          <button type="submit" className="btn-primary" disabled={loading || !dirty}>{loading ? '保存中…' : '保存密码'}</button>
+        </SaveActions>
       </ValidatedForm>
     </dialog>
   )

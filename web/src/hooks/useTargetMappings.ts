@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
+  ApiClientError,
   createDynamicTarget,
   createLiveTarget,
   createXTarget,
@@ -38,10 +39,17 @@ interface UseTargetMappingsOptions {
   onTargetsChanged?: (completed: string) => Promise<boolean>
 }
 
+// 已有来源占用同一标识也会返回 409。此时修正输入即可，无需替换草稿。
+function isVersionConflict(error: unknown) {
+  return error instanceof ApiClientError && error.status === 409 &&
+    !['UID already exists', 'Room already exists', 'Username already exists'].includes(error.message)
+}
+
 interface PendingDelete {
   target: SubscriptionTarget
   loading?: boolean
   error?: string
+  conflict?: boolean
 }
 
 async function fetchTargets(type: TargetType) {
@@ -71,12 +79,14 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     setTargets((rows) => applySavedRow(rows, saved))
   }
 
+  const [saveError, setSaveError] = useState('')
+  const [conflict, setConflict] = useState<'prompt' | 'kept' | null>(null)
   const latestLoad = useRef(0)
   const load = useCallback(async (completed?: string) => {
     const request = ++latestLoad.current
     try {
       const [g, f, items] = await Promise.all([getGroups(), getFriends(), fetchTargets(type)])
-      if (request !== latestLoad.current) return false
+      if (request !== latestLoad.current) return null
       setGroups(g)
       setFriends(f)
       setTargets(items)
@@ -85,12 +95,12 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
         return prev
       })
       setListFailure(null)
-      return true
+      return items
     } catch (err) {
       if (request === latestLoad.current) {
         setListFailure({ completed, detail: formatApiError(err, '加载失败') })
       }
-      return false
+      return null
     } finally {
       if (request === latestLoad.current) setLoading(false)
     }
@@ -104,11 +114,11 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   const refreshAfterWrite = async (completed: string, refreshStatus = true) => {
     // 新写入已完成，旧错误条上的重试不能再接管本次刷新。
     setListFailure(null)
-    const [listOK, statusOK] = await Promise.all([
+    const [rows, statusOK] = await Promise.all([
       load(completed),
       refreshStatus && onTargetsChanged ? onTargetsChanged(completed) : true,
     ])
-    if (listOK && statusOK) showToast('success', completed)
+    if (rows && statusOK) showToast('success', completed)
   }
 
   const loadList = useCallback(async () => { await load() }, [load])
@@ -123,6 +133,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   const editorVersion = useRef(0)
   const resetForm = useCallback(() => {
     editorVersion.current++
+    setSaveError('')
+    setConflict(null)
     setSaving(false)
     setShowForm(false)
     setEditingTarget(null)
@@ -138,6 +150,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   const openEdit = useCallback(
     (target: SubscriptionTarget) => {
       editorVersion.current++
+      setSaveError('')
+      setConflict(null)
       setSaving(false)
       setEditingTarget(target)
       setSelectedId(target.id)
@@ -157,16 +171,46 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     setSelectedId(null)
   }, [resetForm])
 
+  const original = editingTarget ? formFromTarget(editingTarget, type) : emptyForm(type)
+  const dirty = showForm && targetFormChanged(form, original)
+  const discard = () => {
+    setForm(original)
+    setSaveError('')
+    setConflict(null)
+  }
+
+  const reloadEdit = async () => {
+    if (!editingTarget || saving) return
+    const version = editorVersion.current
+    setSaving(true)
+    const rows = await load()
+    if (version !== editorVersion.current) return
+    setSaving(false)
+    if (!rows) {
+      setSaveError('重新读取订阅失败，已保留当前草稿。')
+      return
+    }
+    const current = rows.find(row => row.id === editingTarget.id && row.created_at === editingTarget.created_at)
+    if (!current) {
+      setSaveError('原订阅已删除或重建。已保留当前草稿，请核对后再新建订阅。')
+      return
+    }
+    openEdit(current)
+  }
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (saving) return
+    if (saving || !dirty) return
+    setSaveError('')
+    setConflict(null)
+
     const submittedVersion = editorVersion.current
     let saved: SubscriptionTarget
     setSaving(true)
     try {
       const idValue = form.id.trim()
       if (!idValue || (form.group_ids.length === 0 && form.user_ids.length === 0)) {
-        showToast('error', `请填写${idLabel}并选择至少一个群组或好友`)
+        setSaveError(`请填写${idLabel}并选择至少一个群组或好友`)
         return
       }
 
@@ -198,7 +242,10 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
         resetForm()
       }
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      if (submittedVersion === editorVersion.current) {
+        setSaveError(formatApiError(err, '保存失败'))
+        if (editingTarget && isVersionConflict(err)) setConflict('prompt')
+      }
       return
     } finally {
       if (submittedVersion === editorVersion.current) setSaving(false)
@@ -211,6 +258,11 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const handleDelete = async () => {
     if (!pendingDelete || pendingDelete.loading) return
+    if (pendingDelete.conflict) {
+      setPendingDelete(null)
+      await load()
+      return
+    }
     const { target } = pendingDelete
     setPendingDelete({ target, loading: true })
     try {
@@ -222,7 +274,10 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
         await deleteLiveTarget(target)
       }
     } catch (err) {
-      setPendingDelete({ target, error: formatApiError(err, '删除失败') })
+      setPendingDelete({
+        target, error: formatApiError(err, '删除失败'),
+        conflict: isVersionConflict(err),
+      })
       return
     }
 
@@ -237,13 +292,16 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     action: 'enabled' | 'at_all' | 'refresh',
     write: () => Promise<SubscriptionTarget>,
   ) => {
-    if (pendingWrites.has(target.id)) return
+    if (pendingWrites.has(target.id)) return false
     setPendingWrites((pending) => new Map(pending).set(target.id, action === 'refresh' ? 'refresh' : 'toggle'))
     try {
       applySaved(await write())
     } catch (err) {
       showToast('error', formatApiError(err, action === 'refresh' ? '更新用户资料失败' : '更新失败'))
-      return
+      if (isVersionConflict(err)) {
+        setListFailure({ detail: '订阅版本冲突，请重新读取列表并核对当前设置。' })
+      }
+      return false
     } finally {
       setPendingWrites((pending) => {
         const next = new Map(pending)
@@ -286,7 +344,16 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     selectedId,
     selectedTarget,
     showForm,
-    dirty: showForm && targetFormChanged(form, editingTarget ? formFromTarget(editingTarget, type) : emptyForm(type)),
+    dirty,
+    saveError,
+    discard,
+    conflict,
+    reviewConflict: () => setConflict('prompt'),
+    keepDraft: () => {
+      setConflict('kept')
+      setSaveError('已保留当前草稿。原订阅版本已失效，请核对其他管理员的修改。')
+    },
+    reloadEdit,
     editingId: editingTarget?.id ?? null,
     form,
     setForm,

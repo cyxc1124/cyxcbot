@@ -62,7 +62,7 @@ function DisplayOptionsCard({
       <div className="divide-y divide-border">
         <div className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
           <span className="text-sm text-foreground">显示详细技术信息</span>
-          <ToggleSwitch
+          <ToggleSwitch immediate
             checked={display.show_detailed}
             disabled={disabled}
             onChange={(checked) => onChange('show_detailed', checked)}
@@ -70,7 +70,7 @@ function DisplayOptionsCard({
         </div>
         <div className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
           <span className="text-sm text-foreground">显示运行时长</span>
-          <ToggleSwitch
+          <ToggleSwitch immediate
             checked={display.show_uptime}
             disabled={disabled}
             onChange={(checked) => onChange('show_uptime', checked)}
@@ -78,7 +78,7 @@ function DisplayOptionsCard({
         </div>
         <div className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
           <span className="text-sm text-foreground">显示内存使用情况</span>
-          <ToggleSwitch
+          <ToggleSwitch immediate
             checked={display.show_memory}
             disabled={disabled}
             onChange={(checked) => onChange('show_memory', checked)}
@@ -157,7 +157,7 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
   useMountAsync(load)
 
   const saveAccess = async (next: ReturnType<typeof computePolicyAfterToggle>, success?: string) => {
-    if (savingRef.current || pendingSave) return
+    if (savingRef.current || pendingSave) return false
     savingRef.current = true
     setRestrict(next.restrict)
     setEnabledIds(next.enabled_ids)
@@ -183,6 +183,7 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
       setEnabledIds(enabledIds)
       showToast('error', err instanceof Error ? err.message : '保存失败')
       if (err instanceof ApiClientError && err.status === 409) await load()
+      return false
     } finally {
       savingRef.current = false
       setBusy(false)
@@ -198,7 +199,7 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
   )
 
   const handleDisplayChange = async (key: keyof StatusCheckDisplayOptions, checked: boolean) => {
-    if (savingRef.current || pendingSave) return
+    if (savingRef.current || pendingSave) return false
     savingRef.current = true
     const patch = { [key]: checked }
     setDisplay({ ...display, ...patch })
@@ -212,6 +213,7 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
     } catch (err) {
       setDisplay(display)
       showToast('error', err instanceof Error ? err.message : '保存失败')
+      return false
     } finally {
       savingRef.current = false
       setBusy(false)
@@ -229,7 +231,7 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
       <DisplayOptionsCard
         display={display}
         disabled={busy}
-        onChange={(key, checked) => void handleDisplayChange(key, checked)}
+        onChange={(key, checked) => handleDisplayChange(key, checked)}
       />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -326,10 +328,10 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
                         >
                           {enabled ? '已启用' : '已关闭'}
                         </span>
-                        <ToggleSwitch
+                        <ToggleSwitch immediate
                           checked={enabled}
                           disabled={busy || !rowEditable}
-                          onChange={(checked) => void handleToggle(item.id, checked)}
+                          onChange={(checked) => handleToggle(item.id, checked)}
                         />
                       </div>
                     </td>

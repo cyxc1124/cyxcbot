@@ -10,6 +10,7 @@ from shared.adapter.inbound import group_id_of, is_group_event, is_official_grou
 from shared.adapter.sessions import remember_official_session
 from shared.config.service import get_config_service
 from shared.group_policy import is_group_message_enabled_from_snapshot
+from shared.logging.guard import should_log_guard_hint
 
 __plugin_meta__ = PluginMetadata(
     name="群组消息守卫",
@@ -49,10 +50,11 @@ async def block_disabled_group_messages(event) -> None:
         get_config_service().get_snapshot(),
     ):
         if is_official_group_event(event):
-            logger.info(
-                "官方群 {} 未启用群消息，已忽略。请在群组页打开后再 @ 机器人",
-                group_id,
-            )
+            if should_log_guard_hint("group", group_id):
+                logger.info(
+                    "官方群 {} 未启用群消息，已忽略。请在群组页打开后再 @ 机器人",
+                    group_id,
+                )
         else:
             logger.debug(f"群组 {group_id} 已关闭消息处理，忽略群消息")
         raise IgnoredException(f"group {group_id} message processing disabled")

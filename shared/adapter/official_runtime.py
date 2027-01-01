@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from nonebot.adapters import Bot
 from nonebot.adapters.qq import Adapter as QQAdapter
 from nonebot.adapters.qq import Bot as QQBot
+from nonebot.adapters.qq.exception import NetworkError
 from nonebot.adapters.qq.models import Dispatch
 from nonebot.log import logger
 
@@ -21,6 +22,17 @@ _applied_key: tuple[str, str, bool] | None = None
 
 class OfficialQQAdapter(QQAdapter):
     """首个 Webhook 在等待 bot.me() 期间可能发生凭据热更新。"""
+
+    async def _call_api(self, bot: QQBot, api: str, **data: Any) -> Any:
+        try:
+            return await super()._call_api(bot, api, **data)
+        except NetworkError as exc:
+            # QQ SDK 会将不完整的鉴权响应拼入异常。调用方可能直接保存异常文本。
+            if (exc.msg or "").startswith(
+                "Get authorization failed with invalid response"
+            ):
+                raise NetworkError("官方 QQ 鉴权响应不完整") from None
+            raise
 
     def bot_connect(self, bot: Bot) -> None:
         if is_current_official_bot(bot):
@@ -129,7 +141,7 @@ async def apply_official_runtime(
         if isinstance(adapter_tasks, set):
             task.add_done_callback(adapter_tasks.discard)
             adapter_tasks.add(task)
-        logger.info("官方 Bot WebSocket 已启动 AppID {}", _mask_app_id(app_id))
+        logger.info("官方 Bot WebSocket 已安排连接 AppID {}", _mask_app_id(app_id))
     elif use_ws:
         logger.info(
             "官方 Bot WebSocket 已配置 AppID {}，等待适配器启动", _mask_app_id(app_id)

@@ -63,6 +63,9 @@ def _load_module(qualified_name: str, filename: str):
 
 def _mock_db_session() -> AsyncMock:
     session = AsyncMock()
+    session.__aenter__.return_value = session
+    session.get_bind = MagicMock()
+    session.sync_session = MagicMock()
     tx = MagicMock()
     tx.__aenter__ = AsyncMock(return_value=session)
     tx.__aexit__ = AsyncMock(return_value=None)

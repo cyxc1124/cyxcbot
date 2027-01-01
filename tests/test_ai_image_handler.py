@@ -432,10 +432,10 @@ async def test_lowered_cache_limit_applies_on_config_reload(detector, monkeypatc
     prune = AsyncMock()
     monkeypatch.setattr(plugin, "prune", prune)
     snapshot = replace(detector.state.snapshot, ai_image_cache_max_entries=7)
-    await plugin._apply_cache_limit(snapshot)
+    assert await plugin._apply_cache_limit(snapshot) is True
     prune.assert_awaited_once_with(7)
     prune.side_effect = RuntimeError("database is locked")
-    await plugin._apply_cache_limit(snapshot)
+    assert await plugin._apply_cache_limit(snapshot) is False
 
 
 async def test_cache_failures_never_block_detection(detector):

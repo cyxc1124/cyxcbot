@@ -16,7 +16,9 @@ _FORMATS = {
 
 
 class ImageDetectionError(ValueError):
-    pass
+    def __init__(self, message: str, *, log_reason: str | None = "响应异常") -> None:
+        super().__init__(message)
+        self.log_reason = log_reason
 
 
 def qq_image_url(url: str) -> str:

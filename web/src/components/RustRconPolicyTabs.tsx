@@ -1,3 +1,4 @@
+import { useListScroll } from '../hooks/useListState'
 import { useCallback, useState } from 'react'
 import {
   getRustRconGroupPolicies,
@@ -69,6 +70,7 @@ function mergeUserItem(
 }
 
 export function RustRconGroupPolicyTab() {
+  useListScroll('rust-groups')
   const [groupListAvailable, setGroupListAvailable] = useState(true)
 
   const loadGroups = useCallback(async () => {
@@ -178,6 +180,7 @@ export function RustRconGroupPolicyTab() {
 }
 
 export function RustRconUserPolicyTab() {
+  useListScroll('rust-friends')
   const [friendListAvailable, setFriendListAvailable] = useState(true)
 
   const loadUsers = useCallback(async () => {

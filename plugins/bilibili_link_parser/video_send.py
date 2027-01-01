@@ -6,12 +6,11 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from nonebot.adapters.onebot.v11.exception import ActionFailed
 from nonebot.adapters.onebot.v11.message import Message
 from nonebot.log import logger
 
 from shared.adapter.bots import is_official_qq_bot
-from shared.adapter.inbound import user_id_of
+from shared.adapter.inbound import is_group_event
 from shared.adapter.outbound import (
     OfficialReplyLimitError,
     official_reply_remaining,
@@ -19,10 +18,14 @@ from shared.adapter.outbound import (
 )
 from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.message_templates import LinkMessageTemplates
+from shared.onebot.diagnostics import api_error, unconfirmed_segment
 from utils.bilibili_api import VideoInfo
 
 from .send_result import is_onebot_send_success
 from .sender import build_video_link_message, official_reply_message, reply_batches
+
+# 官方媒体失败可以继续发送文案。区分已记录的失败和没有回执的分段。
+LOGGED_MEDIA_FAILURE = object()
 
 
 def all_sends_ok(send_results: list[object] | None) -> bool:
@@ -57,15 +60,17 @@ async def send_batches(bot: Any, event: Any, batches: list[Message]) -> list[obj
                     40034006,
                 }:
                     raise
-                results.append(None)
-            except Exception:
+                results.append(LOGGED_MEDIA_FAILURE)
+            except Exception as exc:
                 if segment.type not in {"image", "video"}:
                     raise
-                logger.opt(exception=True).warning(
-                    "B 站链接解析媒体发送失败 user={}，继续发送剩余结果",
-                    user_id_of(event),
+                logger.warning(
+                    "B 站链接解析媒体发送失败 segment={}/{} {}，继续发送剩余结果",
+                    len(results) + 1,
+                    len(reply),
+                    api_error(exc),
                 )
-                results.append(None)
+                results.append(LOGGED_MEDIA_FAILURE)
         return results
     return [await send_event_message(bot, event, batch) for batch in batches]
 
@@ -91,26 +96,21 @@ async def send_video_with_cover_fallback(
     send_results: list[object] | None = None
     try:
         send_results = await send_batches(bot, event, reply_batches(reply))
-    except ActionFailed as exc:
-        detail = str(
-            getattr(exc, "wording", None) or getattr(exc, "message", None) or exc
-        )
+    except Exception as exc:
         logger.warning(
-            "B 站链接解析视频发送失败 user={} retcode={} detail={!r}，降级为封面+文字",
-            user_id_of(event),
-            getattr(exc, "retcode", None),
-            detail[:200],
+            "B 站链接解析视频发送失败 target={} {}，降级为封面+文字",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
         )
-    except Exception:
-        logger.opt(exception=True).warning(
-            "B 站链接解析视频发送异常 user={}，降级为封面+文字", user_id_of(event)
+    else:
+        if all_sends_ok(send_results) or any_send_ok(send_results):
+            # 视频批可能已发出，避免再发一遍封面造成重复；部分成功交由上层记录。
+            return send_results or []
+        logger.warning(
+            "B 站链接解析视频发送未确认成功 target={} {}，降级为封面+文字",
+            "group" if is_group_event(event) else "private",
+            unconfirmed_segment(send_results, is_onebot_send_success),
         )
-
-    if all_sends_ok(send_results):
-        return send_results or []
-    if any_send_ok(send_results):
-        # 视频批可能已发出，避免再发一遍封面造成重复；交由上层记 warning
-        return send_results or []
 
     cover = await asyncio.to_thread(build_video_link_message, video, templates)
     return await send_batches(bot, event, [cover])

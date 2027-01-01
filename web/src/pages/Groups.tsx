@@ -1,3 +1,4 @@
+import { useListState, useListScroll } from '../hooks/useListState'
 import { useCallback, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
@@ -52,7 +53,8 @@ export function GroupsPage() {
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [groupListAvailable, setGroupListAvailable] = useState(true)
   const [onebotListStatus, setOnebotListStatus] = useState<OneBotListStatus>('ok')
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useListState('groups:query', '')
+  useListScroll(`groups:${tab}`)
 
   const load = useCallback(async () => {
     if (tab !== 'message') return
@@ -116,6 +118,7 @@ export function GroupsPage() {
       setRestrict(prevRestrict)
       setEnabledIds(prevEnabledIds)
       showToast('error', err instanceof Error ? err.message : '保存失败')
+      return false
     } finally {
       setTogglingId(null)
     }
@@ -286,11 +289,11 @@ export function GroupsPage() {
                             >
                               {enabled ? '已启用' : '已关闭'}
                             </span>
-                            <ToggleSwitch
+                            <ToggleSwitch immediate
                               checked={enabled}
                               disabled={busy || !rowEditable}
                               ariaLabelledBy={`group-message-heading group-name-${group.group_id}`}
-                              onChange={(checked) => void handleToggle(group.group_id, checked)}
+                              onChange={(checked) => handleToggle(group.group_id, checked)}
                             />
                           </div>
                         </td>

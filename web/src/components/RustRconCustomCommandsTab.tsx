@@ -1,3 +1,5 @@
+import { useListScroll } from '../hooks/useListState'
+import { SaveActions } from './SaveActions'
 import { ConfirmDialog } from './ConfirmDialog'
 import { UnsavedChanges } from './UnsavedChanges'
 import { useConfirmDiscard } from '../hooks/useConfirmDiscard'
@@ -17,6 +19,8 @@ export function RustRconCustomCommandsTab() {
     retryLoad,
     showForm,
     dirty,
+    saveError,
+    discard,
     editingId,
     form,
     setForm,
@@ -32,6 +36,7 @@ export function RustRconCustomCommandsTab() {
     handleToggleEnabled,
     handleDelete,
   } = useRustRconCustomCommands()
+  useListScroll('rust-custom', !showForm)
   const confirmDiscard = useConfirmDiscard()
   const cancelEdit = () => confirmDiscard({
     action: resetForm, message: '取消编辑将丢失自定义指令尚未保存的修改。',
@@ -152,8 +157,8 @@ export function RustRconCustomCommandsTab() {
               />
               启用指令
             </label>
-            <div className="flex flex-wrap gap-2 border-t border-border pt-3.5">
-              <button type="submit" className="btn-primary" disabled={saving}>
+            <SaveActions sticky dirty={dirty} busy={saving} error={saveError} onDiscard={discard}>
+              <button type="submit" className="btn-primary" disabled={saving || !dirty}>
                 {saving ? '保存中…' : '保存'}
               </button>
               <button
@@ -164,7 +169,7 @@ export function RustRconCustomCommandsTab() {
               >
                 取消
               </button>
-            </div>
+            </SaveActions>
           </form>
         )}
 
@@ -205,10 +210,10 @@ export function RustRconCustomCommandsTab() {
                           : '—'}
                       </td>
                       <td className="px-3 py-3">
-                        <ToggleSwitch
+                        <ToggleSwitch immediate
                           checked={item.enabled}
                           disabled={toggling}
-                          onChange={() => void handleToggleEnabled(item)}
+                          onChange={() => handleToggleEnabled(item)}
                         />
                       </td>
                       <td className="px-4 py-3 text-right">

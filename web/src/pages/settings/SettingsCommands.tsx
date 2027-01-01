@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { Link } from 'react-router-dom'
@@ -107,6 +108,12 @@ export function SettingsCommandsPage() {
     patch.command_extra_prefixes = extraPrefixes
   }
   const dirty = Object.keys(patch).length > 0
+  const [saveError, setSaveError] = useState('')
+  const discard = () => {
+    setForm(buildForm(settings))
+    setExtraPrefixesText(buildExtraPrefixesText(settings))
+    setSaveError('')
+  }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -120,11 +127,13 @@ export function SettingsCommandsPage() {
       if (!value) continue
       const triggers = parseLines(value.text)
       if (value.enabled && triggers.length === 0) {
+        setSaveError(`「${field.label}」已启用但未填写触发词`)
         showToast('error', `「${field.label}」已启用但未填写触发词`)
         return
       }
     }
 
+    setSaveError('')
     setSaving(true)
     try {
       const updated = await patchSettings(patch)
@@ -134,7 +143,7 @@ export function SettingsCommandsPage() {
       showToast('success', '命令设置已保存')
       await load()
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -194,9 +203,11 @@ export function SettingsCommandsPage() {
         })}
       </div>
 
-      <button type="submit" className="settings-save" disabled={saving || formDisabled}>
-        {saving ? '保存中…' : '保存设置'}
-      </button>
+      <SaveActions sticky dirty={dirty} busy={saving || formDisabled} error={saveError} onDiscard={discard}>
+        <button type="submit" className="settings-save" disabled={saving || formDisabled || !dirty}>
+          {saving ? '保存中…' : '保存设置'}
+        </button>
+      </SaveActions>
     </form>
   )
 }

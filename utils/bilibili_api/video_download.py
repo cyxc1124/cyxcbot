@@ -14,6 +14,7 @@ from nonebot.log import logger
 
 from shared.bilibili.accounts import bilibili_account_pool
 from utils.douyin_api.download import download_file
+from utils.media_download import DownloadFailure
 
 from . import wbi
 
@@ -152,14 +153,24 @@ async def fetch_playurl(
     if cookie:
         headers["Cookie"] = cookie
 
-    async with session.get(url, headers=headers, timeout=20) as resp:
-        if resp.status != 200:
-            raise BilibiliVideoDownloadError(f"playurl HTTP {resp.status}")
-        payload = await resp.json()
-
-    if payload.get("code") != 0:
+    try:
+        async with session.get(url, headers=headers, timeout=20) as resp:
+            if resp.status != 200:
+                raise BilibiliVideoDownloadError(f"playurl HTTP {resp.status}")
+            payload = await resp.json()
+    except BilibiliVideoDownloadError:
+        raise
+    except Exception as exc:
         raise BilibiliVideoDownloadError(
-            f"playurl 失败: {payload.get('message', '未知错误')}"
+            f"playurl 请求异常 {type(exc).__name__}"
+        ) from None
+
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if code != 0:
+        raise BilibiliVideoDownloadError(
+            f"playurl 失败 code={code}"
+            if isinstance(code, int)
+            else "playurl 响应格式异常"
         )
     play = payload.get("data") or payload.get("result")
     if not play:
@@ -181,8 +192,9 @@ async def _download_cdn(
         "Referer": REFERER,
     }
 
-    last_err: Exception | None = None
+    last_error = "无可用地址"
     for i, url in enumerate(urls):
+        failure = DownloadFailure()
         try:
             ok = await download_file(
                 url,
@@ -190,6 +202,7 @@ async def _download_cdn(
                 session,
                 headers=headers,
                 max_bytes=max_bytes,
+                failure=failure,
             )
             if ok and dest.exists() and dest.stat().st_size > 0:
                 logger.info(
@@ -199,11 +212,10 @@ async def _download_cdn(
                     dest.stat().st_size / 1024 / 1024,
                 )
                 return
-            last_err = BilibiliVideoDownloadError(f"{label} CDN[{i}] 下载失败")
         except Exception as exc:
-            last_err = exc
-            logger.warning("B 站{} CDN[{}] 失败: {}", label, i, exc)
-    raise BilibiliVideoDownloadError(f"{label} 全部 CDN 均失败") from last_err
+            failure.record(type(exc).__name__)
+        last_error = f"CDN[{i}] {failure.reason}"
+    raise BilibiliVideoDownloadError(f"{label} 全部 CDN 均失败，最后原因={last_error}")
 
 
 async def _merge_av(audio: Path | None, video: Path, output: Path) -> None:
@@ -239,7 +251,7 @@ async def _merge_av(audio: Path | None, video: Path, output: Path) -> None:
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        _, stderr = await proc.communicate()
+        await proc.communicate()
     finally:
         if proc.returncode is None:
             try:
@@ -248,8 +260,7 @@ async def _merge_av(audio: Path | None, video: Path, output: Path) -> None:
                 pass
             await proc.communicate()
     if proc.returncode != 0:
-        detail = (stderr or b"").decode("utf-8", errors="replace")[:300]
-        raise BilibiliVideoDownloadError(f"FFmpeg 混流失败: {detail}")
+        raise BilibiliVideoDownloadError(f"FFmpeg 混流失败，退出码 {proc.returncode}")
 
 
 async def _try_durl(
@@ -358,23 +369,15 @@ async def _download_bilibili_video_into(
         video_stream, audio_stream = select_dash_streams(play, request_qn)
     except BilibiliVideoDownloadError as dash_err:
         # DASH 不可用时尝试 durl 整段（无需 ffmpeg）；超限必须上抛，不能吞成 dash 错误
-        try:
-            durl_path = await _try_durl(session, play, final, max_bytes=max_bytes)
-            if durl_path is not None:
-                return _reject_if_too_large(durl_path, max_bytes)
-        except BilibiliVideoDownloadError as durl_err:
-            if _is_too_large_error(durl_err):
-                raise
+        durl_path = await _try_durl(session, play, final, max_bytes=max_bytes)
+        if durl_path is not None:
+            return _reject_if_too_large(durl_path, max_bytes)
         raise dash_err
 
     if not shutil.which("ffmpeg"):
-        try:
-            durl_path = await _try_durl(session, play, final, max_bytes=max_bytes)
-            if durl_path is not None:
-                return _reject_if_too_large(durl_path, max_bytes)
-        except BilibiliVideoDownloadError as durl_err:
-            if _is_too_large_error(durl_err):
-                raise
+        durl_path = await _try_durl(session, play, final, max_bytes=max_bytes)
+        if durl_path is not None:
+            return _reject_if_too_large(durl_path, max_bytes)
         raise BilibiliVideoDownloadError("未找到 ffmpeg，且无可用整段流")
 
     tmp_video = work / f"{stem}.video.m4s"

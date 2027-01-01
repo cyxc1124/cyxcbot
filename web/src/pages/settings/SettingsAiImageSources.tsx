@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useId, useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { fieldsChanged } from '../../utils/formChanges'
@@ -48,7 +49,7 @@ function SourceToggleRow({ label, description, checked, disabled, onChange }: {
 }
 
 export function SettingsAiImageSourcesPage() {
-  const { settings, formDisabled, saving, savePartial } = useSettingsForm()
+  const { settings, formDisabled, saving, savePartial, saveError, setSaveError } = useSettingsForm()
   const [sources, setSources] = useState(() => sourcesFromSettings(settings))
   const [openaiApiKey, setOpenaiApiKey] = useState('')
   const [syncedSettings, setSyncedSettings] = useState(settings)
@@ -66,8 +67,15 @@ export function SettingsAiImageSourcesPage() {
     setOpenaiApiKey('')
   }
 
+  const dirty = openaiApiKey.trim() !== '' || fieldsChanged(sources, savedSources)
+  const discard = () => {
+    setSources(savedSources)
+    setOpenaiApiKey('')
+    setSaveError('')
+  }
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
+    if (!dirty || disabled) return
     void savePartial({
       ai_image_local_c2pa_enabled: sources.local,
       ai_image_openai_c2pa_enabled: sources.openaiC2pa,
@@ -79,7 +87,7 @@ export function SettingsAiImageSourcesPage() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
-      <UnsavedChanges when={openaiApiKey.trim() !== '' || fieldsChanged(sources, savedSources)} />
+      <UnsavedChanges when={dirty} />
       <p className="text-xs leading-5 text-muted-foreground">
         OneBot 群聊或私聊中引用一张图片发送{' '}
         <Link to="/ai-image/command" className="link-inline">触发词</Link>
@@ -171,9 +179,11 @@ export function SettingsAiImageSourcesPage() {
         onChange={(proxyId) => setSources({ ...sources, proxyId })}
       />
 
-      <button type="submit" className="settings-save" disabled={disabled}>
-        {saving ? '保存中…' : '保存设置'}
-      </button>
+      <SaveActions sticky dirty={dirty} busy={disabled} error={saveError} onDiscard={discard}>
+        <button type="submit" className="settings-save" disabled={disabled || !dirty}>
+          {saving ? '保存中…' : '保存设置'}
+        </button>
+      </SaveActions>
     </form>
   )
 }

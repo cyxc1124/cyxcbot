@@ -46,6 +46,7 @@ from shared.db.models import (
     PushSubscriptionState,
     XTimelineCapture,
 )
+from shared.push.after_commit import on_commit
 from shared.push.channel_state import ChannelAvailabilityService
 from shared.push.decisions import (
     _PIN_ROUND,
@@ -1841,10 +1842,13 @@ class PushQueueStore:
                 channels_lost=channels_lost,
             )
             if reverted or aborted:
-                logger.info(
-                    "恢复推送队列：{} 个未完成批次已中止，{} 条消息已回到待发送",
-                    aborted,
-                    reverted,
+                on_commit(
+                    db,
+                    lambda: logger.info(
+                        "恢复推送队列：{} 个未完成批次已中止，{} 条消息已回到待发送",
+                        aborted,
+                        reverted,
+                    ),
                 )
             return reverted, aborted
 

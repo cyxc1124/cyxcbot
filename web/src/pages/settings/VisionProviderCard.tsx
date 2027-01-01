@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useRef, useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { fieldsChanged } from '../../utils/formChanges'
@@ -63,13 +64,13 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
   onDiscardNew?: () => void
 }) {
   const { showToast } = useToast()
-  // 保持以下 6 个 useState 顺序，与 VisionProviderCard.test.tsx 索引一致
   const [draft, setDraft] = useState(() => (provider ? draftFromProvider(provider) : initialDraft ?? newDraft()))
   const [expanded, setExpanded] = useState(!provider)
   const [busy, setBusy] = useState<Busy | null>(null)
   const [models, setModels] = useState<VisionModelInfo[]>([])
   const [outcomes, setOutcomes] = useState<Partial<Record<Probe, Outcome>>>({})
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [saveError, setSaveError] = useState('')
   const probeVersion = useRef(0)
 
   const id = (field: string) => `vision-${draft.key}-${field}`
@@ -81,11 +82,16 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
       setOutcomes({})
       if (connectionChanged) setModels([])
     }
+    setSaveError('')
     setDraft({ ...draft, ...patch })
   }
   const record = (action: Probe, outcome: Outcome) => setOutcomes((current) => ({ ...current, [action]: outcome }))
+  const discard = () => {
+    if (provider) update(draftFromProvider(provider))
+    else if (initialDraft) update(initialDraft)
+  }
   const reentry = needsKeyReentry(draft, provider)
-  const dirty = isDirty(draft, provider)
+  const dirty = provider ? isDirty(draft, provider) : !!initialDraft && fieldsChanged(draft, initialDraft)
   const enabled = provider ? provider.enabled : draft.enabled
   const balanceProvider = balanceProviderName(draft)
   const locked = disabled || busy !== null
@@ -134,9 +140,11 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
     if (locked || !dirty) return
     const error = validateDraft(draft, provider)
     if (error) {
+      setSaveError(error)
       showToast('error', error)
       return
     }
+    setSaveError('')
     setBusy('save')
     try {
       const result = provider
@@ -148,7 +156,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
       showToast('success', `已保存「${saved?.name ?? draft.name.trim()}」`)
       onProvidersChange(result)
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setBusy(null)
     }
@@ -165,6 +173,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
       showToast('success', `已${next ? '启用' : '停用'}「${provider.name}」`)
     } catch (err) {
       showToast('error', formatApiError(err, '保存失败'))
+      return false
     } finally {
       setBusy(null)
     }
@@ -189,7 +198,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
 
   return (
     <div className="card">
-      <UnsavedChanges when={provider ? dirty : !!initialDraft && fieldsChanged(draft, initialDraft)} />
+      <UnsavedChanges when={dirty} />
       <div className="flex items-center gap-3">
         <button
           type="button"
@@ -205,8 +214,8 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
           <span className="min-w-0">
             <span className="flex flex-wrap items-center gap-2">
               <span id={id('title')} className="truncate text-sm font-semibold text-foreground">{title}</span>
-              {!provider && <span className="badge-warning text-[11px]">新建，未保存</span>}
-              {provider && dirty && <span className="badge-warning text-[11px]">有未保存修改</span>}
+              {!provider && !dirty && <span className="badge-warning text-[11px]">新建，未保存</span>}
+              {dirty && !expanded && <span className="badge-warning text-[11px]">有未保存修改</span>}
             </span>
             <span className="mt-0.5 block truncate text-xs text-muted-foreground">{summary}</span>
           </span>
@@ -215,12 +224,12 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
           <span className={`text-xs font-medium ${enabled ? 'text-[var(--status-success-fg)]' : 'text-muted-foreground'}`}>
             {enabled ? '已启用' : '已停用'}
           </span>
-          <ToggleSwitch
+          <ToggleSwitch immediate={!!provider}
             checked={enabled}
             disabled={locked}
             busy={busy === 'toggle'}
             ariaLabelledBy={id('title')}
-            onChange={(next) => void toggle(next)}
+            onChange={(next) => toggle(next)}
           />
         </div>
       </div>
@@ -383,20 +392,8 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
-            <button type="submit" className="btn-primary" disabled={locked || !dirty}>
-              {busy === 'save' ? '保存中…' : provider ? '保存此模型' : '创建此模型'}
-            </button>
-            {provider ? (
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={locked || !dirty}
-                onClick={() => update(draftFromProvider(provider))}
-              >
-                放弃修改
-              </button>
-            ) : (
+          <SaveActions sticky dirty={dirty} busy={locked} error={saveError} onDiscard={discard}>
+            {!provider && (
               <button
                 type="button"
                 className="btn-secondary"
@@ -409,14 +406,17 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
             {provider && (
               <button
                 type="button"
-                className="btn-danger ml-auto"
+                className="btn-danger"
                 disabled={locked}
                 onClick={() => setConfirmDelete(true)}
               >
                 删除
               </button>
             )}
-          </div>
+            <button type="submit" className="btn-primary" disabled={locked || !dirty}>
+              {busy === 'save' ? '保存中…' : provider ? '保存此模型' : '创建此模型'}
+            </button>
+          </SaveActions>
         </ValidatedForm>
       )}
 

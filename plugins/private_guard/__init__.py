@@ -9,6 +9,7 @@ from nonebot.plugin import PluginMetadata
 from shared.adapter.inbound import is_official_c2c_event, is_private_event, user_id_of
 from shared.adapter.sessions import remember_official_session
 from shared.config.service import get_config_service
+from shared.logging.guard import should_log_guard_hint
 from shared.private_policy import is_private_message_enabled_from_snapshot
 
 __plugin_meta__ = PluginMetadata(
@@ -49,10 +50,11 @@ async def block_disabled_private_messages(event) -> None:
         get_config_service().get_snapshot(),
     ):
         if is_official_c2c_event(event):
-            logger.info(
-                "官方用户 {} 未启用好友消息，已忽略。请在好友页打开后再发私聊",
-                user_id,
-            )
+            if should_log_guard_hint("c2c", user_id):
+                logger.info(
+                    "官方用户 {} 未启用好友消息，已忽略。请在好友页打开后再发私聊",
+                    user_id,
+                )
         else:
             logger.debug(f"用户 {user_id} 已关闭好友消息处理，忽略好友消息")
         raise IgnoredException(f"user {user_id} private message processing disabled")

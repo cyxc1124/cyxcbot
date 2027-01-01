@@ -25,6 +25,7 @@ export function useRustPlayerCommands() {
   const [savedForm, setSavedForm] = useState<CommandForm | null>(null)
   const [form, setForm] = useState<CommandForm>({})
 
+  const [saveError, setSaveError] = useState('')
   const applySettings = useCallback((settings: Settings) => {
     const next = buildForm(settings, RUST_PLAYER_COMMAND_FIELDS)
     setSavedForm(next)
@@ -71,9 +72,11 @@ export function useRustPlayerCommands() {
         return
       }
 
+      setSaveError('')
       for (const field of RUST_PLAYER_COMMAND_FIELDS) {
         const value = form[field.id]
         if (value?.enabled && parseLines(value.text).length === 0) {
+          setSaveError(`「${field.label}」已启用但未填写触发词`)
           showToast('error', `「${field.label}」已启用但未填写触发词`)
           return
         }
@@ -85,7 +88,7 @@ export function useRustPlayerCommands() {
         applySettings(updated)
         showToast('success', '群管命令已保存')
       } catch (err) {
-        showToast('error', formatApiError(err, '保存失败'))
+        setSaveError(formatApiError(err, '保存失败'))
       } finally {
         setSaving(false)
       }
@@ -96,6 +99,11 @@ export function useRustPlayerCommands() {
   return {
     form,
     dirty,
+    saveError,
+    discard: () => {
+      if (savedForm) setForm(savedForm)
+      setSaveError('')
+    },
     loading,
     error,
     saving,

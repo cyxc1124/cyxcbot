@@ -40,6 +40,7 @@ from shared.config.shared_media import (
     ensure_shared_media_dir,
 )
 from shared.group_policy import is_group_message_enabled_from_snapshot
+from shared.onebot.diagnostics import api_error, unconfirmed_segment
 from shared.private_policy import is_private_message_enabled_from_snapshot
 from utils.bilibili_api import (
     BilibiliVideoDownloadError,
@@ -72,13 +73,18 @@ from .page_selection import (
     selection_key,
     selection_lock,
 )
+from .send_result import is_onebot_send_success
 from .sender import (
     build_dynamic_link_message,
     build_live_link_message,
     build_video_link_message,
     build_video_page_menu,
 )
-from .video_send import all_sends_ok, send_batches, send_video_with_cover_fallback
+from .video_send import (
+    LOGGED_MEDIA_FAILURE,
+    send_batches,
+    send_video_with_cover_fallback,
+)
 
 __plugin_meta__ = PluginMetadata(
     name="B 站链接解析",
@@ -120,9 +126,11 @@ async def _fetch_dynamic_screenshot(
     screenshot_image, screenshot_error, page_url = await get_dynamic_screenshot(
         dynamic.id, is_article=dynamic.is_article
     )
-    if screenshot_error:
-        logger.warning("链接解析动态 {} 截图失败: {}", dynamic.id, screenshot_error)
-    elif page_url and dynamic.url.startswith("https://t.bilibili.com/"):
+    if (
+        not screenshot_error
+        and page_url
+        and dynamic.url.startswith("https://t.bilibili.com/")
+    ):
         dynamic.url = page_url
     return screenshot_image
 
@@ -154,11 +162,16 @@ async def _maybe_download_video(
         chmod_shared_media_file(path)
         return path
     except BilibiliVideoDownloadError as exc:
-        logger.warning("B 站视频下载失败，降级为封面+文字: {}", exc)
-        return None
-    except Exception:
-        logger.opt(exception=True).warning("B 站视频下载异常，降级为封面+文字")
-        return None
+        reason = str(exc)
+    except Exception as exc:
+        reason = type(exc).__name__
+    logger.warning(
+        "B 站视频下载失败 bvid={} cid={} 原因={}，降级为封面+文字",
+        video.bvid,
+        video.cid,
+        reason,
+    )
+    return None
 
 
 async def _video_reply(
@@ -282,12 +295,6 @@ async def _resolve_reply(
 
     # 视频和动态详情接口已记录具体失败。策略跳过和接口失败都无需再次汇总。
     return _ResolvedReply()
-
-
-def _message_id_of(send_result: object) -> object:
-    if isinstance(send_result, dict):
-        return send_result.get("message_id")
-    return getattr(send_result, "message_id", send_result)
 
 
 def _cleanup_temp(file_path: Path | None) -> None:
@@ -445,12 +452,19 @@ async def _resolve_and_reply(
         else:
             return
 
-        if not all_sends_ok(send_results):
+        problem = unconfirmed_segment(
+            send_results,
+            lambda item: item is LOGGED_MEDIA_FAILURE or is_onebot_send_success(item),
+        )
+        if problem:
             logger.warning(
-                "B 站链接解析发送未确认成功 user={} results={!r}",
-                user_id,
-                send_results,
+                "B 站链接解析发送未确认成功 target={} {}",
+                "group" if is_group_event(event) else "private",
+                problem,
             )
+            return
+
+        if any(item is LOGGED_MEDIA_FAILURE for item in send_results):
             return
 
         if resolved.page_menu and resolved.video is not None:
@@ -460,9 +474,9 @@ async def _resolve_and_reply(
             f"group={group_id_of(event)}" if is_group_event(event) else "private"
         )
         logger.info(
-            "已回复 B 站链接解析: user={}, message_ids={}, {}",
+            "已回复 B 站链接解析: user={}, batches={}, {}",
             user_id,
-            [_message_id_of(item) for item in send_results],
+            len(send_results),
             reply_scope,
         )
     except OfficialReplyLimitError:
@@ -473,17 +487,17 @@ async def _resolve_and_reply(
         # 已由共享发送层按 QQ 平台错误码记录，避免重复异常栈。
         return
     except ActionFailed as exc:
-        detail = str(
-            getattr(exc, "wording", None) or getattr(exc, "message", None) or exc
-        )
         logger.warning(
-            "B 站链接解析发送失败 user={} retcode={} detail={!r}",
-            user_id,
-            getattr(exc, "retcode", None),
-            detail[:200],
+            "B 站链接解析发送失败 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
         )
-    except Exception:
-        logger.opt(exception=True).error("发送 B 站链接解析结果失败")
+    except Exception as exc:
+        logger.error(
+            "B 站链接解析处理异常 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
+        )
     finally:
         _cleanup_temp(resolved.video_path)
 
