@@ -397,7 +397,7 @@ async def test_only_complete_results_are_cached(detector):
         "image/png",
         report,
         detection_fingerprint(detector.state.snapshot),
-        500,
+        generation=plugin.cache_state.generation,
     )
     detector.store.reset_mock()
     detector.vision.side_effect = VisionAPIError("请求受限，请稍后重试。")
@@ -412,6 +412,18 @@ async def test_disabled_cache_is_neither_read_nor_written(detector):
     detector.configure(ai_image_cache_enabled=False)
     text = (await _detect(detector)).extract_plain_text()
     assert "SynthID（OpenAI）：检出水印" in text
+    detector.cached.assert_not_awaited()
+    detector.store.assert_not_awaited()
+
+
+async def test_disabling_cache_during_download_skips_read_and_write(detector):
+    async def download(_url):
+        detector.configure(ai_image_cache_enabled=False)
+        return b"original-image"
+
+    detector.fetch.side_effect = download
+    text = (await _detect(detector)).extract_plain_text()
+    assert "检出水印" in text
     detector.cached.assert_not_awaited()
     detector.store.assert_not_awaited()
 

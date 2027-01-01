@@ -31,7 +31,8 @@ def make_monitor(plugin, count):
     monitor = module.XMonitor(
         module.Config(x_monitor_mapping=dict.fromkeys(ids, []), x_user_ids=ids)
     )
-    monitor.client = XApiClient(MagicMock(), "test")
+    monitor.session = MagicMock(closed=False)
+    monitor.client = XApiClient(monitor.session, "test")
     monitor.client.session.get.return_value.__aenter__.return_value.status = 429
     monitor.is_running = True
     return monitor

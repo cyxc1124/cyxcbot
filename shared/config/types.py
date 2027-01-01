@@ -88,8 +88,10 @@ class AppConfigSnapshot:
     message_private_restrict: bool = True
     message_enabled_user_ids: List[str] = field(default_factory=list)
     status_check_group_restrict: bool = True
+    status_check_group_revision: int = 0
     status_check_enabled_group_ids: List[str] = field(default_factory=list)
     status_check_private_restrict: bool = True
+    status_check_private_revision: int = 0
     status_check_enabled_user_ids: List[str] = field(default_factory=list)
     status_check_show_detailed: bool = True
     status_check_show_uptime: bool = True

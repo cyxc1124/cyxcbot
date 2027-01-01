@@ -6,6 +6,7 @@ import json
 import secrets
 import unicodedata
 from dataclasses import dataclass, field
+from ipaddress import IPv6Address
 
 from nonebot.log import logger
 
@@ -158,8 +159,13 @@ def _clean_host(raw: object) -> str:
         or _has_control_chars(host)
     ):
         raise ValueError("代理主机只填写域名或 IP，不要包含协议、路径、账号或空白字符")
-    if ":" in host and not (host.startswith("[") and host.endswith("]")):
-        raise ValueError("IPv6 地址请加方括号，例如 [::1]；端口单独填写")
+    if any(char in host for char in ":[]"):
+        if not (host.startswith("[") and host.endswith("]")):
+            raise ValueError("IPv6 地址请加方括号，例如 [::1]；端口单独填写")
+        try:
+            IPv6Address(host[1:-1])
+        except ValueError:
+            raise ValueError("无效的 IPv6 代理地址，请使用 [::1] 这样的格式") from None
     return host
 
 

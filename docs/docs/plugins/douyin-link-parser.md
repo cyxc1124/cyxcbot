@@ -39,12 +39,12 @@ sidebar_position: 5
 |------|------|
 | **群组 → 抖音链接** | 按群开关 |
 | **好友 → 抖音链接** | 按好友开关 |
-| **抖音 → 账号** | 扫码登录（Playwright）或粘贴 Cookie；与 B 站账号相互独立 |
+| **抖音 → 账号** | 扫码登录（Playwright）或粘贴 Cookie。取消后重新获取会创建新会话。多个页面同时获取二维码时，只有最后一次请求可以登记新的登录会话 |
 | **抖音 → 消息模板** | `link_template_douyin` |
 
 Cookie **非硬性必填**：未配置时仍会尝试游客态解析（日志中有提示）。建议配置登录态（如含 `ttwid` / `odin_tt` / `passport_csrf_token` / `UIFID`）；`msToken` 可缺省并由程序自动生成。扫码登录会带上 `UIFID`。详情接口经 Argus 网关，缺 `UIFID` 或只发空 `uifid=` 会直接 403。
 
-扫码登录依赖本机 / 镜像内已安装的 Chromium（见 [本地开发](../getting-started/local-dev)）。
+扫码登录依赖本机 / 镜像内已安装的 Chromium（见 [本地开发](../getting-started/local-dev)）。扫码浏览器直连抖音。获取二维码期间，其他请求仍沿用各自的代理设置，包括环境变量指定的代理。
 
 策略列表按行显示 OneBot / 官方 QQ 来源。没有 OneBot 连接或 OneBot 列表不完整时，已缓存的官方会话仍可开启、关闭；数字 QQ 策略只读，未缓存的 OpenID 不可配置。
 

@@ -14,11 +14,11 @@ from admin.schemas.rust_player import (
     RustPlayerPointsUpdateResponse,
 )
 from shared.config.rust_player import (
+    CHECKIN_RCON_BINDING_KEY,
     normalize_checkin_online_bonus,
     normalize_checkin_points_range,
     normalize_checkin_rcon_binding_id,
     normalize_steam_bind_bonus,
-    resolve_checkin_rcon_binding,
 )
 from shared.config.service import get_config_service
 from shared.rust_player import store
@@ -78,6 +78,7 @@ async def update_rust_checkin_config(
     body: RustCheckInConfigUpdateRequest,
     _: AdminUser,
 ) -> RustCheckInConfigResponse:
+    svc = get_config_service()
     try:
         min_points, max_points = normalize_checkin_points_range(
             body.min_points, body.max_points
@@ -87,27 +88,18 @@ async def update_rust_checkin_config(
             body.steam_bind_bonus_points
         )
         rcon_binding_id = normalize_checkin_rcon_binding_id(body.rcon_binding_id)
+        await svc.set_settings(
+            {
+                "rust_checkin_points_min": str(min_points),
+                "rust_checkin_points_max": str(max_points),
+                "rust_checkin_online_bonus_points": str(online_bonus_points),
+                "rust_steam_bind_bonus_points": str(steam_bind_bonus_points),
+                CHECKIN_RCON_BINDING_KEY: str(rcon_binding_id),
+            }
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    snap = get_config_service().get_snapshot()
-    if (
-        rcon_binding_id
-        and resolve_checkin_rcon_binding(snap.rust_rcon_bindings, rcon_binding_id)
-        is None
-    ):
-        raise HTTPException(status_code=400, detail="指定的 RCON 绑定不存在或未启用")
-
-    svc = get_config_service()
-    await svc.set_settings(
-        {
-            "rust_checkin_points_min": str(min_points),
-            "rust_checkin_points_max": str(max_points),
-            "rust_checkin_online_bonus_points": str(online_bonus_points),
-            "rust_steam_bind_bonus_points": str(steam_bind_bonus_points),
-            "rust_checkin_rcon_binding_id": str(rcon_binding_id),
-        }
-    )
     await svc.reload()
     return RustCheckInConfigResponse(
         min_points=min_points,

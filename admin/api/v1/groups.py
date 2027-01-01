@@ -21,6 +21,7 @@ from admin.schemas.status_check import (
     GroupStatusPolicyResponse,
     GroupStatusPolicyUpdateRequest,
     StatusCheckDisplayOptions,
+    StatusCheckDisplayUpdateRequest,
 )
 from admin.services.message_policy import (
     ensure_message_policy_edit_allowed,
@@ -31,6 +32,7 @@ from admin.services.onebot_bridge import (
     get_group_list_with_availability,
     get_group_list_with_status,
 )
+from admin.services.status_policy import save_access, save_display
 from shared.config.service import get_config_service
 from shared.group_policy import is_group_message_enabled_from_snapshot
 from shared.group_special_title_policy import (
@@ -172,6 +174,7 @@ def _status_policy_response(
 ) -> GroupStatusPolicyResponse:
     group_list_available = _group_list_available(fetch_status)
     return GroupStatusPolicyResponse(
+        revision=snap.status_check_group_revision,
         restrict=snap.status_check_group_restrict,
         enabled_group_ids=filter_enabled_group_ids_to_visible_groups(
             snap.status_check_enabled_group_ids,
@@ -195,13 +198,32 @@ async def get_status_policy(_: AdminUser):
     return _status_policy_response(snap, groups, fetch_status=fetch_status)
 
 
+@router.patch("/status-policy", response_model=GroupStatusPolicyResponse)
+async def update_status_display(
+    body: StatusCheckDisplayUpdateRequest, admin: AdminUser
+):
+    await save_display(get_config_service(), body)
+    return await get_status_policy(admin)
+
+
 @router.put("/status-policy", response_model=GroupStatusPolicyResponse)
 async def update_status_policy(
     body: GroupStatusPolicyUpdateRequest,
-    _: AdminUser,
+    admin: AdminUser,
 ):
     svc = get_config_service()
     snap = svc.get_snapshot()
+    # 旧页面保存显示项时会附上整份名单。仅在授权未变时兼容这类请求。
+    if (
+        body.revision is None
+        and body.display is not None
+        and body.restrict == snap.status_check_group_restrict
+        and _normalized_group_ids(body.enabled_group_ids)
+        == _normalized_group_ids(snap.status_check_enabled_group_ids)
+    ):
+        return await update_status_display(body.display, admin)
+    if body.revision != snap.status_check_group_revision:
+        raise HTTPException(409, "状态查询权限版本不匹配，请刷新并核对最新权限")
     raw_groups, fetch_status = await get_group_list_with_status()
     available = _group_list_available(fetch_status)
     message_groups = _message_enabled_groups(
@@ -248,19 +270,10 @@ async def update_status_policy(
         "status_check_enabled_group_ids": json.dumps(enabled_ids, ensure_ascii=False),
     }
     if body.display is not None:
-        updates["status_check_show_detailed"] = str(body.display.show_detailed).lower()
-        updates["status_check_show_uptime"] = str(body.display.show_uptime).lower()
-        updates["status_check_show_memory"] = str(body.display.show_memory).lower()
+        updates.update(body.display.settings())
 
-    await svc.set_settings(updates)
-    await svc.reload()
-
-    snap = svc.get_snapshot()
-    raw_groups, fetch_status = await get_group_list_with_status()
-    groups = _message_enabled_groups(
-        snap, visible_message_policy_rows(raw_groups, fetch_status)
-    )
-    return _status_policy_response(snap, groups, fetch_status=fetch_status)
+    await save_access(svc, "group", body.revision, updates)
+    return await get_status_policy(admin)
 
 
 @router.get("/special-title-policy", response_model=GroupSpecialTitlePolicyResponse)

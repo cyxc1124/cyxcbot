@@ -3,7 +3,7 @@ import { UnsavedChanges } from './UnsavedChanges'
 import { ConfirmDialog } from './ConfirmDialog'
 import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
-import { PageLoading } from './LoadingSpinner'
+import { LoadingSpinner, PageLoading } from './LoadingSpinner'
 import { useRustPlayers } from '../hooks/useRustPlayers'
 
 export function RustPlayersTab() {
@@ -15,6 +15,11 @@ export function RustPlayersTab() {
     loading,
     error,
     retryLoad,
+    configLoading,
+    configError,
+    retryConfig,
+    configDisabled,
+    bindingUnavailable,
     configForm,
     setConfigForm,
     savingConfig,
@@ -46,7 +51,7 @@ export function RustPlayersTab() {
     )
   }, [items, query])
 
-  if (loading && items.length === 0 && !error) {
+  if (loading && configLoading) {
     return <PageLoading />
   }
 
@@ -86,6 +91,9 @@ export function RustPlayersTab() {
           </p>
         </div>
 
+        {configLoading && <LoadingSpinner />}
+        {!configLoading && configError && <LoadErrorBanner message={configError} onRetry={retryConfig} />}
+
         <div className="flex flex-wrap items-end gap-3">
           <label className="space-y-1.5">
             <span className="block text-xs font-medium text-muted-foreground">最小积分</span>
@@ -95,7 +103,7 @@ export function RustPlayersTab() {
               max={1000000}
               className="input w-28 tabular-nums"
               value={configForm.min_points}
-              disabled={savingConfig}
+              disabled={configDisabled}
               onChange={(e) =>
                 setConfigForm((prev) => ({ ...prev, min_points: e.target.value }))
               }
@@ -109,7 +117,7 @@ export function RustPlayersTab() {
               max={1000000}
               className="input w-28 tabular-nums"
               value={configForm.max_points}
-              disabled={savingConfig}
+              disabled={configDisabled}
               onChange={(e) =>
                 setConfigForm((prev) => ({ ...prev, max_points: e.target.value }))
               }
@@ -123,7 +131,7 @@ export function RustPlayersTab() {
               max={1000000}
               className="input w-28 tabular-nums"
               value={configForm.online_bonus_points}
-              disabled={savingConfig}
+              disabled={configDisabled}
               onChange={(e) =>
                 setConfigForm((prev) => ({
                   ...prev,
@@ -140,7 +148,7 @@ export function RustPlayersTab() {
               max={1000000}
               className="input w-28 tabular-nums"
               value={configForm.steam_bind_bonus_points}
-              disabled={savingConfig}
+              disabled={configDisabled}
               onChange={(e) =>
                 setConfigForm((prev) => ({
                   ...prev,
@@ -154,11 +162,17 @@ export function RustPlayersTab() {
             <select
               className="input min-w-44"
               value={configForm.rcon_binding_id}
-              disabled={savingConfig}
+              disabled={configDisabled}
               onChange={(e) =>
                 setConfigForm((prev) => ({ ...prev, rcon_binding_id: e.target.value }))
               }
             >
+              {!checkInConfig && <option value="">尚未加载</option>}
+              {bindingUnavailable && (
+                <option disabled value={configForm.rcon_binding_id}>
+                  绑定 #{configForm.rcon_binding_id} 不可用，请重新选择
+                </option>
+              )}
               <option value="0">首个启用的绑定</option>
               {rconBindings
                 .filter((binding) => binding.enabled)
@@ -172,7 +186,7 @@ export function RustPlayersTab() {
           <button
             type="button"
             className="btn-primary"
-            disabled={savingConfig}
+            disabled={configDisabled || bindingUnavailable}
             onClick={() => void handleSaveConfig()}
           >
             {savingConfig ? '保存中…' : '保存配置'}
@@ -219,9 +233,10 @@ export function RustPlayersTab() {
           )}
         </div>
 
-        {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
+        {loading && <LoadingSpinner />}
+        {!loading && error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
 
-        {!error && items.length === 0 && (
+        {!loading && !error && items.length === 0 && (
           <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
             尚无签到或绑定记录。
           </p>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import List, Literal
 
@@ -10,10 +11,39 @@ from nonebot.log import logger
 
 from shared.adapter.bots import is_console_bot, is_official_qq_bot
 from shared.adapter.sessions import (
+    SessionKind,
     list_sessions,
     session_rows_as_friends,
     session_rows_as_groups,
 )
+
+
+def _validated_roster(
+    result: object, id_key: Literal["group_id", "user_id"]
+) -> list[dict]:
+    """Validate the whole response before merging any row from this bot."""
+    if not isinstance(result, list):
+        raise ValueError("OneBot 名单不是列表")
+    labels = ("group_name",) if id_key == "group_id" else ("nickname", "remark")
+    for item in result:
+        if not isinstance(item, dict):
+            raise ValueError("OneBot 名单条目不是对象")
+        identifier = str(item.get(id_key, "")).strip()
+        if not re.fullmatch(r"[1-9][0-9]*", identifier):
+            raise ValueError(f"OneBot 名单缺少有效的 {id_key}")
+        if any(
+            item.get(key) is not None and not isinstance(item[key], str)
+            for key in labels
+        ):
+            raise ValueError("OneBot 名单名称格式错误")
+        count = item.get("member_count")
+        if (
+            id_key == "group_id"
+            and count is not None
+            and not re.fullmatch(r"[0-9]+", str(count))
+        ):
+            raise ValueError("OneBot 群成员数格式错误")
+    return result
 
 
 def _onebot_bots() -> dict:
@@ -29,65 +59,63 @@ OneBotListFetchStatus = Literal["ok", "offline", "incomplete"]
 FriendListFetchStatus = OneBotListFetchStatus
 
 
-async def _merge_official_groups(groups: List[dict]) -> List[dict]:
-    for group in groups:
-        group.setdefault("source", "onebot")
+async def _merge_official_sessions(
+    rows: List[dict], kind: SessionKind, status: OneBotListFetchStatus
+) -> tuple[List[dict], OneBotListFetchStatus]:
+    for row in rows:
+        row.setdefault("source", "onebot")
     try:
-        extra = session_rows_as_groups(await list_sessions("group"))
+        sessions = await list_sessions(kind)
+        if kind == "group":
+            extra = session_rows_as_groups(sessions)
+            key = "group_id"
+        else:
+            extra = session_rows_as_friends(sessions)
+            key = "user_id"
     except Exception:
-        logger.debug("读取官方群会话缓存失败")
-        return groups
-    seen = {group["group_id"] for group in groups}
+        logger.warning("读取官方 QQ 会话缓存失败，名单不完整: kind={}", kind)
+        return rows, "incomplete"
+    seen = {row[key] for row in rows}
     for item in extra:
-        if item["group_id"] not in seen:
-            groups.append(item)
-            seen.add(item["group_id"])
-    return groups
-
-
-async def _merge_official_friends(users: List[dict]) -> List[dict]:
-    for user in users:
-        user.setdefault("source", "onebot")
-    try:
-        extra = session_rows_as_friends(await list_sessions("c2c"))
-    except Exception:
-        logger.debug("读取官方好友会话缓存失败")
-        return users
-    seen = {user["user_id"] for user in users}
-    for item in extra:
-        if item["user_id"] not in seen:
-            users.append(item)
-            seen.add(item["user_id"])
-    return users
+        if item[key] not in seen:
+            rows.append(item)
+            seen.add(item[key])
+    return rows, status
 
 
 async def get_group_list_with_status() -> tuple[List[dict], OneBotListFetchStatus]:
     """Return ``(groups, status)``.
 
     *status*:
-    - ``ok``: every connected bot's ``get_group_list`` succeeded (may be empty)
-    - ``offline``: no OneBot connected
-    - ``incomplete``: at least one bot is connected but a fetch failed
+    - ``ok``: all connected OneBots and the official group cache loaded
+    - ``offline``: no OneBot connected, official group cache loaded
+    - ``incomplete``: a OneBot or official group cache fetch failed
     """
+    groups, status = await get_onebot_groups()
+    return await _merge_official_sessions(groups, "group", status)
+
+
+async def get_onebot_groups() -> tuple[List[dict], OneBotListFetchStatus]:
+    """Return only the OneBot groups and their own completeness."""
     groups: List[dict] = []
     bots = _onebot_bots()
     if not bots:
         logger.warning("无已连接的 OneBot 机器人，无法获取群列表")
-        return await _merge_official_groups(groups), "offline"
+        return [], "offline"
 
     success_count = 0
     for bot in bots.values():
         try:
             result = await bot.call_api("get_group_list")
-            success_count += 1
-            for item in result:
+            for item in _validated_roster(result, "group_id"):
                 groups.append(
                     {
-                        "group_id": str(item.get("group_id", "")),
+                        "group_id": str(item["group_id"]).strip(),
                         "group_name": item.get("group_name"),
                         "member_count": item.get("member_count"),
                     }
                 )
+            success_count += 1
         except Exception as exc:
             logger.error("从机器人 {} 获取群列表失败: {}", bot.self_id, exc)
 
@@ -99,16 +127,13 @@ async def get_group_list_with_status() -> tuple[List[dict], OneBotListFetchStatu
             seen.add(gid)
             unique.append(g)
 
-    unique = await _merge_official_groups(unique)
-    if success_count == len(bots):
-        return unique, "ok"
-    return unique, "incomplete"
+    return unique, "ok" if success_count == len(bots) else "incomplete"
 
 
 async def get_group_list_with_availability() -> tuple[List[dict], bool]:
     """Return ``(groups, available)``.
 
-    *available* is true only when every connected bot's ``get_group_list`` succeeded.
+    *available* is true only for a complete roster from both sources.
     """
     groups, status = await get_group_list_with_status()
     return groups, status == "ok"
@@ -154,9 +179,9 @@ async def get_friend_list_with_availability() -> tuple[
     """Return ``(friends, status)``.
 
     *status*:
-    - ``ok``: every connected bot's ``get_friend_list`` succeeded (may be empty)
-    - ``offline``: no OneBot connected
-    - ``incomplete``: at least one bot is connected but a fetch failed
+    - ``ok``: all connected OneBots and the official C2C cache loaded
+    - ``offline``: no OneBot connected, official C2C cache loaded
+    - ``incomplete``: a OneBot or official C2C cache fetch failed
 
     Incomplete results are not cached. Cached ``ok`` results are only reused when the
     live bot set still matches the bots that produced the cache entry.
@@ -174,46 +199,53 @@ async def get_friend_list_with_availability() -> tuple[
         if not bots:
             _FRIEND_LIST_CACHE = None
             logger.warning("无已连接的 OneBot 机器人，丢弃过期好友列表缓存")
-            return await _merge_official_friends([]), "offline"
+            return await _merge_official_sessions([], "c2c", "offline")
         if live_bot_ids == cached_bot_ids:
             return [dict(user) for user in cached_users], "ok"
         # Bot set changed within TTL — do not trust the previous complete snapshot.
         _FRIEND_LIST_CACHE = None
 
+    friends, status = await _read_onebot_friends(bots)
+    result, status = await _merge_official_sessions(friends, "c2c", status)
+    if status == "ok":
+        _FRIEND_LIST_CACHE = (now, result, live_bot_ids)
+    return [dict(user) for user in result], status
+
+
+async def get_onebot_friends() -> tuple[List[dict], OneBotListFetchStatus]:
+    """Skip the mixed roster cache when checking OneBot-only permissions."""
+    return await _read_onebot_friends(_onebot_bots())
+
+
+async def _read_onebot_friends(bots: dict) -> tuple[List[dict], OneBotListFetchStatus]:
     users: dict[str, dict] = {}
     if not bots:
         logger.warning("无已连接的 OneBot 机器人，无法获取好友列表")
-        return await _merge_official_friends([]), "offline"
+        return [], "offline"
 
     bot_list = list(bots.values())
-    self_ids = set(live_bot_ids)
+    self_ids = {str(bot.self_id) for bot in bot_list}
     success_count = 0
 
     for bot in bot_list:
         try:
             result = await bot.call_api("get_friend_list")
-            success_count += 1
-            for item in result:
+            for item in _validated_roster(result, "user_id"):
                 nickname = item.get("remark") or item.get("nickname")
-                _merge_user(
-                    users, str(item.get("user_id", "")), nickname, self_ids=self_ids
-                )
+                _merge_user(users, str(item["user_id"]), nickname, self_ids=self_ids)
+            success_count += 1
         except Exception as exc:
             logger.error("从机器人 {} 获取好友列表失败: {}", bot.self_id, exc)
 
-    result = await _merge_official_friends(
-        sorted(users.values(), key=lambda item: item["user_id"])
-    )
-    if success_count == len(bot_list):
-        _FRIEND_LIST_CACHE = (now, result, live_bot_ids)
-        return [dict(user) for user in result], "ok"
-
-    logger.warning(
-        "好友列表获取不完整 ({}/{})，跳过缓存",
-        success_count,
-        len(bot_list),
-    )
-    return [dict(user) for user in result], "incomplete"
+    result = sorted(users.values(), key=lambda item: item["user_id"])
+    if success_count != len(bot_list):
+        logger.warning(
+            "好友列表获取不完整 ({}/{})，跳过缓存",
+            success_count,
+            len(bot_list),
+        )
+        return result, "incomplete"
+    return result, "ok"
 
 
 async def get_friend_list() -> List[dict]:

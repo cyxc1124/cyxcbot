@@ -1,10 +1,12 @@
 """Douyin policy access, persistence, and native-handler config reload."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests import test_douyin_official_links
@@ -290,3 +292,144 @@ async def test_save_cookie_warns_when_legacy_keys_lack_uifid(policy_api):
     assert result.configured
     assert result.message == "抖音 Cookie 已保存"
     assert svc.get_snapshot().douyin_cookie == complete
+
+
+@pytest.fixture
+async def login_api(policy_api, monkeypatch):
+    from admin import deps
+    from admin.api.v1 import douyin
+    from admin.services import douyin_login
+    from shared.douyin import qrcode_login
+    from tests.test_douyin_qrcode_login import _make_fake_session
+
+    parser, svc, _ = policy_api
+    monkeypatch.setattr(douyin, "get_config_service", lambda: svc)
+    monkeypatch.setattr(douyin_login, "_current", None)
+    monkeypatch.setattr(douyin_login, "_write_lock", asyncio.Lock())
+    sessions = {}
+    monkeypatch.setattr(qrcode_login, "_sessions", sessions)
+    created = []
+
+    async def start():
+        sid = f"session-{len(created)}"
+        session = _make_fake_session(sid)
+        session.context.cookies.return_value = [{"name": "sessionid", "value": sid}]
+        sessions[sid] = session
+        created.append(session)
+        return {"session_id": sid, "image_base64": "png"}
+
+    monkeypatch.setattr(douyin_login, "start_qrcode_login", start)
+    app = FastAPI()
+    app.include_router(douyin.router)
+    app.include_router(parser.router)
+    app.dependency_overrides[deps.get_admin_user] = lambda: object()
+    app.dependency_overrides[deps.require_setup_complete] = lambda: None
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="http://test"
+    ) as client:
+        yield client, svc, created
+
+
+@pytest.mark.parametrize(
+    "action", ["cancel", "logout", "clear", "manual", "new", "logout_empty"]
+)
+async def test_account_change_wins_while_previous_qr_is_closing(login_api, action):
+    client, svc, created = login_api
+    cookie_path = "/douyin-link-parser/cookie"
+    expected = ""
+    if action in ("cancel", "logout", "clear"):
+        expected = "ttwid=initial"
+        assert (await client.put(cookie_path, json={"cookie": expected})).is_success
+
+    request = (await client.get("/douyin/login/qrcode")).json()
+    closing, resume = asyncio.Event(), asyncio.Event()
+
+    async def hold_close():
+        closing.set()
+        await resume.wait()
+
+    created[0].browser.close.side_effect = hold_close
+    old = asyncio.create_task(client.post("/douyin/login/qrcode/poll", json=request))
+    try:
+        await asyncio.wait_for(closing.wait(), 3)
+        if action == "cancel":
+            result = await client.post("/douyin/login/qrcode/cancel", json=request)
+        elif action in ("logout", "logout_empty"):
+            result = await client.post("/douyin/logout")
+            expected = ""
+        elif action == "clear":
+            result = await client.delete(cookie_path)
+            expected = ""
+        elif action == "manual":
+            expected = "ttwid=manual"
+            result = await client.put(cookie_path, json={"cookie": expected})
+        else:
+            new_request = (await client.get("/douyin/login/qrcode")).json()
+            result = await client.post("/douyin/login/qrcode/poll", json=new_request)
+            expected = "sessionid=session-1"
+        assert result.is_success
+    finally:
+        resume.set()
+        stale = await old
+    assert stale.status_code == 409
+    assert (await svc.load()).douyin_cookie == expected
+    created[0].browser.close.assert_awaited_once()
+    created[0].playwright.stop.assert_awaited_once()
+
+
+async def test_cancel_reports_completed_if_commit_has_already_started(
+    login_api, monkeypatch
+):
+    client, svc, _ = login_api
+    request = (await client.get("/douyin/login/qrcode")).json()
+    entered, resume = asyncio.Event(), asyncio.Event()
+    save = svc.set_settings
+
+    async def hold_commit(values):
+        entered.set()
+        await resume.wait()
+        await save(values)
+
+    monkeypatch.setattr(svc, "set_settings", hold_commit)
+    poll = asyncio.create_task(client.post("/douyin/login/qrcode/poll", json=request))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        cancel = asyncio.create_task(
+            client.post("/douyin/login/qrcode/cancel", json=request)
+        )
+        await asyncio.sleep(0)
+    finally:
+        resume.set()
+    assert (await poll).json()["success"]
+    assert (await cancel).status_code == 409
+    assert (await svc.load()).douyin_cookie == "sessionid=session-0"
+
+
+async def test_manual_cookie_closes_active_poll_without_saving_its_result(login_api):
+    client, svc, created = login_api
+    request = (await client.get("/douyin/login/qrcode")).json()
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def cookies():
+        started.set()
+        await closed.wait()
+        raise RuntimeError("page closed")
+
+    created[0].context.cookies.side_effect = cookies
+    created[0].browser.close.side_effect = closed.set
+    poll = asyncio.create_task(client.post("/douyin/login/qrcode/poll", json=request))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        result = await client.put(
+            "/douyin-link-parser/cookie", json={"cookie": "ttwid=manual"}
+        )
+        assert result.is_success
+        assert closed.is_set()
+    finally:
+        closed.set()
+        response = await poll
+    assert response.status_code == 400
+    assert "已失效" in response.json()["detail"]
+    assert (await svc.load()).douyin_cookie == "ttwid=manual"
+    created[0].browser.close.assert_awaited_once()
+    created[0].playwright.stop.assert_awaited_once()

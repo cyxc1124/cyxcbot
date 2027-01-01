@@ -7,6 +7,7 @@ import hashlib
 import json
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from sqlalchemy import update
 
 from shared.adapter import outbound
 from shared.db.models import LiveMonitorState
@@ -20,6 +21,7 @@ from shared.push.contracts import (
 )
 from shared.push.execution import can_prepare_push
 from shared.push.live_sources import confirmed_live_starts, live_session_id
+from shared.push.permit import invalidate
 from shared.push.types import (
     CHANNEL_OFFICIAL_QQ,
     CHANNEL_ONEBOT,
@@ -78,7 +80,11 @@ class LivePushHandler:
         room = await api_manager.get_room_info(int(key))
         if not valid_observation(key, room) or cfg is not self.m.config:
             return unknown
-        async with sessions.locks[key]:
+        snapshot = json.loads(item.payload_json or "{}")
+        original_room = (snapshot.get("room_info") or {}).get("room_id")
+        if original_room and original_room != room.room_id:
+            return expired
+        async with sessions.locks[str(room.room_id)]:
             if not sessions.current(key, state) or cfg is not self.m.config:
                 return unknown
             if room.live_start_time > state.start_time and await sessions.supersede(
@@ -91,6 +97,10 @@ class LivePushHandler:
                     return unknown
                 data = json.loads(row.pending_notifications or "{}")
                 if live_session_id(row, data) != item.event_id:
+                    return expired
+                saved = data.get("last_live_room_info") or {}
+                saved_room = saved.get("room_id")
+                if saved_room and saved_room != room.room_id:
                     return expired
                 if room.live_start_time and room.live_start_time < row.start_time:
                     return unknown
@@ -106,6 +116,41 @@ class LivePushHandler:
                         return expired
                 else:
                     return unknown
+                if (
+                    room.short_room_id
+                    and room.live_start_time == row.start_time
+                    and (
+                        not saved_room
+                        or saved.get("short_room_id") != room.short_room_id
+                        or saved.get("live_start_time") != row.start_time
+                    )
+                ):
+                    # 保存已确认的同场号码，供发送许可在独立事务中复核。保留原审批和正文。
+                    data["last_live_room_info"] = (
+                        dict(
+                            saved,
+                            short_room_id=room.short_room_id,
+                            live_start_time=row.start_time,
+                        )
+                        if saved_room
+                        else room.to_dict()
+                    )
+                    invalidate(db, live_room=key)
+                    changed = await db.execute(
+                        update(LiveMonitorState)
+                        .where(
+                            LiveMonitorState.room_id == key,
+                            LiveMonitorState.start_time == row.start_time,
+                            LiveMonitorState.pending_notifications
+                            == row.pending_notifications,
+                        )
+                        .values(
+                            pending_notifications=json.dumps(data, ensure_ascii=False)
+                        )
+                    )
+                    if changed.rowcount != 1:
+                        return unknown
+                    await db.commit()
         return ReleaseValidationResult("valid")
 
     async def prepare_message(self, item, *, at_all):
@@ -169,10 +214,10 @@ class LivePushHandler:
                     return TargetSendResult(
                         False, error="直播场次已失效", actually_attempted=False
                     )
-                confirmed = await confirmed_live_starts(
-                    db, item.source_key, item.event_id, data
-                )
                 name = f"{target.target_type}:{target.target_id}"
+                confirmed = await confirmed_live_starts(
+                    db, item.source_key, item.event_id, data, member=name
+                )
                 if confirmed.get(name) != target.subscription_id:
                     return TargetSendResult(
                         False, error="缺少同场开播送达回执", actually_attempted=False

@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 import shared.douyin.qrcode_login as qr_mod
@@ -120,6 +121,56 @@ def qr_runtime(monkeypatch, isolated_qr_sessions):
     )
 
 
+async def test_unclaimed_qr_expires_without_another_request(qr_runtime, monkeypatch):
+    monkeypatch.setattr(qr_mod, "_SESSION_TTL_SECONDS", 0.03)
+    sid = (await qr_mod.start_qrcode_login())["session_id"]
+    session = qr_mod._sessions[sid]
+    await asyncio.wait_for(session.expiry_task, 2)
+    assert sid not in qr_mod._sessions
+    assert session.closed
+    qr_runtime.context.close.assert_awaited_once()
+    qr_runtime.playwright.stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("operation", ["refresh", "poll"])
+async def test_idle_expiry_respects_inflight_qr_operation(
+    qr_runtime, monkeypatch, operation
+):
+    monkeypatch.setattr(qr_mod, "_SESSION_TTL_SECONDS", 0.05)
+    sid = (await qr_mod.start_qrcode_login())["session_id"]
+    session = qr_mod._sessions[sid]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def block(*args):
+        started.set()
+        await release.wait()
+        return [{"name": "sessionid", "value": "ok"}]
+
+    if operation == "refresh":
+        monkeypatch.setattr(qr_mod, "_trigger_qr_refresh", block)
+        monkeypatch.setattr(
+            qr_mod, "_qr_fingerprint", AsyncMock(side_effect=["old", "new", "new"])
+        )
+        element = SimpleNamespace(screenshot=AsyncMock(return_value=b"refreshed"))
+        monkeypatch.setattr(qr_mod, "_find_qr_element", AsyncMock(return_value=element))
+        task = asyncio.create_task(refresh_qrcode_login(sid))
+    else:
+        session.page.url = qr_mod.DOUYIN_HOME
+        session.context.cookies = block
+        task = asyncio.create_task(poll_qrcode_login(sid))
+
+    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.sleep(0.1)
+    assert qr_mod._sessions[sid] is session and not session.closed
+    release.set()
+    await task
+    if operation == "refresh":
+        assert not session.closed
+        await asyncio.wait_for(session.expiry_task, 2)
+    assert sid not in qr_mod._sessions
+    qr_runtime.context.close.assert_awaited_once()
+
+
 async def test_start_and_close_qr_releases_private_browser_and_driver(qr_runtime):
     result = await qr_mod.start_qrcode_login()
     assert result["image_base64"] == "cG5n"
@@ -131,6 +182,52 @@ async def test_start_and_close_qr_releases_private_browser_and_driver(qr_runtime
     qr_runtime.playwright.stop.assert_awaited_once()
 
 
+@pytest.mark.parametrize("outcome", ["late", "failure", "cancel"])
+async def test_only_latest_start_can_register_its_browser(
+    qr_runtime, monkeypatch, outcome
+):
+    started, finish = asyncio.Event(), asyncio.Event()
+    old_browser = SimpleNamespace(close=AsyncMock())
+    old_context = SimpleNamespace(
+        browser=old_browser,
+        close=AsyncMock(),
+        new_page=AsyncMock(return_value=qr_runtime.page),
+        add_init_script=AsyncMock(),
+    )
+    qr_runtime.playwright.chromium.launch_persistent_context.side_effect = [
+        old_context,
+        qr_runtime.context,
+    ]
+
+    async def find_code(page):
+        if not started.is_set():
+            started.set()
+            await finish.wait()
+            if outcome == "failure":
+                raise DouyinQrcodeError("已中断")
+        return SimpleNamespace(screenshot=AsyncMock(return_value=b"code"))
+
+    monkeypatch.setattr(qr_mod, "_wait_for_qr_element", find_code)
+    first = asyncio.create_task(qr_mod.start_qrcode_login())
+    await asyncio.wait_for(started.wait(), 2)
+    current = await qr_mod.start_qrcode_login()
+    if outcome == "cancel":
+        first.cancel()
+    finish.set()
+    with pytest.raises(
+        asyncio.CancelledError if outcome == "cancel" else DouyinQrcodeError
+    ):
+        await first
+    sid = current["session_id"]
+    assert list(qr_mod._sessions) == [sid]
+    assert qr_mod._sessions[sid].context is qr_runtime.context
+    old_context.close.assert_awaited_once()
+    old_browser.close.assert_awaited_once()
+    qr_runtime.context.close.assert_not_awaited()
+    await close_qr_session(sid)
+    qr_runtime.context.close.assert_awaited_once()
+
+
 async def test_qr_start_cleanup_failure_preserves_api_error_and_closes_driver(
     qr_runtime,
 ):
@@ -140,6 +237,63 @@ async def test_qr_start_cleanup_failure_preserves_api_error_and_closes_driver(
         await qr_mod.start_qrcode_login()
     qr_runtime.browser.close.assert_awaited_once()
     qr_runtime.playwright.stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+async def test_qr_start_keeps_other_clients_proxy_routes(
+    qr_runtime, monkeypatch, outcome
+):
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(key.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://environment.invalid:8080")
+
+    # 保留 HTTPX 的代理选择，仅替换最终传输，避免发送网络请求。
+    def transport(*, proxy=None, **kwargs):
+        route = proxy.url.host if proxy else "direct"
+        return httpx.MockTransport(lambda request: httpx.Response(200, text=route))
+
+    monkeypatch.setattr("httpx._client.AsyncHTTPTransport", transport)
+
+    async def check_routes():
+        async with (
+            httpx.AsyncClient() as default,
+            httpx.AsyncClient(proxy="http://explicit.invalid:8081") as explicit,
+        ):
+            url = "https://vision.invalid/"
+            assert (await default.get(url)).text == "environment.invalid"
+            assert (await explicit.get(url)).text == "explicit.invalid"
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def navigate(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        if outcome == "failure":
+            raise RuntimeError("navigation failed")
+
+    qr_runtime.page.goto.side_effect = navigate
+    await check_routes()
+    task = asyncio.create_task(qr_mod.start_qrcode_login())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        launch = qr_runtime.playwright.chromium.launch_persistent_context
+        assert "--no-proxy-server" in launch.await_args.kwargs["args"]
+        await check_routes()
+        if outcome == "cancel":
+            task.cancel()
+        resume.set()
+        if outcome == "success":
+            await close_qr_session((await task)["session_id"])
+        else:
+            error = asyncio.CancelledError if outcome == "cancel" else DouyinQrcodeError
+            with pytest.raises(error):
+                await task
+        await check_routes()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("stage", ["verify", "navigation"])
@@ -348,3 +502,76 @@ async def test_poll_abort_after_refresh_claim_does_not_arm_deferred_close(
     assert session.session_id not in sessions
     assert session.closed is True
     session.browser.close.assert_awaited()
+
+
+@pytest.mark.parametrize("late_result", ["success", "timeout"])
+async def test_stale_poll_cannot_publish_or_close_new_poll(
+    isolated_qr_sessions, monkeypatch, late_result
+):
+    sessions, _ = isolated_qr_sessions
+    session = _make_fake_session()
+    sid = session.session_id
+    sessions[sid] = session
+    first, second = asyncio.Event(), asyncio.Event()
+    release_first, release_second = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_login(current, epoch, timeout):
+        if epoch == 1:
+            first.set()
+            await release_first.wait()
+            if late_result == "timeout":
+                raise DouyinQrcodeError("二维码已超时")
+            return "old"
+        second.set()
+        await release_second.wait()
+        return "new"
+
+    monkeypatch.setattr(qr_mod, "_wait_for_login", wait_for_login)
+    old = asyncio.create_task(poll_qrcode_login(sid))
+    await first.wait()
+    new = asyncio.create_task(poll_qrcode_login(sid))
+    await second.wait()
+    release_first.set()
+    with pytest.raises(DouyinQrcodeError, match="超时|失效"):
+        await old
+    assert sessions[sid] is session and session.poll_active
+    session.browser.close.assert_not_awaited()
+    release_second.set()
+    assert await new == "new"
+    assert sid not in sessions
+    session.browser.close.assert_awaited_once()
+
+
+async def test_poll_cookie_arriving_during_refresh_is_rejected(
+    isolated_qr_sessions, monkeypatch
+):
+    sessions, _ = isolated_qr_sessions
+    session = _make_fake_session()
+    sid = session.session_id
+    sessions[sid] = session
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def late_cookies():
+        started.set()
+        await release.wait()
+        return [{"name": "sessionid", "value": "old"}]
+
+    session.context.cookies.side_effect = late_cookies
+    monkeypatch.setattr(qr_mod, "_trigger_qr_refresh", AsyncMock())
+    monkeypatch.setattr(
+        qr_mod, "_qr_fingerprint", AsyncMock(side_effect=["old", "new", "new"])
+    )
+    element = SimpleNamespace(screenshot=AsyncMock(return_value=b"refreshed"))
+    monkeypatch.setattr(qr_mod, "_find_qr_element", AsyncMock(return_value=element))
+    poll = asyncio.create_task(poll_qrcode_login(sid))
+    await started.wait()
+    refresh = asyncio.create_task(refresh_qrcode_login(sid))
+    await asyncio.sleep(0)
+    assert session.epoch == 2
+    release.set()
+    with pytest.raises(DouyinQrcodeError, match="失效"):
+        await poll
+    assert (await refresh)["session_id"] == sid
+    assert not session.closed and not session.poll_active
+    await close_qr_session(sid)

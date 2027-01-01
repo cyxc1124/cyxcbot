@@ -6,18 +6,97 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, func, insert, select
 from test_push_maintenance import claim, request
 from test_push_queue import isolated_push_db as isolated_push_db
 from test_push_recovery_contract import _take
 from test_push_unified_settlement import _submit
 
 from shared.db.defaults import utcnow
-from shared.db.models import PushBatch, PushDeliveryRecord
+from shared.db.models import PushBatch, PushDeliveryRecord, PushQueueItem
 from shared.push import PlannedTarget, PushQueueStore
 from shared.push.dispatcher import _ActiveBatchState
 from shared.push.execution import BatchExecution
 from shared.push.outbox import executing
+
+
+async def test_sqlite_retention_seeks_audits_by_queue_item(isolated_push_db):
+    session, _ = isolated_push_db
+    store = PushQueueStore()
+    async with session() as db, db.begin():
+        conn = await db.connection()
+        if conn.dialect.name != "sqlite":
+            pytest.skip("SQLite EXPLAIN QUERY PLAN")
+        db.add(PushBatch(id=5, status="running"))
+        await db.flush()
+        source = dict(
+            platform="bilibili",
+            source_plugin="dynamic_monitor",
+            event_type="dynamic",
+            source_key="1",
+        )
+        await db.execute(
+            insert(PushQueueItem),
+            [
+                dict(
+                    **source,
+                    id=i,
+                    event_id=str(i),
+                    dedupe_key=f"evt:{i}",
+                    enqueue_reason="offline",
+                    status="completed",
+                    resolved_at=utcnow() - timedelta(days=31),
+                )
+                for i in (1, 2)
+            ],
+        )
+        # Only the first item's audit links it to the running batch.
+        audit = dict(**source, trigger_mode="auto", action="push", outcome="success")
+        await db.execute(
+            insert(PushDeliveryRecord),
+            [
+                dict(**audit, event_id="1", queue_item_id=1, batch_id=5),
+                dict(**audit, event_id="2", queue_item_id=2),
+                *(dict(**audit, event_id=str(i)) for i in range(3, 5001)),
+            ],
+        )
+
+        statements = []
+
+        def capture(_, cursor, sql, parameters, *args):
+            if "shared_db_pushdeliveryrecord" in sql:
+                statements.append((sql, parameters))
+
+        event.listen(conn.sync_connection, "before_cursor_execute", capture)
+        try:
+            assert await store.cleanup_terminal_items(session=db) == (1, 0)
+        finally:
+            event.remove(conn.sync_connection, "before_cursor_execute", capture)
+
+        assert {sql.split()[0] for sql, _ in statements} >= {
+            "SELECT",
+            "DELETE",
+            "UPDATE",
+        }
+        for sql, parameters in statements:
+            plan = await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters)
+            steps = [step[3] for step in plan]
+            assert any(
+                "SEARCH" in step and "ix_pushdeliveryrecord_item_batch" in step
+                for step in steps
+            ), steps
+        assert (await db.scalars(select(PushQueueItem.id))).all() == [1]
+        assert (
+            await db.scalar(select(func.count()).select_from(PushDeliveryRecord))
+            == 5000
+        )
+        assert (
+            await db.execute(
+                select(PushDeliveryRecord.event_id, PushDeliveryRecord.queue_item_id)
+                .where(PushDeliveryRecord.event_id.in_(["1", "2"]))
+                .order_by(PushDeliveryRecord.event_id)
+            )
+        ).all() == [("1", 1), ("2", None)]
 
 
 @pytest.mark.parametrize("cleanup", [False, True])
