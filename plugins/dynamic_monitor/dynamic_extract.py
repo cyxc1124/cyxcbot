@@ -97,11 +97,18 @@ def build_extract_reply_message(
     return build_message_from_template(template, text_variables, segment_handlers)
 
 
-async def _fetch_dynamic_images(dynamic_id: str, cookie: str | None) -> list[str]:
+async def _fetch_dynamic_images(
+    dynamic_id: str, cookie: str | None
+) -> list[str] | None:
     async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
         fetcher = DynamicFetcher(session, cookie)
-        dynamic = await fetcher.fetch_dynamic_detail(dynamic_id, cookie=cookie)
-        if not dynamic:
+        # 轮询会把直播动态也过滤成 None。这里要区分查询失败和不提取直播封面。
+        dynamic = await fetcher.fetch_dynamic_detail(
+            dynamic_id, cookie=cookie, skip_live_dynamic=False
+        )
+        if dynamic is None:
+            return None
+        if dynamic.type == 16:
             return []
         return dynamic.images
 
@@ -185,6 +192,12 @@ async def _handle_extract(bot: Bot, event: Event) -> None:
         images = await _fetch_dynamic_images(dynamic_id, cookie)
     except Exception as exc:
         logger.error(f"提取动态 {dynamic_id} 图片失败: {exc}")
+        reply = build_extract_reply_message(templates, dynamic_id, [], kind="failed")
+        await _send_reply(bot, event, reply)
+        return
+
+    if images is None:
+        # 详情接口已记录具体失败原因。
         reply = build_extract_reply_message(templates, dynamic_id, [], kind="failed")
         await _send_reply(bot, event, reply)
         return
