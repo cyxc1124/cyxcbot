@@ -933,6 +933,17 @@ class PushDispatcher:
                 active.batch_id, staged_only=True
             )
 
+    async def _release_after_batch(self, active):
+        # 在交接任务内处理释放失败，避免覆盖等待事务结束期间收到的取消。
+        try:
+            await self._release(active, recover=not active.initialized)
+        except Exception as exc:
+            logger.warning(
+                "推送批次 {} 释放执行权阶段失败（{}），等待后续恢复",
+                active.batch_id,
+                type(exc).__name__,
+            )
+
     async def _run_batch(self, active, ticket):
         heartbeat = None
         complete = False
@@ -968,9 +979,7 @@ class PushDispatcher:
                 heartbeat.cancel()
             try:
                 if not complete and active.claim:
-                    await finish_handoff(
-                        self._release(active, recover=not active.initialized)
-                    )
+                    await finish_handoff(self._release_after_batch(active))
             finally:
                 self._active_batches.pop(active.batch_id, None)
                 if heartbeat:
