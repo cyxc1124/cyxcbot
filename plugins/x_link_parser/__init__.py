@@ -60,19 +60,22 @@ _PIPELINE_SEM = asyncio.Semaphore(_PIPELINE_LIMIT)
 _SEND_SEM = asyncio.Semaphore(1)
 
 
-_missing_bearer_reported = False
+_missing_bearer_reported: str | None = None
 
 
 def _check_bearer(config: Config) -> bool:
     global _missing_bearer_reported
     if config.x_api_bearer:
-        _missing_bearer_reported = False
+        _missing_bearer_reported = None
         return True
-    if not _missing_bearer_reported:
-        _missing_bearer_reported = True
-        logger.warning(
-            "X 链接解析：未配置 Bearer Token，跳过解析。请在「X → 账号与代理」配置"
-        )
+    reason = (
+        "已保存的 Bearer Token 无法解密"
+        if config.x_api_bearer_unreadable
+        else "未配置 Bearer Token"
+    )
+    if _missing_bearer_reported != reason:
+        _missing_bearer_reported = reason
+        logger.warning("X 链接解析：{}，跳过解析。请检查「X → 账号与代理」", reason)
     return False
 
 
@@ -238,6 +241,9 @@ async def _on_config_reload(_snapshot) -> None:
     config = get_config()
     if config.x_api_bearer:
         _check_bearer(config)
+    if config.x_api_bearer_unreadable:
+        logger.debug("X 链接解析：已保存的 Bearer Token 无法解密，暂停解析")
+        return
     logger.info(
         "X 链接解析: 配置已热重载, Bearer={}",
         "已配置" if config.x_api_bearer else "未配置",
@@ -266,5 +272,5 @@ async def _x_link_parser_startup() -> None:
         logger.debug("X链接解析：没有启用的会话")
         return
     config = get_config()
-    logger.info("X 链接解析插件已就绪")
-    _check_bearer(config)
+    if _check_bearer(config):
+        logger.info("X 链接解析插件已就绪")

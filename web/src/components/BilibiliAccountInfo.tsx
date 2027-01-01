@@ -11,6 +11,12 @@ const STATUS_META: Record<
     title: '尚未登录 B 站账号',
     hint: '使用下方扫码完成 B 站账号绑定',
   },
+  unreadable: {
+    label: '凭据不可用',
+    badge: 'badge-warning',
+    title: '已保存的 B 站账号无法读取',
+    hint: '请核对原 WEB_SECRET_KEY 并重启',
+  },
   session_expired: {
     label: '已失效',
     badge: 'badge-danger',

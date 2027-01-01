@@ -15,6 +15,7 @@ from shared import ai_image_cache
 from shared.adapter.ids import live_room_number, normalize_target_ids
 from shared.bilibili.accounts import (
     BilibiliAccount,
+    BilibiliAccountsUnreadable,
     bilibili_account_pool,
     encrypt_accounts,
     load_accounts,
@@ -342,10 +343,12 @@ class ConfigService:
 
         cookie_encrypted = settings.get("bilibili_cookie_encrypted", "")
         accounts_encrypted = settings.get("bilibili_accounts_encrypted", "")
+        bilibili_accounts_unreadable = False
         try:
             bilibili_accounts = load_accounts(accounts_encrypted, cookie_encrypted)
         except ValueError:
-            logger.error("B 站账号配置读取失败，请检查加密密钥或重新登录")
+            bilibili_accounts_unreadable = True
+            logger.error("B 站账号配置读取失败，请核对原 WEB_SECRET_KEY 并重启")
             bilibili_accounts = ()
         cookie = bilibili_accounts[0].cookie if bilibili_accounts else ""
 
@@ -354,16 +357,16 @@ class ConfigService:
         if douyin_cookie_encrypted:
             try:
                 douyin_cookie = decrypt_value(douyin_cookie_encrypted)
-            except ValueError as exc:
-                logger.error("抖音 Cookie 解密失败: {}", exc)
+            except ValueError:
+                logger.error("抖音 Cookie 解密失败")
 
         x_api_bearer_encrypted = settings.get("x_api_bearer_encrypted", "")
         x_api_bearer = ""
         if x_api_bearer_encrypted:
             try:
                 x_api_bearer = decrypt_value(x_api_bearer_encrypted)
-            except ValueError as exc:
-                logger.error("X API Bearer Token 解密失败: {}", exc)
+            except ValueError:
+                logger.error("X API Bearer Token 解密失败")
 
         ai_image_key_encrypted = settings.get("ai_image_openai_api_key_encrypted", "")
         ai_image_key = ""
@@ -380,8 +383,8 @@ class ConfigService:
         if official_qq_secret_encrypted:
             try:
                 official_qq_app_secret = decrypt_value(official_qq_secret_encrypted)
-            except ValueError as exc:
-                logger.error("官方 Bot AppSecret 解密失败: {}", exc)
+            except ValueError:
+                logger.error("官方 Bot AppSecret 解密失败")
 
         proxies = load_proxies(settings.get(PROXIES_KEY, "[]"))
         vision_providers = load_vision_providers(
@@ -435,6 +438,7 @@ class ConfigService:
             x_link_message_templates=x_link_templates_from_settings(settings),
             bilibili_cookie=cookie,
             bilibili_cookie_set=bool(bilibili_accounts),
+            bilibili_accounts_unreadable=bilibili_accounts_unreadable,
             bilibili_accounts=bilibili_accounts,
             douyin_cookie=douyin_cookie,
             douyin_cookie_set=bool(douyin_cookie_encrypted),
@@ -632,6 +636,9 @@ class ConfigService:
         try:
             snapshot = await self.load()
             loaded = self._push_loaded
+            unreadable = getattr(snapshot, "unreadable_credentials", ())
+            if unreadable:
+                degraded.append("已保存凭据无法读取（" + "、".join(unreadable) + "）")
             for callback in list(self._reload_callbacks):
                 # A callback may handle cancellation internally. Never invoke the
                 # remainder of the captured callback list after shutdown.
@@ -780,10 +787,12 @@ class ConfigService:
                 session.add(SystemSetting(key=key, value=value))
 
     async def _read_bilibili_accounts(self) -> tuple[BilibiliAccount, ...]:
-        return load_accounts(
-            await self.get_setting("bilibili_accounts_encrypted") or "",
-            await self.get_setting("bilibili_cookie_encrypted") or "",
-        )
+        accounts = await self.get_setting("bilibili_accounts_encrypted") or ""
+        legacy = await self.get_setting("bilibili_cookie_encrypted") or ""
+        try:
+            return load_accounts(accounts, legacy)
+        except ValueError:
+            raise BilibiliAccountsUnreadable("已保存的 B 站账号无法读取") from None
 
     async def _save_bilibili_accounts(
         self, accounts: tuple[BilibiliAccount, ...]
@@ -811,11 +820,14 @@ class ConfigService:
 
     async def remove_bilibili_account(self, uid: str | None = None) -> None:
         async with self._bilibili_accounts_lock:
-            accounts = await self._read_bilibili_accounts() if uid is not None else ()
+            # 旧页面也可能发来清空请求，写入前在锁内确认账号仍可读取。
+            accounts = await self._read_bilibili_accounts()
             if uid is not None and not any(row.uid == uid for row in accounts):
                 raise KeyError(uid)
             await self._save_bilibili_accounts(
                 tuple(row for row in accounts if row.uid != uid)
+                if uid is not None
+                else ()
             )
         await self.reload()
 
@@ -1276,8 +1288,8 @@ class ConfigService:
             if row.password_encrypted:
                 try:
                     password = decrypt_value(row.password_encrypted)
-                except ValueError as exc:
-                    logger.error("Rust RCON 绑定 {} 密码解密失败: {}", row.alias, exc)
+                except ValueError:
+                    logger.error("Rust RCON 绑定 ID {} 密码解密失败", row.id)
             allowed_qq_ids = tuple(
                 sorted(
                     {str(item.user_id) for item in row.allowed_users},
@@ -1291,6 +1303,7 @@ class ConfigService:
                     host=row.host,
                     port=row.port,
                     password=password,
+                    password_unreadable=bool(row.password_encrypted and not password),
                     enabled=row.enabled,
                     name=row.name,
                     allowed_qq_ids=allowed_qq_ids,
@@ -1640,10 +1653,12 @@ class ConfigService:
             "link_template_x": x_link.tweet,
             "bilibili_cookie": {
                 "configured": snap.bilibili_cookie_set,
+                "unreadable": snap.bilibili_accounts_unreadable,
                 "preview": masked or None,
             },
             "douyin_cookie": {
                 "configured": snap.douyin_cookie_set,
+                "unreadable": snap.douyin_cookie_set and not snap.douyin_cookie,
                 "preview": douyin_masked or None,
             },
             "status_check_allowed_qq": snap.status_check_allowed_qq,
@@ -1663,10 +1678,13 @@ class ConfigService:
             "x_template_push": xt.push,
             "x_api_bearer": {
                 "configured": snap.x_api_bearer_set,
+                "unreadable": snap.x_api_bearer_set and not snap.x_api_bearer,
                 "preview": x_bearer_masked or None,
             },
             "ai_image_openai_api_key": {
                 "configured": snap.ai_image_openai_api_key_set,
+                "unreadable": snap.ai_image_openai_api_key_set
+                and not snap.ai_image_openai_api_key,
                 "preview": None,
             },
             "ai_image_local_c2pa_enabled": snap.ai_image_local_c2pa_enabled,
@@ -1685,6 +1703,8 @@ class ConfigService:
                 "app_id": snap.official_qq_app_id,
                 "secret": {
                     "configured": snap.official_qq_app_secret_set,
+                    "unreadable": snap.official_qq_app_secret_set
+                    and not snap.official_qq_app_secret,
                     "preview": None,
                 },
                 "is_sandbox": False,

@@ -275,9 +275,12 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         self.session, self.client = session, client
         await self._close_session(old_session)
         if not self.client.bearer and (previous is None or previous.bearer):
-            logger.warning(
-                "X 监控: 未配置 Bearer Token，暂停轮询，请在「X → 账号与代理」中配置"
-            )
+            if self.config.x_api_bearer_unreadable:
+                logger.warning("X 监控：已保存的 Bearer Token 无法解密，暂停轮询")
+            else:
+                logger.warning(
+                    "X 监控: 未配置 Bearer Token，暂停轮询，请在「X → 账号与代理」中配置"
+                )
 
     async def init_resources(self):
         await self._rebuild_session()

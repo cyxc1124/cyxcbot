@@ -38,14 +38,18 @@ def bilibili_status_message(status: Dict[str, Any]) -> str:
 
     messages = {
         "not_configured": "尚未登录 B 站账号",
+        "unreadable": "已保存的 B 站账号无法读取，请核对原 WEB_SECRET_KEY 并重启",
         "session_expired": "登录已失效，请重新登录",
         "verify_failed": "无法验证登录状态",
     }
     return messages.get(str(status.get("status")), "未知状态")
 
 
-def _bilibili_cookies() -> tuple[str, ...]:
+def _bilibili_cookies() -> tuple[str, ...] | None:
     snap = get_config_service().get_snapshot()
+    # The dashboard cache must distinguish unreadable accounts from no login.
+    if snap.bilibili_accounts_unreadable:
+        return None
     return (
         snap.bilibili_cookie,
         *(account.cookie for account in snap.bilibili_accounts[1:]),
@@ -56,7 +60,15 @@ async def get_bilibili_connection_status() -> Dict[str, Any]:
     return await _probe_bilibili_accounts(_bilibili_cookies())
 
 
-async def _probe_bilibili_accounts(cookies: tuple[str, ...]) -> Dict[str, Any]:
+async def _probe_bilibili_accounts(cookies: tuple[str, ...] | None) -> Dict[str, Any]:
+    if cookies is None:
+        return {
+            "status": "unreadable",
+            "configured": False,
+            "logged_in": False,
+            "username": None,
+            "uid": None,
+        }
     result = await check_bilibili_cookie(cookies[0])
     if result["logged_in"]:
         return result
@@ -69,7 +81,7 @@ async def _probe_bilibili_accounts(cookies: tuple[str, ...]) -> Dict[str, Any]:
 
 @dataclass
 class _BilibiliStatusProbe:
-    cookies: tuple[str, ...]
+    cookies: tuple[str, ...] | None
     task: asyncio.Task[dict[str, Any]] = field(init=False)
     checked_at: float = float("-inf")
 
@@ -215,10 +227,15 @@ async def get_official_qq_connection_status() -> Dict[str, Any]:
     snap = get_config_service().get_snapshot()
     app_id = (snap.official_qq_app_id or "").strip()
     configured = bool(app_id and snap.official_qq_app_secret_set)
-    connected = configured and any(
-        str(bot.self_id) == app_id for bot in iter_official_bots()
+    unreadable = snap.official_qq_app_secret_set and not snap.official_qq_app_secret
+    connected = (
+        configured
+        and not unreadable
+        and any(str(bot.self_id) == app_id for bot in iter_official_bots())
     )
-    if not configured:
+    if unreadable:
+        message = "官方 Bot 已保存的 AppSecret 无法解密，请检查加密密钥或重新填写"
+    elif not configured:
         message = "未配置官方 Bot，请在系统设置中填写 AppID 与 AppSecret"
     elif connected:
         message = f"官方 Bot 已连接 AppID {app_id}"
@@ -228,6 +245,7 @@ async def get_official_qq_connection_status() -> Dict[str, Any]:
         message = "已配置官方 Bot，等待首次有效 Webhook 事件"
     return {
         "configured": configured,
+        "secret_unreadable": unreadable,
         "connected": connected,
         "app_id": app_id,
         "is_sandbox": False,

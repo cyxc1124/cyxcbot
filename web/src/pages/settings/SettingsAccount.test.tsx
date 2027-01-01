@@ -3,13 +3,15 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { SettingsAccountPage } from './SettingsAccount'
 
+const credential = vi.hoisted(() => ({ configured: true, unreadable: false }))
+
 vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
   useState: vi.fn(),
 }))
 vi.mock('./SettingsContext', () => ({
   useSettingsForm: () => ({
-    settings: { bilibili_cookie: { configured: true } },
+    settings: { bilibili_cookie: credential },
     formDisabled: false,
     loggingOut: false,
   }),
@@ -22,6 +24,20 @@ vi.mock('../../components/BilibiliQrLogin', () => ({
 }))
 
 describe('Bilibili account management', () => {
+  it('blocks login and removal if the saved account list cannot be read', () => {
+    vi.mocked(useState).mockImplementation(((initial?: unknown) => [initial, vi.fn()]) as typeof useState)
+    credential.unreadable = true
+    try {
+      const html = renderToStaticMarkup(<SettingsAccountPage />)
+      expect(html).toContain('无法解密')
+      expect(html).toContain('WEB_SECRET_KEY')
+      expect(html).not.toContain('获取二维码')
+      expect(html).not.toContain('移除全部账号')
+    } finally {
+      credential.unreadable = false
+    }
+  })
+
   it('keeps QR login available with existing accounts and targets each row by UID', () => {
     vi.mocked(useState).mockImplementation(((initial?: unknown) => [initial, vi.fn()]) as typeof useState)
     vi.mocked(useState).mockImplementationOnce(() => [[

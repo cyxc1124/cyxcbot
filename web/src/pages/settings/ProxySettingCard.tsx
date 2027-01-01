@@ -30,7 +30,11 @@ export function ProxySettingCard({ field, title, description, value, onChange }:
       </div>
       <div className="rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
         <span className="text-muted-foreground">{pending ? '已保存：' : '当前：'}</span>
-        {current ? (
+        {current?.password_unreadable ? (
+          <span className="font-medium text-[var(--status-warning-fg)]">
+            代理「{current.name}」的密码无法解密，请检查 WEB_SECRET_KEY 或重新填写代理密码。
+          </span>
+        ) : current ? (
           <span className={pending ? 'font-medium' : 'font-medium text-[var(--status-success-fg)]'}>
             经代理「{current.name}」（{proxyAddress(current)}）连接
           </span>

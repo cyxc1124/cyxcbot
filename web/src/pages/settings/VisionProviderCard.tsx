@@ -336,7 +336,7 @@ export function VisionProviderCard({ provider, initialDraft, index, proxies, dis
                 className="input font-mono text-sm"
                 value={draft.api_key}
                 disabled={editingDisabled}
-                placeholder={draft.clear_key ? '保存后清除密钥' : draft.api_key_configured ? '已配置，留空保留原密钥' : '未配置；无需鉴权的本地服务可留空'}
+                placeholder={draft.clear_key ? '保存后清除密钥' : provider?.api_key_unreadable ? '无法解密，留空保留原密钥' : draft.api_key_configured ? '已配置，留空保留原密钥' : '未配置；无需鉴权的本地服务可留空'}
                 onChange={(event) => update({ api_key: event.target.value })}
               />
               {reentry && (

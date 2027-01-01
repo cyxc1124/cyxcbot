@@ -13,6 +13,7 @@ class XBearerSaveRequest(BaseModel):
 
 class XBearerStatusResponse(BaseModel):
     configured: bool
+    unreadable: bool = False
     preview: Optional[str] = None
     message: str = ""
 

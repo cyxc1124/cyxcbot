@@ -166,6 +166,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-2">
             <span className="truncate text-sm font-semibold text-foreground">{title}</span>
+            {proxy?.password_unreadable && <span className="badge-warning text-[11px]">密码无法解密</span>}
             {!proxy && !dirty && <span className="badge-warning text-[11px]">新建，未保存</span>}
             {dirty && !expanded && <span className="badge-warning text-[11px]">有未保存修改</span>}
           </span>
@@ -251,7 +252,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
                 className="input"
                 value={draft.password}
                 disabled={editingDisabled}
-                placeholder={draft.clear_password ? '保存后清除密码' : draft.password_configured ? '已配置，留空保留原密码' : '未配置'}
+                placeholder={draft.clear_password ? '保存后清除密码' : proxy?.password_unreadable ? '无法解密，留空保留原密码' : draft.password_configured ? '已配置，留空保留原密码' : '未配置'}
                 onChange={(event) => update({ password: event.target.value })}
               />
               {reentry && (

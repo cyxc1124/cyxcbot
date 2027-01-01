@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 class RustRconPasswordStatus(BaseModel):
     configured: bool
+    unreadable: bool = False
     preview: Optional[str] = None
 
 

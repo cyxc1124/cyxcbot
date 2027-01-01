@@ -12,7 +12,8 @@ vi.mock('react', async (importOriginal) => ({
 }))
 vi.mock('../../api/client', () => ({ patchSettings: vi.fn() }))
 vi.mock('./SettingsContext', () => ({ useSettingsForm: vi.fn() }))
-vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }))
+const showToast = vi.hoisted(() => vi.fn())
+vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ showToast }) }))
 
 function elements(node: ReactNode): Record<string, unknown>[] {
   return Children.toArray(node).flatMap((child) => isValidElement<Record<string, unknown>>(child)
@@ -45,6 +46,7 @@ async function save() {
 
 describe('official QQ 1.7.3 settings', () => {
   beforeEach(() => {
+    showToast.mockClear()
     state = []
     vi.mocked(useState).mockImplementation(((initial: unknown) => {
       const index = stateIndex++
@@ -77,6 +79,32 @@ describe('official QQ 1.7.3 settings', () => {
       official_qq_is_sandbox: false,
     })
     expect(context.load).not.toHaveBeenCalled()
+  })
+
+  it('uses the saved unreadable status without refreshing or announcing a connection', async () => {
+    const receipt = {
+      ...settings,
+      official_qq: {
+        ...settings.official_qq, secret: { configured: true, preview: null, unreadable: true },
+      },
+    } as Settings
+    vi.mocked(patchSettings).mockResolvedValueOnce(receipt)
+    await save()
+    expect(context.setSettings).toHaveBeenCalledWith(receipt)
+    expect(context.load).not.toHaveBeenCalled()
+    expect(showToast).toHaveBeenCalledExactlyOnceWith('error', expect.stringContaining('无法解密'))
+  })
+
+  it('keeps unreadable credentials separate from both usable and cleared states', () => {
+    vi.mocked(useSettingsForm).mockReturnValue({
+      ...context, settings: { ...settings, official_qq: {
+        ...settings.official_qq, secret: { configured: true, preview: null, unreadable: true },
+      } },
+    })
+    const html = renderToStaticMarkup(renderPage())
+    expect(html).toContain('已保存但无法解密')
+    expect(html).toContain('清除凭证')
+    expect(html).not.toContain('已配置，留空则不修改')
   })
 
   it('continues to save WebSocket changes', async () => {

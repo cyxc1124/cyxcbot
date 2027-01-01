@@ -20,7 +20,7 @@ from admin.services.connection_status import (
     bilibili_status_message,
     check_bilibili_cookie,
 )
-from shared.bilibili.accounts import BilibiliAccount
+from shared.bilibili.accounts import BilibiliAccount, BilibiliAccountsUnreadable
 from shared.bilibili.qrcode_login import (
     BilibiliQrcodeError,
     BilibiliQrcodeExpired,
@@ -55,6 +55,7 @@ def _login_failure(stage: str, exc: Exception, status_code: int) -> HTTPExceptio
 
 @router.get("/login/qrcode", response_model=QrcodeStartResponse)
 async def start_qrcode_login(_: AdminUser):
+    _require_readable_accounts()
     try:
         qrcode = await get_tv_qrcode()
     except Exception as exc:
@@ -66,6 +67,7 @@ async def start_qrcode_login(_: AdminUser):
 
 @router.post("/login/qrcode/poll", response_model=QrcodeLoginResponse)
 async def poll_qrcode_login(body: QrcodePollRequest, _: AdminUser):
+    _require_readable_accounts()
     try:
         login_data = await poll_tv_qrcode_login(body.qrcode)
         cookie_header = cookie_info_to_header(login_data["cookie_info"])
@@ -92,9 +94,14 @@ async def poll_qrcode_login(body: QrcodePollRequest, _: AdminUser):
         raise HTTPException(
             status_code=502, detail="登录响应未包含有效 UID，未保存账号"
         )
-    await get_config_service().upsert_bilibili_account(
-        BilibiliAccount(uid=uid, cookie=cookie_header, username=conn.get("username"))
-    )
+    try:
+        await get_config_service().upsert_bilibili_account(
+            BilibiliAccount(
+                uid=uid, cookie=cookie_header, username=conn.get("username")
+            )
+        )
+    except BilibiliAccountsUnreadable:
+        raise _unreadable_error() from None
 
     return QrcodeLoginResponse(
         success=True,
@@ -104,9 +111,24 @@ async def poll_qrcode_login(body: QrcodePollRequest, _: AdminUser):
     )
 
 
+def _unreadable_error() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="已保存的 B 站账号无法解密或读取。请核对原 WEB_SECRET_KEY 并重启，原记录未修改。",
+    )
+
+
+def _require_readable_accounts() -> None:
+    if get_config_service().get_snapshot().bilibili_accounts_unreadable:
+        raise _unreadable_error()
+
+
 @router.post("/logout", response_model=LogoutResponse)
 async def logout_bilibili(_: AdminUser):
-    await get_config_service().remove_bilibili_account()
+    try:
+        await get_config_service().remove_bilibili_account()
+    except BilibiliAccountsUnreadable:
+        raise _unreadable_error() from None
     return LogoutResponse(success=True, message="已移除全部 B 站账号")
 
 
@@ -120,6 +142,7 @@ async def list_bilibili_accounts(_: AdminUser):
 
 @router.post("/accounts/{uid}/test", response_model=BilibiliConnectionStatus)
 async def test_bilibili_account(uid: str, _: AdminUser):
+    _require_readable_accounts()
     account = next(
         (
             row
@@ -137,6 +160,8 @@ async def test_bilibili_account(uid: str, _: AdminUser):
 async def remove_bilibili_account(uid: str, _: AdminUser):
     try:
         await get_config_service().remove_bilibili_account(uid)
+    except BilibiliAccountsUnreadable:
+        raise _unreadable_error() from None
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="B 站账号不存在") from exc
     return LogoutResponse(success=True, message="已移除 B 站账号")

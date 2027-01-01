@@ -111,10 +111,17 @@ def _provider(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    if body.proxy_id and all(proxy.id != body.proxy_id for proxy in snapshot.proxies):
-        raise HTTPException(
-            status_code=400, detail="所选代理不存在，请刷新页面后重新选择"
-        )
+    if body.proxy_id:
+        selected = next((p for p in snapshot.proxies if p.id == body.proxy_id), None)
+        if selected is None:
+            raise HTTPException(
+                status_code=400, detail="所选代理不存在，请刷新页面后重新选择"
+            )
+        if selected.password_unreadable:
+            raise HTTPException(
+                status_code=400,
+                detail="所选代理的密码无法解密，请检查 WEB_SECRET_KEY 或重新填写代理密码",
+            )
     return provider, snapshot.proxy(body.proxy_id)
 
 

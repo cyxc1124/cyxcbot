@@ -56,6 +56,7 @@ export function SettingsAiImageSourcesPage() {
   const disabled = formDisabled || saving
   const savedSources = sourcesFromSettings(settings)
   const keyConfigured = Boolean(settings?.ai_image_openai_api_key?.configured)
+  const unreadable = settings?.ai_image_openai_api_key?.unreadable
   const openaiEnabled = sources.openaiC2pa || sources.synthid
 
   if (settings !== syncedSettings) {
@@ -141,8 +142,8 @@ export function SettingsAiImageSourcesPage() {
               用于 OpenAI Content Provenance 接口。密钥加密保存，读取设置时不会返回；接口费用以 OpenAI 实际计费为准。
             </p>
           </div>
-          <span className={keyConfigured ? 'badge-success' : 'badge-neutral'}>
-            {keyConfigured ? '已配置' : '未配置'}
+          <span className={unreadable ? 'badge-warning' : keyConfigured ? 'badge-success' : 'badge-neutral'}>
+            {unreadable ? '已保存但无法解密' : keyConfigured ? '已配置' : '未配置'}
           </span>
         </div>
         <div>
@@ -154,7 +155,7 @@ export function SettingsAiImageSourcesPage() {
             className="input font-mono text-sm"
             value={openaiApiKey}
             disabled={disabled}
-            placeholder={keyConfigured ? '已配置，留空保留原密钥' : '未配置'}
+            placeholder={unreadable ? '无法解密，留空保留原密钥' : keyConfigured ? '已配置，留空保留原密钥' : '未配置'}
             onChange={(event) => setOpenaiApiKey(event.target.value)}
           />
         </div>

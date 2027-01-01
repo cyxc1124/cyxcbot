@@ -30,6 +30,7 @@ export function SettingsXAccountPage() {
   }
 
   const configured = Boolean(settings?.x_api_bearer?.configured)
+  const unreadable = settings?.x_api_bearer?.unreadable
   const busy = formDisabled || savingBearer || clearingBearer || testingBearer
 
   const handleSaveBearer = async () => {
@@ -67,7 +68,7 @@ export function SettingsXAccountPage() {
   }
 
   const handleTestBearer = async () => {
-    if (!configured || busy) return
+    if (!configured || unreadable || busy) return
     setTestingBearer(true)
     try {
       const result = await testXBearer('X')
@@ -90,18 +91,20 @@ export function SettingsXAccountPage() {
               用于调用 X API v2 查询用户与拉取推文。请在 X Developer Portal 创建 App 并复制 Bearer Token。
             </p>
           </div>
-          <span className={configured ? 'badge-success' : 'badge-neutral'}>
+          <span className={unreadable ? 'badge-warning' : configured ? 'badge-success' : 'badge-neutral'}>
             <span
               aria-hidden="true"
-              className={`size-1.5 rounded-full ${configured ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+              className={`size-1.5 rounded-full ${configured && !unreadable ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
             />
-            {configured ? '已配置' : '未配置'}
+            {unreadable ? '无法解密' : configured ? '已配置' : '未配置'}
           </span>
         </div>
 
         <div className="rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
           <span className="text-muted-foreground">当前状态：</span>
-          {configured ? (
+          {unreadable ? (
+            <span className="text-[var(--status-warning-fg)]">已保存但无法解密，请检查加密密钥或重新填写。</span>
+          ) : configured ? (
             <span className="font-medium text-[var(--status-success-fg)]">
               已配置
               {settings?.x_api_bearer?.preview
@@ -146,7 +149,7 @@ export function SettingsXAccountPage() {
           <button
             type="button"
             className="btn-secondary"
-            disabled={busy || !configured}
+            disabled={busy || !configured || unreadable}
             onClick={() => void handleTestBearer()}
           >
             {testingBearer ? '测试中…' : '测试已保存的 Token'}

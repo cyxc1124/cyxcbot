@@ -1245,6 +1245,7 @@ async def test_official_connection_status_matches_configured_app(
     snapshot = SimpleNamespace(
         official_qq_app_id="current-app",
         official_qq_app_secret_set=configured,
+        official_qq_app_secret="test-only" if configured else "",
         official_qq_use_websocket=True,
     )
     monkeypatch.setattr(

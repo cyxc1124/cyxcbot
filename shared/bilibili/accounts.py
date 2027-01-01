@@ -9,6 +9,10 @@ from itertools import count
 from shared.security.crypto import decrypt_value, encrypt_value
 
 
+class BilibiliAccountsUnreadable(ValueError):
+    """Do not replace an account collection that cannot be decoded."""
+
+
 @dataclass(frozen=True)
 class BilibiliAccount:
     uid: str

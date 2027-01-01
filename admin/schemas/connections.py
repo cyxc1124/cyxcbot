@@ -9,6 +9,7 @@ from pydantic import BaseModel
 BilibiliConnectionStatusKind = Literal[
     "logged_in",
     "not_configured",
+    "unreadable",
     "session_expired",
     "verify_failed",
 ]
@@ -36,6 +37,7 @@ class QqConnectionStatus(BaseModel):
 
 class OfficialQqConnectionStatus(BaseModel):
     configured: bool
+    secret_unreadable: bool = False
     connected: bool
     app_id: str = ""
     is_sandbox: bool = False
