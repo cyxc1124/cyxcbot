@@ -7,9 +7,11 @@ import os
 import re
 import stat
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
+from time import monotonic
 
 from nonebot.log import logger as nb_logger
 
@@ -24,10 +26,12 @@ DEFAULT_LOG_FILE = "data/logs/cyxcbot.log"
 DEFAULT_ROTATION = "10 MB"
 DEFAULT_RETENTION = "7 days"
 _FILE_LOG_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name} | {message}"
-_SESSION_TS = r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.\d{3}"
+_SESSION_SECONDS = r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}"
+_SESSION_TS = _SESSION_SECONDS + r"\.\d{3}"
 _LOGURU_ROT_TS = r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_\d{6}(?:\.\d+)?"
 
 _installed = False
+_cleanup_warnings = ThreadPoolExecutor(max_workers=1, thread_name_prefix="log-cleanup")
 
 
 def _env_bool(key: str, *, default: bool) -> bool:
@@ -109,52 +113,29 @@ def _archive_legacy_active_log(base_path: Path) -> None:
 
 def managed_log_name_pattern(stem: str, suffix: str) -> re.Pattern[str]:
     """Match only session / rotated / legacy-archive names produced by this sink."""
+    # 模板没有扩展名时，Loguru 把毫秒部分视为扩展名，在毫秒之前插入切分时间。
+    rotated = (
+        rf"{_SESSION_TS}\.{_LOGURU_ROT_TS}"
+        if suffix
+        else rf"{_SESSION_SECONDS}\.{_LOGURU_ROT_TS}\.\d{{3}}"
+    )
     return re.compile(
-        f"^{re.escape(stem)}(?:"
-        f"\\.{_SESSION_TS}(?:\\.{_LOGURU_ROT_TS})?"
-        f"|\\.archived-{_SESSION_TS}(?:-{_SESSION_TS})?"
-        f"){re.escape(suffix)}$"
+        rf"^{re.escape(stem)}\.(?:{_SESSION_TS}|{rotated}"
+        rf"|archived-{_SESSION_TS}(?:-{_SESSION_TS})?){re.escape(suffix)}$"
     )
 
 
-def _session_retention(
-    session: Path, duration: timedelta
-) -> Callable[[list[str]], None]:
-    from loguru._file_sink import FileSink
-
-    # Loguru 的通配符也会命中手工备份，只把本次会话的切分文件交给它。
-    pattern = re.compile(
-        rf"{re.escape(session.stem)}\.{_LOGURU_ROT_TS}{re.escape(session.suffix)}"
-    )
-    expire = FileSink._make_retention_function(duration)
-
-    def clean(files: list[str]) -> None:
-        expire(
-            [
-                file
-                for file in files
-                if pattern.fullmatch(Path(file).name) and not Path(file).is_symlink()
-            ]
-        )
-
-    return clean
-
-
-def prune_old_session_logs(
-    log_dir: Path,
-    *,
-    stem: str,
-    suffix: str,
+def _prune_files(
+    paths: Callable[[], Iterable[Path]],
+    pattern: re.Pattern[str],
     retention: timedelta,
     active: Path | None = None,
-) -> int:
-    """Delete expired regular files owned by the file sink."""
+) -> tuple[int, Counter[str]]:
     cutoff = datetime.now().timestamp() - retention.total_seconds()
-    pattern = managed_log_name_pattern(stem, suffix)
     removed = 0
     failures = Counter()
     try:
-        for path in log_dir.iterdir():
+        for path in paths():
             if path == active or not pattern.fullmatch(path.name):
                 continue
             try:
@@ -168,13 +149,61 @@ def prune_old_session_logs(
                 failures[type(exc).__name__] += 1
     except OSError as exc:
         failures[type(exc).__name__] += 1
+    return removed, failures
+
+
+def _warn_cleanup(removed: int, failures: Counter[str], rotating: bool) -> None:
+    logger = nb_logger.bind(_sink_diagnostic="文件") if rotating else nb_logger
+    logger.warning(
+        "清理过期日志失败 {} 次，已删除 {} 个文件（{}）",
+        failures.total(),
+        removed,
+        "、".join(f"{kind} × {count}" for kind, count in sorted(failures.items())),
+    )
+
+
+def _session_retention(
+    session: Path, duration: timedelta
+) -> Callable[[list[str]], None]:
+    # Loguru 的通配符也会命中手工备份，只清理本次会话的切分文件。
+    pattern = re.compile(
+        rf"{re.escape(session.stem)}\.{_LOGURU_ROT_TS}{re.escape(session.suffix)}"
+    )
+    last_warning: float | None = None
+
+    def clean(files: list[str]) -> None:
+        nonlocal last_warning
+        removed, failures = _prune_files(lambda: map(Path, files), pattern, duration)
+        if not failures:
+            return
+        now = monotonic()
+        if last_warning is not None and now - last_warning < 60:
+            return
+        last_warning = now
+        # 轮转时 Loguru 持有写入锁，诊断须移出当前线程并避开文件通道。
+        try:
+            _cleanup_warnings.submit(_warn_cleanup, removed, failures, True)
+        except RuntimeError:
+            # 解释器关闭时线程池可能先于文件通道停止。
+            pass
+
+    return clean
+
+
+def prune_old_session_logs(
+    log_dir: Path,
+    *,
+    stem: str,
+    suffix: str,
+    retention: timedelta,
+    active: Path | None = None,
+) -> int:
+    """Delete expired regular files owned by the file sink."""
+    removed, failures = _prune_files(
+        log_dir.iterdir, managed_log_name_pattern(stem, suffix), retention, active
+    )
     if failures:
-        nb_logger.warning(
-            "清理过期日志失败 {} 次，已删除 {} 个文件（{}）",
-            failures.total(),
-            removed,
-            "、".join(f"{kind} × {count}" for kind, count in sorted(failures.items())),
-        )
+        _warn_cleanup(removed, failures, False)
     return removed
 
 

@@ -65,7 +65,10 @@ def set_file_log_level(level: LogLevel) -> None:
 
 
 def file_log_filter(record: Record) -> bool:
-    return record["level"].no >= _file_level_no
+    return (
+        record["level"].no >= _file_level_no
+        and record["extra"].get("_sink_diagnostic") != "文件"
+    )
 
 
 async def on_config_reload(snapshot: AppConfigSnapshot) -> None:

@@ -158,3 +158,69 @@ async def test_rollover_protects_copied_logs_and_applies_same_duration(
     assert not expired.exists() and not duplicate.exists()
     assert keep.exists() and backup.exists()
     assert "x" * 150 in session.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("template", ["cyxcbot.log", "audit"])
+async def test_startup_prunes_real_rotated_names(configured, monkeypatch, template):
+    base = configured[0].with_name(template)
+    monkeypatch.setenv("LOG_FILE_PATH", str(base))
+    monkeypatch.setenv("LOG_FILE_ROTATION", "100 B")
+    session = file_sink.install_file_log_sink(level="ERROR")
+    assert session
+    logger = file_sink.nb_logger
+    logger.error("r" * 200)
+    await logger.complete()
+    (rotated,) = set(base.parent.iterdir()) - {session}
+    _old(rotated)
+    backup = _old(rotated.with_name(rotated.name + ".backup"))
+    assert (
+        file_sink.prune_old_session_logs(
+            base.parent, stem=base.stem, suffix=base.suffix, retention=timedelta(days=7)
+        )
+        == 1
+    )
+    assert not rotated.exists()
+    assert session.exists() and backup.exists()
+
+
+@pytest.mark.parametrize("template", ["cyxcbot.log", "audit"])
+async def test_rotation_prune_failure_preserves_current_write(
+    configured, monkeypatch, template
+):
+    base, records = configured
+    base = base.with_name(template)
+    monkeypatch.setenv("LOG_FILE_PATH", str(base))
+    monkeypatch.setenv("LOG_FILE_ROTATION", "100 B")
+    session = file_sink.install_file_log_sink(level="WARNING")
+    assert session
+    denied = _old(
+        base.parent / f"{session.stem}.2025-01-01_00-00-00_123456{session.suffix}"
+    )
+    expired = _old(
+        base.parent / f"{session.stem}.2025-01-02_00-00-00_123456{session.suffix}"
+    )
+    unlink = Path.unlink
+
+    def deny(path, *args, **kwargs):
+        if path == denied:
+            raise PermissionError("private")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", deny)
+    times = iter([100, 110, 160])
+    monkeypatch.setattr(file_sink, "monotonic", lambda: next(times))
+    logger = file_sink.nb_logger
+    for n in range(3):
+        marker = f"rotation-{n}" + ("x" * 150)
+        logger.warning(marker)
+        await logger.complete()
+        file_sink._cleanup_warnings.submit(lambda: None).result(timeout=3)
+        await logger.complete()
+        assert marker in session.read_text(encoding="utf-8")
+    assert denied.exists() and not expired.exists()
+    warnings = [r for r in records if "清理过期日志" in r["message"]]
+    assert len(warnings) == 2
+    for warning in warnings:
+        assert "PermissionError" in warning["message"]
+        assert "private" not in warning["message"] and warning["exception"] is None
+    assert all("清理过期日志" not in path.read_text() for path in base.parent.iterdir())
