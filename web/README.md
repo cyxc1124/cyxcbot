@@ -76,6 +76,8 @@ X Token 和抖音 Cookie 输入框使用 [PasswordInput](src/components/Password
 
 构建后运行 `./.venv/bin/python web/tests/editing_experience.py`，检查列表返回、刷新清空、固定保存栏、表单错误及并发开关回滚。使用 `web/tests/admin_interactions.py` 验证冲突时保留草稿、重新读取失败及同号订阅被重建的情况。
 
+在仓库根目录运行 `./.venv/bin/python web/tests/log_level_refresh.py`，用两个浏览器标签页和模拟接口检查日志输出级别的刷新与重新展开，确认搜索条件仍保留。
+
 ## 外观与交互
 
 登录、首次设置、改密、订阅、推送时间筛选及各设置表单的 HTML 校验错误统一在字段下方显示。提交时会聚焦第一个错误字段，保留其他输入。修正内容后提示自动消失。业务校验和接口错误沿用各页面的提示方式。
@@ -147,7 +149,7 @@ TLS 代理应保留浏览器原始 Host。若代理改写 Host，请设置启动
 | `/bilibili/parser`、`/x/parser`、`/douyin/parser` | 对应平台的群组 / 好友解析策略 |
 | `/rust/remote/servers`、`groups`、`friends`、`commands`、`custom` | Rust 远控与权限下的服务器、会话权限、命令。群管命令加载成功后才可保存，仅提交修改过的触发词和开关。保存和离开确认都忽略空行与每行两端的空白 |
 | `/rust/players/accounts`、`/rust/players/shop` | Rust 玩家积分与绑定、积分商城 |
-| `/logs` | 实时运行日志（SSE，Cookie 会话鉴权，断线重连）。暂停期间继续接收，去重后保留最近 2000 条。重连回放的同一条日志只显示、导出一次。 |
+| `/logs` | 实时运行日志（SSE，Cookie 会话鉴权，断线重连）。展开「显示选项」或点击「刷新日志」时，重新读取终端和文件的输出级别。暂停期间继续接收，去重后保留最近 2000 条。重连回放的同一条日志只显示、导出一次。 |
 | `/about` | 版本与构建信息 |
 
 旧版页面路径不再保留专用重定向。群组、好友页支持 `?tab=status` 等标签直达；平台解析页支持 `?scope=friends`，刷新和浏览器前进后退会保留所选视角。
