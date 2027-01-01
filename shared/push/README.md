@@ -100,6 +100,7 @@
   - 中止批次、通道再次离线或进程重启时立即停止剩余投递、保存已确认目标与分段进度，未完成部分回到 `pending`。
   - 推送参数（`push_target_interval_seconds`、`push_auto_rate_limit_enabled`、`dynamic_online_push_timeout_minutes`）经 `ConfigService` 热重载生效，修改设置不会放行历史消息。
   - 热重载回调失败、取消或服务停止时，保留原生效版本和已观察到的更严限制。若保存版本尚未完全应用，运行日志会列出两个版本。排障时可对照[推送管理接口](../../docs/docs/development/push-admin.md)的 `push_synced`。
+  - 回调自行处理的监控启动或缓存清理失败会在汇总中标为“模块降级”。这类降级不会阻止推送策略生效。
 
 
 ## 逐目标投递计划

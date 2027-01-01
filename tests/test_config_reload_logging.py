@@ -141,3 +141,48 @@ async def test_load_failure_is_still_raised_without_logging_details(runtime):
     (record,) = records
     assert record["level"].name == "ERROR"
     assert "执行失败（ValueError）" in record["message"]
+
+
+@pytest.mark.parametrize("kind", ["dynamic", "live", "x"])
+async def test_monitor_start_failure_is_degraded_but_policy_is_applied(
+    runtime, monkeypatch, kind
+):
+    from unittest.mock import MagicMock
+
+    from test_bilibili_official_links import _load_plugin
+
+    cfg, records = runtime
+    plugin = _load_plugin(f"reload_logging_{kind}", f"{kind}_monitor")
+    mod = getattr(plugin, "live_monitor_mod" if kind == "live" else f"{kind}_monitor")
+    mapping = f"{kind}_monitor_mapping"
+    instance = f"{kind}_monitor_instance"
+    setattr(cfg.snapshot, mapping, {"1": ["2"]})
+    config = mod.Config(**{mapping: getattr(cfg.snapshot, mapping)})
+    monkeypatch.setattr(mod.Config, "from_service", lambda: config)
+    monkeypatch.setattr(mod, "_ensure_config_reload_registered", MagicMock())
+    monkeypatch.setattr(mod, instance, None)
+    if kind == "dynamic":
+        monkeypatch.setattr(mod, "get_push_dispatcher", MagicMock())
+    cls = getattr(mod, f"{kind.title()}Monitor")
+    init = AsyncMock(side_effect=RuntimeError("startup"))
+    monkeypatch.setattr(cls, "init_resources", init)
+    monkeypatch.setattr(cls, "stop_monitoring", AsyncMock())
+    cfg.register_reload_callback(mod._on_config_reload)
+    later = AsyncMock()
+    cfg.register_reload_callback(later)
+
+    assert await cfg.reload() is cfg.snapshot
+    init.assert_awaited_once()
+    assert getattr(mod, instance) is None
+    later.assert_awaited_once()
+    assert cfg.push_effective_version == 2
+    (record,) = records
+    assert record["level"].name == "WARNING"
+    assert "模块降级 1 个" in record["message"]
+    assert mod.__name__ in record["message"]
+    assert "推送策略" not in record["message"]
+    assert "配置热重载完成" not in record["message"]
+
+    setattr(cfg.snapshot, mapping, {})
+    await cfg.reload()
+    assert records[-1]["message"] == "配置热重载完成"
