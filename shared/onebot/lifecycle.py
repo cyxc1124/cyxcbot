@@ -8,6 +8,7 @@ from typing import Any
 from nonebot.log import logger
 
 from shared.adapter.bots import messaging_bots
+from shared.logging.inbound import bot_id_for_log
 
 
 async def stop_monitor_if_no_bots(
@@ -25,17 +26,16 @@ async def stop_monitor_if_no_bots(
     Returns True when *stop_fn* was invoked.
     """
     remaining = messaging_bots()
+    identity = bot_id_for_log(bot_self_id)
     if remaining:
         logger.info(
             "机器人 {} 断开连接，仍有 {} 个 Bot 在线，{} 继续运行",
-            bot_self_id,
+            identity,
             len(remaining),
             monitor_name,
         )
         return False
 
-    logger.info(
-        "机器人 {} 断开连接，无可用 Bot，正在停止{}...", bot_self_id, monitor_name
-    )
+    logger.info("机器人 {} 断开连接，无可用 Bot，正在停止{}...", identity, monitor_name)
     await stop_fn()
     return True
