@@ -12,6 +12,7 @@ from nonebot.log import logger
 from test_bilibili_official_links import _load_plugin
 
 import utils.screenshot.screenshot as ss
+from shared.logging.broadcast import LogEntry
 
 
 @pytest.fixture
@@ -173,6 +174,8 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
     session = SimpleNamespace(closed=False, close=AsyncMock())
 
     owners = []
+    private_cause = "private-cause-marker"
+    private_message = "private-init-marker"
 
     async def fail_after_open(owner):
         owners.append(owner)
@@ -180,7 +183,10 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
             owner.session = session
         else:
             owner._ws_session = session
-        raise RuntimeError("private-init-marker")
+        try:
+            raise ValueError(private_cause)
+        except ValueError as cause:
+            raise ConnectionError(private_message) from cause
 
     monkeypatch.setattr(cls, "init_resources", fail_after_open)
     scheduler = AsyncIOScheduler()
@@ -209,10 +215,23 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
     assert contexts == [None]
     assert "private-" not in "".join(output)
     assert len(output) == 1 + int(removal_fails)
-    assert "RuntimeError" in output[0].record["message"]
+    error = output[0]
+    assert "Traceback (most recent call last)" in error
+    assert "in fail_after_open" in error
+    assert "direct cause" not in error and "During handling" not in error
+    summary = LogEntry.from_loguru_record(error.record).message
+    assert "ConnectionError" in summary
+    assert (
+        "test_monitor_startup_logging.py:" in summary and "fail_after_open" in summary
+    )
+    assert "private-" not in summary
+    detail = error.record["exception"]
+    assert detail.traceback is not None
+    assert detail.value.args == ("ConnectionError",)
+    assert detail.value.__context__ is detail.value.__cause__ is None
     if removal_fails:
         assert "OSError" in output[1].record["message"]
-    assert all(line.record["exception"] is None for line in output)
+        assert output[1].record["exception"] is None
 
 
 async def test_live_reload_initializes_new_room_during_first_poll(

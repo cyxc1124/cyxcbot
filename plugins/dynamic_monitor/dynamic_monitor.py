@@ -20,6 +20,7 @@ from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
 from shared.monitor.check_cycle import CheckCycleLogger
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
+from shared.monitor.startup import log_startup_failure
 from shared.notify.delivery import (
     DeliveryCapture,
     DeliveryJournal,
@@ -1098,7 +1099,7 @@ async def start_dynamic_monitor():
         except asyncio.CancelledError as exc:
             cancelled = exc
         except Exception as exc:
-            logger.error("启动动态监控失败: {}", type(exc).__name__)
+            log_startup_failure("启动动态监控失败", exc)
         else:
             return
 

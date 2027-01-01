@@ -19,6 +19,7 @@ from shared.config.command_aliases import (
     match_plain,
 )
 from shared.config.service import get_config_service
+from shared.monitor.startup import log_startup_failure
 from shared.notify.message_template import safe_text_message
 from utils.bilibili_api import api_manager
 
@@ -58,7 +59,7 @@ async def _start_live_on_connect(bot):
     try:
         await start_live_monitor()
     except Exception as exc:
-        logger.error("直播监控初始化失败: {}", type(exc).__name__)
+        log_startup_failure("直播监控初始化失败", exc)
 
 
 @driver.on_shutdown
