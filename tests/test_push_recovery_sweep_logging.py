@@ -124,3 +124,72 @@ async def test_deadline_recovery_outside_a_scan_still_warns(scan, monkeypatch):
     assert len(logs) == 1
     assert logs[0]["level"].name == "WARNING"
     assert "回收推送批次 8 失败" in logs[0]["message"]
+
+
+async def test_failed_batch_before_query_error_uses_one_sweep_warning(
+    scan, monkeypatch
+):
+    owner, logs = scan
+    pages = AsyncMock(
+        side_effect=[
+            [1, 2],
+            TimeoutError("private-query"),
+            [1, 2],
+            TimeoutError("private-query"),
+            [],
+        ]
+    )
+    monkeypatch.setattr(dispatcher.outbox, "due_jobs", pages)
+    recover = AsyncMock(side_effect=[ValueError("private-batch"), None] * 2)
+    monkeypatch.setattr(owner, "_finalize_orphaned_aborted_batch", recover)
+
+    async def sleep(delay):
+        if pages.await_count == 5:
+            owner.stop_delivery()
+
+    monkeypatch.setattr(
+        dispatcher,
+        "asyncio",
+        SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError),
+    )
+    await owner._sweep()
+    assert [row["level"].name for row in logs] == ["WARNING", "INFO"]
+    warning = logs[0]["message"]
+    assert "1 个批次" in warning and "批次 1（ValueError）" in warning
+    assert "TimeoutError" in warning and "private-" not in warning
+    assert logs[0]["exception"] is None
+    assert "连续失败 2 次" in logs[1]["message"]
+
+
+@pytest.mark.parametrize(
+    ("shutdown", "error"),
+    [
+        (True, TimeoutError),
+        (True, asyncio.CancelledError),
+        (False, asyncio.CancelledError),
+    ],
+)
+async def test_interrupted_scan_reports_prior_failures_and_propagates(
+    scan, monkeypatch, shutdown, error
+):
+    owner, logs = scan
+    monkeypatch.setattr(
+        dispatcher.outbox,
+        "due_jobs",
+        AsyncMock(side_effect=[[1, 2], error("private-query")]),
+    )
+    monkeypatch.setattr(
+        owner,
+        "_finalize_orphaned_aborted_batch",
+        AsyncMock(side_effect=ValueError("private-batch")),
+    )
+    with pytest.raises(error, match="private-query"):
+        if shutdown:
+            await owner.shutdown()
+        else:
+            await owner._sweep()
+    assert len(logs) == 1 and logs[0]["level"].name == "WARNING"
+    warning = logs[0]["message"]
+    assert "2 个批次" in warning and "批次 2（ValueError）" in warning
+    assert error.__name__ in warning and "private-" not in warning
+    assert logs[0]["exception"] is None

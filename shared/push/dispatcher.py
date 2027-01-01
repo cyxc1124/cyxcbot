@@ -518,26 +518,35 @@ class PushDispatcher:
             if not shutdown:
                 await self.restore_deadlines(db)
             last = await db.scalar(select(func.max(PushDispatchJob.batch_id))) or 0
-        while after < last:
-            async with self.session() as db:
-                due = await outbox.due_jobs(
-                    db, self._run_id, shutdown=shutdown, after_id=after
-                )
-            if not due:
-                break
-            for bid in due:
-                if bid > last:
+        summary = None
+        try:
+            while after < last:
+                async with self.session() as db:
+                    due = await outbox.due_jobs(
+                        db, self._run_id, shutdown=shutdown, after_id=after
+                    )
+                if not due:
                     break
-                error = await self._recover_due(bid, shutdown=shutdown, summarize=True)
-                if error:
-                    failures += 1
-                    latest = f"批次 {bid}（{error}）"
-            after = due[-1]
+                for bid in due:
+                    if bid > last:
+                        break
+                    error = await self._recover_due(
+                        bid, shutdown=shutdown, summarize=True
+                    )
+                    if error:
+                        failures += 1
+                        summary = f"{failures} 个批次回收失败，最近失败的是批次 {bid}（{error}）"
+                after = due[-1]
+        except (Exception, asyncio.CancelledError) as exc:
+            if not summary:
+                raise
+            summary += f"，后续扫描中断（{type(exc).__name__}）"
+            # A cancelled or closing scan has no next sweep to report its progress.
+            if shutdown or isinstance(exc, asyncio.CancelledError):
+                logger.warning("{}，保留待后续恢复", summary)
+                raise
 
-        if not failures:
-            return None
-        summary = f"{failures} 个批次回收失败，最近失败的是{latest}"
-        if shutdown:
+        if shutdown and summary:
             logger.warning("关闭时{}，保留待后续恢复", summary)
         return summary
 
