@@ -17,6 +17,7 @@ from shared.group_special_title_policy import (
     daily_usage_limit_from_snapshot,
     is_group_special_title_enabled_from_snapshot,
 )
+from shared.onebot.diagnostics import api_error
 
 from .usage_store import release_daily_quota, today_usage_date, try_consume_daily_quota
 
@@ -28,15 +29,19 @@ async def _bot_group_role(bot: Bot, group_id: int) -> str | None:
             user_id=int(bot.self_id),
             no_cache=True,
         )
-    except ActionFailed, ApiNotAvailable, NetworkError:
-        logger.opt(exception=True).warning(
-            "读取机器人群身份失败: group={} self={}",
+    except (ActionFailed, ApiNotAvailable, NetworkError) as exc:
+        logger.warning(
+            "读取机器人群身份失败: group={} self={} {}",
             group_id,
             bot.self_id,
+            api_error(exc),
         )
         return None
-    role = info.get("role")
-    return role if isinstance(role, str) else None
+    role = info.get("role") if isinstance(info, dict) else None
+    if role not in ("owner", "admin", "member"):
+        logger.warning("机器人群身份无法确认: group={} self={}", group_id, bot.self_id)
+        return None
+    return role
 
 
 async def handle_group_special_title(bot: Bot, event: GroupMessageEvent) -> None:
@@ -54,24 +59,20 @@ async def handle_group_special_title(bot: Bot, event: GroupMessageEvent) -> None
         return
 
     daily_limit = daily_usage_limit_from_snapshot(snap)
-    logger.info(
-        "处理群头衔命令: group={} user={} title={}",
-        group_id,
-        user_id,
-        title,
-    )
-
     error = validate_title(title)
     if error:
         logger.info(
-            "群头衔命令无效: group={} user={} reason={}",
+            "群头衔命令无效: group={} user={} length={} reason={}",
             group_id,
             user_id,
+            len(title),
             error,
         )
         return
 
     bot_role = await _bot_group_role(bot, event.group_id)
+    if bot_role is None:
+        return
     if bot_role != "owner":
         logger.warning(
             "机器人非群主，无法设置头衔: group={} role={}",
@@ -99,36 +100,19 @@ async def handle_group_special_title(bot: Bot, event: GroupMessageEvent) -> None
             special_title=title,
         )
     except (ActionFailed, ApiNotAvailable, NetworkError) as exc:
-        if daily_limit > 0:
-            await release_daily_quota(group_id, user_id, usage_date=usage_date)
-        if isinstance(exc, ActionFailed):
-            logger.warning(
-                "设置群头衔 API 失败: group={} user={} title={} retcode={} msg={}",
-                group_id,
-                user_id,
-                title,
-                exc.info.get("retcode"),
-                exc.info.get("message"),
-            )
-        elif isinstance(exc, NetworkError):
-            logger.warning(
-                "设置群头衔网络失败: group={} user={} title={} msg={}",
-                group_id,
-                user_id,
-                title,
-                exc.msg,
-            )
-        else:
-            logger.warning(
-                "设置群头衔 API 不可用: group={} user={} title={}",
-                group_id,
-                user_id,
-                title,
-            )
+        logger.warning(
+            "设置群头衔失败: group={} user={} length={} {}",
+            group_id,
+            user_id,
+            len(title),
+            api_error(exc),
+        )
+    else:
+        logger.info(
+            "群头衔已设置: group={} user={} length={}", group_id, user_id, len(title)
+        )
         return
-    logger.info(
-        "群头衔已设置: group={} user={} title={}",
-        group_id,
-        user_id,
-        title,
-    )
+
+    # 返还次数若失败，异常链中也不能带上 OneBot 回包。
+    if daily_limit > 0:
+        await release_daily_quota(group_id, user_id, usage_date=usage_date)
