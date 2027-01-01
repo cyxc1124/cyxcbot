@@ -78,7 +78,7 @@ function bilibiliStatusInfo(b: BilibiliConnectionStatus | undefined): {
     case 'session_expired':
       return { badge: '已失效', tone: 'warning', value: '未登录', detail: '登录已失效 · 重新登录', actionLabel: '重新登录' }
     case 'verify_failed':
-      return { badge: '验证失败', tone: 'danger', value: '未登录', detail: '无法验证登录状态 · 重新登录', actionLabel: '重新登录' }
+      return { badge: '验证失败', tone: 'danger', value: '登录状态未知', detail: '请稍后重试', actionLabel: '验证' }
     default:
       return { badge: '状态未知', tone: 'neutral', value: '—', detail: '前往 B 站账号验证' }
   }

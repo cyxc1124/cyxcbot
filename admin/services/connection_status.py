@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
@@ -12,8 +13,10 @@ from nonebot.log import logger
 
 from shared.adapter.bots import iter_official_bots, iter_onebot_bots
 from shared.config.service import get_config_service
+from shared.monitor.check_cycle import PollFailureCollector
 from shared.onebot.diagnostics import api_error
 
+_nav_failures = PollFailureCollector("bilibili_account_probe")
 _NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 _NAV_HEADERS = {
     "User-Agent": (
@@ -60,23 +63,44 @@ async def get_bilibili_connection_status() -> Dict[str, Any]:
     return await _probe_bilibili_accounts(_bilibili_cookies())
 
 
+def _bilibili_status(status: str) -> dict[str, Any]:
+    return {
+        "status": status,
+        "configured": status in ("session_expired", "verify_failed"),
+        "logged_in": False,
+        "username": None,
+        "uid": None,
+    }
+
+
+def _verification_failed(reason: str) -> dict[str, Any]:
+    if not _nav_failures.record(reason):
+        logger.warning("B 站账号验证失败（{}）", reason)
+    return _bilibili_status("verify_failed")
+
+
 async def _probe_bilibili_accounts(cookies: tuple[str, ...] | None) -> Dict[str, Any]:
     if cookies is None:
-        return {
-            "status": "unreadable",
-            "configured": False,
-            "logged_in": False,
-            "username": None,
-            "uid": None,
-        }
-    result = await check_bilibili_cookie(cookies[0])
-    if result["logged_in"]:
-        return result
-    for cookie in cookies[1:]:
-        checked = await check_bilibili_cookie(cookie)
+        return _bilibili_status("unreadable")
+    result = None
+    failures: Counter[str] = Counter()
+    for cookie in cookies:
+        with _nav_failures.collect() as probe:
+            checked = await check_bilibili_cookie(cookie)
+        if probe.reason:
+            failures[probe.reason] += 1
         if checked["logged_in"]:
-            return checked
-    return result
+            result = checked
+            break
+        # An inconclusive check prevents declaring the entire account pool expired.
+        if result is None or checked.get("status") == "verify_failed":
+            result = checked
+    if failures:
+        reasons = "，".join(
+            f"{reason} × {count}" for reason, count in failures.most_common(3)
+        )
+        logger.warning("B 站账号检查，{} 个验证失败（{}）", failures.total(), reasons)
+    return result or _bilibili_status("not_configured")
 
 
 @dataclass
@@ -113,13 +137,7 @@ async def check_bilibili_cookie(cookie: str) -> Dict[str, Any]:
     """Verify exactly this account without advancing HTTP rotation."""
 
     if not cookie:
-        return {
-            "status": "not_configured",
-            "configured": False,
-            "logged_in": False,
-            "username": None,
-            "uid": None,
-        }
+        return _bilibili_status("not_configured")
 
     try:
         headers = {**_NAV_HEADERS, "Cookie": cookie}
@@ -128,53 +146,37 @@ async def check_bilibili_cookie(cookie: str) -> Dict[str, Any]:
                 _NAV_URL, headers=headers, timeout=aiohttp.ClientTimeout(total=10)
             ) as resp:
                 if resp.status != 200:
-                    logger.warning("Bilibili nav check failed: HTTP {}", resp.status)
-                    return {
-                        "status": "verify_failed",
-                        "configured": True,
-                        "logged_in": False,
-                        "username": None,
-                        "uid": None,
-                    }
+                    return _verification_failed(f"HTTP {resp.status}")
                 data = await resp.json()
+    except Exception as exc:
+        return _verification_failed(type(exc).__name__)
 
-        if data.get("code") != 0:
-            return {
-                "status": "session_expired",
-                "configured": True,
-                "logged_in": False,
-                "username": None,
-                "uid": None,
-            }
+    code = data.get("code") if isinstance(data, dict) else None
+    if type(code) is not int or abs(code) > 999999:
+        return _verification_failed("响应格式异常")
+    if code == -101:
+        return _bilibili_status("session_expired")
+    if code != 0:
+        return _verification_failed(f"平台码 {code}")
 
-        nav = data.get("data") or {}
-        if not nav.get("isLogin"):
-            return {
-                "status": "session_expired",
-                "configured": True,
-                "logged_in": False,
-                "username": None,
-                "uid": None,
-            }
-
-        username = nav.get("uname")
-        mid = nav.get("mid")
-        return {
-            "status": "logged_in",
-            "configured": True,
-            "logged_in": True,
-            "username": username,
-            "uid": str(mid) if mid is not None else None,
-        }
-    except Exception:
-        logger.warning("Bilibili login check failed")
-        return {
-            "status": "verify_failed",
-            "configured": True,
-            "logged_in": False,
-            "username": None,
-            "uid": None,
-        }
+    nav = data.get("data")
+    if not isinstance(nav, dict) or not isinstance(nav.get("isLogin"), bool):
+        return _verification_failed("响应格式异常")
+    if not nav["isLogin"]:
+        return _bilibili_status("session_expired")
+    username = nav.get("uname")
+    mid = nav.get("mid")
+    if username is not None and not isinstance(username, str):
+        return _verification_failed("响应格式异常")
+    if mid is not None and not str(mid).isdigit():
+        return _verification_failed("响应格式异常")
+    return {
+        "status": "logged_in",
+        "configured": True,
+        "logged_in": True,
+        "username": username,
+        "uid": str(mid) if mid is not None else None,
+    }
 
 
 async def get_qq_connection_status(
