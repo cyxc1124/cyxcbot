@@ -18,6 +18,7 @@ from shared.adapter.outbound import (
 from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.command_aliases import command_aliases_for_event, match_plain
 from shared.config.service import get_config_service
+from shared.monitor.startup import log_monitor_failure
 from shared.onebot.lifecycle import stop_monitor_if_no_bots
 
 from . import (
@@ -31,42 +32,36 @@ driver = get_driver()
 
 
 @driver.on_bot_connect
-async def _(bot):
+async def _start_dynamic_on_connect(bot):
     """机器人连接后开始监控"""
     if is_console_bot(bot):
         return
-    logger.info("机器人 {} 已连接，开始初始化动态监控...", bot.self_id)
     try:
         await dynamic_monitor.start_dynamic_monitor()
-        logger.info("动态监控初始化完成")
-    except Exception:
-        logger.opt(exception=True).error("动态监控初始化失败")
+    except Exception as exc:
+        log_monitor_failure("动态监控初始化失败", exc)
 
 
 @driver.on_bot_disconnect
 async def _(bot):
     """机器人断开连接时，仅在没有其他 Bot 在线时停止监控"""
     try:
-        stopped = await stop_monitor_if_no_bots(
+        await stop_monitor_if_no_bots(
             dynamic_monitor.stop_dynamic_monitor,
             bot_self_id=bot.self_id,
             monitor_name="动态监控",
         )
-        if stopped:
-            logger.info("动态监控已停止")
-    except Exception:
-        logger.opt(exception=True).error("动态监控停止失败")
+    except Exception as exc:
+        log_monitor_failure("动态监控停止失败", exc)
 
 
 @driver.on_shutdown
-async def _():
-    """应用关闭时确保监控完全停止"""
-    logger.info("应用关闭，确保动态监控完全停止...")
+async def _shutdown_monitor():
+    """应用关闭时释放监控资源。"""
     try:
         await dynamic_monitor.stop_dynamic_monitor()
-        logger.info("动态监控已在应用关闭时完全停止")
-    except Exception:
-        logger.opt(exception=True).error("应用关闭时动态监控停止失败")
+    except Exception as exc:
+        log_monitor_failure("应用关闭时动态监控停止失败", exc)
 
 
 # 创建消息处理器 - 支持@机器人和命令前缀

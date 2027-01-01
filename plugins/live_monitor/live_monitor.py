@@ -25,6 +25,7 @@ from shared.monitor.poll_schedule import (
     LIVE_DANMAKU_CLIENT_START_GAP_SECONDS,
     resolve_live_poll_interval_seconds,
 )
+from shared.monitor.startup import cleanup_monitor, log_monitor_failure
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo, api_manager
 
 from .card_generator import (
@@ -196,8 +197,6 @@ class LiveMonitor(PollingMonitorMixin):
 
         if not self.config.bilibili_cookie:
             logger.warning("直播监控: 未登录 B 站 直播间信息可能无法获取")
-
-        logger.info("直播监控已初始化，监控房间数: {}", len(self.room_states))
 
     async def _load_persisted_states(self):
         room_ids = list(self.config.live_monitor_mapping.keys())
@@ -400,71 +399,61 @@ class LiveMonitor(PollingMonitorMixin):
 
     async def start_monitoring(self):
         """启动监控"""
+        # 初查使用房间列表快照，期间新增的房间仍需由热重载建立基准。
         self.is_running = True
-
-        # 初始化资源
         await self.init_resources()
 
-        # 已有房间先复核持久化场次，只有首次订阅建立静默基准
+        # 已有房间先复核持久化场次，只有首次订阅建立静默基准。
         for room_id in self.room_states:
             self.initialized_rooms[room_id] = False
+        pending = await self._init_room_states()
 
-        # 首次检查，初始化各房间状态
-        logger.info("正在初始化各直播间状态...")
-        await self._init_room_states()
-
-        # 根据配置决定监控方式
+        poll_interval = self._scheduled_poll_interval_seconds()
+        register_poll_job(self._check_all_targets, poll_interval)
         if self.config.use_websocket:
-            # 启动 WebSocket 弹幕客户端（主要监控方式）
-            logger.info("正在启动 WebSocket 实时监控...")
-            # 逐房间间隔连接较慢，放后台以免拖住启动（保存配置）请求
+            # 连接在后台逐房间执行，任务创建不表示握手成功。
             spawn_background_task(
                 "直播监控弹幕客户端启动",
                 self._start_danmaku_clients(),
                 tasks=self._reload_tasks,
             )
+        logger.info(
+            "直播监控已启动，{} 个房间，轮询间隔 {} 秒，WebSocket {}{}",
+            len(self.room_states),
+            poll_interval,
+            "后台连接中" if self.config.use_websocket else "未启用",
+            f"，{pending} 个房间首次检查未完成，等待复查" if pending else "",
+        )
 
-            # API 轮询作为备用，间隔较长
-            poll_interval = self._scheduled_poll_interval_seconds()
-            logger.info(
-                "直播监控已启动：WebSocket 实时监控 + API 轮询备用（间隔 {}秒）",
-                poll_interval,
-            )
-        else:
-            # 仅使用 API 轮询
-            poll_interval = self._scheduled_poll_interval_seconds()
-            logger.info("直播监控已启动：仅 API 轮询模式（间隔 {}秒）", poll_interval)
-
-        register_poll_job(self._check_all_targets, poll_interval)
-
-    async def stop_monitoring(self):
-        """停止监控"""
-        logger.info("正在停止直播监控...")
+    async def stop_monitoring(self) -> bool:
+        """停止监控。共享 api_manager 只在进程退出时关闭。"""
         self.is_running = False
 
-        if self._sessions:
+        def unregister():
             from shared.push import PLUGIN_LIVE_MONITOR
 
-            if self.dispatcher.get_handler(PLUGIN_LIVE_MONITOR) is self._handler:
+            if (
+                self._sessions
+                and self.dispatcher.get_handler(PLUGIN_LIVE_MONITOR) is self._handler
+            ):
                 self.dispatcher.unregister_handler(PLUGIN_LIVE_MONITOR)
-            await self._sessions.stop()
-        await self._cancel_reload_tasks()
 
-        # 停止所有 WebSocket 客户端
-        await self._stop_danmaku_clients()
+        async def close_session():
+            if self._ws_session and not self._ws_session.closed:
+                await self._ws_session.close()
+                self._ws_session = None
 
-        # 关闭 WebSocket session
-        if self._ws_session and not self._ws_session.closed:
-            await self._ws_session.close()
-            self._ws_session = None
-
-        remove_poll_job()
-
-        # api_manager 与 B 站链接解析共用，不在此关闭；进程退出时由插件 shutdown 关闭。
-
-        await close_card_image_downloader()
-
-        logger.info("直播监控已完全停止")
+        steps = [("注销直播推送处理器失败", unregister)]
+        if self._sessions:
+            steps.append(("停止直播场次采集失败", self._sessions.stop))
+        return await cleanup_monitor(
+            *steps,
+            ("取消直播热重载任务失败", self._cancel_reload_tasks),
+            ("停止直播弹幕客户端失败", self._stop_danmaku_clients),
+            ("关闭直播 WebSocket 会话失败", close_session),
+            ("移除直播监控定时任务失败", remove_poll_job),
+            ("关闭直播卡片下载器失败", close_card_image_downloader),
+        )
 
     async def _start_danmaku_clients(self):
         """启动所有房间的弹幕客户端"""
@@ -479,11 +468,10 @@ class LiveMonitor(PollingMonitorMixin):
             await asyncio.sleep(LIVE_DANMAKU_CLIENT_START_GAP_SECONDS)
 
     @staticmethod
-    async def _stop_client(room_id: str, client: DanmakuClient) -> None:
-        try:
-            await client.stop()
-        except Exception:
-            logger.opt(exception=True).warning("停止房间 {} 弹幕客户端时出错", room_id)
+    async def _stop_client(room_id: str, client: DanmakuClient) -> bool:
+        return await cleanup_monitor(
+            (f"停止房间 {room_id} 弹幕客户端时出错", client.stop)
+        )
 
     async def _restart_single_danmaku_client(self, room_id: str) -> None:
         """同一身份重建失败时，仅允许当前轮次恢复原连接。"""
@@ -546,13 +534,15 @@ class LiveMonitor(PollingMonitorMixin):
             return
         logger.debug("房间 {} WebSocket 监控已启动", room_id)
 
-    async def _stop_danmaku_clients(self):
+    async def _stop_danmaku_clients(self) -> bool:
         """停止所有弹幕客户端"""
+        complete = True
         for room_id, client in list(self._danmaku_clients.items()):
-            await self._stop_client(room_id, client)
+            if not await self._stop_client(room_id, client):
+                complete = False
         self._danmaku_clients.clear()
         self._danmaku_client_epoch.clear()
-        logger.info("所有 WebSocket 客户端已停止")
+        return complete
 
     async def _fetch_room_info_with_prefetch(
         self, room_id: str, status: str, state: LiveRoomState
@@ -779,9 +769,12 @@ class LiveMonitor(PollingMonitorMixin):
 
         return False
 
-    async def _init_room_states(self):
-        """初始化所有房间的状态（首次启动时）"""
-        await run_with_concurrency(list(self.room_states), self._initialize_room)
+    async def _init_room_states(self) -> int:
+        """首次检查后仍需复查的房间数。"""
+        results = await run_with_concurrency(
+            list(self.room_states), self._initialize_room
+        )
+        return sum(result is not True for result in results)
 
     async def _check_room_status(self, room_id: str) -> bool:
         """检查单个房间的直播状态，拉取失败返回 False。"""
@@ -1010,22 +1003,31 @@ async def start_live_monitor():
             config.monitor_interval,
         )
 
+        cancelled = None
         try:
             # 创建监控实例
             live_monitor_instance = LiveMonitor(config)
 
             # 启动监控
             await live_monitor_instance.start_monitoring()
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception as exc:
+            log_monitor_failure("启动直播监控失败", exc)
+        else:
+            return
 
-            logger.info("B站直播监控已启动")
-
-        except (Exception, asyncio.CancelledError) as exc:
-            instance, live_monitor_instance = live_monitor_instance, None
-            if instance:
-                await instance.stop_monitoring()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            logger.opt(exception=True).error("启动直播监控失败")
+        # 退出异常处理块后再清理，防止次生异常携带原始启动错误。
+        failed, live_monitor_instance = live_monitor_instance, None
+        if failed is not None:
+            try:
+                await failed.stop_monitoring()
+            except Exception as exc:
+                log_monitor_failure(
+                    "直播监控启动失败后清理资源出错", exc, level="WARNING"
+                )
+        if cancelled is not None:
+            raise cancelled
 
 
 async def stop_live_monitor():
@@ -1036,13 +1038,11 @@ async def stop_live_monitor():
         if not live_monitor_instance:
             return
 
-        logger.info("正在停止直播监控...")
-
         try:
-            await live_monitor_instance.stop_monitoring()
-            live_monitor_instance = None
-            logger.info("直播监控已完全停止")
-
-        except Exception:
-            logger.opt(exception=True).error("停止直播监控时出错")
-            live_monitor_instance = None
+            complete = await live_monitor_instance.stop_monitoring()
+        except Exception as exc:
+            log_monitor_failure("停止直播监控时出错", exc)
+        else:
+            if complete is not False:
+                logger.info("直播监控已停止")
+        live_monitor_instance = None

@@ -19,6 +19,7 @@ from shared.config.command_aliases import (
     match_plain,
 )
 from shared.config.service import get_config_service
+from shared.monitor.startup import log_monitor_failure
 from shared.notify.message_template import safe_text_message
 from utils.bilibili_api import api_manager
 
@@ -51,28 +52,27 @@ async def _start_live_collection():
 
 
 @driver.on_bot_connect
-async def _(bot):
+async def _start_live_on_connect(bot):
     """机器人连接后开始监控"""
     if is_console_bot(bot) or live_monitor_mod.live_monitor_instance is not None:
         return
-    logger.info(f"机器人 {bot.self_id} 已连接，开始初始化直播监控...")
     try:
         await start_live_monitor()
-        logger.info("直播监控初始化完成")
-    except Exception as e:
-        logger.error(f"直播监控初始化失败: {e}")
+    except Exception as exc:
+        log_monitor_failure("直播监控初始化失败", exc)
 
 
 @driver.on_shutdown
-async def _():
-    """应用关闭时确保监控完全停止"""
-    logger.info("应用关闭，确保直播监控完全停止...")
+async def _shutdown_monitor():
+    """应用关闭时释放监控资源。"""
     try:
         await stop_live_monitor()
+    except Exception as exc:
+        log_monitor_failure("应用关闭时直播监控停止失败", exc)
+    try:
         await api_manager.close()
-        logger.info("直播监控已在应用关闭时完全停止")
-    except Exception as e:
-        logger.error(f"应用关闭时直播监控停止失败: {e}")
+    except Exception as exc:
+        log_monitor_failure("关闭 B 站 API 会话失败", exc)
 
 
 async def _reply_live(matcher, bot: Bot, event: Event, message, *, finish=True) -> bool:
