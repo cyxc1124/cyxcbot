@@ -68,15 +68,19 @@ async def test_expiry_checked_after_a_read_and_before_yield(app, api, monkeypatc
     now = expiry - 1
     monkeypatch.setattr(logs, "time", lambda: now)
 
+    advance = asyncio.Event()
+
     async def replay(_):
         nonlocal now
         yield entry("first").to_dict()
+        await advance.wait()
         now = expiry
         yield entry("expired").to_dict()
 
     monkeypatch.setattr(logs, "_stream_logs", replay)
     async with connection(application, token) as (messages, _, task):
         assert await _data(messages) == "first"
+        advance.set()
         assert await _data(messages) is None
         await asyncio.wait_for(task, 1)
 
@@ -218,3 +222,61 @@ async def test_valid_idle_recheck_preserves_read_and_disconnect_releases_it(
         assert list(hub._subscribers) == [first_queue]
         assert session.__aexit__.await_count == 2
     assert not hub._subscribers
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+@pytest.mark.parametrize("reason", ["expired", "demoted"])
+async def test_revoke_cancels_stalled_sender_and_discards_prefetch(
+    app, api, monkeypatch, spec_version, reason
+):
+    from admin.auth.jwt import decode_access_token
+
+    logs, hub = api
+    application, session, token = app
+    expiry = decode_access_token(token)["exp"]
+    now = expiry - 60
+    monkeypatch.setattr(logs, "time", lambda: now)
+    monkeypatch.setattr(logs, "_STREAM_AUTH_INTERVAL", 0.05)
+    blocked = asyncio.Event()
+    resume = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def stall(message):
+        if message.get("body", b"").startswith(b"data:"):
+            blocked.set()
+            try:
+                await resume.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    async with connection(
+        application, token, spec_version=spec_version, send_hook=stall
+    ) as (messages, _, task):
+        try:
+            assert await next_body(messages) == b": ping\n\n"
+            for index in range(30):
+                hub.publish(entry(str(index)))
+            await asyncio.wait_for(blocked.wait(), 1)
+            assert await _data(messages) == "0"
+            await asyncio.sleep(0.01)
+            assert hub._subscribers
+            if reason == "expired":
+                now = expiry
+            else:
+                session.scalar.return_value.is_admin = False
+            hub.publish(entry("revoked"))
+            await asyncio.wait_for(cancelled.wait(), 1)
+            await asyncio.wait_for(task, 1)
+            assert not hub._subscribers
+            assert await next_body(messages) == b""
+            assert messages.empty()
+        finally:
+            resume.set()
+
+
+def test_stream_preserves_openapi_sse_and_authentication(app):
+    application, _, _ = app
+    endpoint = application.openapi()["paths"]["/api/v1/logs/stream"]["get"]
+    assert "text/event-stream" in endpoint["responses"]["200"]["content"]
+    assert endpoint["security"] == [{"HTTPBearer": []}]

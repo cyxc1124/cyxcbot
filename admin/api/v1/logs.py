@@ -7,10 +7,12 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from time import monotonic, time
 from typing import Annotated, Any
 
-from anyio import BrokenResourceError, CancelScope
+from anyio import BrokenResourceError, CancelScope, move_on_after
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.routing import APIRoute
 from fastapi.sse import EventSourceResponse
 from nonebot.log import logger
+from starlette.types import Message, Receive, Scope, Send
 
 from admin.deps import (
     AdminUser,
@@ -173,45 +175,83 @@ async def _recheck_stream_admin(request: Request, remaining: float) -> bool:
     return True
 
 
-@router.get("/logs/stream", response_class=EventSourceResponse)
+class _LogStreamRoute(APIRoute):
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # FastAPI buffers SSE records before the ASGI send. A blocked client
+        # can suspend the generator, so protect the entire response instead.
+        request = Request(scope)
+        lock = asyncio.Lock()
+        recheck_at = 0.0
+        watcher = None
+
+        async def valid_for() -> float:
+            nonlocal recheck_at
+            async with lock:
+                if stream_scope.cancel_called:
+                    return 0
+                remaining = request.state.token_expires_at - time()
+                until_check = recheck_at - monotonic()
+                if remaining > 0 and until_check <= 0:
+                    if await _recheck_stream_admin(request, remaining):
+                        until_check = _STREAM_AUTH_INTERVAL
+                        recheck_at = monotonic() + until_check
+                        remaining = request.state.token_expires_at - time()
+                    else:
+                        remaining = 0
+                if remaining <= 0:
+                    stream_scope.cancel()
+                    return 0
+                return min(remaining, until_check)
+
+        async def watch() -> None:
+            while (delay := await valid_for()) > 0:
+                await asyncio.sleep(delay)
+
+        async def guarded_send(message: Message) -> None:
+            nonlocal recheck_at, watcher
+            if message["type"] == "http.response.start" and message["status"] == 200:
+                recheck_at = monotonic() + _STREAM_AUTH_INTERVAL
+                watcher = asyncio.create_task(watch())
+            elif watcher is not None and message.get("body"):
+                # Check prefetched entries too, even when send never blocks.
+                if await valid_for() <= 0:
+                    return
+            await send(message)
+
+        try:
+            with CancelScope() as stream_scope:
+                await super().handle(scope, receive, guarded_send)
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                with CancelScope(shield=True):
+                    await asyncio.gather(watcher, return_exceptions=True)
+        if stream_scope.cancel_called:
+            # Best effort only: the connection itself can still be stalled.
+            with move_on_after(0.1):
+                try:
+                    await send(
+                        {"type": "http.response.body", "body": b"", "more_body": False}
+                    )
+                except OSError:
+                    pass
+
+
 async def stream_logs(
-    request: Request,
-    expires_at: Annotated[int, Depends(_stream_expiration)],
+    _: Annotated[int, Depends(_stream_expiration)],
     stream: Annotated[AsyncIterator[dict[str, Any]], Depends(_managed_log_stream)],
 ) -> AsyncIterator[dict[str, Any]]:
-    recheck_at = monotonic() + _STREAM_AUTH_INTERVAL
-    pending = None
-    try:
-        while True:
-            remaining = expires_at - time()
-            if remaining <= 0:
-                return
-            until_check = recheck_at - monotonic()
-            if until_check <= 0:
-                if not await _recheck_stream_admin(request, remaining):
-                    return
-                recheck_at = monotonic() + _STREAM_AUTH_INTERVAL
-                continue
+    async for entry in stream:
+        yield entry
 
-            # Keep the same pending read across idle rechecks. Cancelling anext
-            # on each timeout would close the generator and lose its subscription.
-            if pending is None:
-                pending = asyncio.create_task(anext(stream))
-            if not pending.done():
-                await asyncio.wait((pending,), timeout=min(remaining, until_check))
-                continue
-            finished, pending = pending, None
-            try:
-                entry = finished.result()
-            except StopAsyncIteration:
-                return
-            yield entry
-    finally:
-        if pending is not None:
-            pending.cancel()
-            # The request dependency closes the generator after this producer exits.
-            with CancelScope(shield=True):
-                await asyncio.gather(pending, return_exceptions=True)
+
+router.add_api_route(
+    "/logs/stream",
+    stream_logs,
+    methods=["GET"],
+    response_class=EventSourceResponse,
+    route_class_override=_LogStreamRoute,
+)
 
 
 def _level_gte(level: str, minimum: str) -> bool:
