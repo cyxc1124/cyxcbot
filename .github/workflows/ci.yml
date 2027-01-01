@@ -80,6 +80,9 @@ jobs:
       - name: Lint
         run: ruff check .
 
+      - name: Check runtime logging
+        run: python scripts/check_logging.py
+
       - name: Format check
         run: ruff format --check .
 

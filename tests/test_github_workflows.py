@@ -101,6 +101,10 @@ def test_ci_workflow_supports_required_checks_and_fast_ruff_lint() -> None:
     assert "cache" not in setup_python.get("with", {})
     install_ruff = next(s for s in ruff_job["steps"] if s.get("name") == "Install Ruff")
     assert "awk -F'#'" in install_ruff["run"]
+    assert any(
+        step.get("run") == "python scripts/check_logging.py"
+        for step in ruff_job["steps"]
+    )
 
     web_steps = wf["jobs"]["web"]["steps"]
     commands = "\n".join(step.get("run", "") for step in web_steps)

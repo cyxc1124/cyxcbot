@@ -129,6 +129,8 @@ SSE 接口为 `GET /api/v1/logs/stream`，与 OneBot 的 HTTP / WebSocket 接入
 
 ## 开发约定
 
+提交前可运行 `./.venv/bin/python scripts/check_logging.py`。GitHub CI 同步检查运行时代码的直接输出、日志配置越界和直接记录敏感字段等问题。检查范围与局限见[测试说明](../development/testing#代码检查)。
+
 - 业务代码使用 `from nonebot.log import logger`，不要用 `print` 或 stdlib `logging`。
 - 高频路径（轮询、单次检查）优先 `logger.debug`；周期性监控用 `CheckCycleLogger` 汇总，避免逐条 `info`。
 - Cookie、Token 等敏感信息只记「是否配置」，不记值。
