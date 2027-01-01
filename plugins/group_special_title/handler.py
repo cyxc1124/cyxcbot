@@ -17,29 +17,38 @@ from shared.group_special_title_policy import (
     daily_usage_limit_from_snapshot,
     is_group_special_title_enabled_from_snapshot,
 )
+from shared.logging.inbound import bot_id_for_log
 from shared.onebot.diagnostics import api_error
 
 from .usage_store import release_daily_quota, today_usage_date, try_consume_daily_quota
 
 
 async def _bot_group_role(bot: Bot, group_id: int) -> str | None:
+    identity = bot_id_for_log(bot.self_id)
+    try:
+        user_id = int(bot.self_id)
+    except ValueError, TypeError:
+        logger.warning(
+            "机器人群身份无法确认: group={} self={} 账号格式无效", group_id, identity
+        )
+        return None
     try:
         info = await bot.get_group_member_info(
             group_id=group_id,
-            user_id=int(bot.self_id),
+            user_id=user_id,
             no_cache=True,
         )
     except (ActionFailed, ApiNotAvailable, NetworkError) as exc:
         logger.warning(
             "读取机器人群身份失败: group={} self={} {}",
             group_id,
-            bot.self_id,
+            identity,
             api_error(exc),
         )
         return None
     role = info.get("role") if isinstance(info, dict) else None
     if role not in ("owner", "admin", "member"):
-        logger.warning("机器人群身份无法确认: group={} self={}", group_id, bot.self_id)
+        logger.warning("机器人群身份无法确认: group={} self={}", group_id, identity)
         return None
     return role
 

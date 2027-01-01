@@ -16,6 +16,7 @@ from shared.adapter.sessions import (
     session_rows_as_friends,
     session_rows_as_groups,
 )
+from shared.logging.inbound import bot_id_for_log
 from shared.onebot.diagnostics import api_error
 
 
@@ -125,7 +126,11 @@ async def _read_onebot_groups(
                 )
             success_count += 1
         except Exception as exc:
-            logger.error("从机器人 {} 获取群列表失败: {}", bot.self_id, api_error(exc))
+            logger.error(
+                "从机器人 {} 获取群列表失败: {}",
+                bot_id_for_log(bot.self_id),
+                api_error(exc),
+            )
 
     seen = set()
     unique = []
@@ -249,7 +254,9 @@ async def _read_onebot_friends(
             success_count += 1
         except Exception as exc:
             logger.error(
-                "从机器人 {} 获取好友列表失败: {}", bot.self_id, api_error(exc)
+                "从机器人 {} 获取好友列表失败: {}",
+                bot_id_for_log(bot.self_id),
+                api_error(exc),
             )
 
     result = sorted(users.values(), key=lambda item: item["user_id"])

@@ -24,6 +24,7 @@ from shared.config.rust_rcon import RustRconBindingRecord
 from shared.config.rust_rcon_policy import is_rust_rcon_enabled
 from shared.config.service import get_config_service
 from shared.db.models import RustShopRedemption
+from shared.logging.inbound import bot_id_for_log
 from shared.notify.message_template import safe_text_message
 from shared.rust_player import rcon_online_cache, shop_store, store
 from utils.rust_rcon.client import (
@@ -429,10 +430,13 @@ async def _handle_shop_redeem(
     if should_send:
         try:
             await _deliver_redemption(row, rcon_binding)
-        except Exception:
-            logger.opt(exception=True).error(
-                "Rust 兑换发货或结算异常，需核实原记录: bot={} group={} message={}",
-                *key,
+        except Exception as exc:
+            logger.error(
+                "Rust 兑换发货或结算异常，需核实原记录: bot={} group={} message={} type={}",
+                bot_id_for_log(bot_id),
+                group_id,
+                message_id,
+                type(exc).__name__,
             )
             await rust_player_cmd.finish(
                 f"兑换结果待核实，请勿重复下单，请联系管理员核实（消息 ID {message_id}）。"
@@ -484,7 +488,7 @@ async def _deliver_redemption(
         if outcome == "not_sent":
             logger.warning(
                 "Rust 商品兑换: bot={} group={} message={} binding={} status={} reason={}",
-                row.bot_id,
+                bot_id_for_log(row.bot_id),
                 row.group_id,
                 row.message_id,
                 row.binding_id,
@@ -498,7 +502,7 @@ async def _deliver_redemption(
         # 空响应、未知回执和连接中断都无法证明未发货。
         logger.warning(
             "Rust 兑换待核实: bot={} group={} message={} binding={}",
-            row.bot_id,
+            bot_id_for_log(row.bot_id),
             row.group_id,
             row.message_id,
             row.binding_id,
@@ -506,7 +510,7 @@ async def _deliver_redemption(
         return
     logger.info(
         "Rust 商品兑换: bot={} group={} message={} binding={} item={} qty={} status={}",
-        row.bot_id,
+        bot_id_for_log(row.bot_id),
         row.group_id,
         row.message_id,
         row.binding_id,

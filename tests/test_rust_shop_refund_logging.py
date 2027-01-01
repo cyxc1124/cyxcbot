@@ -69,6 +69,17 @@ async def test_other_outcomes_keep_their_levels(
     assert ("待核实" if status == "attempted" else f"status={status}") in logs[0]
 
 
+async def test_untrusted_bot_id_only_masked_in_log_not_order_key(shop, logs):
+    plugin, factory, send = shop
+    await _redeem(plugin, bot_id="private-marker")
+    await _redeem(plugin, bot_id="private-marker")
+    (row,) = await _ledger(factory, 75, "confirmed")
+    assert row.bot_id == "private-marker"
+    send.assert_awaited_once()
+    (line,) = logs
+    assert "bot=unknown" in line
+
+
 async def test_rollback_cannot_log_refunded(shop, logs, monkeypatch):
     plugin, factory, _ = shop
     plugin.execute_rcon_command.side_effect = RconAuthError("private-marker")

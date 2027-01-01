@@ -180,6 +180,8 @@ async def check_bilibili_cookie(cookie: str) -> Dict[str, Any]:
 async def get_qq_connection_status(
     *, include_login_info: bool = True
 ) -> Dict[str, Any]:
+    from shared.logging.inbound import bot_id_for_log
+
     bots = iter_onebot_bots()
     if not bots:
         return {
@@ -201,7 +203,9 @@ async def get_qq_connection_status(
                 nickname = info.get("nickname")
             except Exception as exc:
                 logger.debug(
-                    "get_login_info failed for {}: {}", self_id, api_error(exc)
+                    "get_login_info failed for {}: {}",
+                    bot_id_for_log(self_id),
+                    api_error(exc),
                 )
 
         bot_infos.append({"qq": qq, "nickname": nickname})

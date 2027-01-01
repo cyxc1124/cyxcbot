@@ -31,11 +31,12 @@ def test_untrusted_codes_are_not_rendered(bad):
     assert api_error(ActionFailed(retcode=bad)) == "ActionFailed retcode=unknown"
 
 
-async def test_roster_and_login_error_summaries(monkeypatch, messages):
+@pytest.mark.parametrize("identity", ["123", _MARKER])
+async def test_roster_and_login_error_summaries(monkeypatch, messages, identity):
     from admin.services import connection_status, onebot_bridge
 
     bot = SimpleNamespace(
-        self_id="123",
+        self_id=identity,
         call_api=AsyncMock(
             side_effect=[
                 ActionFailed(retcode=1200, data={"groups": _MARKER}),
@@ -44,15 +45,24 @@ async def test_roster_and_login_error_summaries(monkeypatch, messages):
             ]
         ),
     )
-    monkeypatch.setattr(onebot_bridge, "_onebot_bots", lambda: {"123": bot})
+    monkeypatch.setattr(onebot_bridge, "_onebot_bots", lambda: {identity: bot})
     monkeypatch.setattr(connection_status, "iter_onebot_bots", lambda: [bot])
     assert await onebot_bridge.get_onebot_groups() == ([], "incomplete")
     assert await onebot_bridge.get_onebot_friends() == ([], "incomplete")
     status = await connection_status.get_qq_connection_status()
-    assert status["bots"] == [{"qq": "123", "nickname": None}]
-    assert any("群列表" in row and "retcode=1200" in row for row in messages)
-    assert any("好友列表" in row and "retcode=100" in row for row in messages)
-    assert any("get_login_info" in row and "TimeoutError" in row for row in messages)
+    assert status["bots"] == [{"qq": identity, "nickname": None}]
+    visible = "unknown" if identity == _MARKER else identity
+    assert any(
+        f"从机器人 {visible} 获取群列表失败" in row and "retcode=1200" in row
+        for row in messages
+    )
+    assert any(
+        f"从机器人 {visible} 获取好友列表失败" in row and "retcode=100" in row
+        for row in messages
+    )
+    assert any(
+        f"get_login_info failed for {visible}: TimeoutError" in row for row in messages
+    )
 
 
 @pytest.mark.parametrize("platform", ["bilibili", "douyin", "x"])
