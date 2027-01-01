@@ -65,6 +65,7 @@ def configure_logging() -> None:
         "httpcore",
         "aiohttp",
         "playwright",
+        "PIL",  # Pillow 的 DEBUG 会直接展开 EXIF 字段值。
         "aiosqlite",
         "sqlalchemy",
         "alembic",
