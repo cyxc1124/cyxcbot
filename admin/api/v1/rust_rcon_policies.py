@@ -13,13 +13,7 @@ from admin.schemas.rust_rcon_policy import (
     RustRconUserPolicyMutationResponse,
     RustRconUserPolicyUpdateRequest,
 )
-from admin.services.onebot_bridge import (
-    get_friend_list,
-    get_friend_list_with_availability,
-    get_group_list,
-    get_group_list_with_status,
-    invalidate_user_list_cache,
-)
+from admin.services.onebot_bridge import get_onebot_friends, get_onebot_groups
 from admin.services.rust_rcon_policy_items import (
     build_group_policy_item,
     build_group_policy_items,
@@ -70,35 +64,35 @@ def _ensure_group_message_enabled(group_id: str, snap) -> None:
         )
 
 
-async def _group_meta(group_id: str) -> dict:
-    groups = await get_group_list()
+def _group_meta(groups: list[dict], group_id: str) -> dict:
     for group in groups:
         if str(group["group_id"]) == str(group_id):
             return group
     return {"group_id": str(group_id)}
 
 
-async def _ensure_friend_list_complete_for_mutation() -> None:
-    invalidate_user_list_cache()
-    _, fetch_status = await get_friend_list_with_availability()
+async def _require_onebot_friends() -> list[dict]:
+    users, fetch_status = await get_onebot_friends()
     if fetch_status != "ok":
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="好友列表不完整，暂不可修改 Rust RCON 策略",
         )
+    return users
 
 
-async def _ensure_group_list_complete_for_mutation() -> None:
-    _, fetch_status = await get_group_list_with_status()
+async def _require_onebot_groups() -> list[dict]:
+    groups, fetch_status = await get_onebot_groups()
     if fetch_status != "ok":
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="群列表不完整，暂不可修改 Rust RCON 策略",
         )
+    return groups
 
 
 async def _list_group_policy_response(snap) -> RustRconGroupPolicyListResponse:
-    groups, fetch_status = await get_group_list_with_status()
+    groups, fetch_status = await get_onebot_groups()
     mode = onebot_list_listing_mode(fetch_status)
     if mode == "empty":
         return RustRconGroupPolicyListResponse(
@@ -112,12 +106,8 @@ async def _list_group_policy_response(snap) -> RustRconGroupPolicyListResponse:
     )
 
 
-async def _list_user_policy_response(
-    snap, *, refresh_users: bool = False
-) -> RustRconUserPolicyListResponse:
-    if refresh_users:
-        invalidate_user_list_cache()
-    friends, fetch_status = await get_friend_list_with_availability()
+async def _list_user_policy_response(snap) -> RustRconUserPolicyListResponse:
+    friends, fetch_status = await get_onebot_friends()
     mode = onebot_list_listing_mode(fetch_status)
     if mode == "empty":
         return RustRconUserPolicyListResponse(
@@ -147,7 +137,7 @@ async def update_group_policy(
     body: RustRconGroupPolicyUpdateRequest,
     _: AdminUser,
 ):
-    await _ensure_group_list_complete_for_mutation()
+    groups = await _require_onebot_groups()
     svc = get_config_service()
     snap = svc.get_snapshot()
     _ensure_group_message_enabled(group_id, snap)
@@ -159,7 +149,7 @@ async def update_group_policy(
     await svc.reload()
 
     snap = svc.get_snapshot()
-    group = await _group_meta(group_id)
+    group = _group_meta(groups, group_id)
     return RustRconGroupPolicyMutationResponse(
         item=build_group_policy_item(snap, group),
     )
@@ -167,7 +157,7 @@ async def update_group_policy(
 
 @router.delete("/groups/{group_id}", response_model=RustRconGroupPolicyMutationResponse)
 async def reset_group_policy(group_id: str, _: AdminUser):
-    await _ensure_group_list_complete_for_mutation()
+    groups = await _require_onebot_groups()
     svc = get_config_service()
     snap = svc.get_snapshot()
     _ensure_group_message_enabled(group_id, snap)
@@ -175,7 +165,7 @@ async def reset_group_policy(group_id: str, _: AdminUser):
     await svc.reload()
 
     snap = svc.get_snapshot()
-    group = await _group_meta(group_id)
+    group = _group_meta(groups, group_id)
     return RustRconGroupPolicyMutationResponse(
         item=build_group_policy_item(snap, group),
     )
@@ -184,7 +174,7 @@ async def reset_group_policy(group_id: str, _: AdminUser):
 @router.get("/users", response_model=RustRconUserPolicyListResponse)
 async def list_user_policies(_: AdminUser):
     svc = get_config_service()
-    return await _list_user_policy_response(svc.get_snapshot(), refresh_users=True)
+    return await _list_user_policy_response(svc.get_snapshot())
 
 
 @router.put("/users/{user_id}", response_model=RustRconUserPolicyMutationResponse)
@@ -193,7 +183,7 @@ async def update_user_policy(
     body: RustRconUserPolicyUpdateRequest,
     _: AdminUser,
 ):
-    await _ensure_friend_list_complete_for_mutation()
+    users = await _require_onebot_friends()
     svc = get_config_service()
     snap = svc.get_snapshot()
     _ensure_private_message_enabled(user_id, snap)
@@ -212,7 +202,6 @@ async def update_user_policy(
     await svc.reload()
 
     snap = svc.get_snapshot()
-    users = await get_friend_list()
     user = next(
         (item for item in users if str(item["user_id"]) == str(user_id)),
         {"user_id": str(user_id), "nickname": body.name},
@@ -224,7 +213,7 @@ async def update_user_policy(
 
 @router.delete("/users/{user_id}", response_model=RustRconUserPolicyMutationResponse)
 async def reset_user_policy(user_id: str, _: AdminUser):
-    await _ensure_friend_list_complete_for_mutation()
+    users = await _require_onebot_friends()
     svc = get_config_service()
     snap = svc.get_snapshot()
     _ensure_private_message_enabled(user_id, snap)
@@ -232,7 +221,6 @@ async def reset_user_policy(user_id: str, _: AdminUser):
     await svc.reload()
 
     snap = svc.get_snapshot()
-    users = await get_friend_list()
     user = next(
         (item for item in users if str(item["user_id"]) == str(user_id)),
         {"user_id": str(user_id)},

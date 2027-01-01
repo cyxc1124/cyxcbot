@@ -237,6 +237,49 @@ async def test_complete_roster_keeps_bulk_edit_and_message_policy_validation(
 
 
 @pytest.mark.asyncio
+async def test_official_roster_failure_preserves_policy_until_recovery(
+    policy_api, monkeypatch
+):
+    from admin.services import onebot_bridge
+
+    policy = policy_api
+    bot = SimpleNamespace(
+        self_id="42", call_api=AsyncMock(return_value=[{f"{policy.key}_id": 1001}])
+    )
+    monkeypatch.setattr(onebot_bridge, "get_bots", lambda: {"42": bot})
+    monkeypatch.setattr(
+        onebot_bridge,
+        "list_sessions",
+        AsyncMock(side_effect=RuntimeError("read failed")),
+    )
+    enabled = ["1001", "official"]
+    attr = f"enabled_{policy.key}_ids"
+    setattr(policy.snapshot, f"status_check_{attr}", enabled.copy())
+    display = {"show_detailed": False, "show_uptime": True, "show_memory": False}
+    response = await policy.api.update_status_policy(
+        _request(policy, enabled, display=display), None
+    )
+    assert response.onebot_list_status == "incomplete"
+    assert response.display.model_dump() == display
+    assert getattr(response, attr) == enabled
+    assert getattr(policy.snapshot, f"status_check_{attr}") == enabled
+
+    session = SimpleNamespace(
+        openid="official",
+        kind="group" if policy.key == "group" else "c2c",
+        name="官方会话",
+    )
+    monkeypatch.setattr(
+        onebot_bridge, "list_sessions", AsyncMock(return_value=[session])
+    )
+    restored = await policy.api.get_status_policy(None)
+    assert restored.onebot_list_status == "ok"
+    assert getattr(restored, attr) == enabled
+    updated = await policy.api.update_status_policy(_request(policy, ["1001"]), None)
+    assert getattr(updated, attr) == ["1001"]
+
+
+@pytest.mark.asyncio
 async def test_real_bridge_fetch_failure_keeps_official_edit_and_numeric_lock(
     policy_api, monkeypatch
 ):

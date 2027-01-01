@@ -313,14 +313,14 @@ export function StatusCheckPolicyTab({ scope }: StatusCheckPolicyTabProps) {
         )}
       </div>
 
-      {!listAvailable && items.length > 0 && (
+      {!listAvailable && (items.length > 0 || onebotListStatus === 'incomplete') && (
         <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-xs text-[var(--status-warning-fg)]">
           {onebotListStatus === 'offline'
             ? '当前未连接 OneBot，官方会话可独立配置。'
-            : 'OneBot 会话列表获取失败，暂不可批量调整或修改 OneBot 会话。'}
+            : '会话列表不完整，暂不可批量调整或修改 OneBot 会话。请稍后刷新。'}
           {restrict
-            ? '白名单模式下可单独调整已发现且启用消息的官方会话，其他会话的白名单保持不变。'
-            : '当前为全部启用模式，请等待 OneBot 列表恢复后再调整白名单。'}
+            ? '白名单模式下可单独调整列表中已启用消息的官方会话，其他会话的白名单保持不变。'
+            : '当前为全部启用模式，请等待列表恢复后再调整白名单。'}
           回复内容仍可调整。
         </p>
       )}

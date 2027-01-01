@@ -263,6 +263,39 @@ async def test_group_list_status_incomplete_when_any_bot_fails(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,id_key,fetch",
+    [
+        ("group", "group_id", onebot_bridge.get_group_list_with_status),
+        ("c2c", "user_id", onebot_bridge.get_friend_list_with_availability),
+    ],
+)
+@pytest.mark.parametrize("online", [True, False])
+async def test_official_roster_failure_is_not_cached(
+    monkeypatch, kind, id_key, fetch, online
+):
+    bot = SimpleNamespace(
+        self_id="1", call_api=AsyncMock(return_value=[{id_key: 1001}])
+    )
+    monkeypatch.setattr(onebot_bridge, "get_bots", lambda: {"1": bot} if online else {})
+    official = SimpleNamespace(openid="official", kind=kind, name="官方会话")
+    sessions = AsyncMock(side_effect=[RuntimeError("read failed"), [official]])
+    monkeypatch.setattr(onebot_bridge, "list_sessions", sessions)
+
+    rows, status = await fetch()
+    assert status == "incomplete"
+    expected = ["1001"] if online else []
+    assert [row[id_key] for row in rows] == expected
+
+    rows, status = await fetch()
+    assert status == ("ok" if online else "offline")
+    assert [row[id_key] for row in rows] == [*expected, "official"]
+    assert rows[-1]["source"] == "official"
+    assert sessions.await_count == 2
+    sessions.assert_awaited_with(kind)
+
+
+@pytest.mark.asyncio
 async def test_group_list_merges_official_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
