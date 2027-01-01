@@ -263,11 +263,13 @@ export type SettingsUpdate = Partial<
     | 'ai_image_vision_providers'
     | 'proxies'
     | 'official_qq'
+    | 'command_aliases'
     | 'command_prefixes'
     | 'link_parser_shared_media_dir_default'
     | 'link_parser_shared_media_dir_resolved'
   >
 > & {
+  command_aliases?: Record<string, Partial<CommandAliasEntry>>
   x_api_bearer?: string
   ai_image_openai_api_key?: string
   official_qq_app_id?: string

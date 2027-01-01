@@ -13,9 +13,19 @@ import {
   formFromTarget,
   getTargetDisplayName,
   getTargetId,
+  targetFormChanged,
 } from '../components/targetMapping/types'
 
 describe('targetMapping types', () => {
+  it('compares both recipient sets without treating reordering as an edit', () => {
+    const saved = { ...emptyForm('live'), group_ids: ['1', '2'], user_ids: ['3'] }
+    expect(targetFormChanged({ ...saved, group_ids: ['2', '1'] }, saved)).toBe(false)
+    expect(targetFormChanged({ ...saved, group_ids: ['2', '4'] }, saved)).toBe(true)
+    expect(targetFormChanged({ ...saved, user_ids: [] }, saved)).toBe(true)
+    expect(targetFormChanged({ ...saved, at_all: false }, saved)).toBe(true)
+    expect(targetFormChanged({ ...saved, enabled: false }, saved)).toBe(true)
+  })
+
   it('emptyForm defaults at_all based on target type', () => {
     expect(emptyForm('dynamic').at_all).toBe(false)
     expect(emptyForm('live').at_all).toBe(true)

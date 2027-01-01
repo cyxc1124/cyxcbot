@@ -1,4 +1,4 @@
-import type { Settings } from '../../api/types'
+import type { CommandAliasEntry, Settings } from '../../api/types'
 import {
   COMMAND_FIELDS,
   DEFAULT_EXTRA_PREFIXES,
@@ -8,6 +8,26 @@ import {
 
 export type CommandFormValue = { enabled: boolean; text: string }
 export type CommandForm = Partial<Record<CommandId, CommandFormValue>>
+
+export function commandChanges(form: CommandForm, saved: CommandForm | null) {
+  const changes: Record<string, Partial<CommandAliasEntry>> = {}
+  if (!saved) return changes
+  for (const id of Object.keys(form) as CommandId[]) {
+    const value = form[id]
+    const original = saved[id]
+    if (!value || !original) continue
+    const patch: Partial<CommandAliasEntry> = {}
+    if (value.enabled !== original.enabled) patch.enabled = value.enabled
+    const triggers = parseLines(value.text)
+    if (triggers.join('\n') !== original.text) patch.triggers = triggers
+    if (Object.keys(patch).length) changes[id] = patch
+  }
+  return changes
+}
+
+export function commandsChanged(form: CommandForm, saved: CommandForm): boolean {
+  return Object.keys(commandChanges(form, saved)).length > 0
+}
 
 export function parseLines(text: string): string[] {
   return text

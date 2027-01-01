@@ -1,25 +1,21 @@
-import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
-import { createRoutesFromElements, matchRoutes, Routes } from 'react-router-dom'
+import { isValidElement } from 'react'
+import { matchRoutes } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
-import App from '../App'
+import { appRoutes } from '../App'
+import { UnsavedChangesGuard } from '../components/UnsavedChanges'
 import { AuthGuard } from '../routes/Guards'
 import { findNavigation, navigationSections } from './navigation'
 import { allTemplateFields, groupTemplateFields } from './messageTemplates'
 
-function descendants(node: ReactNode): ReactElement<{ children?: ReactNode }>[] {
-  return Children.toArray(node).flatMap((child) => isValidElement<{ children?: ReactNode }>(child)
-    ? [child, ...descendants(child.props.children)] : [])
-}
-
 describe('navigation destinations', () => {
-  const routes = createRoutesFromElements(descendants(App()).find((node) => node.type === Routes)!.props.children)
   const items = navigationSections.flatMap((section) => section.groups.flatMap((group) => group.items))
 
   it.each(items)('connects $to to an actual page and its breadcrumb', (item) => {
-    const matches = matchRoutes(routes, item.to)
+    const matches = matchRoutes(appRoutes, item.to)
     expect(matches?.at(-1)?.route.path).not.toBe('*')
     expect(matches?.at(-1)?.route.element).toBeTruthy()
     expect(matches?.some(({ route }) => isValidElement(route.element) && route.element.type === AuthGuard)).toBe(true)
+    expect(matches?.filter(({ route }) => isValidElement(route.element) && route.element.type === UnsavedChangesGuard)).toHaveLength(1)
     expect(findNavigation(item.to)?.item).toBe(item)
     expect(findNavigation(`${item.to}/`)?.item).toBe(item)
   })

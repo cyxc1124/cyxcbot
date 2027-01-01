@@ -48,6 +48,14 @@ node ../scripts/secure_npm.cjs run build
 
 本地拉取新代码后，访问后端 8081 的页面仍会使用上次构建的 `web/dist/`，不会自动更新。请在 `web/` 执行 `node ../scripts/secure_npm.cjs run build` 后刷新页面；若后端 Python 代码也有变化，需要重启自己启动的 `bot.py`。开发时可改用 Vite 终端实际显示的地址（默认 5173，端口占用时可能改变），前端源码会自动更新。
 
+## 未保存修改保护
+
+[路由表](src/App.tsx) 在登录后的页面共用一个 [UnsavedChangesGuard](src/components/UnsavedChanges.tsx)，通过 React Router 的 `useBlocker` 统一处理站内跳转及历史前进、后退。编辑区用 `<UnsavedChanges when={dirty} />` 登记当前输入与已保存值的差异。登记表只保存编辑区标识和范围，不存储字段值。页面内会丢失草稿的操作通过 [useConfirmDiscard](src/hooks/useConfirmDiscard.ts) 请求确认。缓存翻页只检查回复草稿，独立保存的上限表单保留原值。
+
+确认离开会放弃未提交的编辑，取消或按 Esc 保留草稿。刷新和关闭标签页受浏览器限制，仅在有未保存内容时注册 `beforeunload`。已提交但待核实的推送设置仍使用原有恢复机制，单项即时保存和搜索条件不登记为未保存修改。
+
+构建后在仓库根目录运行 `./.venv/bin/python web/tests/unsaved_changes.py`，使用 Chromium 和模拟接口检查 26 个页面或子页的 32 个编辑场景，以及历史导航、列表切换、分页和独立保存。
+
 ## 外观与交互
 
 登录、首次设置、改密、订阅、推送时间筛选及各设置表单的 HTML 校验错误统一在字段下方显示。提交时会聚焦第一个错误字段，保留其他输入。修正内容后提示自动消失。业务校验和接口错误沿用各页面的提示方式。
@@ -105,12 +113,12 @@ TLS 代理应保留浏览器原始 Host。若代理改写 Host，请设置启动
 | `/x/account` | X 账号与 X 选用的出站代理（选择后立即保存；代理本身在 `/system/proxies` 维护） |
 | `/system/permissions` | 全局权限（超级用户、状态查询额外授权） |
 | `/system/connections` | 官方 QQ Bot 接入与 OneBot 连接说明 |
-| `/system/commands` | 通用命令触发词、开关与前缀 |
+| `/system/commands` | 通用命令触发词、开关与前缀，保存时只提交有变化的字段 |
 | `/system/proxies` | 网络代理：多个出站代理（默认收起、单独保存、测试连接，在用的代理不能删除）及各功能当前所用代理的总览 |
 | `/system/advanced` | 链接解析共享媒体目录 |
 | `/ai-image/sources` | AI 图片检测来源开关（本地 C2PA、OpenAI C2PA、SynthID）与 OpenAI 密钥（加密保存、只读配置状态） |
 | `/ai-image/vision` | 视觉模型供应商（OpenAI 兼容 / Anthropic，逐条加密密钥）：默认收起为一行摘要，点击展开编辑；每个模型单独保存、放弃修改或删除，标题栏开关立即启停；获取模型列表、测试响应、DeepSeek / Kimi 余额 |
-| `/ai-image/command` | AI 图片检测触发词与开关 |
+| `/ai-image/command` | AI 图片检测触发词与开关，两项分别判断是否有修改 |
 | `/ai-image/cache` | AI 图片检测缓存：缓存开关与保留上限（经设置接口保存），预览图、回复与 SHA-256 列表，修改或删除结果、清空全部（预览图经会话请求取回后以 Blob 显示） |
 | `/bilibili/parser`、`/x/parser`、`/douyin/parser` | 对应平台的群组 / 好友解析策略 |
 | `/rust/remote/servers`、`groups`、`friends`、`commands`、`custom` | Rust 远控与权限下的服务器、会话权限、命令 |

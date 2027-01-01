@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import type { MonitorPollSchedule, XTarget } from '../api/types'
 import { useTargetMappings } from '../hooks/useTargetMappings'
+import { useConfirmDiscard } from '../hooks/useConfirmDiscard'
+import { UnsavedChanges } from './UnsavedChanges'
 import { formatDateTime } from '../utils/format'
 import { ConfirmDialog } from './ConfirmDialog'
 import { Icon } from './Icon'
@@ -57,6 +59,7 @@ export function TargetMappingSection({
     selectedId,
     selectedTarget,
     showForm,
+    dirty,
     editingId,
     form,
     setForm,
@@ -84,6 +87,10 @@ export function TargetMappingSection({
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
   const [query, setQuery] = useState('')
+  const confirmDiscard = useConfirmDiscard()
+  const leaveForm = (action: () => void, operation: string) => confirmDiscard({
+    action, message: `${operation}将丢失当前订阅尚未保存的修改。`,
+  })
 
   const enabledCount = useMemo(() => targets.filter((item) => item.enabled).length, [targets])
   const disabledCount = targets.length - enabledCount
@@ -139,7 +146,8 @@ export function TargetMappingSection({
           <li key={target.id} className="flex items-center gap-1 py-0.5 first:pt-0 last:pb-0">
             <button
               type="button"
-              onClick={() => selectTarget(target)}
+              disabled={saving}
+              onClick={() => leaveForm(() => selectTarget(target), '切换订阅')}
               className={`min-w-0 flex-1 rounded-[9px] px-3 py-2.5 text-left transition-colors duration-150 ${
                 isSelected ? 'bg-sidebar-accent text-foreground' : 'hover:bg-hover'
               }`}
@@ -207,6 +215,7 @@ export function TargetMappingSection({
 
   return (
     <div className="space-y-4">
+      <UnsavedChanges when={dirty} />
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h2 className="page-title">{title}</h2>
@@ -222,7 +231,7 @@ export function TargetMappingSection({
             <Icon name="refresh" className={`size-4 ${checking ? 'animate-spin' : ''}`} />
             {checking ? '检查中…' : '立即检查'}
           </button>
-          <button type="button" className="btn-primary" onClick={openCreate}>
+          <button type="button" className="btn-primary" disabled={saving} onClick={() => leaveForm(openCreate, '新建订阅')}>
             <Icon name="plus" className="size-4" />
             添加订阅
           </button>
@@ -554,7 +563,7 @@ export function TargetMappingSection({
                     friends={friends}
                     saving={saving}
                     onSubmit={(e) => void handleSubmit(e)}
-                    onCancel={resetForm}
+                    onCancel={() => leaveForm(resetForm, '取消编辑')}
                   />
                 ) : selectedTarget ? (
                   <TargetDetail

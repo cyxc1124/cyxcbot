@@ -1,4 +1,6 @@
 import { ConfirmDialog } from './ConfirmDialog'
+import { UnsavedChanges } from './UnsavedChanges'
+import { useConfirmDiscard } from '../hooks/useConfirmDiscard'
 import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { PageLoading } from './LoadingSpinner'
@@ -14,6 +16,7 @@ export function RustRconCustomCommandsTab() {
     error,
     retryLoad,
     showForm,
+    dirty,
     editingId,
     form,
     setForm,
@@ -29,6 +32,10 @@ export function RustRconCustomCommandsTab() {
     handleToggleEnabled,
     handleDelete,
   } = useRustRconCustomCommands()
+  const confirmDiscard = useConfirmDiscard()
+  const cancelEdit = () => confirmDiscard({
+    action: resetForm, message: '取消编辑将丢失自定义指令尚未保存的修改。',
+  })
 
   if (loading && items.length === 0 && !error) {
     return <PageLoading />
@@ -36,6 +43,7 @@ export function RustRconCustomCommandsTab() {
 
   return (
     <div className="space-y-5">
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
           <div>
@@ -152,7 +160,7 @@ export function RustRconCustomCommandsTab() {
                 type="button"
                 className="btn-secondary"
                 disabled={saving}
-                onClick={resetForm}
+                onClick={cancelEdit}
               >
                 取消
               </button>

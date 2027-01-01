@@ -5,9 +5,11 @@ import type { Settings } from '../../api/types'
 import { SettingsBilibiliMonitorPage, SettingsXMonitorPage } from './SettingsMonitor'
 import { useSettingsForm } from './SettingsContext'
 
+const setDraft = vi.hoisted(() => vi.fn())
+
 vi.mock('react', async (original) => ({
   ...await original<typeof import('react')>(),
-  useState: (value: unknown) => [value, vi.fn()],
+  useState: (value: unknown) => [value, setDraft],
   useMemo: (fn: () => unknown) => fn(),
   useCallback: (fn: unknown) => fn,
 }))
@@ -20,6 +22,7 @@ function elements(node: ReactNode): Record<string, unknown>[] {
 }
 
 function setup(mode: 'card' | 'screenshot' = 'card', stagger = true, imagesEnabled = true) {
+  setDraft.mockClear()
   const settings = {
     dynamic_image_mode: mode, dynamic_card_color_source: 'image',
     dynamic_monitor_interval: 30, dynamic_monitor_use_stagger: stagger, dynamic_enable_screenshot: imagesEnabled,
@@ -45,7 +48,8 @@ describe('monitor card choices', () => {
     expect(html.match(/type="radio"/g)).toHaveLength(4)
     const choice = elements(page).find((props) => props.label === '卡片取色来源')!
     ;(choice.onChange as (value: string) => void)('avatar')
-    const updater = context.setSettings.mock.calls[0][0]
+    expect(context.setSettings).not.toHaveBeenCalled()
+    const updater = setDraft.mock.calls[0][0]
     expect(updater(settings).dynamic_card_color_source).toBe('avatar')
     page.props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
     expect(context.savePartial).toHaveBeenCalledWith(settings)
