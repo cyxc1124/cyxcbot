@@ -172,7 +172,10 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
 
     session = SimpleNamespace(closed=False, close=AsyncMock())
 
+    owners = []
+
     async def fail_after_open(owner):
+        owners.append(owner)
         if kind == "dynamic":
             owner.session = session
         else:
@@ -201,6 +204,7 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
     finally:
         logger.remove(sink)
     session.close.assert_awaited_once()
+    assert not owners[0].is_running
     assert getattr(mod, instance) is None
     assert contexts == [None]
     assert "private-" not in "".join(output)
@@ -209,3 +213,49 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
     if removal_fails:
         assert "OSError" in output[1].record["message"]
     assert all(line.record["exception"] is None for line in output)
+
+
+async def test_live_reload_initializes_new_room_during_first_poll(
+    monkeypatch, messages
+):
+    mod = _load_plugin("startup_logging_live", "live_monitor").live_monitor_mod
+    owner = mod.LiveMonitor(
+        mod.Config(live_monitor_mapping={"1": ["2"]}, use_websocket=False)
+    )
+    owner.room_states["1"] = mod.LiveRoomState(room_id=1)
+    updated = owner.config.model_copy(
+        update={"live_monitor_mapping": {"1": ["2"], "2": ["3"]}}
+    )
+    monkeypatch.setattr(mod.Config, "from_service", lambda: updated)
+    monkeypatch.setattr(mod.api_manager, "init", AsyncMock())
+    owner.init_resources = AsyncMock()
+    owner._delete_persisted_state = AsyncMock()
+    register = MagicMock()
+    monkeypatch.setattr(mod, "register_poll_job", register)
+    waiting, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def initialize(room_id):
+        calls.append(room_id)
+        if room_id == "1":
+            waiting.set()
+            await release.wait()
+        owner.initialized_rooms[room_id] = True
+        return True
+
+    owner._initialize_room = initialize
+    startup = asyncio.create_task(owner.start_monitoring())
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        await owner.reload_config()
+        await owner.drain_reload_tasks()
+        assert calls == ["1", "2"]
+        assert owner.initialized_rooms["2"]
+        register.assert_not_called()
+        assert not any("直播监控已启动" in line for line in messages)
+    finally:
+        release.set()
+        await startup
+    register.assert_called_once()
+    assert owner.initialized_rooms == {"1": True, "2": True}
+    assert sum("直播监控已启动" in line for line in messages) == 1

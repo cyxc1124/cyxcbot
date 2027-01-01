@@ -398,6 +398,8 @@ class LiveMonitor(PollingMonitorMixin):
 
     async def start_monitoring(self):
         """启动监控"""
+        # 初查使用房间列表快照，期间新增的房间仍需由热重载建立基准。
+        self.is_running = True
         await self.init_resources()
 
         # 已有房间先复核持久化场次，只有首次订阅建立静默基准。
@@ -407,7 +409,6 @@ class LiveMonitor(PollingMonitorMixin):
 
         poll_interval = self._scheduled_poll_interval_seconds()
         register_poll_job(self._check_all_targets, poll_interval)
-        self.is_running = True
         if self.config.use_websocket:
             # 连接在后台逐房间执行，任务创建不表示握手成功。
             spawn_background_task(
