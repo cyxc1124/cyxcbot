@@ -25,6 +25,8 @@ _ADAPTER_ERRORS = (
     "QQ | Error while setup websocket",
     "QQ | Error while process data from websocket",
     "QQ | Error while receiving server hello event",
+    "QQ | Failed to get gateway info.",
+    "QQ | Failed to establish connection to QQ because of session start limit.",
     "QQ | Received unexpected payload while authenticating",
     "QQ | Received unexpected event while authenticating",
 )
@@ -127,6 +129,24 @@ def _normalize_inbound(record: Record) -> None:
     level.name, level.no, level.icon = target.name, target.no, target.icon
 
 
+def _omit_qq_auth_error(record: Record) -> None:
+    # Webhook 首次获取身份及主动发送时，SDK 异常会跨过适配器，由 ASGI 或业务层记录。
+    exc = record["exception"]
+    if not exc:
+        return
+    tb = exc.traceback
+    while tb is not None:
+        frame = tb.tb_frame
+        if frame.f_globals.get("__name__") == "nonebot.adapters.qq.bot":
+            stage = frame.f_code.co_name
+            if stage in ("me", "get_access_token"):
+                label = "身份查询" if stage == "me" else "鉴权"
+                record["message"] = f"官方 QQ {label}失败 ({exc.type.__name__})"
+                record["exception"] = None
+                return
+        tb = tb.tb_next
+
+
 def install_inbound_log_policy() -> None:
     """Install once after nonebot.init(), independently of the Web and file sinks."""
     for name in (
@@ -142,6 +162,7 @@ def install_inbound_log_policy() -> None:
 
     def patch(record: Record) -> None:
         _normalize_inbound(record)
+        _omit_qq_auth_error(record)
         if previous is not None:
             previous(record)
 
