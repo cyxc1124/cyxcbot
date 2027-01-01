@@ -442,7 +442,13 @@ class TweetTimeline:
                     await asyncio.shield(task)
         # Historical downloads have their own per-item coalescing and capacity.
         # They must not occupy the account's automatic delivery turn.
-        item = await self.d.store.get_item(plan.item_id)
+        try:
+            item = await self.d.store.get_item(plan.item_id)
+        except Exception as exc:
+            logger.warning(
+                "X 推送消息 {} 读取归档状态失败（{}）", plan.item_id, type(exc).__name__
+            )
+            return
         if item and any(t.status == TARGET_STATUS_SENT for t in item.targets):
             self.m.new_tweets_total += 1
         if item and item.media_status == MEDIA_STATUS_DEFERRED and not self.m._stopped:

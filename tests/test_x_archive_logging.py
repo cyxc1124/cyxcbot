@@ -89,8 +89,10 @@ async def test_remaining_waiter_or_normal_stop_does_not_duplicate_diagnostic(
 
     read.side_effect = load
     async with asyncio.timeout(2):
-        first = asyncio.create_task(handler.archive(item))
-        second = asyncio.create_task(handler.archive(item, background=True))
+        first = asyncio.create_task(handler.archive(item, background=status == "error"))
+        second = asyncio.create_task(
+            handler.archive(item, background=status != "error")
+        )
         await started.wait()
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -136,3 +138,52 @@ async def test_batch_releases_last_preparation_before_archive_fails(archive):
         await asyncio.sleep(0)
     assert not batch.prepared
     assert len(rows) == 1 and "OSError" in rows[0]
+
+
+@pytest.mark.parametrize("mode", ["background", "shared", "canceled", "initial_read"])
+async def test_history_and_manual_release_share_one_diagnostic(archive, plugin, mode):
+    from shared.monitor.background_task import spawn_background_task
+
+    handler, item, read, rows = archive
+    handler.d.x_uncommitted_pages = {}
+    handler.m._handler = handler
+    item.targets = []
+    timeline = plugin("x_monitor", "timeline").TweetTimeline(handler.m)
+    plan = SimpleNamespace(item_id=item.id, ticket=None)
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def load(_):
+        if read.await_count == 1 and mode != "initial_read":
+            return item
+        running.set()
+        await release.wait()
+        raise OSError("private-marker")
+
+    read.side_effect = load
+    async with asyncio.timeout(2):
+        background = spawn_background_task(
+            "X 历史归档", timeline.deliver("sample", plan)
+        )
+        await running.wait()
+        if mode in ("shared", "canceled"):
+            manual = asyncio.create_task(handler.prepare_message(item, at_all=False))
+            await asyncio.sleep(0)
+            assert not manual.done()
+            if mode == "canceled":
+                manual.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await manual
+        release.set()
+        if mode == "shared":
+            with pytest.raises(OSError):
+                await manual  # The foreground batch owns the diagnostic.
+        await background
+        await asyncio.sleep(0)
+
+    assert read.await_count == (1 if mode == "initial_read" else 2)
+    if mode == "shared":
+        assert not rows
+    else:
+        (line,) = rows
+        assert "消息 41" in line and "OSError" in line
+        assert line.record["level"].name == "WARNING"

@@ -193,7 +193,7 @@ class XPushHandler:
         del self._archive_waiters[task]
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.warning(
-                "X 推送消息 {} 后台归档失败，已无等待者（{}）",
+                "X 推送消息 {} 后台归档失败（{}）",
                 item_id,
                 type(error).__name__,
             )
@@ -232,7 +232,8 @@ class XPushHandler:
                     task.add_done_callback(lambda _: self.background_slots.release())
         else:
             task = self._download_task(item)
-        self._archive_waiters[task] = self._archive_waiters.get(task, 0) + 1
+        if task in self._archive_waiters:
+            self._archive_waiters[task] += 1
         try:
             saved = await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -242,7 +243,10 @@ class XPushHandler:
                 return None
             raise RuntimeError("推文保存已中断") from None
         except Exception:
-            # 已有调用方收到失败，由其负责报告。
+            if background:
+                # 历史归档没有上层批次。等所有等待者退出后再决定是否需要告警。
+                return None
+            # 前台准备任务收到失败，由所属批次记录。
             self._archive_waiters.pop(task, None)
             raise
         finally:
