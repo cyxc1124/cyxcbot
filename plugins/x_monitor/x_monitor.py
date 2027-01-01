@@ -76,8 +76,9 @@ async def sync_from_config_reload(snapshot) -> None:
     await x_monitor_instance.reload_config()
 
 
-async def _on_config_reload(snapshot):
+async def _on_config_reload(snapshot) -> bool:
     await sync_from_config_reload(snapshot)
+    return not snapshot.x_monitor_mapping or x_monitor_instance is not None
 
 
 def _ensure_config_reload_registered() -> None:

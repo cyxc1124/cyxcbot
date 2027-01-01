@@ -121,7 +121,8 @@ from shared.push.command_store import PolicyCommand
 from shared.security.crypto import decrypt_value, encrypt_value
 from shared.status_check_policy import StatusPolicyConflict
 
-ReloadCallback = Callable[[AppConfigSnapshot], Awaitable[None]]
+# False 表示插件自行降级，仅用于汇总诊断。只有异常或取消会阻止应用推送策略。
+ReloadCallback = Callable[[AppConfigSnapshot], Awaitable[bool | None]]
 UnregisterReloadCallback: TypeAlias = Callable[[], None]
 
 SETTING_KEYS = {
@@ -195,6 +196,16 @@ for key, default in MESSAGE_TEMPLATE_KEYS.items():
 
 def _parse_bool(value: str) -> bool:
     return value.lower() in ("1", "true", "yes", "on")
+
+
+def _callback_name(callback: ReloadCallback) -> str:
+    module = getattr(callback, "__module__", type(callback).__module__)
+    name = getattr(callback, "__qualname__", type(callback).__qualname__)
+    return f"{module}.{name}"
+
+
+def _callback_failure(callback: ReloadCallback, exc: BaseException) -> str:
+    return f"{_callback_name(callback)}（{type(exc).__name__}）"
 
 
 class ConfigService:
@@ -615,28 +626,82 @@ class ConfigService:
 
     async def _do_reload(self) -> AppConfigSnapshot:
         logger.info("正在从数据库热重载配置…")
-        snapshot = await self.load()
-        loaded = self._push_loaded
-        succeeded = True
-        for callback in list(self._reload_callbacks):
-            # A callback may handle cancellation internally. Never invoke the
-            # remainder of the captured callback list after shutdown.
-            if self._reload_closed:
-                break
-            try:
-                await callback(snapshot)
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    raise
-                succeeded = False
-                logger.warning("配置热重载回调已取消")
-            except Exception:
-                succeeded = False
-                logger.opt(exception=True).error("配置热重载回调执行失败")
-        if succeeded and not self._reload_closed and loaded is not None:
-            self._apply_push_policy(loaded)
-        logger.info("配置热重载完成")
+        failed: list[str] = []
+        cancelled: list[str] = []
+        degraded: list[str] = []
+        try:
+            snapshot = await self.load()
+            loaded = self._push_loaded
+            for callback in list(self._reload_callbacks):
+                # A callback may handle cancellation internally. Never invoke the
+                # remainder of the captured callback list after shutdown.
+                if self._reload_closed:
+                    break
+                try:
+                    if await callback(snapshot) is False:
+                        degraded.append(_callback_name(callback))
+                except asyncio.CancelledError as exc:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    cancelled.append(_callback_failure(callback, exc))
+                except Exception as exc:
+                    failed.append(_callback_failure(callback, exc))
+            if (
+                not failed
+                and not cancelled
+                and not self._reload_closed
+                and loaded is not None
+            ):
+                self._apply_push_policy(loaded)
+        except asyncio.CancelledError:
+            self._log_reload_result(failed, cancelled, degraded, interrupted=True)
+            raise
+        except Exception as exc:
+            self._log_reload_result(
+                failed, cancelled, degraded, error=type(exc).__name__
+            )
+            raise
+        self._log_reload_result(failed, cancelled, degraded)
         return snapshot
+
+    def _log_reload_result(
+        self,
+        failed: list[str],
+        cancelled: list[str],
+        degraded: list[str],
+        *,
+        interrupted: bool = False,
+        error: str = "",
+    ) -> None:
+        details = []
+        if self._reload_closed:
+            details.append("已停止")
+        elif interrupted:
+            details.append("已取消")
+        if error:
+            details.append(f"执行失败（{error}）")
+        if failed:
+            details.append(f"回调失败 {len(failed)} 个，{'、'.join(failed)}")
+        if cancelled:
+            details.append(f"回调已取消 {len(cancelled)} 个，{'、'.join(cancelled)}")
+        if degraded:
+            details.append(f"模块降级 {len(degraded)} 个，{'、'.join(degraded)}")
+        if self.push_policy_pending or (
+            self._push_loaded is not None and self._push_applied is None
+        ):
+            active = self.push_effective_version
+            details.append(
+                f"推送策略尚未完全应用（保存版本 {self.push_observed_version}，"
+                f"生效版本 {active if active is not None else '无'}）"
+            )
+        if details:
+            logger.log(
+                "ERROR" if failed or error else "WARNING",
+                "配置热重载，{}",
+                "，".join(details),
+            )
+        else:
+            logger.info("配置热重载完成")
 
     async def get_setting(self, key: str) -> Optional[str]:
         async with get_session() as session:

@@ -65,4 +65,8 @@ sidebar_position: 4
 
 对照 `push_version`、`push_effective_version`、`push_effective` 和 `push_synced`。热重载未成功时，新放行按 `release_interval_seconds` 执行，新自动计划仍遵守 `auto_interval_seconds` 与 `online_timeout_minutes` 表示的更严限制。已有计划可保留更严的间隔或更早的截止时间。
 
+接口返回配置快照时，部分模块仍可能没有应用新设置。请在运行日志中查找“配置热重载”。回调失败时，`ERROR` 汇总失败数量、模块名、函数名和异常类型，省略异常原文。仅发生取消或停机中断时记录 `WARNING`。如果新推送策略尚未完全应用，日志会同时列出保存版本和生效版本。排除故障后重新加载，核对 `push_synced`。
+
+动态、直播或 X 监控有订阅却未能启动，或 AI 图片检测缓存清理失败时，回调会报告“模块降级”。仅发生降级时记录 `WARNING` 并列出模块，不阻止其他回调或推送策略生效。
+
 保存结果未知时，原样重试可核实是否已写入。若决定改用新输入，先向 `POST /settings/commands/cancel` 提交完整原请求和标识。撤销先到会阻止迟到写入，已写入的修改不会回滚。版本或原值冲突返回 409，已持久拒绝的命令会附 `X-Cyxcbot-Error-Code: push_settings_rejected`。

@@ -183,7 +183,7 @@ async def _remember(
         logger.opt(exception=True).warning("保存 AI 图片检测缓存失败")
 
 
-async def _apply_cache_limit(snapshot: AppConfigSnapshot) -> None:
+async def _apply_cache_limit(snapshot: AppConfigSnapshot) -> bool:
     # 调低上限后立即清理，不必等下一次保存新结果。
     try:
         async with cache_state.write_lock:
@@ -192,6 +192,8 @@ async def _apply_cache_limit(snapshot: AppConfigSnapshot) -> None:
             await prune(snapshot.ai_image_cache_max_entries)
     except Exception:
         logger.opt(exception=True).warning("按上限清理 AI 图片检测缓存失败")
+        return False
+    return True
 
 
 def _register_config_reload() -> None:
