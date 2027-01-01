@@ -157,7 +157,7 @@ async def test_extract_bilibili_refs_rejects_unrelated_redirect_hosts(
     monkeypatch: pytest.MonkeyPatch, final_url: str
 ) -> None:
     async def fake_resolve(
-        _session: object, _url: str, *, cookie: str | None = None
+        _session: object, _url: str, *, cookie: str | None = None, failures=None
     ) -> str:
         return final_url
 
@@ -177,7 +177,7 @@ async def test_extract_bilibili_refs_b23_opus_short_url(
     )
 
     async def fake_resolve(
-        _session: object, url: str, *, cookie: str | None = None
+        _session: object, url: str, *, cookie: str | None = None, failures=None
     ) -> str:
         assert url == "https://b23.tv/p4xCtl6"
         return opus_url
@@ -214,7 +214,7 @@ async def test_extract_bilibili_refs_stops_b23_after_budget_filled(
     bv_ids = ["BV1aa411c7mA", "BV1bb411c7mB", "BV1cc411c7mC"]
 
     async def fake_resolve(
-        _session: object, url: str, *, cookie: str | None = None
+        _session: object, url: str, *, cookie: str | None = None, failures=None
     ) -> str:
         resolve_calls.append(url)
         index = int(url.rsplit("abc", 1)[-1])
@@ -242,7 +242,7 @@ async def test_extract_bilibili_refs_b23_skips_duplicates_and_failures(
     resolve_calls: list[str] = []
 
     async def fake_resolve(
-        _session: object, url: str, *, cookie: str | None = None
+        _session: object, url: str, *, cookie: str | None = None, failures=None
     ) -> str | None:
         resolve_calls.append(url)
         if url.endswith("abc0"):
@@ -282,7 +282,7 @@ async def test_extract_bilibili_refs_b23_respects_existing_ref_budget(
     resolve_calls: list[str] = []
 
     async def fake_resolve(
-        _session: object, url: str, *, cookie: str | None = None
+        _session: object, url: str, *, cookie: str | None = None, failures=None
     ) -> str:
         resolve_calls.append(url)
         return "https://www.bilibili.com/video/BV1yy411c7mE"
@@ -312,7 +312,7 @@ async def test_extract_bilibili_refs_b23_resolve_is_bounded_concurrent(
     peak = 0
 
     async def fake_resolve(
-        _session: object, url: str, *, cookie: str | None = None
+        _session: object, url: str, *, cookie: str | None = None, failures=None
     ) -> str:
         nonlocal in_flight, peak
         in_flight += 1

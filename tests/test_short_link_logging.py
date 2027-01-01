@@ -18,7 +18,8 @@ def records():
         level=0,
         diagnose=False,
         filter=lambda record: (
-            record["function"] in ("resolve_short_url", "resolve_tco")
+            record["function"]
+            in ("resolve_short_url", "resolve_tco", "extract_bilibili_refs")
         ),
     )
     try:
@@ -47,14 +48,11 @@ async def test_short_link_failure_omits_url_and_exception(host, error, records):
     session.get.assert_called_once()
     assert "sample" not in "".join(records)
     assert all(row.record["exception"] is None for row in records)
-    if host != "t.co":
-        assert len(records) == 1
-        expected = (
-            "超时"
-            if host == "v.douyin.com" and error is TimeoutError
-            else error.__name__
-        )
-        assert "短链" in records[0] and expected in records[0]
+    assert len(records) == 1
+    expected = (
+        "超时" if host == "v.douyin.com" and error is TimeoutError else error.__name__
+    )
+    assert "短链" in records[0] and expected in records[0]
 
 
 async def test_douyin_short_link_http_error_omits_both_urls(records):

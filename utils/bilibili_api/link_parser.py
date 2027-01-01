@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from html import unescape
 from typing import Iterable, Literal
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
-from nonebot.log import logger
 
 from shared.monitor.concurrency import run_with_concurrency
+from utils.short_link import (
+    http_failure_reason,
+    report_short_link_failures,
+    request_failure_reason,
+)
 
 BV_PATTERN = re.compile(r"BV1[a-zA-Z0-9]{9}")
 AV_PATTERN = re.compile(r"(?:^|[^\w])av(\d+)", re.IGNORECASE)
@@ -169,6 +174,7 @@ async def resolve_short_url(
     url: str,
     *,
     cookie: str | None = None,
+    failures: Counter[str] | None = None,
 ) -> str | None:
     """Follow Bilibili short-link redirects and return the final URL."""
     try:
@@ -180,11 +186,18 @@ async def resolve_short_url(
             headers=_request_headers(cookie),
             timeout=aiohttp.ClientTimeout(total=10),
         ) as response:
-            return str(response.url)
+            final = str(response.url)
+            reason = http_failure_reason(response.status)
+            # 落地页受限时，已展开的作品 ID 仍可用于后续 API 查询。
+            if reason is None or _ref_from_url(final):
+                return final
     except Exception as exc:
-        # 网络异常本身也可能携带完整分享地址。
-        logger.warning("B 站短链解析失败: {}", type(exc).__name__)
-        return None
+        reason = request_failure_reason(exc)
+    if failures is None:
+        report_short_link_failures("B 站短链", Counter([reason]))
+    else:
+        failures[reason] += 1
+    return None
 
 
 def _dedupe_preserve_order(items: Iterable[BilibiliRef]) -> list[BilibiliRef]:
@@ -237,6 +250,7 @@ async def extract_bilibili_refs(
         refs.append(BilibiliRef(kind="dynamic", dynamic_id=int(raw_id)))
 
     short_urls = [match.group(0) for match in BILIBILI_SHORT_URL_PATTERN.finditer(text)]
+    failures: Counter[str] = Counter()
     cursor = 0
     while cursor < len(short_urls):
         unique_refs = _dedupe_preserve_order(refs)
@@ -248,7 +262,9 @@ async def extract_bilibili_refs(
         cursor += len(batch)
 
         async def resolve_short_link(url: str) -> str | None:
-            return await resolve_short_url(session, url, cookie=cookie)
+            return await resolve_short_url(
+                session, url, cookie=cookie, failures=failures
+            )
 
         for final_url in await run_with_concurrency(batch, resolve_short_link):
             if isinstance(final_url, BaseException) or not final_url:
@@ -257,6 +273,7 @@ async def extract_bilibili_refs(
             if parsed:
                 refs.append(parsed)
 
+    report_short_link_failures("B 站短链", failures)
     return _dedupe_preserve_order(refs)[:max_count]
 
 
