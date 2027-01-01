@@ -81,8 +81,8 @@ export function RustRconPolicyTable<T extends RustRconPolicyRow>({
           {items.map((item) => {
             const itemId = getItemId(item)
             const displayName = getDisplayName(item)
-            const saving = savingIds.has(itemId) || togglingAll
-            const disabled = saving || !editable
+            const saving = savingIds.has(itemId)
+            const disabled = saving || togglingAll || !editable
             return (
               <tr key={itemId} className="transition-colors hover:bg-hover">
                 <td className="px-4 py-3 font-medium text-foreground">

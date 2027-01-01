@@ -6,7 +6,7 @@ import { createRetryHandler } from '../utils/retryLoad'
 import { getPrivateMessagePolicy, updatePrivateMessagePolicy } from '../api/client'
 import type { Friend, OneBotListStatus } from '../api/types'
 import { resolveOneBotListStatus } from '../utils/rosterStatus'
-import { ConfirmButton } from '../components/ConfirmButton'
+import { MessagePolicyActions } from '../components/MessagePolicyActions'
 import { DouyinLinkParserUserPolicyTab } from '../components/DouyinLinkParserPolicyTabs'
 import { LinkParserUserPolicyTab } from '../components/LinkParserPolicyTabs'
 import { XLinkParserUserPolicyTab } from '../components/XLinkParserPolicyTabs'
@@ -19,6 +19,7 @@ import { ToggleSwitch } from '../components/ToggleSwitch'
 import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
 import {
+  computeFilteredPolicy,
   computePolicyAfterToggle,
   computeToggleAllPolicy,
   isItemEnabled,
@@ -118,8 +119,12 @@ export function PrivatePage() {
     }
   }
 
+  const matchingIds = query.trim() ? filteredUsers.map((row) => row.user_id) : null
   const handleToggleAll = async (enabled: boolean) => {
-    const nextPolicy = computeToggleAllPolicy(enabled)
+    if (!friendListAvailable || togglingId !== null || matchingIds?.length === 0) return
+    const nextPolicy = matchingIds
+      ? computeFilteredPolicy(enabled, matchingIds, allUserIds, restrict, enabledIds)
+      : computeToggleAllPolicy(enabled)
     const next = {
       restrict: nextPolicy.restrict,
       enabled_user_ids: nextPolicy.enabled_ids,
@@ -138,7 +143,8 @@ export function PrivatePage() {
       setEnabledIds(updated.enabled_user_ids)
       setFriendListAvailable(updated.friend_list_available)
       setOnebotListStatus(resolveOneBotListStatus(updated.onebot_list_status, updated.friend_list_available))
-      showToast('success', enabled ? '已启用全部好友' : '已关闭全部好友')
+      const scope = matchingIds ? `匹配的 ${matchingIds.length} 个好友` : '全部好友'
+      showToast('success', `${enabled ? '已启用' : '已关闭'}${scope}`)
     } catch (err) {
       setRestrict(prevRestrict)
       setEnabledIds(prevEnabledIds)
@@ -150,8 +156,6 @@ export function PrivatePage() {
 
   if (tab === 'message' && loading && users.length === 0 && !error) return <PageLoading />
 
-  const allEnabled = !restrict
-  const noneEnabled = restrict && enabledIds.length === 0
   const busy = togglingId !== null
   const policyEditable = friendListAvailable
 
@@ -165,26 +169,16 @@ export function PrivatePage() {
           </p>
         </div>
         {tab === 'message' && users.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              className="btn-secondary btn-compact"
-              disabled={busy || !policyEditable || allEnabled}
-              onClick={() => void handleToggleAll(true)}
-            >
-              全部启用
-            </button>
-            <ConfirmButton
-              className="btn-secondary btn-compact"
-              disabled={busy || !policyEditable || noneEnabled}
-              dialogTitle="关闭全部好友消息"
-              message="机器人将停止响应所有好友的消息，包括当前搜索结果以外的好友。监控主动推送不受影响。"
-              confirmLabel="确认关闭"
-              onConfirm={() => handleToggleAll(false)}
-            >
-              全部关闭
-            </ConfirmButton>
-          </div>
+          <MessagePolicyActions
+            scope="好友"
+            total={allUserIds.length}
+            matchingIds={matchingIds}
+            restrict={restrict}
+            enabledIds={enabledIds}
+            disabled={busy || !policyEditable}
+            onApply={handleToggleAll}
+            onClearSearch={() => setQuery('')}
+          />
         )}
       </div>
 
@@ -212,7 +206,7 @@ export function PrivatePage() {
           {users.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                <h3 className="section-title">好友列表</h3>
+                <h3 className="section-title">{matchingIds ? '匹配好友' : '好友列表'}</h3>
                 <span className="count-chip">
                   {filteredUsers.length === users.length
                     ? users.length

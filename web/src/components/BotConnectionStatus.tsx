@@ -16,6 +16,7 @@ function StatusDot({ label }: { label: string }) {
 export function BotConnectionStatus() {
   const [status, setStatus] = useState<BotConnectionsStatus | null>(null)
   const [failed, setFailed] = useState(false)
+  const [retry, setRetry] = useState(0)
   const detailsRef = useRef<HTMLDetailsElement>(null)
   const panelId = useId()
 
@@ -61,7 +62,7 @@ export function BotConnectionStatus() {
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [])
+  }, [retry])
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -118,6 +119,12 @@ export function BotConnectionStatus() {
         {failed && (
           <p role="alert" className="mb-3.5 rounded-lg bg-[var(--status-warning-bg)] px-2.5 py-2 text-xs text-[var(--status-warning-fg)]">
             无法获取连接状态，稍后自动重试。
+            <button type="button" className="link-inline ml-1" onClick={() => {
+              setFailed(false)
+              setRetry(retry + 1)
+            }}>
+              立即重试
+            </button>
           </p>
         )}
         <div className="space-y-3.5 text-sm">

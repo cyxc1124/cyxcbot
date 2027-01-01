@@ -14,8 +14,9 @@ import type { AiImageVisionProvider, ProxyEntry } from '../../api/types'
 import { newDraft, type VisionProviderDraft } from './aiImageVisionForm'
 import { VisionProviderCard } from './VisionProviderCard'
 
+const probeVersion = vi.hoisted(() => ({ current: 0 }))
 vi.mock('react', async (importOriginal) => ({
-  ...await importOriginal<typeof import('react')>(), useState: vi.fn(),
+  ...await importOriginal<typeof import('react')>(), useState: vi.fn(), useRef: () => probeVersion,
 }))
 vi.mock('../../api/client', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/client')>(),

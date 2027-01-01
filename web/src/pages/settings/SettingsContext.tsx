@@ -10,42 +10,20 @@ import { useLoadingOnKeyChange } from '../../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../../hooks/useMountAsync'
 import { createRetryHandler } from '../../utils/retryLoad'
 import {
-  getConnectionsStatus,
   getSettings,
   logoutBilibili,
   patchSettings,
   reapplyXMonitor,
-  testCookie,
 } from '../../api/client'
-import type { BilibiliConnectionStatus, Settings } from '../../api/types'
+import type { Settings } from '../../api/types'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
-
-function formatVerifyToastMessage(result: {
-  success: boolean
-  message: string
-  username?: string | null
-  uid?: string | null
-}): string {
-  const profile =
-    result.username && result.uid
-      ? `${result.username}（UID ${result.uid}）`
-      : result.uid
-        ? `UID ${result.uid}`
-        : result.username || ''
-
-  if (result.success) {
-    return profile ? `登录有效 · ${profile}` : result.message
-  }
-  return profile ? `${result.message} · ${profile}` : result.message
-}
 
 type SettingsPatch = Parameters<typeof patchSettings>[0]
 
 interface SettingsContextValue {
   settings: Settings | null
   setSettings: React.Dispatch<React.SetStateAction<Settings | null>>
-  bilibili: BilibiliConnectionStatus | null
   loading: boolean
   error: string
   load: () => Promise<void>
@@ -55,8 +33,6 @@ interface SettingsContextValue {
   /** 仅提交传入字段，避免跨设置页脏数据互相覆盖 */
   savePartial: (payload: SettingsPatch) => Promise<boolean>
   retryXMonitor: () => Promise<void>
-  testing: boolean
-  handleTestLogin: () => Promise<void>
   loggingOut: boolean
   showLogoutConfirm: boolean
   setShowLogoutConfirm: (open: boolean) => void
@@ -71,16 +47,12 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useLoadingOnKeyChange('settings')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [testing, setTesting] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
-  const [bilibili, setBilibili] = useState<BilibiliConnectionStatus | null>(null)
 
   const load = useCallback(async () => {
     try {
-      const [data, connections] = await Promise.all([getSettings(), getConnectionsStatus()])
-      setSettings(data)
-      setBilibili(connections.bilibili)
+      setSettings(await getSettings())
       setError('')
     } catch (err) {
       setError(formatApiError(err, '加载失败'))
@@ -125,19 +97,6 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     }
   }, [showToast])
 
-  const handleTestLogin = useCallback(async () => {
-    setTesting(true)
-    try {
-      const result = await testCookie()
-      showToast(result.success ? 'success' : 'error', formatVerifyToastMessage(result))
-      await load()
-    } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '验证失败')
-    } finally {
-      setTesting(false)
-    }
-  }, [load, showToast])
-
   const handleLogout = useCallback(async () => {
     setLoggingOut(true)
     try {
@@ -156,7 +115,6 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     () => ({
       settings,
       setSettings,
-      bilibili,
       loading,
       error,
       load,
@@ -165,8 +123,6 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       formDisabled: !settings,
       savePartial,
       retryXMonitor,
-      testing,
-      handleTestLogin,
       loggingOut,
       showLogoutConfirm,
       setShowLogoutConfirm,
@@ -174,7 +130,6 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     }),
     [
       settings,
-      bilibili,
       loading,
       error,
       load,
@@ -182,8 +137,6 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       saving,
       savePartial,
       retryXMonitor,
-      testing,
-      handleTestLogin,
       loggingOut,
       showLogoutConfirm,
       handleLogout,

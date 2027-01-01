@@ -99,6 +99,7 @@ describe('Bot connection indicator', () => {
     expect(failed).toContain('OneBot 状态未知')
     expect(failed).not.toContain('OneBot 已连接')
     expect(failed).toContain('role="alert"')
+    expect(failed).toContain('立即重试')
     await vi.advanceTimersByTimeAsync(30000)
     expect(render()).toContain('OneBot 已连接')
     expect(render()).not.toContain('role="alert"')
@@ -145,9 +146,10 @@ describe('Bot connection indicator', () => {
     cleanups.forEach(cleanup => cleanup())
     cleanups = []
     expect(vi.mocked(getBotConnectionsStatus).mock.calls[0][0].aborted).toBe(true)
+    const before = [...hooks.states]
     resolve(status)
     await Promise.resolve()
-    expect(hooks.states).toEqual([null, false])
+    expect(hooks.states).toEqual(before)
     expect(listeners.size).toBe(0)
     expect(vi.getTimerCount()).toBe(0)
   })

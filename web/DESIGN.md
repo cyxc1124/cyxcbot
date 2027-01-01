@@ -144,6 +144,8 @@
 
 **表单。** 沿用 `setting-row`、`setting-input`、`settings-save`。宽屏左右对齐，窄屏标签在上。输入框和常规按钮最小高 40 px。每个独立保存范围只有一个明确的主动作，次要操作用白底描边或文字。保存中防重复提交，失败保留输入，成功后再更新显示。隐藏从属选项时不丢弃原值。密钥只显示配置状态，留空、替换和清除依接口分别表达。
 
+**测试与保存。** 代理和视觉模型提交时只锁定当前卡片。测试基于草稿时，参数变化即撤下旧结果，忽略晚到的响应。测试基于已保存的凭据时，在按钮和输入框旁写明测试对象。
+
 **字段校验。** 带 HTML 校验约束的表单使用 [ValidatedForm、ValidatedInput 和 ValidatedTextarea](src/components/ValidatedForm.tsx)。保留必填、长度、范围与步长属性，提交时用 `checkValidity()` 检查并聚焦第一处错误。为便于逐项修正，错误提示固定在字段下方，间距 4 px，字号 12 px，行高 20 px。文字和边框用 `--status-danger-fg`，保留独立焦点环，用 `aria-invalid` 和 `aria-describedby` 关联提示。修正或重置后清除提示。参见[登录页空表单提交](../docs/design/web-admin/login-validation-mobile.webp)（Chromium 实际渲染，深色，390 × 844）。
 
 **加载和异常。** 首次加载保持主要结构。后台刷新保留可用内容。空列表给出合理下一步，筛选无匹配提供清除入口。列表不完整时不能把未加载项当作未选中。批量部分失败展示成功与失败数量。跨标签页切换账号时用 [AuthShell](src/components/AuthShell.tsx) 显示暂停原因和身份核实入口，核实前不能继续操作原页面。
@@ -151,6 +153,10 @@
 **订阅版本。** B 站动态、直播及 X 的编辑、启停、全体提醒、删除和 X 资料刷新都要传入读取时的订阅对象，保留 `created_at` 和 `updated_at` 的原始精度与时区。格式化日期仅用于展示。遇到 HTTP 409 时显示服务端原因，保留输入和最后确认的状态。版本冲突需刷新核对，禁止自动覆盖。见[订阅编辑](README.md#订阅编辑)。
 
 **操作反馈。** 悬停用轻微底色变化，焦点独立于悬停。图标按钮提供可访问名称。Tab 顺序遵循阅读顺序，单选组支持方向键。弹窗进入后聚焦标题或首个合适控件，关闭后回到触发处。颜色过渡约 140–180 ms，面板切换约 180–250 ms，点阵首次绘制约 650 ms。减少动态效果时直接显示终态，禁止持续闪烁或刷新时反复播放入场动画。
+
+**批量范围与重试。** 群消息和好友消息共用 [MessagePolicyActions](src/components/MessagePolicyActions.tsx)。搜索后显示匹配数和清除入口，启用与关闭按钮成组换行。Rust 远控批量保存部分失败时，在表格上方显示结果和可重试数量。订阅提交成功后若刷新失败，用 [LoadErrorBanner](src/components/LoadErrorBanner.tsx) 标明已完成的操作，重试只重新读取失败的部分。连接状态单独重试，保留已加载的设置。
+
+以下示例来自 Chromium 和模拟接口。深色手机视口为 390 × 844，展示[搜索后的批量操作](../docs/design/web-admin/groups-filtered-mobile.webp)和[订阅已保存但监控刷新失败](../docs/design/web-admin/bilibili-dynamic-refresh-mobile.webp)。浅色桌面视口为 1280 × 720，展示 [Rust 远控权限部分失败后的重试](../docs/design/web-admin/rust-remote-groups-retry.webp)。
 
 ## 页面索引
 

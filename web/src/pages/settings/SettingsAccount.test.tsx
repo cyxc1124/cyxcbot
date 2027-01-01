@@ -10,7 +10,6 @@ vi.mock('react', async (importOriginal) => ({
 vi.mock('./SettingsContext', () => ({
   useSettingsForm: () => ({
     settings: { bilibili_cookie: { configured: true } },
-    bilibili: { logged_in: true },
     formDisabled: false,
     loggingOut: false,
   }),

@@ -31,7 +31,6 @@ function formContext(settings: Settings | null): ReturnType<typeof useSettingsFo
   return {
     settings,
     setSettings: vi.fn(),
-    bilibili: null,
     loading: !settings,
     error: '',
     load: vi.fn(),
@@ -40,8 +39,6 @@ function formContext(settings: Settings | null): ReturnType<typeof useSettingsFo
     formDisabled: !settings,
     savePartial: vi.fn(),
     retryXMonitor: vi.fn(),
-    testing: false,
-    handleTestLogin: vi.fn(),
     loggingOut: false,
     showLogoutConfirm: false,
     setShowLogoutConfirm: vi.fn(),

@@ -8,11 +8,43 @@ import {
   updateRustRconUserPolicy,
 } from '../api/client'
 import type { RustRconGroupPolicyItem, RustRconUserPolicyItem } from '../api/types'
-import { useRustRconPolicies } from '../hooks/useRustRconPolicies'
+import { useRustRconPolicies, type RustBatchResult } from '../hooks/useRustRconPolicies'
 import { ConfirmButton } from './ConfirmButton'
 import { LoadErrorBanner } from './LoadErrorBanner'
 import { PageLoading } from './LoadingSpinner'
 import { RustRconPolicyHint, RustRconPolicyTable } from './RustRconPolicyTable'
+
+function BatchResult({ batch, count, disabled, onRetry }: {
+  batch: RustBatchResult
+  count: number
+  disabled: boolean
+  onRetry: () => Promise<void> | undefined
+}) {
+  return (
+    <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-border bg-surface-subtle px-3 py-2 text-sm">
+      <span>
+        批量{batch.enabled ? '启用' : '关闭'}成功 {batch.succeeded} 项，失败 {batch.failed} 项。
+        {!disabled && !count && '当前列表中没有需要重试的项目。'}
+      </span>
+      {count > 0 && (batch.enabled ? (
+        <button type="button" className="btn-secondary btn-compact" disabled={disabled} onClick={() => void onRetry()}>
+          仅重试失败项（{count}）
+        </button>
+      ) : (
+        <ConfirmButton
+          className="btn-secondary btn-compact"
+          disabled={disabled}
+          dialogTitle="重试关闭 Rust 远控"
+          message={`仅重试上次失败且仍需关闭的 ${count} 项，不会修改其他会话。`}
+          confirmLabel="确认关闭"
+          onConfirm={onRetry}
+        >
+          仅重试失败项（{count}）
+        </ConfirmButton>
+      ))}
+    </div>
+  )
+}
 
 function mergeGroupItem(
   existing: RustRconGroupPolicyItem,
@@ -55,6 +87,9 @@ export function RustRconGroupPolicyTab() {
     patchItem,
     handleReset,
     handleToggleAll,
+    batch,
+    retryCount,
+    retryFailed,
     allEnabled,
     noneEnabled,
     busy,
@@ -69,7 +104,7 @@ export function RustRconGroupPolicyTab() {
       enabled ? '已为全部群组启用 Rust 远控' : '已为全部群组关闭 Rust 远控',
   })
 
-  const policyEditable = groupListAvailable
+  const policyEditable = groupListAvailable && !error
 
   if (loading && groups.length === 0 && !error) return <PageLoading />
   if (error && groups.length === 0) return <LoadErrorBanner message={error} onRetry={retryLoad} />
@@ -77,7 +112,7 @@ export function RustRconGroupPolicyTab() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 basis-full sm:flex-1">
           <RustRconPolicyHint scope="group" />
         </div>
         {groups.length > 0 && (
@@ -108,7 +143,15 @@ export function RustRconGroupPolicyTab() {
           群列表尚未完整同步（例如部分机器人离线），当前展示可能不完整，暂不可修改远控开关；待连接恢复后再调整。
         </p>
       )}
-      {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
+      {error && <LoadErrorBanner message={error} onRetry={busy ? undefined : retryLoad} />}
+      {batch && (
+        <BatchResult
+          batch={batch}
+          count={retryCount}
+          disabled={busy || !policyEditable}
+          onRetry={retryFailed}
+        />
+      )}
 
       {groups.length === 0 ? (
         <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
@@ -125,7 +168,7 @@ export function RustRconGroupPolicyTab() {
           nameColumnLabel="群名称"
           savingIds={savingIds}
           togglingAll={togglingAll}
-          editable={policyEditable}
+          editable={policyEditable && !loading}
           onPatch={patchItem}
           onReset={handleReset}
         />
@@ -153,6 +196,9 @@ export function RustRconUserPolicyTab() {
     patchItem,
     handleReset,
     handleToggleAll,
+    batch,
+    retryCount,
+    retryFailed,
     allEnabled,
     noneEnabled,
     busy,
@@ -171,7 +217,7 @@ export function RustRconUserPolicyTab() {
       enabled ? '已为全部好友启用 Rust 远控' : '已为全部好友关闭 Rust 远控',
   })
 
-  const policyEditable = friendListAvailable
+  const policyEditable = friendListAvailable && !error
 
   if (loading && users.length === 0 && !error) return <PageLoading />
   if (error && users.length === 0) return <LoadErrorBanner message={error} onRetry={retryLoad} />
@@ -179,7 +225,7 @@ export function RustRconUserPolicyTab() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 basis-full sm:flex-1">
           <RustRconPolicyHint scope="user" />
         </div>
         {users.length > 0 && (
@@ -210,7 +256,15 @@ export function RustRconUserPolicyTab() {
           好友列表尚未完整同步（例如部分机器人离线），当前展示可能不完整，暂不可修改远控开关；待连接恢复后再调整。
         </p>
       )}
-      {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
+      {error && <LoadErrorBanner message={error} onRetry={busy ? undefined : retryLoad} />}
+      {batch && (
+        <BatchResult
+          batch={batch}
+          count={retryCount}
+          disabled={busy || !policyEditable}
+          onRetry={retryFailed}
+        />
+      )}
 
       {users.length === 0 ? (
         <p className="rounded-[10px] border border-dashed border-border py-8 text-center text-sm text-muted-foreground">
@@ -227,7 +281,7 @@ export function RustRconUserPolicyTab() {
           nameColumnLabel="昵称"
           savingIds={savingIds}
           togglingAll={togglingAll}
-          editable={policyEditable}
+          editable={policyEditable && !loading}
           onPatch={patchItem}
           onReset={handleReset}
         />

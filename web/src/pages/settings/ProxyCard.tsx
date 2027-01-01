@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { fieldsChanged } from '../../utils/formChanges'
 import { Link } from 'react-router-dom'
@@ -52,27 +52,40 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
   const [busy, setBusy] = useState<Busy | null>(null)
   const [outcome, setOutcome] = useState<Outcome | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const testVersion = useRef(0)
 
   const id = (field: string) => `proxy-${draft.key}-${field}`
-  const update = (patch: Partial<ProxyDraft>) => setDraft({ ...draft, ...patch })
+  const update = (patch: Partial<ProxyDraft>) => {
+    if (Object.keys(patch).some((field) => field !== 'name')) {
+      testVersion.current++
+      setOutcome(null)
+    }
+    setDraft({ ...draft, ...patch })
+  }
   const reentry = needsPasswordReentry(draft, proxy)
   const dirty = isProxyDirty(draft, proxy)
   const locked = disabled || busy !== null
+  const editingDisabled = disabled || busy === 'save'
   const title = (proxy ? proxy.name : draft.name.trim()) || `新代理 ${index + 1}`
   const summary = proxySummary(proxy ?? { ...draft, password_configured: draft.password !== '' })
   const usageText = usages.length > 0 ? `${usages.length} 项功能在用` : '未被任何功能使用'
 
   const test = async () => {
+    if (locked) return
     const error = reentry ? '修改主机后，请先重新填写密码。' : !draft.host.trim() ? '请先填写主机。' : null
     if (error) {
       setOutcome({ success: false, lines: [error] })
       return
     }
+    const version = ++testVersion.current
+    setOutcome(null)
     setBusy('test')
     try {
       const result = await testProxy(proxyTestPayload(draft))
+      if (version !== testVersion.current) return
       setOutcome({ success: result.success, lines: describeProxyTest(result) })
     } catch (err) {
+      if (version !== testVersion.current) return
       setOutcome({ success: false, lines: [formatApiError(err, '测试失败')] })
     } finally {
       setBusy(null)
@@ -80,6 +93,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
   }
 
   const save = async () => {
+    if (locked || !dirty) return
     const error = validateProxyDraft(draft, proxy)
     if (error) {
       showToast('error', error)
@@ -89,7 +103,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
     try {
       const result = proxy ? await updateProxy(proxy.id, proxyInput(draft)) : await createProxy(proxyInput(draft))
       const saved = result.proxies.find((item) => item.id === result.id)
-      if (saved) setDraft(proxyDraftFrom(saved))
+      if (saved) update(proxyDraftFrom(saved))
       setExpanded(false)
       showToast('success', `已保存代理「${saved?.name ?? draft.name.trim()}」`)
       onProxiesChange(result)
@@ -154,7 +168,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
             label="协议"
             value={draft.scheme}
             options={SCHEME_OPTIONS}
-            disabled={disabled}
+            disabled={editingDisabled}
             onChange={(scheme) => update({ scheme })}
           />
 
@@ -167,7 +181,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
                 maxLength={32}
                 value={draft.name}
                 placeholder="如 香港节点"
-                disabled={disabled}
+                disabled={editingDisabled}
                 onChange={(event) => update({ name: event.target.value })}
               />
             </div>
@@ -179,7 +193,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
                 maxLength={255}
                 value={draft.host}
                 placeholder="127.0.0.1"
-                disabled={disabled}
+                disabled={editingDisabled}
                 onChange={(event) => update({ host: event.target.value })}
               />
             </div>
@@ -192,7 +206,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
                 max={65535}
                 className="input font-mono tabular-nums"
                 value={draft.port}
-                disabled={disabled}
+                disabled={editingDisabled}
                 onChange={(event) => update({ port: Number(event.target.value) })}
               />
             </div>
@@ -204,7 +218,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
                 maxLength={128}
                 value={draft.username}
                 autoComplete="off"
-                disabled={disabled}
+                disabled={editingDisabled}
                 onChange={(event) => update({ username: event.target.value })}
               />
             </div>
@@ -216,7 +230,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
                 autoComplete="new-password"
                 className="input"
                 value={draft.password}
-                disabled={disabled}
+                disabled={editingDisabled}
                 placeholder={draft.clear_password ? '保存后清除密码' : draft.password_configured ? '已配置，留空保留原密码' : '未配置'}
                 onChange={(event) => update({ password: event.target.value })}
               />
@@ -227,7 +241,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
                 <button
                   type="button"
                   className="link-inline mt-1.5 text-xs disabled:opacity-50"
-                  disabled={disabled}
+                  disabled={editingDisabled}
                   onClick={() => update({ password: '', clear_password: !draft.clear_password })}
                 >
                   {draft.clear_password ? '撤销清除密码' : '清除密码'}
@@ -281,7 +295,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
                 type="button"
                 className="btn-secondary"
                 disabled={locked || !dirty}
-                onClick={() => setDraft(proxyDraftFrom(proxy))}
+                onClick={() => update(proxyDraftFrom(proxy))}
               >
                 放弃修改
               </button>
