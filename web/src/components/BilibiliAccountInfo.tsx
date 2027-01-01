@@ -27,7 +27,7 @@ const STATUS_META: Record<
     label: '验证失败',
     badge: 'badge-danger',
     title: '无法验证登录状态',
-    hint: '请检查网络或重新登录',
+    hint: '请检查网络或稍后重试',
   },
 }
 

@@ -149,6 +149,19 @@ describe('Dashboard redesign', () => {
     expect(html).not.toContain('重新登录')
   })
 
+  it('keeps an inconclusive Bilibili check distinct from an expired session', () => {
+    const html = renderDashboard({
+      connections: {
+        ...defaultConnections,
+        bilibili: { status: 'verify_failed', configured: true, logged_in: false, username: null, uid: null },
+      },
+    })
+    expect(html).toContain('登录状态未知')
+    expect(html).toContain('请稍后重试')
+    expect(html).not.toContain('重新登录')
+    expect(html).not.toContain('未登录')
+  })
+
   it('deduplicates Official Bot and QQ connection status cards across real backend payloads', () => {
     const html1 = renderDashboard({
       connections: {
