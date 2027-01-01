@@ -1,3 +1,5 @@
+import { ConfirmDialog } from './ConfirmDialog'
+import { SaveActions } from './SaveActions'
 import { useRef, type FormEvent } from 'react'
 import type { Friend, Group } from '../api/types'
 import { FriendSelector } from './FriendSelector'
@@ -16,6 +18,13 @@ interface TargetFormProps {
   nameSource: string
   groups: Group[]
   friends: Friend[]
+  dirty: boolean
+  saveError: string
+  conflict: 'prompt' | 'kept' | null
+  onReviewConflict: () => void
+  onDiscard: () => void
+  onKeepDraft: () => void
+  onReload: () => void
   saving: boolean
   onSubmit: (e: FormEvent) => void
   onCancel: () => void
@@ -31,6 +40,7 @@ export function TargetForm({
   nameSource,
   groups,
   friends,
+  dirty, saveError, conflict, onDiscard, onKeepDraft, onReviewConflict, onReload,
   saving,
   onSubmit,
   onCancel,
@@ -132,15 +142,29 @@ export function TargetForm({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
-          <button type="submit" className="btn-primary" disabled={saving}>
+        <SaveActions sticky dirty={dirty} busy={saving} onDiscard={onDiscard} error={conflict === 'prompt' ? '' : saveError}>
+          {conflict === 'kept' && (
+            <button type="button" className="btn-secondary" onClick={onReviewConflict}>重新加载</button>
+          )}
+          <button type="submit" className="btn-primary" disabled={saving || !dirty}>
             {saving ? '保存中…' : '保存'}
           </button>
           <button type="button" className="btn-secondary" disabled={saving} onClick={onCancel}>
             取消
           </button>
-        </div>
+        </SaveActions>
       </ValidatedForm>
+      <ConfirmDialog
+        open={conflict === 'prompt'}
+        title="订阅版本冲突"
+        message="重新加载将用服务器上的最新订阅替换当前草稿。读取失败时保留输入。"
+        error={saveError}
+        cancelLabel="保留当前草稿"
+        confirmLabel="重新加载"
+        loading={saving}
+        onCancel={onKeepDraft}
+        onConfirm={onReload}
+      />
     </div>
   )
 }

@@ -81,11 +81,11 @@ export function TargetDetail({
             >
               {target.enabled ? '已启用' : '已禁用'}
             </span>
-            <ToggleSwitch
+            <ToggleSwitch immediate
               ariaLabelledBy={`${toggleId}-enabled`}
               checked={target.enabled}
               disabled={busy}
-              onChange={(checked) => void onToggleEnabled(target, checked)}
+              onChange={(checked) => onToggleEnabled(target, checked)}
             />
           </div>
           <div className="inline-flex items-center gap-2">
@@ -95,11 +95,11 @@ export function TargetDetail({
             >
               {target.at_all ? '@全体' : '不@全体'}
             </span>
-            <ToggleSwitch
+            <ToggleSwitch immediate
               ariaLabelledBy={`${toggleId}-at-all`}
               checked={target.at_all}
               disabled={busy}
-              onChange={(checked) => void onToggleAtAll(target, checked)}
+              onChange={(checked) => onToggleAtAll(target, checked)}
             />
           </div>
           <div className="flex max-w-full flex-wrap items-center gap-2">

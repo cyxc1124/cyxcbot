@@ -67,6 +67,8 @@ export function useRustPlayers() {
     !rconBindings.some((binding) => binding.enabled && String(binding.id) === configForm.rcon_binding_id)
   const [savingRowKeys, setSavingRowKeys] = useState<Set<string>>(new Set())
   const [unbindingUserIds, setUnbindingUserIds] = useState<Set<string>>(new Set())
+  const [configSaveError, setConfigSaveError] = useState('')
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
   const [draftPoints, setDraftPoints] = useState<Record<string, string>>({})
 
   const load = useCallback(async () => {
@@ -115,33 +117,34 @@ export function useRustPlayers() {
     const rconBindingId = Number.parseInt(configForm.rcon_binding_id, 10)
     const minError = pointsValidationError(minPoints)
     if (minError) {
-      showToast('error', minError)
+      setConfigSaveError(minError)
       return
     }
     const maxError = pointsValidationError(maxPoints)
     if (maxError) {
-      showToast('error', maxError)
+      setConfigSaveError(maxError)
       return
     }
     const bonusError = pointsValidationError(onlineBonusPoints)
     if (bonusError) {
-      showToast('error', bonusError)
+      setConfigSaveError(bonusError)
       return
     }
     const bindBonusError = pointsValidationError(steamBindBonusPoints)
     if (bindBonusError) {
-      showToast('error', bindBonusError)
+      setConfigSaveError(bindBonusError)
       return
     }
     if (minPoints > maxPoints) {
-      showToast('error', '最小积分不能大于最大积分')
+      setConfigSaveError('最小积分不能大于最大积分')
       return
     }
     if (!Number.isFinite(rconBindingId) || !Number.isInteger(rconBindingId) || rconBindingId < 0) {
-      showToast('error', 'RCON 绑定 ID 必须为非负整数')
+      setConfigSaveError('RCON 绑定 ID 必须为非负整数')
       return
     }
 
+    setConfigSaveError('')
     setSavingConfig(true)
     try {
       const config = await updateRustCheckInConfig({
@@ -155,7 +158,7 @@ export function useRustPlayers() {
       setConfigForm(configValues(config))
       showToast('success', '签到积分范围已保存')
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setConfigSaveError(formatApiError(err, '保存失败'))
     } finally {
       setSavingConfig(false)
     }
@@ -168,10 +171,12 @@ export function useRustPlayers() {
         return
       }
       const key = rowKey(item)
+      const report = (message: string) => setRowErrors((prev) => ({ ...prev, [key]: message }))
+      report('')
       const points = Number.parseInt(draftPoints[key] ?? String(item.points), 10)
       const pointsError = pointsValidationError(points)
       if (pointsError) {
-        showToast('error', pointsError)
+        report(pointsError)
         return
       }
 
@@ -190,7 +195,7 @@ export function useRustPlayers() {
         setDraftPoints((prev) => ({ ...prev, [key]: String(updated.points) }))
         showToast('success', '积分已更新')
       } catch (err) {
-        showToast('error', formatApiError(err, '保存失败'))
+        report(formatApiError(err, '保存失败'))
       } finally {
         setSavingRowKeys((prev) => {
           const next = new Set(prev)
@@ -224,11 +229,23 @@ export function useRustPlayers() {
     [showToast],
   )
 
-  const dirty = (!!checkInConfig && fieldsChanged(configForm, configValues(checkInConfig))) ||
+  const configDirty = !!checkInConfig && fieldsChanged(configForm, configValues(checkInConfig))
+  const dirty = configDirty ||
     items.some((item) => draftPoints[rowKey(item)] !== undefined && draftPoints[rowKey(item)] !== String(item.points))
 
   return {
     dirty,
+    configDirty,
+    configSaveError,
+    discardConfig: () => {
+      if (checkInConfig) setConfigForm(configValues(checkInConfig))
+      setConfigSaveError('')
+    },
+    rowErrors,
+    discardPoints: (key: string, points: number) => {
+      setDraftPoints(prev => ({ ...prev, [key]: String(points) }))
+      setRowErrors(prev => ({ ...prev, [key]: '' }))
+    },
     items,
     checkInConfig,
     rconBindings,

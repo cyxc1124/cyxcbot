@@ -1,3 +1,4 @@
+import { useListState, useListScroll } from '../../hooks/useListState'
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { getPushQueueItem } from '../../api/client'
@@ -36,12 +37,13 @@ function recordHistory(data: PushRecordListResponse | undefined, itemId: number)
 export function PushRecordsPage() {
   const { showToast } = useToast()
 
-  const [triggerMode, setTriggerMode] = useState('')
-  const [outcome, setOutcome] = useState('')
-  const [category, setCategory] = useState<PushCategory>('all')
-  const [searchInput, setSearchInput] = useState('')
-  const [appliedSearch, setAppliedSearch] = useState('')
-  const [page, setPage] = useState(1)
+  const [triggerMode, setTriggerMode] = useListState('records:triggerMode', '')
+  const [outcome, setOutcome] = useListState('records:outcome', '')
+  const [category, setCategory] = useListState<PushCategory>('records:category', 'all')
+  const [searchInput, setSearchInput] = useListState('records:searchInput', '')
+  const [appliedSearch, setAppliedSearch] = useListState('records:appliedSearch', '')
+  useListScroll('records')
+  const [page, setPage] = useListState('records:page', 1)
 
   const [loadingRecordId, setLoadingRecordId] = useState<number | null>(null)
 

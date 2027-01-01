@@ -15,7 +15,7 @@ export function ProxySettingCard({ field, title, description, value, onChange }:
   value?: string
   onChange?: (proxyId: string) => void
 }) {
-  const { settings, formDisabled, saving, savePartial, retryXMonitor } = useSettingsForm()
+  const { settings, formDisabled, saving, savePartial, saveError, retryXMonitor } = useSettingsForm()
   const proxies = settings?.proxies ?? []
   const saved = settings?.[field] ?? ''
   const current = proxies.find((proxy) => proxy.id === saved)
@@ -63,6 +63,9 @@ export function ProxySettingCard({ field, title, description, value, onChange }:
           disabled={formDisabled || saving}
           onChange={onChange ?? ((proxyId) => { void savePartial({ [field]: proxyId }) })}
         />
+        {!onChange && saveError && (
+          <p className="mt-2 text-sm text-[var(--status-danger-fg)]" role="alert">{saveError}</p>
+        )}
       </div>
     </div>
   )

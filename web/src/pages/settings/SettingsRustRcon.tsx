@@ -1,3 +1,5 @@
+import { useListScroll } from '../../hooks/useListState'
+import { SaveActions } from '../../components/SaveActions'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { useConfirmDiscard } from '../../hooks/useConfirmDiscard'
@@ -16,6 +18,8 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
     retryLoad,
     showForm,
     dirty,
+    saveError,
+    discard,
     editingId,
     form,
     setForm,
@@ -31,6 +35,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
     handleToggleEnabled,
     handleDelete,
   } = useRustRconBindings()
+  useListScroll('rust-bindings', !showForm)
   const confirmDiscard = useConfirmDiscard()
   const cancelEdit = () => confirmDiscard({
     action: resetForm, message: '取消编辑将丢失服务器绑定尚未保存的修改。',
@@ -127,10 +132,10 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
                           >
                             {binding.enabled ? '已启用' : '已关闭'}
                           </span>
-                          <ToggleSwitch
+                          <ToggleSwitch immediate
                             checked={binding.enabled}
                             disabled={toggling}
-                            onChange={() => void handleToggleEnabled(binding)}
+                            onChange={() => handleToggleEnabled(binding)}
                           />
                         </div>
                       </td>
@@ -281,14 +286,14 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
             </span>
           </div>
 
-          <div className="flex flex-wrap gap-2.5 border-t border-border pt-4">
-            <button type="submit" className="btn-primary" disabled={saving}>
+          <SaveActions sticky dirty={dirty} busy={saving} error={saveError} onDiscard={discard}>
+            <button type="submit" className="btn-primary" disabled={saving || !dirty}>
               {saving ? '保存中…' : editingId ? '保存更改' : '创建绑定'}
             </button>
             <button type="button" className="btn-secondary" disabled={saving} onClick={cancelEdit}>
               取消
             </button>
-          </div>
+          </SaveActions>
         </ValidatedForm>
       )}
 

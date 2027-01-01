@@ -82,6 +82,7 @@ export function useRustRconBindings() {
   const [togglingId, setTogglingId] = useState<number | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<RustRconBinding | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [saveError, setSaveError] = useState('')
 
   const load = useCallback(async () => {
     try {
@@ -108,12 +109,14 @@ export function useRustRconBindings() {
   const openCreate = useCallback(() => {
     setEditingId(null)
     setForm(emptyRustRconForm())
+    setSaveError('')
     setShowForm(true)
   }, [])
 
   const openEdit = useCallback((binding: RustRconBinding) => {
     setEditingId(binding.id)
     setForm(formFromBinding(binding))
+    setSaveError('')
     setShowForm(true)
   }, [])
 
@@ -126,29 +129,30 @@ export function useRustRconBindings() {
       const name = form.name.trim()
 
       if (!alias) {
-        showToast('error', '请填写触发词')
+        setSaveError('请填写触发词')
         return
       }
       if (!host) {
-        showToast('error', '请填写服务器地址')
+        setSaveError('请填写服务器地址')
         return
       }
       if (!Number.isFinite(port) || port < 1 || port > 65535) {
-        showToast('error', '端口必须在 1–65535 之间')
+        setSaveError('端口必须在 1–65535 之间')
         return
       }
       if (!editingId && !form.password.trim()) {
-        showToast('error', '请填写 RCON 密码')
+        setSaveError('请填写 RCON 密码')
         return
       }
 
       const allowedQqIds = parseQqInput(form.allowedQqText)
       const qqError = validateQqList(allowedQqIds)
       if (qqError) {
-        showToast('error', qqError)
+        setSaveError(qqError)
         return
       }
 
+      setSaveError('')
       setSaving(true)
       try {
         if (editingId) {
@@ -178,7 +182,7 @@ export function useRustRconBindings() {
         resetForm()
         await load()
       } catch (err) {
-        showToast('error', formatApiError(err, '保存失败'))
+        setSaveError(formatApiError(err, '保存失败'))
       } finally {
         setSaving(false)
       }
@@ -190,15 +194,16 @@ export function useRustRconBindings() {
     async (binding: RustRconBinding) => {
       setTogglingId(binding.id)
       try {
-        await updateRustRconBinding(binding.id, { enabled: !binding.enabled })
-        await load()
+        const saved = await updateRustRconBinding(binding.id, { enabled: !binding.enabled })
+        setBindings((current) => current.map((entry) => entry.id === saved.id ? saved : entry))
       } catch (err) {
         showToast('error', formatApiError(err, '更新失败'))
+        return false
       } finally {
         setTogglingId(null)
       }
     },
-    [load, showToast],
+    [showToast],
   )
 
   const handleDelete = useCallback(async () => {
@@ -220,8 +225,14 @@ export function useRustRconBindings() {
   }, [deleteTarget, editingId, load, resetForm, showToast])
 
   const original = editingId === null ? null : bindings.find((item) => item.id === editingId)
+  const savedForm = original ? formFromBinding(original) : emptyRustRconForm()
   return {
-    dirty: showForm && fieldsChanged(form, original ? formFromBinding(original) : emptyRustRconForm()),
+    dirty: showForm && fieldsChanged(form, savedForm),
+    saveError,
+    discard: () => {
+      setForm(savedForm)
+      setSaveError('')
+    },
     bindings,
     loading,
     error,

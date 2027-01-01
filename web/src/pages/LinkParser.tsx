@@ -1,3 +1,4 @@
+import { useListScroll } from '../hooks/useListState'
 import { Link, useSearchParams } from 'react-router-dom'
 import { LinkParserGroupPolicyTab, LinkParserUserPolicyTab } from '../components/LinkParserPolicyTabs'
 import { DouyinLinkParserGroupPolicyTab, DouyinLinkParserUserPolicyTab } from '../components/DouyinLinkParserPolicyTabs'
@@ -14,6 +15,7 @@ const policies = {
 export function LinkParserPage({ platform }: { platform: TemplateCategory }) {
   const [searchParams, setSearchParams] = useSearchParams()
   const scope = searchParams.get('scope') === 'friends' ? 'friends' : 'groups'
+  useListScroll(`parser:${platform}:${scope}`)
   const Policy = policies[platform][scope]
 
   return (

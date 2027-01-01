@@ -7,7 +7,7 @@ import { useSettingsForm } from './SettingsContext'
 import { VisionProviderCard } from './VisionProviderCard'
 
 export function SettingsAiImageVisionPage() {
-  const { settings, setSettings, formDisabled, saving, savePartial } = useSettingsForm()
+  const { settings, setSettings, formDisabled, saving, savePartial, saveError } = useSettingsForm()
   const [newDrafts, setNewDrafts] = useState<VisionProviderDraft[]>([])
   const providers = settings?.ai_image_vision_providers ?? []
   const proxies = settings?.proxies ?? []
@@ -50,15 +50,16 @@ export function SettingsAiImageVisionPage() {
             总开关，切换后立即生效。关闭后检测时不调用任何视觉模型，回复中也不出现视觉模型结果；下方各模型的配置和启停状态保留，仍可编辑和测试。
           </p>
         </div>
-        <ToggleSwitch
+        <ToggleSwitch immediate
           checked={visionEnabled}
           disabled={formDisabled}
           busy={saving}
           ariaLabelledBy="ai-image-vision-enabled"
-          onChange={(enabled) => void savePartial({ ai_image_vision_enabled: enabled })}
+          onChange={(enabled) => savePartial({ ai_image_vision_enabled: enabled })}
         />
       </div>
 
+      {saveError && <p role="alert" className="text-sm text-[var(--status-danger-fg)]">{saveError}</p>}
       {providers.length === 0 && newDrafts.length === 0 ? (
         <div className="card py-8 text-center text-sm text-muted-foreground">
           尚未添加视觉模型，图片检测只使用来源检测。

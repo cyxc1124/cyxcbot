@@ -1,3 +1,5 @@
+import { PasswordInput } from '../../components/PasswordInput'
+import { SaveActions } from '../../components/SaveActions'
 import { useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import {
@@ -20,6 +22,13 @@ export function SettingsXAccountPage() {
   const [testingBearer, setTestingBearer] = useState(false)
   const [showClearConfirm, setShowClearConfirm] = useState(false)
 
+  const [saveError, setSaveError] = useState('')
+  const dirty = bearerText.trim() !== ''
+  const discard = () => {
+    setBearerText('')
+    setSaveError('')
+  }
+
   const configured = Boolean(settings?.x_api_bearer?.configured)
   const busy = formDisabled || savingBearer || clearingBearer || testingBearer
 
@@ -29,6 +38,7 @@ export function SettingsXAccountPage() {
       showToast('error', '请粘贴 Bearer Token')
       return
     }
+    setSaveError('')
     setSavingBearer(true)
     try {
       const result = await saveXBearer(value)
@@ -36,7 +46,7 @@ export function SettingsXAccountPage() {
       showToast('success', result.message || 'Bearer Token 已保存')
       await load()
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setSavingBearer(false)
     }
@@ -71,7 +81,7 @@ export function SettingsXAccountPage() {
 
   return (
     <div className="space-y-4">
-      <UnsavedChanges when={bearerText.trim() !== ''} />
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3.5">
           <div>
@@ -107,24 +117,28 @@ export function SettingsXAccountPage() {
           <label className="label mb-0" htmlFor="x-bearer">
             Bearer Token
           </label>
-          <textarea
+          <PasswordInput
             id="x-bearer"
-            className="input min-h-24 w-full font-mono text-xs"
+            autoComplete="new-password"
+            autoCapitalize="none"
+            spellCheck={false}
+            className="font-mono text-xs"
+            secretLabel="Token"
             placeholder="AAAA..."
             value={bearerText}
-            disabled={formDisabled || savingBearer}
-            onChange={(e) => setBearerText(e.target.value)}
+            disabled={busy}
+            onChange={(event) => setBearerText(event.target.value)}
           />
           <p className="text-xs leading-5 text-muted-foreground">
             测试只使用已保存的 Token。要验证新输入的 Token，请先保存。
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <SaveActions dirty={dirty} busy={busy} error={saveError} onDiscard={discard}>
           <button
             type="button"
             className="btn-primary"
-            disabled={busy || !bearerText.trim()}
+            disabled={busy || !dirty}
             onClick={() => void handleSaveBearer()}
           >
             {savingBearer ? '保存中…' : '保存 Token'}
@@ -147,7 +161,7 @@ export function SettingsXAccountPage() {
               {clearingBearer ? '清除中…' : '清除 Token'}
             </button>
           )}
-        </div>
+        </SaveActions>
       </div>
 
       <ProxySettingCard

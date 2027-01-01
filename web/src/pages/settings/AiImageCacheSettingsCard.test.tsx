@@ -64,7 +64,7 @@ describe('AI image cache settings', () => {
       }]
     }) as typeof useState)
     vi.mocked(useSettingsForm).mockImplementation(() => ({
-      settings, savePartial, saving: false, formDisabled: false,
+      settings, setSaveError: vi.fn(), savePartial, saving: false, formDisabled: false,
     }) as unknown as ReturnType<typeof useSettingsForm>)
     savePartial.mockResolvedValue(true)
     vi.mocked(getAiImageCache).mockResolvedValue({
@@ -109,7 +109,14 @@ describe('AI image cache settings', () => {
     expect(dialog()).toBeUndefined()
   })
 
-  it.each(['500', '600'])('skips the preview without lowering the limit to %s', async (value) => {
+  it('does not submit an unchanged limit', () => {
+    setLimit('500')
+    submit()
+    expect(savePartial).not.toHaveBeenCalled()
+    expect(getAiImageCache).not.toHaveBeenCalled()
+  })
+
+  it.each(['600'])('skips the preview without lowering the limit to %s', async (value) => {
     setLimit(value)
     submit()
     await vi.waitFor(() => expect(onSaved).toHaveBeenCalledOnce())

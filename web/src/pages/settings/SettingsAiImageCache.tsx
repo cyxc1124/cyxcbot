@@ -1,3 +1,4 @@
+import { useListState, useListScroll } from '../../hooks/useListState'
 import { useCallback, useState } from 'react'
 import { clearAiImageCache, getAiImageCache } from '../../api/client'
 import type { AiImageCacheEntry, AiImageCachePage } from '../../api/types'
@@ -17,8 +18,8 @@ const PAGE_SIZE = 20
 export function SettingsAiImageCachePage() {
   const { showToast } = useToast()
   const confirmDiscard = useConfirmDiscard()
-  // 保持以下 5 个 useState 顺序，与 SettingsAiImageCache.test.tsx 索引一致
-  const [page, setPage] = useState(1)
+  const [page, setPage] = useListState('cache:page', 1)
+  useListScroll('cache')
   const [data, setData] = useState<AiImageCachePage | null>(null)
   const [error, setError] = useState('')
   const [confirmClear, setConfirmClear] = useState(false)
@@ -37,7 +38,7 @@ export function SettingsAiImageCachePage() {
     } catch (err) {
       setError(formatApiError(err, '加载失败'))
     }
-  }, [page])
+  }, [page, setPage])
 
   useMountAsync(load)
 

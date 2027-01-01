@@ -1,3 +1,5 @@
+import { useListScroll, usePanelScroll } from '../hooks/useListState'
+import { SaveActions } from '../components/SaveActions'
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../hooks/useMountAsync'
@@ -54,6 +56,8 @@ function TemplateDetailPanel({
   saving,
   onChange,
   onSave,
+  onDiscard,
+  saveError,
   onReset,
   onBack,
 }: {
@@ -64,6 +68,8 @@ function TemplateDetailPanel({
   saving: boolean
   onChange: (value: string) => void
   onSave: () => void
+  onDiscard: () => void
+  saveError: string
   onReset: () => void
   onBack: () => void
 }) {
@@ -117,13 +123,10 @@ function TemplateDetailPanel({
     <div className="flex flex-col gap-5 xl:h-full xl:min-h-0">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
         <div className="min-w-0">
-          <button type="button" className="link-inline mb-1 text-xs lg:hidden" onClick={onBack}>
+          <button type="button" className="link-inline mb-1 text-xs lg:hidden" disabled={saving} onClick={onBack}>
             ← 返回列表
           </button>
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-[16px] leading-6 font-semibold text-foreground">{field.label}</h3>
-            {dirty && <span className="badge-warning text-[11px]">未保存</span>}
-          </div>
+          <h3 className="text-[16px] leading-6 font-semibold text-foreground">{field.label}</h3>
           <p className="mt-0.5 text-xs text-muted-foreground">{field.description}</p>
         </div>
         <ConfirmButton
@@ -189,7 +192,7 @@ function TemplateDetailPanel({
             </ul>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
+          <SaveActions sticky dirty={dirty} busy={saving} error={saveError} onDiscard={onDiscard}>
             <button
               type="button"
               className="btn-primary"
@@ -198,7 +201,7 @@ function TemplateDetailPanel({
             >
               {saving ? '保存中…' : '保存模板'}
             </button>
-          </div>
+          </SaveActions>
         </div>
 
         <aside aria-label="消息预览" className="flex min-w-0 flex-col gap-3">
@@ -241,6 +244,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
   const [draftValues, setDraftValues] = useState<Partial<Record<TemplateKey, string>>>({})
   const [loading, setLoading] = useLoadingOnKeyChange('message-templates')
   const [error, setError] = useState('')
+  const [saveError, setSaveError] = useState('')
   const [saving, setSaving] = useState(false)
   const confirmDiscard = useConfirmDiscard()
 
@@ -274,6 +278,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
     : null
 
   const discardDraftForKey = (key: TemplateKey) => {
+    setSaveError('')
     setDraftValues((current) => {
       const next = { ...current }
       delete next[key]
@@ -282,7 +287,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
   }
 
   const selectTemplate = (key: TemplateKey | null) => {
-    if (key === selectedKey) return
+    if (saving || key === selectedKey) return
     confirmDiscard({
       message: `${key ? '切换模板' : '返回列表'}将丢失「${selectedField?.label ?? '当前模板'}」尚未保存的修改。`,
       action: () => {
@@ -303,6 +308,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
     if (!field) return
 
     const value = getCurrentValue(selectedKey).trim() || field.defaultValue
+    setSaveError('')
     setSaving(true)
     try {
       const updated = await patchSettings({ [selectedKey]: value })
@@ -312,7 +318,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
       discardDraftForKey(selectedKey)
       showToast('success', '模板已保存')
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -326,6 +332,8 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
   }
 
   const showSplit = selectedKey !== null
+  useListScroll(`templates:${platform}`, !showSplit)
+  const listRef = usePanelScroll<HTMLElement>(`templates:${platform}`, !loading)
   const listHiddenOnMobile = showSplit && selectedField
 
   const pageTitle = `${templateCategoryLabels[platform]}消息模板`
@@ -356,7 +364,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 overflow-hidden rounded-[14px] border border-border bg-card lg:divide-x lg:divide-border">
+      <div className="flex min-h-0 flex-1 overflow-clip rounded-[14px] border border-border bg-card lg:divide-x lg:divide-border">
         <aside
           className={`flex min-h-0 min-w-0 shrink-0 flex-col bg-surface-subtle ${
             listHiddenOnMobile ? 'hidden lg:flex' : ''
@@ -367,7 +375,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
               <p className="text-xs font-medium text-muted-foreground">模板列表</p>
               <span className="count-chip">{platformFields.length}</span>
             </div>
-            <nav aria-label="模板列表" className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">
+            <nav ref={listRef} aria-label="模板列表" className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">
               {templateGroups.map((group) => {
                 const regular = group.fields.filter((field) => !field.key.startsWith('dynamic_template_extract'))
                 const extraction = group.fields.filter((field) => field.key.startsWith('dynamic_template_extract'))
@@ -379,6 +387,7 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
                       <button
                         type="button"
                         aria-label={field.key === 'dynamic_template_extract' ? '动态图片提取（成功）' : field.label}
+                        disabled={saving}
                         onClick={() => selectTemplate(field.key)}
                         aria-pressed={isSelected}
                         className={`flex min-h-[32px] w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left transition-colors duration-150 ${
@@ -438,6 +447,8 @@ export function MessageTemplatesPage({ platform }: { platform: TemplateCategory 
               saving={saving}
               onChange={updateCurrent}
               onSave={() => void handleSave()}
+              onDiscard={() => discardDraftForKey(selectedKey)}
+              saveError={saveError}
               onReset={handleReset}
               onBack={() => selectTemplate(null)}
             />

@@ -1,3 +1,4 @@
+import { SaveActions } from './SaveActions'
 import { useCallback, useMemo, useState } from 'react'
 import { UnsavedChanges } from './UnsavedChanges'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
@@ -92,6 +93,7 @@ export function GroupSpecialTitlePolicyTab() {
       setRestrict(prevRestrict)
       setEnabledIds(prevEnabledIds)
       showToast('error', err instanceof Error ? err.message : '保存失败')
+      return false
     } finally {
       setTogglingId(null)
     }
@@ -121,10 +123,16 @@ export function GroupSpecialTitlePolicyTab() {
     }
   }
 
+  const [saveError, setSaveError] = useState('')
+  const dirty = dailyLimitDraft !== String(dailyLimit)
+  const discard = () => {
+    setDailyLimitDraft(String(dailyLimit))
+    setSaveError('')
+  }
   const handleSaveDailyLimit = async () => {
     const parsed = Number(dailyLimitDraft)
     if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
-      showToast('error', '每日上限须为 0–100 的整数（0 表示不限制）')
+      setSaveError('每日上限须为 0–100 的整数（0 表示不限制）')
       return
     }
 
@@ -133,6 +141,7 @@ export function GroupSpecialTitlePolicyTab() {
       return
     }
 
+    setSaveError('')
     setSavingDailyLimit(true)
     try {
       await savePolicy({
@@ -142,7 +151,7 @@ export function GroupSpecialTitlePolicyTab() {
       })
       showToast('success', '每日上限已保存')
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '保存失败')
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setSavingDailyLimit(false)
     }
@@ -157,7 +166,7 @@ export function GroupSpecialTitlePolicyTab() {
 
   return (
     <div className="space-y-5">
-      <UnsavedChanges when={dailyLimitDraft !== String(dailyLimit)} />
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-4">
         <div className="border-b border-border pb-3">
           <h3 className="section-title">每日使用上限</h3>
@@ -182,14 +191,11 @@ export function GroupSpecialTitlePolicyTab() {
               onChange={(e) => setDailyLimitDraft(e.target.value)}
             />
           </div>
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={busy}
-            onClick={() => void handleSaveDailyLimit()}
-          >
-            保存上限
-          </button>
+          <SaveActions dirty={dirty} busy={busy} error={saveError} onDiscard={discard}>
+            <button type="button" className="btn-primary" disabled={busy || !dirty} onClick={() => void handleSaveDailyLimit()}>
+              {savingDailyLimit ? '保存中…' : '保存上限'}
+            </button>
+          </SaveActions>
         </div>
       </div>
 
@@ -266,10 +272,10 @@ export function GroupSpecialTitlePolicyTab() {
                         >
                           {enabled ? '已启用' : '已关闭'}
                         </span>
-                        <ToggleSwitch
+                        <ToggleSwitch immediate
                           checked={enabled}
                           disabled={busy || !policyEditable}
-                          onChange={(checked) => void handleToggle(item.id, checked)}
+                          onChange={(checked) => handleToggle(item.id, checked)}
                         />
                       </div>
                     </td>

@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { Link } from 'react-router-dom'
@@ -5,7 +6,7 @@ import { Icon } from '../../components/Icon'
 import { useSettingsForm } from './SettingsContext'
 
 export function SettingsAdvancedPage() {
-  const { settings, formDisabled, saving, savePartial } = useSettingsForm()
+  const { settings, formDisabled, saving, savePartial, saveError, setSaveError } = useSettingsForm()
   const [directory, setDirectory] = useState(settings?.link_parser_shared_media_dir ?? '')
   const [syncedSettings, setSyncedSettings] = useState(settings)
 
@@ -14,14 +15,20 @@ export function SettingsAdvancedPage() {
     if (settings) setDirectory(settings.link_parser_shared_media_dir ?? '')
   }
 
+  const dirty = directory !== (settings?.link_parser_shared_media_dir ?? '')
+  const discard = () => {
+    setDirectory(settings?.link_parser_shared_media_dir ?? '')
+    setSaveError('')
+  }
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
+    if (!dirty || saving || formDisabled) return
     void savePartial({ link_parser_shared_media_dir: directory.trim() })
   }
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
-      <UnsavedChanges when={directory !== (settings?.link_parser_shared_media_dir ?? '')} />
+      <UnsavedChanges when={dirty} />
       <p className="text-xs leading-5 text-muted-foreground">
         AI 图片检测的来源开关、OpenAI 密钥与视觉模型位于侧栏「AI 图片检测」，见{' '}
         <Link to="/ai-image/sources" className="link-inline">检测来源</Link>。
@@ -68,9 +75,11 @@ export function SettingsAdvancedPage() {
           <Link to="/douyin/parser" className="link-inline">抖音链接解析</Link>
         </div>
       </div>
-      <button type="submit" className="settings-save" disabled={saving || formDisabled}>
-        {saving ? '保存中…' : '保存设置'}
-      </button>
+      <SaveActions sticky dirty={dirty} busy={saving || formDisabled} error={saveError} onDiscard={discard}>
+        <button type="submit" className="settings-save" disabled={saving || formDisabled || !dirty}>
+          {saving ? '保存中…' : '保存设置'}
+        </button>
+      </SaveActions>
     </form>
   )
 }

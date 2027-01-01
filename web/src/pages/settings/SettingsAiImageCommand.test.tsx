@@ -46,7 +46,7 @@ describe('AI image detection command', () => {
       return [state[index], (next: unknown) => { state[index] = next }]
     }) as typeof useState)
     vi.mocked(useSettingsForm).mockReturnValue({
-      settings, savePartial, saving: false, formDisabled: false,
+      settings, savePartial, setSaveError: vi.fn(), saving: false, formDisabled: false,
     } as unknown as ReturnType<typeof useSettingsForm>)
   })
 

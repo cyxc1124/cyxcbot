@@ -285,6 +285,15 @@ def check_drafts(page: Page):
             field.fill(value)
         changed = read(field)
         assert before != changed and dirty(), path
+        expect(page.get_by_text("有未保存修改", exact=True).first).to_be_visible()
+        if selector in ("#x-bearer", "#douyin-cookie"):
+            label = "Token" if selector == "#x-bearer" else "Cookie"
+            expect(field).to_have_attribute("type", "password")
+            button(f"显示{label}").click()
+            expect(field).to_have_attribute("type", "text")
+            expect(field).to_have_value(value)
+            button(f"隐藏{label}").click()
+            expect(field).to_have_attribute("type", "password")
         dashboard.click()
         cancel()
         expect(page).to_have_url(BASE + path)
@@ -298,6 +307,12 @@ def check_drafts(page: Page):
             field.click()
         else:
             field.fill(value)
+        page.get_by_role("button", name="放弃修改", exact=True, disabled=False).click()
+        assert read(field) == before and not dirty() and not writes, path
+        if value == "switch":
+            field.click()
+        else:
+            field.fill(value)
         dashboard.click()
         discard()
         expect(page).to_have_url(BASE + "/")
@@ -307,6 +322,7 @@ def check_drafts(page: Page):
     page.goto(BASE + "/system/permissions")
     page.locator('nav a[href="/system/advanced"]').click()
     directory = page.locator("#link_parser_shared_media_dir")
+    expect(button("保存设置")).to_be_disabled()
     directory.fill("/tmp/new-draft")
     page.evaluate("history.back()")
     cancel()
@@ -328,6 +344,10 @@ def check_drafts(page: Page):
     directory.fill("/tmp/after-save")
     button("保存设置").click()
     expect(page.get_by_text("设置已保存", exact=True)).to_be_visible()
+    expect(button("保存设置")).to_be_disabled()
+    directory.fill("/tmp/second-draft")
+    button("放弃修改").click()
+    expect(directory).to_have_value("/tmp/after-save")
     assert not dirty() and writes == [("PATCH", "settings")]
 
     page.goto(BASE + "/bilibili/dynamic")

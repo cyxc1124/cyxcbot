@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useRef, useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { fieldsChanged } from '../../utils/formChanges'
@@ -46,12 +47,12 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
   onDiscardNew?: () => void
 }) {
   const { showToast } = useToast()
-  // 保持以下 5 个 useState 顺序，与 ProxyCard.test.tsx 索引一致
   const [draft, setDraft] = useState(() => (proxy ? proxyDraftFrom(proxy) : initialDraft ?? newProxyDraft()))
   const [expanded, setExpanded] = useState(!proxy)
   const [busy, setBusy] = useState<Busy | null>(null)
   const [outcome, setOutcome] = useState<Outcome | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [saveError, setSaveError] = useState('')
   const testVersion = useRef(0)
 
   const id = (field: string) => `proxy-${draft.key}-${field}`
@@ -60,10 +61,15 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
       testVersion.current++
       setOutcome(null)
     }
+    setSaveError('')
     setDraft({ ...draft, ...patch })
   }
+  const discard = () => {
+    if (proxy) update(proxyDraftFrom(proxy))
+    else if (initialDraft) update(initialDraft)
+  }
   const reentry = needsPasswordReentry(draft, proxy)
-  const dirty = isProxyDirty(draft, proxy)
+  const dirty = proxy ? isProxyDirty(draft, proxy) : !!initialDraft && fieldsChanged(draft, initialDraft)
   const locked = disabled || busy !== null
   const editingDisabled = disabled || busy === 'save'
   const title = (proxy ? proxy.name : draft.name.trim()) || `新代理 ${index + 1}`
@@ -96,9 +102,11 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
     if (locked || !dirty) return
     const error = validateProxyDraft(draft, proxy)
     if (error) {
+      setSaveError(error)
       showToast('error', error)
       return
     }
+    setSaveError('')
     setBusy('save')
     try {
       const result = proxy ? await updateProxy(proxy.id, proxyInput(draft)) : await createProxy(proxyInput(draft))
@@ -108,7 +116,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
       showToast('success', `已保存代理「${saved?.name ?? draft.name.trim()}」`)
       onProxiesChange(result)
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setBusy(null)
     }
@@ -131,7 +139,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
 
   return (
     <div className="card">
-      <UnsavedChanges when={proxy ? dirty : !!initialDraft && fieldsChanged(draft, initialDraft)} />
+      <UnsavedChanges when={dirty} />
       <button
         type="button"
         className="flex w-full min-w-0 items-center gap-3 rounded-lg text-left focus-visible:outline-2 focus-visible:outline-ring"
@@ -146,8 +154,8 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-2">
             <span className="truncate text-sm font-semibold text-foreground">{title}</span>
-            {!proxy && <span className="badge-warning text-[11px]">新建，未保存</span>}
-            {proxy && dirty && <span className="badge-warning text-[11px]">有未保存修改</span>}
+            {!proxy && !dirty && <span className="badge-warning text-[11px]">新建，未保存</span>}
+            {dirty && !expanded && <span className="badge-warning text-[11px]">有未保存修改</span>}
           </span>
           <span className="mt-0.5 block truncate font-mono text-xs text-muted-foreground">{summary}</span>
         </span>
@@ -286,20 +294,8 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-2.5 border-t border-border pt-4">
-            <button type="submit" className="btn-primary" disabled={locked || !dirty}>
-              {busy === 'save' ? '保存中…' : proxy ? '保存此代理' : '创建此代理'}
-            </button>
-            {proxy ? (
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={locked || !dirty}
-                onClick={() => update(proxyDraftFrom(proxy))}
-              >
-                放弃修改
-              </button>
-            ) : (
+          <SaveActions sticky dirty={dirty} busy={locked} error={saveError} onDiscard={discard}>
+            {!proxy && (
               <button
                 type="button"
                 className="btn-secondary"
@@ -312,7 +308,7 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
             {proxy && (
               <button
                 type="button"
-                className="btn-danger ml-auto"
+                className="btn-danger"
                 disabled={locked || usages.length > 0}
                 title={usages.length > 0 ? '仍有功能在使用，先在对应功能中改选其他代理或直接连接' : undefined}
                 onClick={() => setConfirmDelete(true)}
@@ -320,7 +316,10 @@ export function ProxyCard({ proxy, initialDraft, index, usages, disabled, onProx
                 删除
               </button>
             )}
-          </div>
+            <button type="submit" className="btn-primary" disabled={locked || !dirty}>
+              {busy === 'save' ? '保存中…' : proxy ? '保存此代理' : '创建此代理'}
+            </button>
+          </SaveActions>
           {proxy && usages.length > 0 && (
             <p className="text-xs text-muted-foreground">
               仍有功能在使用此代理，先在上面列出的功能中改选其他代理或直接连接，才能删除。

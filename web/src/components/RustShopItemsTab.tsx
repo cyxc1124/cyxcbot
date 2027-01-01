@@ -1,4 +1,6 @@
-import { useMemo, useState } from 'react'
+import { useListState, useListScroll } from '../hooks/useListState'
+import { SaveActions } from './SaveActions'
+import { useMemo } from 'react'
 import { UnsavedChanges } from './UnsavedChanges'
 import { useConfirmDiscard } from '../hooks/useConfirmDiscard'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -17,6 +19,8 @@ export function RustShopItemsTab() {
     retryLoad,
     showForm,
     dirty,
+    saveError,
+    discard,
     editingId,
     form,
     setForm,
@@ -37,8 +41,9 @@ export function RustShopItemsTab() {
     action: resetForm, message: '取消编辑将丢失商城商品尚未保存的修改。',
   })
 
-  const [query, setQuery] = useState('')
-  const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid')
+  const [query, setQuery] = useListState('shop:query', '')
+  const [viewMode, setViewMode] = useListState<'grid' | 'table'>('shop:viewMode', 'grid')
+  useListScroll('shop', !showForm)
 
   const filteredItems = useMemo(() => {
     const keyword = query.trim().toLowerCase()
@@ -145,14 +150,14 @@ export function RustShopItemsTab() {
               />
               启用上架
             </label>
-            <div className="flex flex-wrap gap-2 border-t border-border pt-3.5">
-              <button type="submit" className="btn-primary" disabled={saving}>
+            <SaveActions sticky dirty={dirty} busy={saving} error={saveError} onDiscard={discard}>
+              <button type="submit" className="btn-primary" disabled={saving || !dirty}>
                 {saving ? '保存中…' : '保存'}
               </button>
               <button type="button" className="btn-secondary" disabled={saving} onClick={cancelEdit}>
                 取消
               </button>
-            </div>
+            </SaveActions>
           </ValidatedForm>
         )}
 
@@ -246,10 +251,10 @@ export function RustShopItemsTab() {
                       </div>
 
                       <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-2.5">
-                        <ToggleSwitch
+                        <ToggleSwitch immediate
                           checked={item.enabled}
                           disabled={toggling}
-                          onChange={() => void handleToggleEnabled(item)}
+                          onChange={() => handleToggleEnabled(item)}
                         />
                         <div className="flex items-center gap-1.5">
                           <button
@@ -301,10 +306,10 @@ export function RustShopItemsTab() {
                           </td>
                           <td className="px-3 py-3 text-muted-foreground tabular-nums">{item.sort_order}</td>
                           <td className="px-3 py-3">
-                            <ToggleSwitch
+                            <ToggleSwitch immediate
                               checked={item.enabled}
                               disabled={toggling}
-                              onChange={() => void handleToggleEnabled(item)}
+                              onChange={() => handleToggleEnabled(item)}
                             />
                           </td>
                           <td className="px-4 py-3 text-right">

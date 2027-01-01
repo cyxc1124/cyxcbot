@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useListState, useListScroll } from '../hooks/useListState'
+import { useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import type { MonitorPollSchedule, XTarget } from '../api/types'
 import { useTargetMappings } from '../hooks/useTargetMappings'
@@ -64,6 +65,12 @@ export function TargetMappingSection({
     selectedTarget,
     showForm,
     dirty,
+    saveError,
+    discard,
+    conflict,
+    keepDraft,
+    reviewConflict,
+    reloadEdit,
     editingId,
     form,
     setForm,
@@ -88,8 +95,8 @@ export function TargetMappingSection({
     refreshProfile,
   } = useTargetMappings({ type, onTargetsChanged })
 
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
-  const [query, setQuery] = useState('')
+  const [statusFilter, setStatusFilter] = useListState<StatusFilter>(`targets:${type}:statusFilter`, 'all')
+  const [query, setQuery] = useListState(`targets:${type}:query`, '')
   const confirmDiscard = useConfirmDiscard()
   const leaveForm = (action: () => void, operation: string) => confirmDiscard({
     action, message: `${operation}将丢失当前订阅尚未保存的修改。`,
@@ -115,6 +122,7 @@ export function TargetMappingSection({
   }, [query, statusFilter, targetLabel, targets, type])
 
   const showSplit = selectedId !== null || showForm
+  useListScroll(`targets:${type}`, !showSplit)
   const listHiddenOnMobile = showSplit
   const settingsPath = type === 'x' ? '/x/settings' : '/bilibili/settings'
 
@@ -509,7 +517,7 @@ export function TargetMappingSection({
             </>
           ) : (
             <div
-              className={`flex min-h-112 overflow-hidden rounded-[14px] border border-border bg-card lg:min-h-[calc(100dvh-18rem)] ${
+              className={`flex min-h-112 overflow-clip rounded-[14px] border border-border bg-card lg:min-h-[calc(100dvh-18rem)] ${
                 targets.length > 0 ? 'lg:divide-x lg:divide-border' : ''
               }`}
             >
@@ -563,12 +571,20 @@ export function TargetMappingSection({
                     nameSource={nameSource}
                     groups={groups}
                     friends={friends}
+                    dirty={dirty}
+                    saveError={saveError}
+                    onDiscard={discard}
+                    conflict={conflict}
+                    onKeepDraft={keepDraft}
+                    onReviewConflict={reviewConflict}
+                    onReload={() => void reloadEdit()}
                     saving={saving}
                     onSubmit={(e) => void handleSubmit(e)}
                     onCancel={() => leaveForm(resetForm, '取消编辑')}
                   />
                 ) : selectedTarget ? (
                   <TargetDetail
+                    key={selectedTarget.id}
                     target={selectedTarget}
                     type={type}
                     targetLabel={targetLabel}
@@ -607,10 +623,11 @@ export function TargetMappingSection({
                 {pendingDelete.target.name && `${pendingDelete.target.name} · `}
                 {idLabel} {getTargetId(pendingDelete.target, type)}
               </p>
-              <p>{deleteImpact(pendingDelete.target)}</p>
+              <p>{pendingDelete.conflict ? '订阅已变化，重新加载只会读取最新列表。核对后可重新选择删除。' : deleteImpact(pendingDelete.target)}</p>
             </div>
           }
-          confirmLabel="确认删除"
+          confirmLabel={pendingDelete.conflict ? '重新加载' : '确认删除'}
+          confirmVariant={pendingDelete.conflict ? 'primary' : 'danger'}
           loading={pendingDelete.loading}
           error={pendingDelete.error}
           onCancel={cancelDelete}

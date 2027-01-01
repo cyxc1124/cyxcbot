@@ -80,6 +80,7 @@ export function useRustRconCustomCommands() {
   const [togglingId, setTogglingId] = useState<number | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<RustRconCustomCommand | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [saveError, setSaveError] = useState('')
 
   const defaultBindingId = useMemo(() => {
     const enabled = bindings.filter((item) => item.enabled)
@@ -125,12 +126,14 @@ export function useRustRconCustomCommands() {
   const openCreate = useCallback(() => {
     setForm(emptyRustRconCustomCommandForm(defaultBindingId))
     setEditingId(null)
+    setSaveError('')
     setShowForm(true)
   }, [defaultBindingId])
 
   const openEdit = useCallback((item: RustRconCustomCommand) => {
     setForm(formFromItem(item))
     setEditingId(item.id)
+    setSaveError('')
     setShowForm(true)
   }, [])
 
@@ -139,24 +142,25 @@ export function useRustRconCustomCommands() {
       event.preventDefault()
       const bindingId = Number(form.binding_id)
       if (!form.name.trim()) {
-        showToast('error', '请填写指令名')
+        setSaveError('请填写指令名')
         return
       }
       if (!form.template.trim()) {
-        showToast('error', '请填写命令模板')
+        setSaveError('请填写命令模板')
         return
       }
       if (!Number.isInteger(bindingId) || bindingId <= 0) {
-        showToast('error', '请选择 RCON 服务器绑定')
+        setSaveError('请选择 RCON 服务器绑定')
         return
       }
       const allowedQqIds = parseQqInput(form.allowedQqText)
       const qqError = validateQqList(allowedQqIds)
       if (qqError) {
-        showToast('error', qqError)
+        setSaveError(qqError)
         return
       }
 
+      setSaveError('')
       setSaving(true)
       try {
         if (editingId === null) {
@@ -181,7 +185,7 @@ export function useRustRconCustomCommands() {
         resetForm()
         await load()
       } catch (err) {
-        showToast('error', formatApiError(err, '保存失败'))
+        setSaveError(formatApiError(err, '保存失败'))
       } finally {
         setSaving(false)
       }
@@ -193,15 +197,16 @@ export function useRustRconCustomCommands() {
     async (item: RustRconCustomCommand) => {
       setTogglingId(item.id)
       try {
-        await updateRustRconCustomCommand(item.id, { enabled: !item.enabled })
-        await load()
+        const saved = await updateRustRconCustomCommand(item.id, { enabled: !item.enabled })
+        setItems((current) => current.map((entry) => entry.id === saved.id ? saved : entry))
       } catch (err) {
         showToast('error', formatApiError(err, '更新失败'))
+        return false
       } finally {
         setTogglingId(null)
       }
     },
-    [load, showToast],
+    [showToast],
   )
 
   const handleDelete = useCallback(async () => {
@@ -220,8 +225,14 @@ export function useRustRconCustomCommands() {
   }, [deleteTarget, load, showToast])
 
   const original = editingId === null ? null : items.find((item) => item.id === editingId)
+  const savedForm = original ? formFromItem(original) : emptyRustRconCustomCommandForm(defaultBindingId)
   return {
-    dirty: showForm && fieldsChanged(form, original ? formFromItem(original) : emptyRustRconCustomCommandForm(defaultBindingId)),
+    dirty: showForm && fieldsChanged(form, savedForm),
+    saveError,
+    discard: () => {
+      setForm(savedForm)
+      setSaveError('')
+    },
     items,
     bindings,
     bindingLabel,
