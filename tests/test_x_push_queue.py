@@ -441,9 +441,7 @@ async def test_x_proxy_save_reports_pending_then_retries_same_config(
     assert m.client is None and m.session is None and m._target_ids() == []
     assert await m._check_user_tweets("alice") is False
 
-    second = await settings.update_settings(
-        SettingsUpdateRequest(x_proxy_id=saved.id), None
-    )
+    second = await settings.reapply_x_monitor(None)
     assert not second.x_monitor_session_pending
     assert m.client.session is ready and m._target_ids() == ["alice"]
     assert create.call_count == 2
@@ -456,6 +454,50 @@ async def test_x_proxy_save_reports_pending_then_retries_same_config(
     assert not refreshed.x_monitor_session_pending
     assert m.client.session is replacement
     assert create.call_count == 3
+
+
+@pytest.mark.parametrize("switch_to_direct", [False, True])
+async def test_x_monitor_retry_does_not_restore_another_tabs_old_proxy(
+    feed, plugin, monkeypatch, switch_to_direct
+):
+    from admin.api.v1 import proxies, settings
+    from admin.schemas.proxies import ProxyCreate
+    from admin.schemas.settings import SettingsUpdateRequest
+    from admin.services import monitor_bridge
+
+    mod = plugin("x_monitor", "x_monitor")
+    _, monitor = await setup_monitor(feed, plugin, monkeypatch, "42")
+    monkeypatch.setattr(monitor_bridge, "get_x_monitor_instance", lambda: monitor)
+    old, new = [
+        await proxies.create_proxy(
+            ProxyCreate(name=key, scheme="http", host=f"{key}.test", port=8080), None
+        )
+        for key in ("old", "new")
+    ]
+    ready = SimpleNamespace(closed=False, close=AsyncMock())
+    create = Mock(side_effect=[ValueError("unavailable"), ready])
+    monkeypatch.setattr(mod, "create_session", create)
+    stale = await settings.update_settings(
+        SettingsUpdateRequest(x_proxy_id=old.id), None
+    )
+    assert stale.x_monitor_session_pending and stale.x_proxy_id == old.id
+
+    # 另一页保存的设置可能已经生效，也可能刚提交、尚未完成重载。
+    selected = "" if switch_to_direct else new.id
+    cfg = feed.env["cfg"]
+    await cfg.set_settings({"x_proxy_id": selected})
+    if switch_to_direct:
+        await cfg.reload()
+    response = await feed.env["client"].post(
+        "/api/v1/settings/x-monitor/reapply", headers=feed.env["admin_headers"]
+    )
+    assert response.status_code == 200
+    assert response.json()["x_proxy_id"] == selected
+    assert not response.json()["x_monitor_session_pending"]
+    assert await cfg.get_setting("x_proxy_id") == selected
+    assert monitor.client.session is ready and create.call_count == 2
+    assert create.call_args.args[0] == cfg.get_snapshot().x_proxy
+    ready.close.assert_not_awaited()
 
 
 @pytest.mark.parametrize("restart", [False, True])

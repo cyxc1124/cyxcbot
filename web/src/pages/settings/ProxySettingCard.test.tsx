@@ -18,6 +18,7 @@ const proxy: ProxyEntry = {
   id: 'px', name: '香港', scheme: 'socks5', host: 'hk.proxy.test', port: 1080, username: '', password_configured: false,
 }
 const savePartial = vi.fn()
+const retryXMonitor = vi.fn()
 let settings: Partial<Settings>
 
 function render(props: Partial<Parameters<typeof ProxySettingCard>[0]> = {}) {
@@ -27,9 +28,10 @@ function render(props: Partial<Parameters<typeof ProxySettingCard>[0]> = {}) {
 describe('choosing a proxy for a feature', () => {
   beforeEach(() => {
     savePartial.mockReset()
+    retryXMonitor.mockReset()
     settings = { proxies: [proxy], x_proxy_id: '' }
     vi.mocked(useSettingsForm).mockImplementation(() => ({
-      settings, savePartial, saving: false, formDisabled: false,
+      settings, savePartial, retryXMonitor, saving: false, formDisabled: false,
     }) as unknown as ReturnType<typeof useSettingsForm>)
   })
 
@@ -55,13 +57,14 @@ describe('choosing a proxy for a feature', () => {
     expect(savePartial).not.toHaveBeenCalled()
   })
 
-  it('offers to reapply the saved X proxy only while the monitor session is pending', () => {
+  it('retries a pending X session without writing the proxy from the stale tab', () => {
     settings = { ...settings, x_proxy_id: 'px', x_monitor_session_pending: true }
     const html = renderToStaticMarkup(<MemoryRouter>{render()}</MemoryRouter>)
     expect(html).toContain('设置已保存，会话尚未生效')
     const retry = elements(render()).find((props) => props.children === '重新应用')!
     ;(retry.onClick as () => void)()
-    expect(savePartial).toHaveBeenCalledWith({ x_proxy_id: 'px' })
+    expect(retryXMonitor).toHaveBeenCalledExactlyOnceWith()
+    expect(savePartial).not.toHaveBeenCalled()
     expect(elements(render({ field: 'ai_image_openai_proxy_id' })).some((p) => p.role === 'alert')).toBe(false)
     settings.x_monitor_session_pending = false
     expect(elements(render()).some((p) => p.role === 'alert')).toBe(false)

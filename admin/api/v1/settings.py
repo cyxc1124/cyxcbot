@@ -54,6 +54,13 @@ async def get_settings(_: AdminUser):
     return _settings_response(svc, push)
 
 
+@router.post("/x-monitor/reapply", response_model=SettingsResponse)
+async def reapply_x_monitor(admin: AdminUser):
+    """Reload the persisted configuration without accepting a stale proxy selection."""
+    await get_config_service().reload()
+    return await get_settings(admin)
+
+
 @router.patch("", response_model=SettingsResponse)
 async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
     svc = get_config_service()
