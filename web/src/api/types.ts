@@ -395,6 +395,7 @@ export interface Group {
 }
 
 export interface GroupMessagePolicy {
+  revision: number
   restrict: boolean
   enabled_group_ids: string[]
   groups: Group[]
@@ -409,6 +410,7 @@ export interface Friend {
 }
 
 export interface PrivateMessagePolicy {
+  revision: number
   restrict: boolean
   enabled_user_ids: string[]
   users: Friend[]

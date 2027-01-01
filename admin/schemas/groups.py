@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class GroupInfo(BaseModel):
@@ -19,6 +19,7 @@ class GroupListResponse(BaseModel):
 
 
 class GroupMessagePolicyResponse(BaseModel):
+    revision: int
     restrict: bool
     enabled_group_ids: List[str]
     groups: List[GroupInfo]
@@ -29,3 +30,4 @@ class GroupMessagePolicyResponse(BaseModel):
 class GroupMessagePolicyUpdateRequest(BaseModel):
     restrict: bool
     enabled_group_ids: List[str] = []
+    revision: int = Field(default=0, ge=0, strict=True)

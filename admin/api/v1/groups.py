@@ -26,6 +26,7 @@ from admin.schemas.status_check import (
 )
 from admin.services.message_policy import (
     ensure_message_policy_edit_allowed,
+    save_message_access,
     visible_message_policy_rows,
 )
 from admin.services.onebot_bridge import (
@@ -65,6 +66,7 @@ async def get_message_policy(_: AdminUser):
     groups, fetch_status = await get_group_list_with_status()
     available = _group_list_available(fetch_status)
     return GroupMessagePolicyResponse(
+        revision=snap.message_group_revision,
         restrict=snap.message_group_restrict,
         enabled_group_ids=snap.message_enabled_group_ids,
         groups=[
@@ -95,17 +97,20 @@ async def update_message_policy(
         restrict=body.restrict,
         enabled_ids=enabled_ids,
     )
-    await svc.set_settings(
+    await save_message_access(
+        svc,
+        "group",
+        body.revision,
         {
             "message_group_restrict": str(body.restrict).lower(),
             "message_enabled_group_ids": json.dumps(enabled_ids, ensure_ascii=False),
-        }
+        },
     )
-    await svc.reload()
 
     snap = svc.get_snapshot()
     groups, fetch_status = await get_group_list_with_status()
     return GroupMessagePolicyResponse(
+        revision=snap.message_group_revision,
         restrict=snap.message_group_restrict,
         enabled_group_ids=snap.message_enabled_group_ids,
         groups=[

@@ -39,6 +39,10 @@ from shared.config.x_link_parser_policy import (
 from shared.logging.levels import LogLevel
 
 
+class MessagePolicyConflict(Exception):
+    """The message allowlist changed after the caller loaded it."""
+
+
 @dataclass
 class AppConfigSnapshot:
     """Full application configuration snapshot loaded from DB."""
@@ -85,8 +89,10 @@ class AppConfigSnapshot:
     douyin_cookie: str = ""
     douyin_cookie_set: bool = False
     message_group_restrict: bool = True
+    message_group_revision: int = 0
     message_enabled_group_ids: List[str] = field(default_factory=list)
     message_private_restrict: bool = True
+    message_private_revision: int = 0
     message_enabled_user_ids: List[str] = field(default_factory=list)
     status_check_group_restrict: bool = True
     status_check_group_revision: int = 0

@@ -587,7 +587,7 @@ function messagePolicy<T, Patch>(path: string) {
 
 const groupMessages = messagePolicy<
   GroupMessagePolicy,
-  Pick<GroupMessagePolicy, 'restrict' | 'enabled_group_ids'>
+  Pick<GroupMessagePolicy, 'revision' | 'restrict' | 'enabled_group_ids'>
 >('/groups/message-policy')
 export const getMessagePolicy = groupMessages.read
 export const updateMessagePolicy = groupMessages.write
@@ -617,7 +617,7 @@ export const updateGroupSpecialTitlePolicy = (payload:
 
 const privateMessages = messagePolicy<
   PrivateMessagePolicy,
-  Pick<PrivateMessagePolicy, 'restrict' | 'enabled_user_ids'>
+  Pick<PrivateMessagePolicy, 'revision' | 'restrict' | 'enabled_user_ids'>
 >('/private/message-policy')
 export const getPrivateMessagePolicy = privateMessages.read
 export const updatePrivateMessagePolicy = privateMessages.write

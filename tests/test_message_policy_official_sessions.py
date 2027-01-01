@@ -21,6 +21,7 @@ from admin.schemas.private import (
 )
 from admin.services.message_policy import (
     ensure_message_policy_edit_allowed,
+    save_message_access,
     visible_message_policy_rows,
 )
 from shared.group_policy import is_group_message_enabled_from_snapshot
@@ -37,7 +38,13 @@ def load_handlers(scope, snapshot, rows, fetch_status):
     policy_ids = f"message_enabled_{key}_ids"
     service = SimpleNamespace(get_snapshot=lambda: snapshot)
 
-    async def set_settings(updates):
+    revision_key = f"{prefix}_revision"
+    setattr(snapshot, revision_key, 0)
+
+    async def set_settings(updates, *, message_revision):
+        expected = getattr(snapshot, revision_key)
+        assert message_revision == (scope, expected)
+        setattr(snapshot, revision_key, expected + 1)
         setattr(snapshot, f"{prefix}_restrict", updates[f"{prefix}_restrict"] == "true")
         setattr(snapshot, policy_ids, json.loads(updates[policy_ids]))
 
@@ -52,6 +59,7 @@ def load_handlers(scope, snapshot, rows, fetch_status):
         "_group_list_available": lambda status: status == "ok",
         "_friend_list_available": lambda status: status == "ok",
         "visible_message_policy_rows": visible_message_policy_rows,
+        "save_message_access": save_message_access,
         "ensure_message_policy_edit_allowed": ensure_message_policy_edit_allowed,
         "GroupInfo": GroupInfo,
         "FriendInfo": FriendInfo,
@@ -96,6 +104,7 @@ async def test_cached_official_session_can_enable_disable_and_reload(
     ]
     handlers, service = load_handlers(scope, snapshot, rows, fetch_status)
     policy = await handlers["get_message_policy"](None)
+    assert policy.revision == 0
     assert policy.onebot_list_status == fetch_status
     returned = policy.groups if scope == "group" else policy.users
     assert [getattr(row, f"{key}_id") for row in returned] == (
@@ -112,11 +121,15 @@ async def test_cached_official_session_can_enable_disable_and_reload(
         else is_private_message_enabled_from_snapshot
     )
     assert not guard("official", snapshot)
-    for enabled in (True, False):
+    for revision, enabled in enumerate((True, False)):
         expected = ["1001", "hidden-official"] + (["official"] if enabled else [])
         response = await handlers["update_message_policy"](
-            request(restrict=True, **{f"enabled_{key}_ids": expected}), None
+            request(
+                revision=revision, restrict=True, **{f"enabled_{key}_ids": expected}
+            ),
+            None,
         )
+        assert response.revision == revision + 1
         assert response.onebot_list_status == fetch_status
         assert getattr(response, f"enabled_{key}_ids") == expected
         assert guard("official", snapshot) is enabled

@@ -9,8 +9,8 @@ function delayedResponse() {
   return { promise, resolve }
 }
 
-const groups = { restrict: true, enabled_group_ids: ['101'] }
-const friends = { restrict: true, enabled_user_ids: ['201'] }
+const groups = { revision: 1, restrict: true, enabled_group_ids: ['101'] }
+const friends = { revision: 2, restrict: true, enabled_user_ids: ['201'] }
 
 it.each([200, 503])('waits for the group write (%i) before re-reading and never blocks friends', async status => {
   const pending = delayedResponse()

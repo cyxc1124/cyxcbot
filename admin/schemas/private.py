@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class FriendInfo(BaseModel):
@@ -18,6 +18,7 @@ class FriendListResponse(BaseModel):
 
 
 class PrivateMessagePolicyResponse(BaseModel):
+    revision: int
     restrict: bool
     enabled_user_ids: List[str]
     users: List[FriendInfo]
@@ -28,3 +29,4 @@ class PrivateMessagePolicyResponse(BaseModel):
 class PrivateMessagePolicyUpdateRequest(BaseModel):
     restrict: bool
     enabled_user_ids: List[str] = []
+    revision: int = Field(default=0, ge=0, strict=True)
