@@ -26,12 +26,11 @@ from .models import TweetItem, XUser, tweet_id_as_int
 _API_BASE = "https://api.x.com/2"
 
 
-_poll_failures = PollFailureCollector("x_poll_failures")
-collect_poll_failures = _poll_failures.collect
+x_poll_failures = PollFailureCollector("x_poll_failures")
 
 
 def _request_failure(action: str, target: str, reason: str) -> None:
-    log = logger.debug if _poll_failures.record(reason) else logger.warning
+    log = logger.debug if x_poll_failures.record(reason) else logger.warning
     log("X API {}失败: {} {}", action, target, reason)
 
 

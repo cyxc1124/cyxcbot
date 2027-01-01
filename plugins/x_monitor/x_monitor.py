@@ -37,7 +37,7 @@ from shared.notify.x_delivery import (
 )
 from shared.push import PLUGIN_X_MONITOR, get_push_dispatcher
 from utils.x_api import TweetItem, XApiClient, XUser, create_session
-from utils.x_api.client import TimelineCatchup, collect_poll_failures
+from utils.x_api.client import TimelineCatchup, x_poll_failures
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
 from utils.x_api.models import TweetMediaItem, tweet_id_as_int
 
@@ -104,6 +104,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
 
     _monitor_label = "X 监控"
     _delivery_task_name = "X 投递"
+    _recheck_failures = x_poll_failures
 
     def __init__(self, config: Config, *, dispatcher=None):
         super().__init__()
@@ -145,6 +146,26 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
     def _is_active_username(self, username: str) -> bool:
         return username in self.config.x_monitor_mapping
 
+    def _can_check_tweets(self) -> bool:
+        return (
+            not self._stopped
+            and not (self.dispatcher and not self._timeline)
+            and self.session_ready
+            and bool(self.client.bearer)
+        )
+
+    def _recheck_guard(self, key: tuple[str, int]):
+        # 更换凭据或代理会保留订阅代次。补查可能在会话重建失败后才开始。
+        active = super()._recheck_guard(key)
+        config, client, session = self.config, self.client, self.session
+        return lambda: (
+            active()
+            and self._can_check_tweets()
+            and self.config is config
+            and self.client is client
+            and self.session is session
+        )
+
     def _is_active_target(self, target_id: str) -> bool:
         return self._is_active_username(target_id)
 
@@ -163,7 +184,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return self._username_list()
 
     async def _check_target(self, target_id: str) -> bool | None:
-        with collect_poll_failures() as poll:
+        with x_poll_failures.collect() as poll:
             result = await self._check_user_tweets(target_id)
         if result is False and poll.reason:
             raise CheckFailure(poll.reason)
@@ -572,9 +593,7 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         return await self._lookup_profile(key)
 
     async def _check_user_tweets(self, username: str) -> bool | None:
-        if self._stopped or (self.dispatcher and not self._timeline):
-            return False
-        if not self.session_ready or not self.client.bearer:
+        if not self._can_check_tweets():
             return False
         return await self._coalesce_delivery_check(
             username,

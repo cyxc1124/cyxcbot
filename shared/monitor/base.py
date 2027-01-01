@@ -217,10 +217,14 @@ class DeliveryGuardMixin:
                 name=f"{self._monitor_label}补查 {key[0]}",
             )
 
+    def _recheck_guard(self, key: tuple[str, int]) -> Callable[[], bool]:
+        return lambda: self.is_running and self._check_still_valid(*key)
+
     async def _recheck(
         self, key: tuple[str, int], check: Callable[[str], Awaitable[bool]]
     ) -> None:
-        if not self.is_running or not self._check_still_valid(*key):
+        active = self._recheck_guard(key)
+        if not active():
             return
         with (
             self._recheck_failures.collect()
@@ -228,7 +232,7 @@ class DeliveryGuardMixin:
             else nullcontext()
         ) as poll:
             result = await self._coalesce_delivery_check(key[0], check)
-        if result is None or not self.is_running or not self._check_still_valid(*key):
+        if result is None or not active():
             return
         self._touch_last_check_at()
         if result:
