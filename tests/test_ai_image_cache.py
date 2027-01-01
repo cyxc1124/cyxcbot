@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
@@ -222,3 +223,77 @@ async def test_admin_can_view_previews_and_delete_entries(stored):
     assert error.value.status_code == 404
     assert (await cache_api.clear_cache(None)).deleted == 1
     assert await _entries() == []
+
+
+async def test_disable_commit_revokes_detection_even_if_reloads_coalesce(
+    db_context, monkeypatch
+):
+    from admin.api.v1 import settings
+    from admin.schemas.settings import SettingsUpdateRequest
+
+    _, factory, ConfigService, *_ = db_context
+    service = ConfigService()
+    monkeypatch.setattr("shared.config.service.get_session", factory)
+    for module in (plugin, cache, cache_api, settings):
+        monkeypatch.setattr(module, "get_config_service", lambda: service)
+    monkeypatch.setattr(cache, "get_session", factory)
+    monkeypatch.setattr(cache_api, "get_session", factory)
+    await service.set_settings({"ai_image_local_c2pa_enabled": "false"})
+    await service.load()
+    started, resume = asyncio.Event(), asyncio.Event()
+    reloading, release = asyncio.Event(), asyncio.Event()
+    snapshots = []
+
+    async def hold_reload(snapshot):
+        snapshots.append(snapshot.ai_image_cache_enabled)
+        reloading.set()
+        await release.wait()
+
+    async def wait_for_result(*args):
+        started.set()
+        await resume.wait()
+        return None, ""
+
+    service.register_reload_callback(hold_reload)
+    service.register_reload_callback(plugin._apply_cache_limit)
+    monkeypatch.setattr(plugin, "download_image", AsyncMock(return_value=_png()))
+    monkeypatch.setattr(plugin, "_openai_outcome", wait_for_result)
+    event = image_event(quoted=MessageSegment.image("https://gchat.qpic.cn/a"))
+    reload = service.reload
+    committed = asyncio.Queue()
+
+    async def after_patch():
+        committed.put_nowait(None)
+        return await reload()
+
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        detection = tasks.create_task(plugin.detect_quoted_image(None, event))
+        await started.wait()
+        tasks.create_task(reload())
+        await reloading.wait()
+        monkeypatch.setattr(service, "reload", after_patch)
+        requests = []
+        for enabled in (False, True):
+            body = SettingsUpdateRequest(ai_image_cache_enabled=enabled)
+            requests.append(tasks.create_task(settings.update_settings(body, None)))
+            await committed.get()
+        release.set()
+        await asyncio.gather(*requests)
+        assert snapshots == [True, True]
+        resume.set()
+    assert detection.result()
+    assert await _entries() == []
+    assert await plugin.detect_quoted_image(None, event)
+    assert len(await _entries()) == 1
+
+
+async def test_rollback_does_not_revoke_cache_writes(db_context, monkeypatch):
+    _, factory, ConfigService, *_ = db_context
+    service = ConfigService()
+    monkeypatch.setattr("shared.config.service.get_session", factory)
+    generation = cache.cache_state.generation
+    with pytest.raises(ValueError, match="代理"):
+        await service.set_settings_with_proxy_check(
+            {"ai_image_cache_enabled": "false", "x_proxy_id": "missing"}
+        )
+    assert cache.cache_state.generation == generation

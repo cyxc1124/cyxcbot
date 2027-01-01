@@ -11,6 +11,7 @@ from nonebot_plugin_orm import get_session
 from sqlalchemy import delete, select
 from sqlalchemy.orm import joinedload, selectinload
 
+from shared import ai_image_cache
 from shared.adapter.ids import live_room_number, normalize_target_ids
 from shared.bilibili.accounts import (
     BilibiliAccount,
@@ -766,7 +767,7 @@ class ConfigService:
 
     async def set_settings_with_proxy_check(self, values: dict[str, str]) -> None:
         """Write settings; feature proxy ids in ``values`` must exist when written."""
-        async with self._proxy_lock:
+        async with self._proxy_lock, ai_image_cache.settings_write(values):
             known = proxy_ids(await self.get_setting(PROXIES_KEY))
             if any(
                 values.get(key) and values[key] not in known
