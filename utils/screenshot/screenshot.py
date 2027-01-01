@@ -104,7 +104,32 @@ class Notfound(Exception):
 class ScreenshotLoadError(Exception):
     """动态页面加载/渲染失败：动态可能存在，多为网络超时、内容未渲染或登录墙等瞬时问题。"""
 
-    pass
+    def __init__(self, *reasons: str | int):
+        # 候选页可能遇到不同故障，合并相同原因，绝不转发浏览器异常原文。
+        hints = dict.fromkeys(self._safe_hint(reason) for reason in reasons)
+        self.safe_reason = "；".join(hints) or "ScreenshotLoadError"
+        super().__init__(self.safe_reason)
+
+    @staticmethod
+    def _safe_hint(reason: str | int) -> str:
+        if type(reason) is int:
+            if reason == 429:
+                return "HTTP 429 限流"
+            if 500 <= reason < 600:
+                return f"HTTP {reason} 服务端错误"
+        if isinstance(reason, str):
+            for hint in (
+                "动态内容未渲染",
+                "未收到页面响应",
+                "opus 页面未就绪",
+                "命中登录墙",
+                "未找到动态卡片",
+                "截图结果为空",
+                "重截后仍出现重复平铺",
+            ):
+                if hint in reason:
+                    return hint
+        return "ScreenshotLoadError"
 
 
 _PREPARE_DYNAMIC_CARD_JS = """(el) => {
@@ -410,8 +435,12 @@ class DynamicScreenshot:
     async def _is_login_interstitial(self, page: Page) -> bool:
         return await page.evaluate(
             """() => {
-                if (document.querySelector('.bili-opus-view, .bili-dyn-item, .opus-detail')) {
-                    return false;
+                const cards = document.querySelectorAll('.bili-opus-view, .bili-dyn-item, .opus-detail');
+                for (const card of cards) {
+                    const box = card.getBoundingClientRect();
+                    if (box.width && box.height && getComputedStyle(card).visibility === 'visible') {
+                        return false;
+                    }
                 }
                 const text = document.body?.innerText || '';
                 return text.includes('扫码登录') && text.includes('密码登录');
@@ -474,7 +503,7 @@ class DynamicScreenshot:
             f"https://t.bilibili.com/{dynamic_id}",
         ]
         last_error: Optional[Exception] = None
-        transient = None
+        transient: list[str | int] = []
 
         for url in urls:
             try:
@@ -482,24 +511,31 @@ class DynamicScreenshot:
                     url, wait_until="domcontentloaded", timeout=20000
                 )
                 if response is None:
-                    transient = "未收到页面响应"
+                    transient.append("未收到页面响应")
+                    continue
+                if response.status == 429 or 500 <= response.status < 600:
+                    transient.append(response.status)
                     continue
                 if response.status == 404 or _is_dynamic_not_found_url(page.url):
                     continue
 
                 await page.wait_for_load_state(state="domcontentloaded", timeout=10000)
                 if not await self._wait_for_dynamic_content(page):
-                    transient = "动态内容未渲染"
+                    transient.append(
+                        "命中登录墙"
+                        if await self._is_login_interstitial(page)
+                        else "动态内容未渲染"
+                    )
                     continue
                 if not await self._is_opus_page_ready(page, is_article=is_article):
-                    transient = "opus 页面未就绪"
+                    transient.append("opus 页面未就绪")
                     continue
                 card = await self._find_dynamic_card(page)
                 if await self._is_login_interstitial(page):
-                    transient = "命中登录墙"
+                    transient.append("命中登录墙")
                     continue
                 if not card:
-                    transient = "未找到动态卡片"
+                    transient.append("未找到动态卡片")
                     continue
 
                 # B 站有持续请求，网络未空闲也可以继续等待图片加载。
@@ -517,8 +553,8 @@ class DynamicScreenshot:
                 last_error = exc
 
         # 两个地址都明确返回 404 或跳转到不存在页时，才认定动态不存在。
-        if transient is not None:
-            raise ScreenshotLoadError(transient)
+        if transient:
+            raise ScreenshotLoadError(*transient)
         if last_error is not None:
             raise last_error
         raise Notfound("动态不存在")
@@ -630,21 +666,11 @@ class DynamicScreenshot:
             _log_capture_failure(dynamic_id, stage, "动态不存在", retryable=False)
             return None, "动态不存在", None
         except Exception as exc:
-            reason = type(exc).__name__
-            if isinstance(exc, ScreenshotLoadError):
-                # 只接受本模块定义的渲染状态，不能直接转发异常文本。
-                for hint in (
-                    "动态内容未渲染",
-                    "未收到页面响应",
-                    "opus 页面未就绪",
-                    "命中登录墙",
-                    "未找到动态卡片",
-                    "截图结果为空",
-                    "重截后仍出现重复平铺",
-                ):
-                    if hint in str(exc):
-                        reason = hint
-                        break
+            reason = (
+                exc.safe_reason
+                if isinstance(exc, ScreenshotLoadError)
+                else type(exc).__name__
+            )
             _log_capture_failure(dynamic_id, stage, reason)
             return None, f"截图失败: {reason}", None
         finally:

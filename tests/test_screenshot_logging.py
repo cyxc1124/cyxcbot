@@ -136,3 +136,68 @@ async def test_browser_readiness_error_still_allows_fallback(capture, monkeypatc
     assert image is url is None and error
     (warning,) = warnings(output)
     assert all(token in warning for token in ("123", "检查浏览器", "RuntimeError"))
+
+
+@pytest.mark.parametrize(
+    ("statuses", "login", "reasons", "render_checks"),
+    [
+        ((200, 200), True, ("命中登录墙",), 2),
+        ((200, 200), False, ("动态内容未渲染",), 2),
+        ((429, 429), False, ("HTTP 429 限流",), 0),
+        ((503, 503), False, ("HTTP 503 服务端错误",), 0),
+        ((429, 502), False, ("HTTP 429 限流", "HTTP 502 服务端错误"), 0),
+        ((503, 200), True, ("HTTP 503 服务端错误", "命中登录墙"), 1),
+        ((404, 429), False, ("HTTP 429 限流",), 0),
+    ],
+)
+async def test_unavailable_candidates_have_one_safe_diagnostic(
+    capture, statuses, login, reasons, render_checks
+):
+    shot, page, output = capture
+    page.goto.side_effect = [SimpleNamespace(status=status) for status in statuses]
+    shot._wait_for_dynamic_content.return_value = False
+    shot._is_login_interstitial.return_value = login
+    if not render_checks:
+        # 明确的 HTTP 故障优先于错误页面的重定向路径。
+        page.url = "https://example.invalid/404?token=sample-redirect"
+
+    image, error, url = await ss.get_dynamic_screenshot(123)
+    assert image is url is None
+    assert page.goto.await_count == 2
+    assert shot._wait_for_dynamic_content.await_count == render_checks
+    assert shot._is_login_interstitial.await_count == render_checks
+    shot._capture_dynamic_card.assert_not_awaited()
+    page.close.assert_awaited_once()
+    (warning,) = warnings(output)
+    summary = "；".join(reasons)
+    assert error == f"截图失败: {summary}"
+    assert f"阶段=加载页面，原因={summary}，可重试=是" in warning
+
+
+@pytest.mark.parametrize("status", [200, 429, 500])
+async def test_blocked_first_candidate_falls_back_without_warning(capture, status):
+    shot, page, output = capture
+    page.goto.side_effect = [
+        SimpleNamespace(status=status),
+        SimpleNamespace(status=200),
+    ]
+    if status == 200:
+        shot._wait_for_dynamic_content.side_effect = [False, True]
+        shot._is_login_interstitial.side_effect = [True, False]
+    assert await ss.get_dynamic_screenshot(123) == (b"image", None, URL)
+    assert page.goto.await_count == 2
+    assert not warnings(output)
+
+
+async def test_login_detection_exception_does_not_reveal_url(capture):
+    shot, page, output = capture
+    shot._wait_for_dynamic_content.return_value = False
+    shot._is_login_interstitial.side_effect = RuntimeError(URL)
+    assert await ss.get_dynamic_screenshot(123) == (
+        None,
+        "截图失败: RuntimeError",
+        None,
+    )
+    assert page.goto.await_count == 2
+    (warning,) = warnings(output)
+    assert "RuntimeError" in warning and "可重试=是" in warning
