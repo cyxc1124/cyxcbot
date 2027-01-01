@@ -75,18 +75,15 @@ async def test_reply_failure_is_independent_of_rcon_failure(
         refused_handshake.ws_connect.side_effect = RuntimeError(_MARKER)
     finish = AsyncMock(side_effect=NetworkError("QQ 不可用"))
     monkeypatch.setattr(plugin.rust_rcon_cmd, "finish", finish)
-    with pytest.raises(NetworkError) as caught:
-        await plugin._execute_and_reply(
-            binding=binding,
-            command="status",
-            context="group=1",
-            user_id="2",
-            label="test",
-        )
-    # 模拟 NoneBot 记录未捕获的回复失败。
-    logger.opt(exception=caught.value).error("Matcher 执行失败")
-    assert caught.value.__context__ is None
-    assert "NetworkError" in logs[-1]
+    await plugin._execute_and_reply(
+        binding=binding,
+        command="status",
+        context="group=1",
+        user_id="2",
+        label="test",
+    )
+    assert "Rust RCON 回复失败" in logs[-1] and "NetworkError" in logs[-1]
+    assert logs[-1].record["exception"] is None
     refused_handshake.ws_connect.assert_awaited_once()
     finish.assert_awaited_once()
     assert _MARKER not in finish.await_args.args[0]

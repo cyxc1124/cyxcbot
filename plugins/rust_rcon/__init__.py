@@ -2,6 +2,12 @@
 
 from nonebot import get_driver, on_message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, PrivateMessageEvent
+from nonebot.adapters.onebot.v11.exception import (
+    ActionFailed,
+    ApiNotAvailable,
+    NetworkError,
+)
+from nonebot.adapters.onebot.v11.message import Message
 from nonebot.log import logger
 from nonebot.plugin import PluginMetadata
 
@@ -17,6 +23,7 @@ from shared.config.rust_rcon_custom import (
 from shared.config.rust_rcon_policy import match_rcon_invocation
 from shared.config.service import get_config_service
 from shared.notify.message_template import safe_text_message
+from shared.onebot.diagnostics import api_error
 from shared.rust_player import store
 from utils.rust_rcon.client import (
     RconAuthError,
@@ -104,7 +111,14 @@ async def _execute_and_reply(
         reply = safe_text_message(f"[{label}]\n{result}")
 
     # 先退出异常处理，避免 QQ 回复失败时把带密码的 WebRCON 地址串进异常链。
-    await rust_rcon_cmd.finish(reply)
+    await _reply_to_command(binding.id, reply)
+
+
+async def _reply_to_command(binding_id: int, reply: str | Message) -> None:
+    try:
+        await rust_rcon_cmd.finish(reply)
+    except (ActionFailed, ApiNotAvailable, NetworkError) as exc:
+        logger.error("Rust RCON 回复失败: binding={} {}", binding_id, api_error(exc))
 
 
 async def _handle_custom_command(
