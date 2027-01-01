@@ -235,7 +235,7 @@ logger.info("终端日志级别: {}", _terminal_level)
 # 记录启动配置（在 NoneBot 初始化之后）
 log_startup_config()
 
-from shared.logging.inbound import install_inbound_log_policy
+from shared.logging.inbound import install_inbound_log_policy, mark_websocket_shutdown
 
 install_inbound_log_policy()
 
@@ -264,6 +264,9 @@ try:
 except Exception:
     logger.opt(exception=True).error("插件加载失败")
     raise
+
+# NoneBot 逆序执行关闭钩子，在协议适配器拆除连接前标记停机。
+driver.on_shutdown(mark_websocket_shutdown)
 
 if __name__ == "__main__":
     if driver.type.partition("+")[0] in ("fastapi", "quart"):
