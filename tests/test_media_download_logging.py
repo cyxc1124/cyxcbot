@@ -17,7 +17,7 @@ URL = "https://media.example.invalid/a.jpg?signature=private-marker"
 
 
 @pytest.fixture
-def logs():
+async def logs():
     records = []
     sink = logger.add(records.append, level="DEBUG", diagnose=True)
     try:
