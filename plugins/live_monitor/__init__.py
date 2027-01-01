@@ -107,13 +107,14 @@ async def handle_live_status(bot: Bot, event: Event):
         return
 
     logger.info("直播状态查询: group={} room={}", group_id_of(event), room_id)
-    await send_matcher_reply(
+    if not await send_matcher_reply(
         live_status_cmd,
         bot,
         event,
         f"正在查询房间 {room_id} 的直播状态...",
         finish=False,
-    )
+    ):
+        return
 
     try:
         if live_monitor_mod.live_monitor_instance:

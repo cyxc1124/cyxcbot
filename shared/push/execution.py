@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from shared.adapter.ids import normalize_target_id
+from shared.adapter.qq_errors import LoggedQQApiError
 from shared.db.defaults import utcnow
 from shared.db.models import PushBatch
 from shared.notify.delivery import DeliveryCancelledError
@@ -1111,7 +1112,8 @@ class BatchExecution:
                 success=False, error=str(exc), actually_attempted=False
             )
         except Exception as exc:
-            logger.opt(exception=True).error("发送消息 {} 失败", item.id)
+            if not isinstance(exc, LoggedQQApiError):
+                logger.opt(exception=True).error("发送消息 {} 失败", item.id)
             result = TargetSendResult(success=False, error=str(exc))
         except asyncio.CancelledError:
             if guard.in_flight and not guard.write_failed:

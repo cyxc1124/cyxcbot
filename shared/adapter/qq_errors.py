@@ -113,17 +113,28 @@ class LoggedQQApiError(Exception):
     """文档中的官方接口错误。日志已经记过，调用方不要再打堆栈。"""
 
     def __init__(
-        self, code: int | None, message: str, *, status_code: int | None = None
+        self, code: int | None, message: str = "", *, status_code: int | None = None
     ):
         self.code = code
         self.status_code = status_code
-        self.api_message = message
+        # 兼容旧调用的 message 参数，但异常和旧监控的持久化错误文本都不能带平台原文。
+        self.api_message = self._safe_message()
         # 旧监控根据首个数字决定是否停止重试。频控不能误报为正文中的终止码。
-        super().__init__(f"{status_code or code} {message}")
+        super().__init__(f"{status_code or code} {self.api_message}")
+
+    def _safe_message(self) -> str:
+        if self.status_code == 429:
+            return "官方 QQ 频控" + (
+                f"（业务码 {self.code}）" if self.code is not None else ""
+            )
+        return _INFO.get(self.code) or _WARNING.get(self.code) or "官方 QQ 消息发送失败"
 
 
 class QQPreparationThrottledError(LoggedQQApiError):
     """鉴权或上传受限。这些接口的混合业务码不能证明正文被去重或拒收。"""
+
+    def _safe_message(self) -> str:
+        return "官方 QQ 鉴权或上传频控"
 
 
 class QQDeliveryUncertainError(RuntimeError):
@@ -216,20 +227,16 @@ def is_terminal_qq_error_text(error: str | None) -> bool:
 
 
 def note_qq_api_error(exc: BaseException, *, target: str) -> LoggedQQApiError | None:
+    if isinstance(exc, LoggedQQApiError):
+        return exc
     code = qq_api_code(exc)
     if getattr(exc, "status_code", None) == 429 and is_qq_throttled(exc):
-        text = "官方 QQ 频控" + (f"（业务码 {code}）" if code is not None else "")
-        logger.warning("官方消息未发出 {}：{}", target, text)
-        return LoggedQQApiError(code, text, status_code=429)
-    if code is None:
+        noted = LoggedQQApiError(code, status_code=429)
+        logger.warning("官方消息未发出 {}：{}", target, noted.api_message)
+        return noted
+    if code not in _INFO and code not in _WARNING:
         return None
-    text = _INFO.get(code)
-    level = "info"
-    if text is None:
-        text = _WARNING.get(code)
-        level = "warning"
-    if text is None:
-        return None
-    getattr(logger, level)("官方消息未发出 {}：{}（{}）", target, text, code)
-    api_message = getattr(exc, "message", None) or text
-    return LoggedQQApiError(code, str(api_message))
+    noted = LoggedQQApiError(code)
+    log = logger.info if code in _INFO else logger.warning
+    log("官方消息未发出 {}：{}（{}）", target, noted.api_message, code)
+    return noted

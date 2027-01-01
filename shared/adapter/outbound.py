@@ -51,6 +51,7 @@ from shared.adapter.inbound import (
     user_id_of,
 )
 from shared.adapter.qq_errors import (
+    LoggedQQApiError,
     QQDeliveryUncertainError,
     QQPreparationThrottledError,
     can_switch_qq_account,
@@ -1014,7 +1015,7 @@ class _QQPostAdapter:
                 if response.status_code == 429 or code == 40034100:
                     self._selection.remember_throttle()
                     self._preparation_failure = QQPreparationThrottledError(
-                        code, "官方 QQ 鉴权或上传频控", status_code=response.status_code
+                        code, status_code=response.status_code
                     )
                     logger.warning(
                         "官方 QQ 鉴权或上传频控，HTTP {}，业务码 {}",
@@ -1943,16 +1944,20 @@ async def send_event_text(bot: Any, event: Any, text: str) -> Any:
 
 async def send_matcher_reply(
     matcher: Any, bot: Any, event: Any, message: str | Message, *, finish: bool = True
-) -> None:
-    """官方 QQ 经统一协议入口发送，保留其他适配器的 Matcher 行为。"""
+) -> bool:
+    """已记录官方拒绝时返回 False，让多步命令停止后续回复。"""
     if is_official_qq_bot(bot):
-        if isinstance(message, str):
-            await send_event_text(bot, event, message)
-        else:
-            await send_event_message(bot, event, message)
+        try:
+            if isinstance(message, str):
+                await send_event_text(bot, event, message)
+            else:
+                await send_event_message(bot, event, message)
+        except LoggedQQApiError:
+            return False
         if finish:
             await matcher.finish()
     elif finish:
         await matcher.finish(message)
     else:
         await matcher.send(message)
+    return True

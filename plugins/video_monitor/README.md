@@ -36,3 +36,5 @@ plugins/video_monitor/
 ├── sender.py     # 消息构建与发送
 └── README.md
 ```
+
+官方 QQ 拒收由共享发送层记录，视频查询不会向同一事件追加通用错误回复。

@@ -176,9 +176,13 @@ async def handle_video_commands(bot: Bot, event: Event):
             await video_sender.send_official_reply(bot, event, official_messages)
             logger.info("最新视频汇总已回复到官方群 {}", group_id)
 
+    except LoggedQQApiError:
+        return
     except Exception:
         logger.opt(exception=True).error("处理视频查询命令失败")
         try:
             await send_event_text(bot, event, "系统错误，请稍后重试")
+        except LoggedQQApiError:
+            return
         except Exception:
             logger.opt(exception=True).error("发送系统错误消息失败")

@@ -14,6 +14,11 @@ from shared.adapter.outbound import (
     send_event_message,
     truncate_text,
 )
+from shared.adapter.qq_errors import (
+    LoggedQQApiError,
+    is_qq_throttled,
+    is_terminal_qq_code,
+)
 from shared.notify.message_template import safe_text
 from utils.bilibili_api import VideoInfo
 
@@ -105,5 +110,8 @@ class VideoSender:
                     await send_event_message(bot, event, Message(segment))
                 except OfficialReplyLimitError:
                     return
+                except LoggedQQApiError as exc:
+                    if is_terminal_qq_code(exc.code) or is_qq_throttled(exc):
+                        raise
                 except Exception:
                     logger.opt(exception=True).warning("发送视频封面失败")

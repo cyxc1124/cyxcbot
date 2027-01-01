@@ -62,6 +62,8 @@ LOG_FILE_PATH=data/logs/cyxcbot.log
 # LOG_FILE_RETENTION=30 days
 ```
 
+官方 QQ 已知拒收由共享发送层按业务码记录一次。用户拒收或被动回复额度耗尽时，命令不再追加通用失败提示。日志、可打印的异常和队列错误信息省略平台原始文案，重试与回执判定仍依照业务码和投递进度。
+
 ## 磁盘日志
 
 默认启用。日志目录为 `data/logs/`，与 SQLite 数据库同属 `data/`，Docker Compose / Helm 挂载 `data/` 卷后**重启仍会保留**。
