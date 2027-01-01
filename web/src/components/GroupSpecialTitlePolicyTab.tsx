@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
+import { UnsavedChanges } from './UnsavedChanges'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../hooks/useMountAsync'
 import { createRetryHandler } from '../utils/retryLoad'
@@ -56,12 +57,14 @@ export function GroupSpecialTitlePolicyTab() {
 
   useMountAsync(load)
 
-  const applyResponse = (data: Awaited<ReturnType<typeof getGroupSpecialTitlePolicy>>) => {
+  const applyResponse = (data: Awaited<ReturnType<typeof getGroupSpecialTitlePolicy>>, savedLimit: boolean) => {
     setGroups(data.groups)
     setRestrict(data.restrict)
     setEnabledIds(data.enabled_group_ids)
     setDailyLimit(data.daily_limit)
-    setDailyLimitDraft(String(data.daily_limit))
+    if (savedLimit || dailyLimitDraft === String(dailyLimit)) {
+      setDailyLimitDraft(String(data.daily_limit))
+    }
     setGroupListAvailable(data.group_list_available)
   }
 
@@ -69,7 +72,7 @@ export function GroupSpecialTitlePolicyTab() {
     restrict: boolean
     enabled_group_ids: string[]
     daily_limit?: number
-  }) => updateGroupSpecialTitlePolicy(payload).then(applyResponse)
+  }) => applyResponse(await updateGroupSpecialTitlePolicy(payload), payload.daily_limit !== undefined)
 
   const handleToggle = async (itemId: string, enabled: boolean) => {
     const next = computePolicyAfterToggle(itemId, enabled, allIds, restrict, enabledIds)
@@ -122,11 +125,13 @@ export function GroupSpecialTitlePolicyTab() {
     const parsed = Number(dailyLimitDraft)
     if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
       showToast('error', '每日上限须为 0–100 的整数（0 表示不限制）')
-      setDailyLimitDraft(String(dailyLimit))
       return
     }
 
-    if (parsed === dailyLimit) return
+    if (parsed === dailyLimit) {
+      setDailyLimitDraft(String(dailyLimit))
+      return
+    }
 
     setSavingDailyLimit(true)
     try {
@@ -137,7 +142,6 @@ export function GroupSpecialTitlePolicyTab() {
       })
       showToast('success', '每日上限已保存')
     } catch (err) {
-      setDailyLimitDraft(String(dailyLimit))
       showToast('error', err instanceof Error ? err.message : '保存失败')
     } finally {
       setSavingDailyLimit(false)
@@ -153,6 +157,7 @@ export function GroupSpecialTitlePolicyTab() {
 
   return (
     <div className="space-y-5">
+      <UnsavedChanges when={dailyLimitDraft !== String(dailyLimit)} />
       <div className="card space-y-4">
         <div className="border-b border-border pb-3">
           <h3 className="section-title">每日使用上限</h3>

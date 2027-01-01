@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { CommandAliasCard } from '../../components/CommandAliasCard'
 import { AI_IMAGE_COMMAND_FIELDS } from '../../constants/commandAliases'
 import { useToast } from '../../contexts/ToastContext'
-import { buildForm, parseLines } from './commandsForm'
+import { buildForm, commandsChanged, parseLines } from './commandsForm'
 import { useSettingsForm } from './SettingsContext'
 
 const FIELD = AI_IMAGE_COMMAND_FIELDS[0]
@@ -34,6 +35,7 @@ export function SettingsAiImageCommandPage() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
+      <UnsavedChanges when={commandsChanged(form, buildForm(settings, AI_IMAGE_COMMAND_FIELDS))} />
       <div className="space-y-1.5 text-xs leading-5 text-muted-foreground">
         <p>
           在 OneBot 群聊或私聊中引用一张图片，再发送触发词即可检测；官方 QQ Bot 暂不支持引用图片。保存后立即生效，关闭后不再响应，已填写的触发词会保留。

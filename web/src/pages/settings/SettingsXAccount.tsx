@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import {
   clearXBearer,
   saveXBearer,
@@ -68,6 +69,7 @@ export function SettingsXAccountPage() {
 
   return (
     <div className="space-y-4">
+      <UnsavedChanges when={bearerText.trim() !== ''} />
       <div className="card space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3.5">
           <div>

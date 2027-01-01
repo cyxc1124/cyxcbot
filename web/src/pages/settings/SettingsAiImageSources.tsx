@@ -1,4 +1,6 @@
 import { useId, useState, type FormEvent } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
+import { fieldsChanged } from '../../utils/formChanges'
 import { Link } from 'react-router-dom'
 import type { Settings } from '../../api/types'
 import { ConfirmButton } from '../../components/ConfirmButton'
@@ -51,12 +53,16 @@ export function SettingsAiImageSourcesPage() {
   const [openaiApiKey, setOpenaiApiKey] = useState('')
   const [syncedSettings, setSyncedSettings] = useState(settings)
   const disabled = formDisabled || saving
+  const savedSources = sourcesFromSettings(settings)
   const keyConfigured = Boolean(settings?.ai_image_openai_api_key?.configured)
   const openaiEnabled = sources.openaiC2pa || sources.synthid
 
   if (settings !== syncedSettings) {
     setSyncedSettings(settings)
-    setSources(sourcesFromSettings(settings))
+    // 单独清除已保存的密钥时，保留尚未提交的来源开关和代理。
+    if (fieldsChanged(savedSources, sourcesFromSettings(syncedSettings))) {
+      setSources(savedSources)
+    }
     setOpenaiApiKey('')
   }
 
@@ -73,6 +79,7 @@ export function SettingsAiImageSourcesPage() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
+      <UnsavedChanges when={openaiApiKey.trim() !== '' || fieldsChanged(sources, savedSources)} />
       <p className="text-xs leading-5 text-muted-foreground">
         OneBot 群聊或私聊中引用一张图片发送{' '}
         <Link to="/ai-image/command" className="link-inline">触发词</Link>

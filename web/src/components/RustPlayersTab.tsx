@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { UnsavedChanges } from './UnsavedChanges'
 import { ConfirmDialog } from './ConfirmDialog'
 import { Icon } from './Icon'
 import { LoadErrorBanner } from './LoadErrorBanner'
@@ -9,6 +10,7 @@ export function RustPlayersTab() {
   const {
     items,
     checkInConfig,
+    dirty,
     rconBindings,
     loading,
     error,
@@ -55,6 +57,7 @@ export function RustPlayersTab() {
 
   return (
     <div className="space-y-5">
+      <UnsavedChanges when={dirty} />
       {items.length > 0 && (
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3">
           <div className="metric-card py-3.5">

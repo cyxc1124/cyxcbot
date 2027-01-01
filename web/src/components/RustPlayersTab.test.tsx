@@ -71,6 +71,7 @@ it.each(['rules', 'bindings'])('blocks unread %s and restores the configured ser
   await mount()
   expect(page()).toContain('重试')
   expect(page()).toMatch(/<button[^>]*disabled[^>]*>保存配置<\/button>/)
+  expect(render().dirty).toBe(false)
   expect(render().items[0]?.user_id).toBe('202')
   await render().handleSaveConfig()
   render().retryConfig()
@@ -83,9 +84,28 @@ it.each(['rules', 'bindings'])('blocks unread %s and restores the configured ser
     min_points: '17', max_points: '42', online_bonus_points: '90',
     steam_bind_bonus_points: '250', rcon_binding_id: '7',
   })
+  expect(render().dirty).toBe(false)
   render().setConfigForm((form) => ({ ...form, max_points: '60' }))
+  expect(render().dirty).toBe(true)
   await render().handleSaveConfig()
   expect(updateRustCheckInConfig).toHaveBeenCalledExactlyOnceWith({ ...rules, max_points: 60 })
+  expect(render().dirty).toBe(false)
+})
+
+it('keeps edited player points dirty when retrying and saving the rules', async () => {
+  vi.mocked(getRustCheckInConfig).mockRejectedValueOnce(new Error('签到规则读取失败'))
+  await mount()
+  render().setDraftPoints({ '101:202': '35' })
+  expect(render().dirty).toBe(true)
+  render().retryConfig()
+  await vi.waitFor(() => expect(render().configDisabled).toBe(false))
+  render().setConfigForm((form) => ({ ...form, max_points: '060' }))
+  await render().handleSaveConfig()
+  expect(render().configForm.max_points).toBe('60')
+  expect(render().draftPoints['101:202']).toBe('35')
+  expect(render().dirty).toBe(true)
+  render().setDraftPoints({ '101:202': '18' })
+  expect(render().dirty).toBe(false)
 })
 
 it('keeps the loaded rules and draft while retrying just the player list', async () => {
@@ -96,10 +116,12 @@ it('keeps the loaded rules and draft while retrying just the player list', async
   render().setConfigForm((form) => ({ ...form, online_bonus_points: '120' }))
   render().retryLoad()
   await vi.waitFor(() => expect(render().items).toHaveLength(1))
+  expect(render().dirty).toBe(true)
   expect(getRustCheckInConfig).toHaveBeenCalledOnce()
   expect(getRustRconBindings).toHaveBeenCalledOnce()
   await render().handleSaveConfig()
   expect(updateRustCheckInConfig).toHaveBeenCalledExactlyOnceWith({ ...rules, online_bonus_points: 120 })
+  expect(render().dirty).toBe(false)
 })
 
 it('keeps an unavailable explicit binding visible until the operator chooses a replacement', async () => {
