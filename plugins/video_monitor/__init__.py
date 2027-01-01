@@ -20,6 +20,7 @@ from nonebot.log import logger
 from shared.adapter.bots import is_official_qq_bot
 from shared.adapter.inbound import group_id_of, is_group_event, is_tome, plaintext_of
 from shared.adapter.outbound import (
+    is_event_reply_confirmed,
     official_reply_remaining,
     reply_error_summary,
     send_event_message,
@@ -176,8 +177,15 @@ async def handle_video_commands(bot: Bot, event: Event):
                 if isinstance(reply, str):
                     await send_event_text(bot, event, reply)
                 else:
-                    await send_event_message(bot, event, reply)
-                    logger.info("UP主 {} 最新视频已回复到群 {}", uid, group_id)
+                    receipt = await send_event_message(bot, event, reply)
+                    if is_event_reply_confirmed(bot, receipt):
+                        logger.info("UP主 {} 最新视频已回复到群 {}", uid, group_id)
+                    else:
+                        logger.warning(
+                            "UP主 {} 最新视频回复未确认，未自动重发 group={}",
+                            uid,
+                            group_id,
+                        )
             except Exception as exc:
                 logger.error(
                     "回复UP主 {} 最新视频失败: {}", uid, reply_error_summary(exc)
