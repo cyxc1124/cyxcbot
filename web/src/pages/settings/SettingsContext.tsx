@@ -31,7 +31,7 @@ interface SettingsContextValue {
   saving: boolean
   formDisabled: boolean
   /** 仅提交传入字段，避免跨设置页脏数据互相覆盖 */
-  savePartial: (payload: SettingsPatch) => Promise<boolean>
+  savePartial: (payload: SettingsPatch, reportError: (message: string) => void) => Promise<boolean>
   retryXMonitor: () => Promise<void>
   loggingOut: boolean
   showLogoutConfirm: boolean
@@ -65,7 +65,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   const retryLoad = useMemo(() => createRetryHandler(load, setLoading), [load, setLoading])
 
-  const savePartial = useCallback(async (payload: SettingsPatch) => {
+  const savePartial = useCallback(async (payload: SettingsPatch, reportError: (message: string) => void) => {
+    reportError('')
     setSaving(true)
     try {
       const updated = await patchSettings(payload)
@@ -73,7 +74,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       showToast('success', '设置已保存')
       return true
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '保存失败')
+      const message = formatApiError(err, '保存失败')
+      reportError(message)
+      showToast('error', message)
       return false
     } finally {
       setSaving(false)
@@ -148,8 +151,13 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
 export function useSettingsForm() {
   const ctx = useContext(SettingsContext)
+  // 设置页共享数据，提交错误只属于发起操作的表单。
+  const [saveError, setSaveError] = useState('')
   if (!ctx) {
     throw new Error('useSettingsForm must be used within SettingsProvider')
   }
-  return ctx
+  return {
+    ...ctx, saveError, setSaveError,
+    savePartial: (payload: SettingsPatch) => ctx.savePartial(payload, setSaveError),
+  }
 }

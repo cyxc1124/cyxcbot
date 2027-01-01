@@ -38,6 +38,8 @@ function formContext(settings: Settings | null): ReturnType<typeof useSettingsFo
     saving: false,
     formDisabled: !settings,
     savePartial: vi.fn(),
+    saveError: '',
+    setSaveError: vi.fn(),
     retryXMonitor: vi.fn(),
     loggingOut: false,
     showLogoutConfirm: false,
@@ -90,9 +92,12 @@ describe('SettingsBotPage drafts', () => {
 
     expectSavedFields(renderToStaticMarkup(page), savedSettings)
     await page.props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
+    expect(patchSettings).not.toHaveBeenCalled()
+    state[1] = '12345678\nofficial_user_id\n10001'
+    await renderPage(savedSettings).props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
 
     expect(patchSettings).toHaveBeenCalledWith({
-      nonebot_superusers: savedSettings.nonebot_superusers,
+      nonebot_superusers: [...savedSettings.nonebot_superusers, '10001'],
       status_check_allowed_qq: savedSettings.status_check_allowed_qq,
     })
   })
@@ -110,7 +115,9 @@ describe('SettingsBotPage drafts', () => {
   })
 
   it('saves only the media directory from advanced settings', () => {
-    const page = renderPage({ ...savedSettings, link_parser_shared_media_dir: '  /srv/qq/tmp  ' }, SettingsAdvancedPage)
+    renderPage(savedSettings, SettingsAdvancedPage)
+    state[0] = '  /srv/qq/tmp  '
+    const page = renderPage(savedSettings, SettingsAdvancedPage)
     const html = renderToStaticMarkup(page)
     expect(html).toContain('id="link_parser_shared_media_dir"')
     expect(html).not.toContain('id="nonebot_superusers"')
@@ -121,7 +128,10 @@ describe('SettingsBotPage drafts', () => {
 
   it('refreshes the media draft and allows clearing it to restore the default', () => {
     renderPage(savedSettings, SettingsAdvancedPage)
-    const page = renderPage({ ...savedSettings, link_parser_shared_media_dir: '' }, SettingsAdvancedPage)
+    const updated = { ...savedSettings, link_parser_shared_media_dir: '/srv/qq' }
+    renderPage(updated, SettingsAdvancedPage)
+    state[0] = ''
+    const page = renderPage(updated, SettingsAdvancedPage)
     expect(renderToStaticMarkup(page)).toContain('value=""')
     page.props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
     expect(vi.mocked(useSettingsForm).mock.results.at(-1)?.value.savePartial).toHaveBeenCalledWith({ link_parser_shared_media_dir: '' })

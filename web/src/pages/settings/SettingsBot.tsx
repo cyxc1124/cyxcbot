@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { Link } from 'react-router-dom'
@@ -51,21 +52,34 @@ export function SettingsBotPage() {
     }
   }
 
+  const [saveError, setSaveError] = useState('')
+  const dirty = !!settings && (
+    superuserText !== formatQqInput(settings.nonebot_superusers) ||
+    statusCheckText !== formatQqInput(settings.status_check_allowed_qq)
+  )
+  const discard = () => {
+    setSuperuserText(formatQqInput(settings?.nonebot_superusers ?? []))
+    setStatusCheckText(formatQqInput(settings?.status_check_allowed_qq ?? []))
+    setSaveError('')
+  }
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
+    if (!dirty || saving || formDisabled) return
     const superusers = parseQqInput(superuserText)
     const statusCheck = parseQqInput(statusCheckText)
     const invalidSuper = validateQqList(superusers)
     const invalidStatus = validateQqList(statusCheck)
     if (invalidSuper) {
-      showToast('error', `超级用户 QQ 号格式无效：${invalidSuper.join('、')}`)
+      setSaveError(`超级用户 QQ 号格式无效：${invalidSuper.join('、')}`)
       return
     }
     if (invalidStatus) {
-      showToast('error', `状态查询 QQ 号格式无效：${invalidStatus.join('、')}`)
+      setSaveError(`状态查询 QQ 号格式无效：${invalidStatus.join('、')}`)
       return
     }
 
+    setSaveError('')
     setSaving(true)
     try {
       const updated = await patchSettings({
@@ -78,7 +92,7 @@ export function SettingsBotPage() {
       showToast('success', '权限设置已保存')
       await load()
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -89,10 +103,7 @@ export function SettingsBotPage() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
-      <UnsavedChanges when={!!settings && (
-        superuserText !== formatQqInput(settings.nonebot_superusers) ||
-        statusCheckText !== formatQqInput(settings.status_check_allowed_qq)
-      )} />
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-4">
         <div className="border-b border-border pb-3">
           <div className="flex items-center gap-2">
@@ -162,10 +173,12 @@ export function SettingsBotPage() {
           /
           <Link to="/friends?tab=status" className="link-inline ml-1">好友权限</Link>
         </p>
-        <button type="submit" className="btn-primary sm:min-w-32" disabled={saving || formDisabled}>
+      </div>
+      <SaveActions sticky dirty={dirty} busy={saving || formDisabled} error={saveError} onDiscard={discard}>
+        <button type="submit" className="settings-save" disabled={saving || formDisabled || !dirty}>
           {saving ? '保存中…' : '保存权限'}
         </button>
-      </div>
+      </SaveActions>
 
       <details className="rounded-[10px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs text-muted-foreground">
         <summary className="cursor-pointer font-medium text-body hover:text-foreground">权限与命令说明</summary>

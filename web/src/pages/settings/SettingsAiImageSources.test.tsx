@@ -59,8 +59,11 @@ describe('AI image detection sources', () => {
     expect(html).toContain('type="password"')
     expect(html.match(/role="switch"/g)).toHaveLength(3)
     submit()
+    expect(savePartial).not.toHaveBeenCalled()
+    toggle('本地 C2PA', false)
+    submit()
     expect(savePartial).toHaveBeenCalledWith({
-      ai_image_local_c2pa_enabled: true,
+      ai_image_local_c2pa_enabled: false,
       ai_image_openai_c2pa_enabled: true,
       ai_image_openai_synthid_enabled: true,
       ai_image_openai_proxy_id: '',

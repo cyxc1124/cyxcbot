@@ -1,3 +1,4 @@
+import { useListState, useListScroll } from '../../hooks/useListState'
 import { useState, type FormEvent } from 'react'
 import type { PushCategory, PushQueueItem, PushQueueListResponse } from '../../api/types'
 import { Icon } from '../../components/Icon'
@@ -39,14 +40,15 @@ function toIsoParam(localDatetime: string): string | undefined {
 export function PushQueuePage() {
   const { showToast } = useToast()
 
-  const [category, setCategory] = useState<PushCategory>('all')
-  const [searchInput, setSearchInput] = useState('')
-  const [appliedSearch, setAppliedSearch] = useState('')
-  const [startTimeInput, setStartTimeInput] = useState('')
-  const [endTimeInput, setEndTimeInput] = useState('')
-  const [appliedStartTime, setAppliedStartTime] = useState('')
-  const [appliedEndTime, setAppliedEndTime] = useState('')
-  const [page, setPage] = useState(1)
+  const [category, setCategory] = useListState<PushCategory>('queue:category', 'all')
+  const [searchInput, setSearchInput] = useListState('queue:searchInput', '')
+  const [appliedSearch, setAppliedSearch] = useListState('queue:appliedSearch', '')
+  const [startTimeInput, setStartTimeInput] = useListState('queue:startTimeInput', '')
+  const [endTimeInput, setEndTimeInput] = useListState('queue:endTimeInput', '')
+  const [appliedStartTime, setAppliedStartTime] = useListState('queue:appliedStartTime', '')
+  const [appliedEndTime, setAppliedEndTime] = useListState('queue:appliedEndTime', '')
+  useListScroll('queue')
+  const [page, setPage] = useListState('queue:page', 1)
 
   const [selection, replaceSelection] = useState<QueueSelection>(() => new Map())
   const [removedCount, setRemovedCount] = useState(0)

@@ -52,6 +52,7 @@ export function useRustShopItems() {
   const [togglingIds, setTogglingIds] = useState<Set<number>>(() => new Set())
   const [deleteTarget, setDeleteTarget] = useState<RustShopItem | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [saveError, setSaveError] = useState('')
 
   const latestLoad = useRef(0)
   const load = useCallback(async () => {
@@ -84,6 +85,7 @@ export function useRustShopItems() {
   const openCreate = useCallback(() => {
     setForm(emptyRustShopForm())
     setEditingItem(null)
+    setSaveError('')
     setShowForm(true)
   }, [])
 
@@ -91,6 +93,7 @@ export function useRustShopItems() {
     if (togglingIds.has(item.id)) return
     setForm(formFromItem(item))
     setEditingItem(item)
+    setSaveError('')
     setShowForm(true)
   }, [togglingIds])
 
@@ -101,24 +104,25 @@ export function useRustShopItems() {
       const pointsCost = Number(form.points_cost)
       const sortOrder = Number(form.sort_order)
       if (!form.name.trim()) {
-        showToast('error', '请填写商品中文名')
+        setSaveError('请填写商品中文名')
         return
       }
       if (!form.item_id.trim()) {
-        showToast('error', '请填写物品 ID')
+        setSaveError('请填写物品 ID')
         return
       }
       if (!Number.isInteger(pointsCost) || pointsCost <= 0) {
-        showToast('error', '所需积分须为正整数')
+        setSaveError('所需积分须为正整数')
         return
       }
       if (!Number.isInteger(sortOrder)) {
-        showToast('error', '排序须为整数')
+        setSaveError('排序须为整数')
         return
       }
 
       const name = form.name.trim()
       const itemId = form.item_id.trim()
+      setSaveError('')
       setSaving(true)
       try {
         let saved: RustShopItem
@@ -149,7 +153,7 @@ export function useRustShopItems() {
         setItems((rows) => applySavedRow(rows, saved))
         resetForm()
       } catch (err) {
-        showToast('error', formatApiError(err, '保存失败'))
+        setSaveError(formatApiError(err, '保存失败'))
         return
       } finally {
         setSaving(false)
@@ -168,7 +172,7 @@ export function useRustShopItems() {
         setItems((rows) => applySavedRow(rows, saved))
       } catch (err) {
         showToast('error', formatApiError(err, '更新失败'))
-        return
+        return false
       } finally {
         setTogglingIds((ids) => {
           const next = new Set(ids)
@@ -197,8 +201,14 @@ export function useRustShopItems() {
     }
   }, [deleteTarget, load, showToast])
 
+  const savedForm = editingItem ? formFromItem(editingItem) : emptyRustShopForm()
   return {
-    dirty: showForm && fieldsChanged(form, editingItem ? formFromItem(editingItem) : emptyRustShopForm()),
+    dirty: showForm && fieldsChanged(form, savedForm),
+    saveError,
+    discard: () => {
+      setForm(savedForm)
+      setSaveError('')
+    },
     items,
     loading,
     error,

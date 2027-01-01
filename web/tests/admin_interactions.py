@@ -2,6 +2,7 @@
 
 from collections import Counter
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Page, Route, expect, sync_playwright
@@ -12,6 +13,14 @@ BASE = "http://admin.test"
 
 def button(page: Page, label: str):
     return page.get_by_role("button", name=label, exact=True).first
+
+
+def wait_for_writes(page: Page, pending: list[Route], count=1):
+    # The request event can arrive before the route handler has queued the write.
+    deadline = monotonic() + 5
+    while len(pending) < count and monotonic() < deadline:
+        page.wait_for_timeout(10)
+    assert len(pending) == count
 
 
 def check_admin(page: Page):
@@ -82,8 +91,8 @@ def check_admin(page: Page):
     page.route("**/*", serve)
 
     def submit(label: str):
-        with page.expect_request(lambda r: r.method != "GET"):
-            button(page, label).click()
+        button(page, label).click()
+        wait_for_writes(page, pending)
         return pending.pop()
 
     # Probes may complete after the user edits the draft. Saves must lock the card.
@@ -241,12 +250,8 @@ def check_admin(page: Page):
         button(page, "全部关闭").click()
         start = len(writes)
         # Collect all three requests before delivering a failure ahead of the successes.
-        with (
-            page.expect_request(lambda req: req.url.endswith("/1001")),
-            page.expect_request(lambda req: req.url.endswith("/1002")),
-            page.expect_request(lambda req: req.url.endswith("/1003")),
-        ):
-            button(page, "确认关闭").click()
+        button(page, "确认关闭").click()
+        wait_for_writes(page, pending, 3)
         batch = {route.request.url.rsplit("/", 1)[-1]: route for route in pending}
         pending.clear()
         batch["1002"].fulfill(status=409, json={"detail": "模拟保存失败"})
@@ -323,6 +328,8 @@ def check_admin(page: Page):
         if kind == "dynamic":
             control.fill("10003")
             submit("保存").fulfill(status=409, json={"detail": "模拟版本冲突"})
+            button(page, "保留当前草稿").click()
+            expect(page.get_by_role("alert")).to_contain_text("已保留当前草稿")
             expect(control).to_have_value("10003")
             expect(button(page, "保存")).to_be_enabled()
             fail.add(targets)
@@ -337,6 +344,26 @@ def check_admin(page: Page):
             alert.get_by_role("button", name="重试").click()
             expect(alert).to_be_hidden()
             assert len(writes) == start + 3 and reads[targets] == 4
+            button(page, "编辑").click()
+            control.fill("10004")
+            submit("保存").fulfill(status=409, json={"detail": "模拟版本冲突"})
+            conflict = page.get_by_role("dialog", name="订阅版本冲突")
+            expect(conflict.get_by_text("保留当前草稿")).to_be_focused()
+            fail.add(targets)
+            button(page, "重新加载").click()
+            expect(conflict).to_contain_text("重新读取订阅失败")
+            expect(control).to_have_value("10004")
+            fail.remove(targets)
+            item.update(created_at="2026-02-01T00:00:00Z")
+            button(page, "重新加载").click()
+            expect(conflict).to_contain_text("原订阅已删除或重建")
+            expect(control).to_have_value("10004")
+            item.update(created_at="2026-01-01T00:00:00Z")
+            item.update(uid="10005", updated_at="2026-01-03T00:00:00Z")
+            button(page, "重新加载").click()
+            expect(control).to_have_value("10005")
+            expect(button(page, "保存")).to_be_disabled()
+            assert len(writes) == start + 4 and reads[targets] == 7
     assert not pending
 
 

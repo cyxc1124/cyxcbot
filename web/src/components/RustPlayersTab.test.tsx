@@ -13,9 +13,11 @@ import { RustPlayersTab } from './RustPlayersTab'
 const hooks = vi.hoisted(() => ({ slots: [] as unknown[], cursor: 0, showToast: vi.fn() }))
 vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
+  useContext: () => null,
+  useLayoutEffect: vi.fn(),
   useState(initial: unknown) {
     const index = hooks.cursor++
-    if (!(index in hooks.slots)) hooks.slots[index] = initial
+    if (!(index in hooks.slots)) hooks.slots[index] = typeof initial === 'function' ? initial() : initial
     return [hooks.slots[index], (next: unknown) => {
       hooks.slots[index] = typeof next === 'function' ? next(hooks.slots[index]) : next
     }]

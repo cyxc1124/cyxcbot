@@ -1,3 +1,4 @@
+import { usePanelScroll, useListState } from '../hooks/useListState'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useCallback, useEffect, useMemo, useRef, useState, startTransition } from 'react'
 import {
@@ -63,11 +64,11 @@ function LogLine({ entry }: { entry: RuntimeLogEntry }) {
 export function LogsPage() {
   const [logs, setLogs] = useState<RuntimeLogEntry[]>([])
   const [buffered, setBuffered] = useState(0)
-  const [view, setView] = useState<LogViewOptions>(LOG_VIEW_PRESETS.运维)
-  const [query, setQuery] = useState('')
-  const [showOptions, setShowOptions] = useState(false)
+  const [view, setView] = useListState<LogViewOptions>('logs:view', LOG_VIEW_PRESETS.运维)
+  const [query, setQuery] = useListState('logs:query', '')
+  const [showOptions, setShowOptions] = useListState('logs:showOptions', false)
   const [reloadKey, setReloadKey] = useState(0)
-  const [autoScroll, setAutoScroll] = useState(true)
+  const [autoScroll, setAutoScroll] = useListState('logs:autoScroll', true)
   const [paused, setPaused] = useState(false)
   const [connection, setConnection] = useState<ConnectionState>('connecting')
   const [error, setError] = useState('')
@@ -76,7 +77,7 @@ export function LogsPage() {
   const preset = logViewPreset(view)
   const visibleLogs = useMemo(() => filterLogs(logs, view, query), [logs, view, query])
 
-  const containerRef = useRef<HTMLDivElement>(null)
+  const containerRef = usePanelScroll<HTMLDivElement>('logs', visibleLogs.length > 0, autoScroll)
   const pausedBufferRef = useRef<RuntimeLogEntry[]>([])
   const pendingLogsRef = useRef<RuntimeLogEntry[]>([])
   const flushTimerRef = useRef<number | undefined>(undefined)
@@ -169,7 +170,7 @@ export function LogsPage() {
         setAutoScroll(false)
       }
     },
-    [scrollToLatest],
+    [scrollToLatest, setAutoScroll],
   )
 
   useEffect(() => {

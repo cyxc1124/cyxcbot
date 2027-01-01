@@ -109,6 +109,7 @@ export function useRustRconPolicies<T extends RustRconPolicyRow>({
         current.map((item) => (getItemId(item) === normalizedId ? prevRow : item)),
       )
       showToast('error', formatApiError(err, '保存失败'))
+      return false
     } finally {
       markSaving(normalizedId, false)
     }

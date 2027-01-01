@@ -9,6 +9,8 @@ import { SettingsAiImageCachePage } from './SettingsAiImageCache'
 vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
   useState: vi.fn(),
+  useContext: () => null,
+  useLayoutEffect: vi.fn(),
   useCallback: (callback: unknown) => callback,
 }))
 vi.mock('../../api/client', async (importOriginal) => ({
@@ -63,7 +65,7 @@ describe('AI image cache page', () => {
     state = []
     vi.mocked(useState).mockImplementation(((initial: unknown) => {
       const index = stateIndex++
-      if (!(index in state)) state[index] = initial
+      if (!(index in state)) state[index] = typeof initial === 'function' ? initial() : initial
       return [state[index], (next: unknown) => {
         state[index] = typeof next === 'function' ? (next as (value: unknown) => unknown)(state[index]) : next
       }]

@@ -1,3 +1,5 @@
+import { useListState, useListScroll } from '../hooks/useListState'
+import { SaveActions } from './SaveActions'
 import { useMemo, useState } from 'react'
 import { UnsavedChanges } from './UnsavedChanges'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -19,6 +21,8 @@ export function RustPlayersTab() {
     configError,
     retryConfig,
     configDisabled,
+    configDirty, configSaveError, discardConfig,
+    rowErrors, discardPoints,
     bindingUnavailable,
     configForm,
     setConfigForm,
@@ -36,7 +40,8 @@ export function RustPlayersTab() {
   const [unbindTarget, setUnbindTarget] = useState<{ userId: string; steamId: string } | null>(
     null,
   )
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useListState('players:query', '')
+  useListScroll('players')
 
   const boundCount = useMemo(() => items.filter((item) => Boolean(item.steam_id)).length, [items])
   const totalPoints = useMemo(() => items.reduce((sum, item) => sum + item.points, 0), [items])
@@ -183,15 +188,17 @@ export function RustPlayersTab() {
                 ))}
             </select>
           </label>
+        </div>
+        <SaveActions dirty={configDirty} busy={savingConfig} error={configSaveError} onDiscard={discardConfig}>
           <button
             type="button"
             className="btn-primary"
-            disabled={configDisabled || bindingUnavailable}
+            disabled={configDisabled || bindingUnavailable || !configDirty}
             onClick={() => void handleSaveConfig()}
           >
             {savingConfig ? '保存中…' : '保存配置'}
           </button>
-        </div>
+        </SaveActions>
 
         {checkInConfig && (
           <p className="rounded-[9px] bg-surface-subtle px-3 py-2 text-xs text-muted-foreground tabular-nums">
@@ -267,6 +274,7 @@ export function RustPlayersTab() {
                 {filteredItems.map((item) => {
                   const key = rowKey(item)
                   const saving = savingRowKeys.has(key)
+                  const rowDirty = (draftPoints[key] ?? String(item.points)) !== String(item.points)
                   const unbinding = unbindingUserIds.has(item.user_id)
                   return (
                     <tr key={key} className="transition-colors hover:bg-hover">
@@ -292,12 +300,19 @@ export function RustPlayersTab() {
                           <button
                             type="button"
                             className="btn-secondary btn-compact"
-                            disabled={saving || !item.group_id}
+                            disabled={saving || !item.group_id || !rowDirty}
                             onClick={() => void handleSavePoints(item)}
                           >
                             {saving ? '保存中…' : '保存'}
                           </button>
+                          {rowDirty && (
+                            <button type="button" className="btn-secondary btn-compact" disabled={saving} onClick={() => discardPoints(key, item.points)}>
+                              放弃修改
+                            </button>
+                          )}
                         </div>
+                        {rowDirty && <span className="badge-warning mt-1">有未保存修改</span>}
+                        {rowErrors[key] && <p role="alert" className="mt-1 text-xs text-[var(--status-danger-fg)]">{rowErrors[key]}</p>}
                       </td>
                       <td className="px-3 py-3 font-mono text-xs break-all text-muted-foreground">
                         {item.steam_id ?? '—'}

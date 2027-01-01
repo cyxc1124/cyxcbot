@@ -1,3 +1,5 @@
+import { PasswordInput } from '../../components/PasswordInput'
+import { SaveActions } from '../../components/SaveActions'
 import { useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { DouyinQrLogin } from '../../components/DouyinQrLogin'
@@ -15,6 +17,13 @@ export function SettingsDouyinAccountPage() {
   const [clearing, setClearing] = useState(false)
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
 
+  const [saveError, setSaveError] = useState('')
+  const dirty = cookieText.trim() !== ''
+  const discard = () => {
+    setCookieText('')
+    setSaveError('')
+  }
+
   const configured = Boolean(settings?.douyin_cookie?.configured)
 
   const handleSave = async () => {
@@ -23,6 +32,7 @@ export function SettingsDouyinAccountPage() {
       showToast('error', '请粘贴 Cookie 字符串')
       return
     }
+    setSaveError('')
     setSaving(true)
     try {
       const result = await saveDouyinCookie(value)
@@ -30,7 +40,7 @@ export function SettingsDouyinAccountPage() {
       showToast('success', result.message || '抖音 Cookie 已保存')
       await load()
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -54,7 +64,7 @@ export function SettingsDouyinAccountPage() {
 
   return (
     <div className="space-y-4">
-      <UnsavedChanges when={cookieText.trim() !== ''} />
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3.5">
           <div>
@@ -120,26 +130,32 @@ export function SettingsDouyinAccountPage() {
           <label className="label mb-0" htmlFor="douyin-cookie">
             Cookie
           </label>
-          <textarea
+          <PasswordInput
             id="douyin-cookie"
-            className="input min-h-28 w-full font-mono text-xs"
+            autoComplete="new-password"
+            autoCapitalize="none"
+            spellCheck={false}
+            className="font-mono text-xs"
+            secretLabel="Cookie"
             placeholder="ttwid=...; odin_tt=...; passport_csrf_token=...; sessionid=..."
             value={cookieText}
-            disabled={formDisabled || saving}
-            onChange={(e) => setCookieText(e.target.value)}
+            disabled={formDisabled || saving || clearing}
+            onChange={(event) => setCookieText(event.target.value)}
           />
           <p className="text-xs text-muted-foreground">
             建议字段：ttwid、odin_tt、passport_csrf_token、sessionid；可选 sid_guard。msToken 可缺，将自动生成。
           </p>
         </div>
-        <button
-          type="button"
-          className="btn-primary"
-          disabled={formDisabled || saving || !cookieText.trim()}
-          onClick={() => void handleSave()}
-        >
-          {saving ? '保存中…' : '保存 Cookie'}
-        </button>
+        <SaveActions dirty={dirty} busy={formDisabled || saving || clearing} error={saveError} onDiscard={discard}>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={formDisabled || saving || clearing || !dirty}
+            onClick={() => void handleSave()}
+          >
+            {saving ? '保存中…' : '保存 Cookie'}
+          </button>
+        </SaveActions>
       </div>
 
       <ConfirmDialog

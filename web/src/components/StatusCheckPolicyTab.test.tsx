@@ -20,6 +20,7 @@ const hooks = vi.hoisted(() => ({
 
 vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
+  useEffect: vi.fn(),
   useState(initial: unknown) {
     const slots = hooks.slots
     const index = hooks.cursor++
@@ -153,8 +154,8 @@ describe.each(['group', 'friend'] as const)('%s status policy saves', (scope) =>
       friendPending.resolve({ ...friendPolicy, ...saved, enabled_user_ids: savedIds })
       await Promise.all([groupPending.promise, friendPending.promise])
 
+      await vi.waitFor(() => expect(render().switches.every((button) => !button.props.disabled)).toBe(true))
       const refreshed = render()
-      expect(refreshed.switches.every((button) => !button.props.disabled)).toBe(true)
       click(refreshed.switches[5])
       expect(update).toHaveBeenCalledTimes(2)
       const nextIds = operation === 'row' ? []
@@ -182,8 +183,8 @@ describe.each(['group', 'friend'] as const)('%s status policy saves', (scope) =>
       pending.reject(new Error('保存失败'))
       await pending.promise.catch(() => {})
 
+      await vi.waitFor(() => expect(render().switches.every((button) => !button.props.disabled)).toBe(true))
       const restored = render()
-      expect(restored.switches.every((button) => !button.props.disabled)).toBe(true)
       expect(restored.switches.map((button) => button.props['aria-checked']))
         .toEqual([true, true, true, true, false, false])
       expect(hooks.showToast).toHaveBeenCalledWith('error', '保存失败')

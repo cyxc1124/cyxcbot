@@ -55,6 +55,7 @@ afterEach(() => {
 it('keeps a newly opened draft when an earlier edit succeeds', async () => {
   const replies = delaySaves()
   Editor().openEdit(a)
+  Editor().setForm(form => ({ ...form, name: 'edit A' }))
   const first = submit()
   expect(Editor().saving).toBe(true)
   Editor().openCreate()
@@ -70,6 +71,7 @@ it('keeps a newly opened draft when an earlier edit succeeds', async () => {
 it('preserves edits after cancelling and reopening the same subscription', async () => {
   const replies = delaySaves()
   Editor().openEdit(a)
+  Editor().setForm(form => ({ ...form, name: 'edit A' }))
   const saving = submit()
   Editor().resetForm()
   Editor().openEdit(a)
@@ -121,4 +123,17 @@ it('keeps the draft and restores submission after a rejected write', async () =>
   replies[1](Response.json({ ...a, name: '草稿' }))
   await retry
   expect(Editor()).toMatchObject({ selectedId: a.id, showForm: false, saving: false, dirty: false })
+})
+
+it.each(['UID', 'Room', 'Username'])('keeps a duplicate %s error in the form without offering to replace the draft', async field => {
+  const replies = delaySaves()
+  Editor().openEdit(a)
+  Editor().setForm(form => ({ ...form, id: '102' }))
+  const save = submit()
+  const detail = `${field} already exists`
+  replies[0](Response.json({ detail }, { status: 409 }))
+  await save
+  expect(Editor()).toMatchObject({ saveError: detail, conflict: null, dirty: true, form: { id: '102' } })
+  Editor().discard()
+  expect(Editor()).toMatchObject({ saveError: '', dirty: false, form: { id: a.uid } })
 })

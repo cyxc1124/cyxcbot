@@ -144,6 +144,12 @@
 
 **表单。** 沿用 `setting-row`、`setting-input`、`settings-save`。宽屏左右对齐，窄屏标签在上。输入框和常规按钮最小高 40 px。每个独立保存范围只有一个明确的主动作，次要操作用白底描边或文字。保存中防重复提交，失败保留输入，成功后再更新显示。隐藏从属选项时不丢弃原值。密钥只显示配置状态，留空、替换和清除依接口分别表达。
 
+**保存操作栏。** [SaveActions](src/components/SaveActions.tsx) 在有修改时显示文字标记和「放弃修改」。未修改时保存按钮禁用。长表单在自身范围内吸附到底部，保留 12 px 上下内边距和手机安全区，按钮间距 8 px，窄屏自动换行。保存错误用 `role="alert"` 保留在对应区域。参见[命令设置编辑中](../docs/design/web-admin/system-commands-dirty.webp)（Chromium，浅色，1280 × 720）。
+
+**敏感输入和版本冲突。** [PasswordInput](src/components/PasswordInput.tsx) 右侧的可见性按钮只控制新输入，清空时恢复遮挡。订阅冲突复用站内确认框，默认聚焦「保留当前草稿」，说明重新加载会替换草稿。参见 [X Token 遮挡](../docs/design/web-admin/x-account-masked-mobile.webp)和[订阅版本冲突](../docs/design/web-admin/bilibili-dynamic-conflict-mobile.webp)（Chromium 模拟数据，深色，390 × 844）。
+
+**列表和即时开关。** 同一登录会话内按列表恢复搜索、筛选、页码和位置，用户主动滚动后停止自动定位。单项开关的即时保存状态在控件旁用文字通知，提交时禁止重复操作，失败只回滚受影响的项。草稿中的开关沿用表单保存状态。
+
 **测试与保存。** 代理和视觉模型提交时只锁定当前卡片。测试基于草稿时，参数变化即撤下旧结果，忽略晚到的响应。测试基于已保存的凭据时，在按钮和输入框旁写明测试对象。
 
 **字段校验。** 带 HTML 校验约束的表单使用 [ValidatedForm、ValidatedInput 和 ValidatedTextarea](src/components/ValidatedForm.tsx)。保留必填、长度、范围与步长属性，提交时用 `checkValidity()` 检查并聚焦第一处错误。为便于逐项修正，错误提示固定在字段下方，间距 4 px，字号 12 px，行高 20 px。文字和边框用 `--status-danger-fg`，保留独立焦点环，用 `aria-invalid` 和 `aria-describedby` 关联提示。修正或重置后清除提示。参见[登录页空表单提交](../docs/design/web-admin/login-validation-mobile.webp)（Chromium 实际渲染，深色，390 × 844）。

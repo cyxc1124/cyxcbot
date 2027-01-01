@@ -1,13 +1,58 @@
+import { useEffect, useState } from 'react'
+
 interface ToggleSwitchProps {
   checked: boolean
-  onChange: (checked: boolean) => void
+  onChange: (checked: boolean) => void | Promise<boolean | void>
+  immediate?: boolean
   disabled?: boolean
   busy?: boolean
   ariaLabelledBy?: string
 }
 
+type Feedback = { requested: boolean; phase: 'saving' | 'saved' | 'failed' }
+
+function ImmediateSwitch({ onChange, busy, ...props }: ToggleSwitchProps) {
+  const [feedback, setFeedback] = useState<Feedback | null>(null)
+  const pending = feedback?.phase === 'saving'
+  const failed = feedback?.phase === 'failed'
+  // 另一项操作（如批量关闭）改变状态后，不再展示本次保存的结果。
+  const matches = feedback && (pending || (feedback.requested === props.checked) !== failed)
+
+  useEffect(() => {
+    if (!feedback || pending) return
+    const timer = window.setTimeout(() => setFeedback(null), failed ? 4500 : 1800)
+    return () => window.clearTimeout(timer)
+  }, [feedback, pending, failed])
+
+  const save = async (requested: boolean) => {
+    setFeedback({ requested, phase: 'saving' })
+    try {
+      const result = await onChange(requested)
+      setFeedback({ requested, phase: result === false ? 'failed' : 'saved' })
+    } catch {
+      setFeedback({ requested, phase: 'failed' })
+    }
+  }
+
+  return (
+    <span className="inline-flex shrink-0 flex-col items-center gap-1">
+      <ToggleSwitch {...props} busy={pending || busy} onChange={save} />
+      {matches && (
+        <span
+          role="status"
+          className={`whitespace-nowrap text-[11px] leading-4 ${pending ? 'text-muted-foreground' : failed ? 'text-[var(--status-danger-fg)]' : 'text-[var(--status-success-fg)]'}`}
+        >
+          {pending ? '保存中…' : failed ? '保存失败，已恢复' : '已保存'}
+        </span>
+      )}
+    </span>
+  )
+}
+
 /** Shared switch uses high-contrast monochrome track & thumb and exposes its checked state. */
-export function ToggleSwitch({ checked, onChange, disabled, busy, ariaLabelledBy }: ToggleSwitchProps) {
+export function ToggleSwitch({ immediate, ...props }: ToggleSwitchProps) {
+  if (immediate) return <ImmediateSwitch {...props} />
+  const { checked, onChange, disabled, busy, ariaLabelledBy } = props
   return (
     <button
       type="button"

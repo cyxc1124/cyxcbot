@@ -1,3 +1,4 @@
+import { SaveActions } from './SaveActions'
 import { CommandAliasCard } from './CommandAliasCard'
 import { UnsavedChanges } from './UnsavedChanges'
 import { LoadErrorBanner } from './LoadErrorBanner'
@@ -9,7 +10,7 @@ import {
 import { useRustPlayerCommands } from '../hooks/useRustPlayerCommands'
 
 export function RustPlayerCommandsTab() {
-  const { form, dirty, loading, error, saving, retryLoad, updateField, handleReset, handleSubmit } =
+  const { form, dirty, saveError, discard, loading, error, saving, retryLoad, updateField, handleReset, handleSubmit } =
     useRustPlayerCommands()
 
   if (loading) return <PageLoading />
@@ -41,9 +42,11 @@ export function RustPlayerCommandsTab() {
         })}
       </div>
 
-      <button type="submit" className="settings-save" disabled={saving}>
-        {saving ? '保存中…' : '保存群管命令'}
-      </button>
+      <SaveActions sticky dirty={dirty} busy={saving} error={saveError} onDiscard={discard}>
+        <button type="submit" className="settings-save" disabled={saving || !dirty}>
+          {saving ? '保存中…' : '保存群管命令'}
+        </button>
+      </SaveActions>
     </form>
   )
 }

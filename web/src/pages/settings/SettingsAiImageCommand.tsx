@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { CommandAliasCard } from '../../components/CommandAliasCard'
@@ -10,7 +11,7 @@ const FIELD = AI_IMAGE_COMMAND_FIELDS[0]
 
 export function SettingsAiImageCommandPage() {
   const { showToast } = useToast()
-  const { settings, formDisabled, saving, savePartial } = useSettingsForm()
+  const { settings, formDisabled, saving, savePartial, saveError, setSaveError } = useSettingsForm()
   const [form, setForm] = useState(() => buildForm(settings, AI_IMAGE_COMMAND_FIELDS))
   const [syncedSettings, setSyncedSettings] = useState(settings)
   const value = form[FIELD.id]!
@@ -26,6 +27,10 @@ export function SettingsAiImageCommandPage() {
   const aliases = commandChanges(form, buildForm(settings, AI_IMAGE_COMMAND_FIELDS))
   const dirty = Object.keys(aliases).length > 0
 
+  const discard = () => {
+    setForm(buildForm(settings, AI_IMAGE_COMMAND_FIELDS))
+    setSaveError('')
+  }
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
     if (disabled) return
@@ -35,6 +40,7 @@ export function SettingsAiImageCommandPage() {
     }
     const triggers = parseLines(value.text)
     if (value.enabled && triggers.length === 0) {
+      setSaveError(`「${FIELD.label}」已启用但未填写触发词`)
       showToast('error', `「${FIELD.label}」已启用但未填写触发词`)
       return
     }
@@ -68,9 +74,11 @@ export function SettingsAiImageCommandPage() {
         onReset={() => update({ enabled: true, text: FIELD.defaultTriggers.join('\n') })}
       />
 
-      <button type="submit" className="settings-save" disabled={disabled}>
-        {saving ? '保存中…' : '保存设置'}
-      </button>
+      <SaveActions sticky dirty={dirty} busy={disabled} error={saveError} onDiscard={discard}>
+        <button type="submit" className="settings-save" disabled={disabled || !dirty}>
+          {saving ? '保存中…' : '保存设置'}
+        </button>
+      </SaveActions>
     </form>
   )
 }

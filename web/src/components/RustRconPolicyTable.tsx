@@ -18,7 +18,7 @@ function PolicyToggleRow({
       >
         {checked ? '已启用' : '已关闭'}
       </span>
-      <ToggleSwitch checked={checked} disabled={disabled} onChange={onChange} />
+      <ToggleSwitch immediate checked={checked} disabled={disabled} onChange={onChange} />
     </div>
   )
 }

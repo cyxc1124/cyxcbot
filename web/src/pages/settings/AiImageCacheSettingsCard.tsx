@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { fieldsChanged } from '../../utils/formChanges'
@@ -26,7 +27,7 @@ function formFrom(settings: Settings | null) {
 /** 缓存开关与条数上限；保存后通知页面刷新列表（调低上限会立即清理）。 */
 export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
   const { showToast } = useToast()
-  const { settings, formDisabled, saving, savePartial } = useSettingsForm()
+  const { settings, formDisabled, saving, savePartial, saveError, setSaveError } = useSettingsForm()
   const [form, setForm] = useState(() => formFrom(settings))
   const [syncedSettings, setSyncedSettings] = useState(settings)
   const [checking, setChecking] = useState(false)
@@ -40,6 +41,12 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
     setPending(null)
   }
 
+  const dirty = fieldsChanged(form, formFrom(settings))
+  const discard = () => {
+    setForm(formFrom(settings))
+    setSaveError('')
+  }
+
   const save = async (payload: CacheSettings) => {
     if (await savePartial(payload)) onSaved()
     setPending(null)
@@ -47,7 +54,7 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (disabled || pending) return
+    if (!dirty || disabled || pending) return
     const element = event.currentTarget
     const maxEntries = Number(form.maxEntries)
     if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES_LIMIT) {
@@ -66,7 +73,9 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
           return
         }
       } catch (err) {
-        showToast('error', formatApiError(err, '无法核对缓存数量，请重试'))
+        const message = formatApiError(err, '无法核对缓存数量，请重试')
+        setSaveError(message)
+        showToast('error', message)
         return
       } finally {
         setChecking(false)
@@ -77,7 +86,7 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
 
   return (
     <ValidatedForm className="card space-y-4" onSubmit={(event) => void handleSubmit(event)}>
-      <UnsavedChanges when={fieldsChanged(form, formFrom(settings))} />
+      <UnsavedChanges when={dirty} />
       <div className="border-b border-border pb-3">
         <h3 className="section-title">缓存设置</h3>
         <p className="mt-0.5 text-xs text-muted-foreground">保存后立即生效。</p>
@@ -114,16 +123,18 @@ export function AiImageCacheSettingsCard({ onSaved }: { onSaved: () => void }) {
           </p>
         </div>
       </div>
-      {/* 核对数量期间保留触发按钮的焦点，取消弹框时可自动返回。 */}
-      <button
-        type="submit"
-        className="settings-save aria-disabled:cursor-wait"
-        disabled={formDisabled || saving}
-        aria-disabled={checking || undefined}
-        aria-busy={checking || undefined}
-      >
-        {checking ? '核对中…' : saving ? '保存中…' : '保存设置'}
-      </button>
+      <SaveActions dirty={dirty} busy={disabled} error={saveError} onDiscard={discard}>
+        {/* 核对数量期间保留触发按钮的焦点，取消弹框时可自动返回。 */}
+        <button
+          type="submit"
+          className="settings-save aria-disabled:cursor-wait"
+          disabled={formDisabled || saving || !dirty}
+          aria-disabled={checking || undefined}
+          aria-busy={checking || undefined}
+        >
+          {checking ? '核对中…' : saving ? '保存中…' : '保存设置'}
+        </button>
+      </SaveActions>
       {pending && (
         <ConfirmDialog
           open

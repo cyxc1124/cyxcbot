@@ -1,3 +1,4 @@
+import { SaveActions } from '../../components/SaveActions'
 import { useEffect, useState } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { deleteAiImageCacheEntry, getAiImageCachePreview, updateAiImageCacheEntry } from '../../api/client'
@@ -44,21 +45,23 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
   onDeleted: () => void
 }) {
   const { showToast } = useToast()
-  // 保持以下 5 个 useState（含 usePreview）顺序，与 AiImageCacheCard.test.tsx 索引一致
   const [expanded, setExpanded] = useState(false)
   const [draft, setDraft] = useState(entry.result)
   const [busy, setBusy] = useState<'save' | 'delete' | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const preview = usePreview(entry)
+  const [saveError, setSaveError] = useState('')
   const id = (field: string) => `ai-cache-${entry.id}-${field}`
   const dirty = draft.trim() !== entry.result
 
   const save = async () => {
     const result = draft.trim()
     if (!result) {
+      setSaveError('回复内容不能为空')
       showToast('error', '回复内容不能为空')
       return
     }
+    setSaveError('')
     setBusy('save')
     try {
       const saved = await updateAiImageCacheEntry(entry.id, result)
@@ -66,7 +69,7 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
       onSaved(saved)
       showToast('success', '已保存，之后询问这张图片会回复修改后的内容')
     } catch (err) {
-      showToast('error', formatApiError(err, '保存失败'))
+      setSaveError(formatApiError(err, '保存失败'))
     } finally {
       setBusy(null)
     }
@@ -114,7 +117,7 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
             <span className="truncate text-sm font-medium text-foreground">{conclusionOf(entry.result)}</span>
             {entry.edited && <span className="badge-info text-[11px]">已修改</span>}
             {entry.stale && <span className="badge-warning text-[11px]">配置已变更</span>}
-            {dirty && <span className="badge-warning text-[11px]">有未保存修改</span>}
+            {dirty && !expanded && <span className="badge-warning text-[11px]">有未保存修改</span>}
           </span>
           <span className="mt-0.5 block truncate font-mono text-xs text-muted-foreground tabular-nums">
             {entry.sha256.slice(0, 12)} · {formatDateTime(entry.created_at)} 检测 · 复用 {entry.hit_count} 次
@@ -152,27 +155,24 @@ export function AiImageCacheCard({ entry, onSaved, onDeleted }: {
             <p className="text-xs leading-5 text-muted-foreground">
               保存后，再次询问这张图片会回复这里的内容，并注明为管理员复核后的结果；修改过的结果不会因检测配置变化而重新检测，也不会被自动清理。
             </p>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button type="submit" className="btn-primary" disabled={busy !== null || !dirty}>
-                {busy === 'save' ? '保存中…' : '保存修改'}
-              </button>
+            <SaveActions
+              dirty={dirty}
+              busy={busy !== null}
+              error={saveError}
+              onDiscard={() => { setDraft(entry.result); setSaveError('') }}
+            >
               <button
                 type="button"
-                className="btn-secondary"
-                disabled={busy !== null || !dirty}
-                onClick={() => setDraft(entry.result)}
-              >
-                放弃修改
-              </button>
-              <button
-                type="button"
-                className="btn-danger ml-auto"
+                className="btn-danger"
                 disabled={busy !== null}
                 onClick={() => setConfirmDelete(true)}
               >
                 删除
               </button>
-            </div>
+              <button type="submit" className="btn-primary" disabled={busy !== null || !dirty}>
+                {busy === 'save' ? '保存中…' : '保存修改'}
+              </button>
+            </SaveActions>
           </ValidatedForm>
         </div>
       )}

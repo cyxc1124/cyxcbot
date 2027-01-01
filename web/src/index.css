@@ -580,6 +580,20 @@
   @apply input sm:max-w-sm;
 }
 
+@utility save-bar {
+  @apply sticky bottom-0 z-20 space-y-2 border-t border-border bg-background py-3;
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.save-bar .settings-save {
+  width: auto;
+  margin-left: 0;
+}
+
+main :is(form, .card):has(.save-bar) :is(input, select, textarea, button) {
+  scroll-margin-block: 5rem 7rem;
+}
+
 @utility settings-save {
   @apply btn-primary w-full sm:ml-auto sm:flex sm:w-auto sm:min-w-32;
 }

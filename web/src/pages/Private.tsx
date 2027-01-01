@@ -1,3 +1,4 @@
+import { useListState, useListScroll } from '../hooks/useListState'
 import { useCallback, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
@@ -50,7 +51,8 @@ export function PrivatePage() {
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [friendListAvailable, setFriendListAvailable] = useState(true)
   const [onebotListStatus, setOnebotListStatus] = useState<OneBotListStatus>('ok')
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useListState('friends:query', '')
+  useListScroll(`friends:${tab}`)
 
   const load = useCallback(async () => {
     if (tab !== 'message') return
@@ -114,6 +116,7 @@ export function PrivatePage() {
       setRestrict(prevRestrict)
       setEnabledIds(prevEnabledIds)
       showToast('error', err instanceof Error ? err.message : '保存失败')
+      return false
     } finally {
       setTogglingId(null)
     }
@@ -280,11 +283,11 @@ export function PrivatePage() {
                             >
                               {enabled ? '已启用' : '已关闭'}
                             </span>
-                            <ToggleSwitch
+                            <ToggleSwitch immediate
                               checked={enabled}
                               disabled={busy || !rowEditable}
                               ariaLabelledBy={`private-message-heading friend-name-${user.user_id}`}
-                              onChange={(checked) => void handleToggle(user.user_id, checked)}
+                              onChange={(checked) => handleToggle(user.user_id, checked)}
                             />
                           </div>
                         </td>
