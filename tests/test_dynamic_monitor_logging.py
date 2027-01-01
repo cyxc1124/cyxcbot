@@ -173,3 +173,51 @@ async def test_unexpected_errors_keep_one_traceback_without_original_text(plugin
     assert "RuntimeError" in detail and "RuntimeError × 10" in summary
     assert sum(line.record["exception"] is not None for line in logs) == 1
     assert any("_collect" in line for line in logs)
+
+
+def prepare_pin_poll(monitor, response):
+    ids = monitor._target_ids()
+    monitor.initialized_uids = dict.fromkeys(ids, True)
+    monitor.last_dynamic_ids = dict.fromkeys(ids, 40)
+    monitor._timeline._page_scopes = AsyncMock(return_value=[])
+    monitor._timeline.pins.observe = AsyncMock(
+        side_effect=RuntimeError("private-marker")
+    )
+    response.status = 200
+    response.text.return_value = '{"code":0,"data":{"items":[]}}'
+
+
+async def test_pin_observation_errors_have_one_safe_stack_and_bounded_summary(
+    plugin, logs
+):
+    monitor, response = make_monitor(plugin, 10)
+    prepare_pin_poll(monitor, response)
+    result = await monitor.run_manual_check()
+    assert result == {"checked": [], "failed": monitor._target_ids()}
+    assert monitor._timeline.pins.observe.await_count == 10
+    assert monitor._timeline._page_scopes.await_count == 10
+    assert monitor.last_dynamic_ids == dict.fromkeys(monitor._target_ids(), 40)
+    detail, summary = warnings(logs)
+    assert "置顶变更未确认 RuntimeError" in detail
+    assert "置顶变更未确认 RuntimeError × 10" in summary
+    assert "失败目标示例 1, 2, 3, 4, 5)" in summary
+    assert sum(line.record["exception"] is not None for line in logs) == 1
+
+
+@pytest.mark.parametrize("stale", [True, False])
+async def test_recheck_reports_pin_error_only_if_still_current(plugin, logs, stale):
+    monitor, response = make_monitor(plugin)
+    prepare_pin_poll(monitor, response)
+    if stale:
+
+        async def invalidate(*args, **kwargs):
+            monitor._bump_check_generation("1")
+            raise plugin("dynamic_monitor", "timeline").StalePoll()
+
+        monitor._timeline.pins.observe.side_effect = invalidate
+    await monitor._recheck(("1", 0), monitor._collect)
+    if stale:
+        assert not warnings(logs)
+        assert monitor.last_check_at is None
+    else:
+        assert warnings(logs) == ["动态监控补查 1 失败: 置顶变更未确认 RuntimeError"]

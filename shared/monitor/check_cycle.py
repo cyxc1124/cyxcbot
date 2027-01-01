@@ -44,8 +44,10 @@ class PollFailureCollector:
         poll = self._current.get()
         if poll is None or poll.closed:
             return False
-        poll.reason = reason
-        poll.traceback = traceback
+        # An earlier internal error can be followed by a failed page request.
+        if poll.traceback is None:
+            poll.reason = reason
+            poll.traceback = traceback
         return True
 
 
