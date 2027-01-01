@@ -207,6 +207,26 @@ def _normalize_inbound(record: Record) -> None:
             "QQ | Received payload: "
         ):
             record["message"] = "QQ 收到事件（已省略内容）"
+        elif (
+            source == "nonebot.dependencies" and record["function"] == "_handle_skipped"
+        ):
+            from nonebot.exception import TypeMisMatch
+
+            # NoneBot 2.5 将事件值拼入 TypeMisMatch 的 repr，只保留函数名和原因。
+            name = (
+                message.removeprefix("Dependent(call=")
+                .partition(")")[0]
+                .partition(",")[0]
+            )
+            if not name.isidentifier() or len(name) > 80:
+                name = "unknown"
+            current = sys.exception()
+            mismatch = isinstance(current, TypeMisMatch) or (
+                isinstance(current, BaseExceptionGroup)
+                and current.subgroup(TypeMisMatch) is not None
+            )
+            reason = "TypeMisMatch" if mismatch else "SkippedException"
+            record["message"] = f"依赖处理器 {name} 已跳过（{reason}）"
         return
 
     if (
