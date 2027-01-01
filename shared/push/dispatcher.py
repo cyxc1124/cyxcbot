@@ -398,7 +398,9 @@ class PushDispatcher:
                     failures = 0
             await asyncio.sleep(3)
 
-    async def restore_deadlines(self, session: AsyncSession) -> None:
+    async def restore_deadlines(
+        self, session: AsyncSession, *, sweeping: bool = False
+    ) -> None:
         """Republish committed cutoffs even if the original commit reply was lost."""
         job = PushDispatchJob
         rows = await session.execute(
@@ -408,7 +410,16 @@ class PushDispatcher:
                 job.auto_deadline_at.is_not(None),
             )
         )
-        self.tighten_deadlines({batch_id: deadline for batch_id, deadline in rows})
+        deadlines = {}
+        for bid, deadline in rows:
+            if sweeping:
+                # 到期任务由本轮 due_jobs 按回执租约回收，避免再启动零延时回收。
+                # 活跃执行者仍需独立记录截止，不能接管尚在等待的回执。
+                active = self._active_batches.get(bid)
+                if not (active and active.claim) and ensure_utc(deadline) <= utcnow():
+                    continue
+            deadlines[bid] = deadline
+        self.tighten_deadlines(deadlines)
 
     def _cancel_deadline(self, bid):
         timer = self._deadlines.pop(bid, None)
@@ -516,7 +527,7 @@ class PushDispatcher:
         failures = 0
         async with self.session() as db:
             if not shutdown:
-                await self.restore_deadlines(db)
+                await self.restore_deadlines(db, sweeping=True)
             last = await db.scalar(select(func.max(PushDispatchJob.batch_id))) or 0
         summary = None
         try:

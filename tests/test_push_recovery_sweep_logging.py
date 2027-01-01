@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -193,3 +194,88 @@ async def test_interrupted_scan_reports_prior_failures_and_propagates(
     assert "2 个批次" in warning and "批次 2（ValueError）" in warning
     assert error.__name__ in warning and "private-" not in warning
     assert logs[0]["exception"] is None
+
+
+async def test_sweep_does_not_rearm_expired_recovery_each_round(monkeypatch):
+    owner = dispatcher.PushDispatcher()
+    # SQLite 可返回无时区的 UTC 时间。
+    expired = (dispatcher.utcnow() - timedelta(seconds=1)).replace(tzinfo=None)
+    db = SimpleNamespace(
+        execute=AsyncMock(return_value=[(17, expired)]),
+        scalar=AsyncMock(return_value=17),
+    )
+
+    @asynccontextmanager
+    async def session():
+        yield db
+
+    attempts = AsyncMock(side_effect=TimeoutError("private-batch"))
+    monkeypatch.setattr(owner, "session", session)
+    monkeypatch.setattr(owner, "_finalize_orphaned_aborted_batch", attempts)
+    monkeypatch.setattr(dispatcher.outbox, "due_jobs", AsyncMock(return_value=[17]))
+    rounds = 0
+
+    async def pause(delay):
+        nonlocal rounds
+        assert delay == 3
+        # Allow zero-delay timer callbacks and their handoffs to run, if any.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        if owner._reapers:
+            await asyncio.gather(*owner._reapers)
+        rounds += 1
+        if rounds == 5:
+            owner.stop_delivery()
+
+    monkeypatch.setattr(
+        dispatcher,
+        "asyncio",
+        SimpleNamespace(
+            sleep=pause,
+            get_running_loop=asyncio.get_running_loop,
+            create_task=asyncio.create_task,
+            CancelledError=asyncio.CancelledError,
+        ),
+    )
+    warnings = []
+    sink = dispatcher.logger.add(warnings.append, level="WARNING", diagnose=False)
+    try:
+        await owner._sweep()
+    finally:
+        dispatcher.logger.remove(sink)
+    assert db.execute.await_count == rounds == attempts.await_count == 5
+    assert len(warnings) == 1 and "批次 17" in warnings[0]
+    assert not warnings[0].record["exception"]
+
+
+async def test_restore_keeps_active_claim_and_outside_sweep_deadlines(monkeypatch):
+    owner = dispatcher.PushDispatcher()
+    expired = dispatcher.utcnow() - timedelta(seconds=1)
+    future = expired + timedelta(minutes=1)
+    claim = object()
+    active = dispatcher._ActiveBatchState(1, asyncio.Event(), {}, claim=claim)
+    owner._active_batches[1] = active
+    recorded = asyncio.Event()
+    recovered = asyncio.Event()
+    record = AsyncMock(side_effect=lambda *_: recorded.set())
+    recover = AsyncMock(side_effect=lambda *_: recovered.set())
+    monkeypatch.setattr(owner, "_record_deadline", record)
+    monkeypatch.setattr(owner, "_recover_due", recover)
+    db = SimpleNamespace(execute=AsyncMock(return_value=[(1, expired), (2, future)]))
+    try:
+        await owner.restore_deadlines(db, sweeping=True)
+        await asyncio.wait_for(recorded.wait(), 2)
+        assert active.deadline_reached.is_set()
+        record.assert_awaited_once_with(claim, expired)
+        assert owner._deadlines[2][0] == future
+        recover.assert_not_awaited()
+
+        # Config reload has no following due_jobs scan and still needs the timer.
+        db.execute.return_value = [(3, expired)]
+        await owner.restore_deadlines(db)
+        await asyncio.wait_for(recovered.wait(), 2)
+        recover.assert_awaited_once_with(3)
+    finally:
+        owner._cancel_deadline(2)
+        if owner._reapers:
+            await asyncio.gather(*owner._reapers)
