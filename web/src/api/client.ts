@@ -328,7 +328,7 @@ function changeSession(path: string, options: RequestInit, auth = true): Promise
   // Keep logout after pending cookie issuance, so a late response cannot undo it.
   const change = pendingSessionChange.then(async () => {
     await request(path, options, auth)
-    if (path !== '/auth/password') clearPendingPushAction()
+    if (path === '/auth/logout' || path === '/setup') clearPendingPushAction()
     markAuthChanged()
   })
   pendingSessionChange = change.catch(() => {})

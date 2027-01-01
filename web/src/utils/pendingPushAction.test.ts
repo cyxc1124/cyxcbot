@@ -81,6 +81,40 @@ it.each([{ id: 2 }, { username: 'other' }])('requires the same account after a r
   expect(pushActionsFor({ ...user, ...change }).read()).toBeNull()
 })
 
+it('refreshes only the page that inherits an in-flight request, once', async () => {
+  const { pushActionsFor, clearPendingPushAction } = await import('./pendingPushAction')
+  const actions = pushActionsFor(user)
+  const attempt = { command: command() }
+  const first = vi.fn()
+  const latest = vi.fn()
+  actions.replace(null, attempt)
+  const detach = pushActionsFor(user).watchInFlight(first)
+  detach?.()
+  pushActionsFor(user).watchInFlight(latest)
+  const uncertain = { ...attempt, error: 'timeout' }
+  actions.replace(attempt, uncertain)
+  expect(first).not.toHaveBeenCalled()
+  expect(latest).toHaveBeenCalledOnce()
+  expect(actions.watchInFlight(first)).toBeUndefined()
+  actions.replace(uncertain, attempt)
+  actions.watchInFlight(first)
+  clearPendingPushAction()
+  expect(first).not.toHaveBeenCalled()
+  expect(latest).toHaveBeenCalledOnce()
+})
+
+it.each([{ id: 2 }, { username: 'other' }, { is_admin: false }])('discards saved commands after confirming a different identity (%j)', async change => {
+  const actions = await reload()
+  actions.replace(null, { command: command() })
+  vi.resetModules()
+  const { reconcilePushActionOwner, pushActionsFor } = await import('./pendingPushAction')
+  reconcilePushActionOwner(user)
+  expect(pushActionsFor(user).read()?.command.id).toBe(command().id)
+  reconcilePushActionOwner({ ...user, ...change })
+  expect(stored).toBeNull()
+  expect(pushActionsFor(user).read()).toBeNull()
+})
+
 it('preserves the in-memory request if session storage is unavailable', async () => {
   vi.stubGlobal('sessionStorage', undefined)
   const { pushActionsFor } = await import('./pendingPushAction')

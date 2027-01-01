@@ -88,13 +88,40 @@ export function clearPendingPushAction() {
   listeners.forEach(listener => listener())
 }
 
+function actionOwner(user: User) {
+  return JSON.stringify([user.id, user.username])
+}
+
+// 登录过期后仍可核实原请求。等服务端确认身份后再判断是否属于同一管理员。
+export function reconcilePushActionOwner(user: User) {
+  const owner = actionOwner(user)
+  if (!user.is_admin || (current && current.owner !== owner)) {
+    clearPendingPushAction()
+  } else if (!current) {
+    const pending = restore(owner)
+    if (!pending) removeSaved()
+    current = { owner, pending }
+  }
+}
+
 export function pushActionsFor(user: User) {
-  const owner = JSON.stringify([user.id, user.username])
+  const owner = actionOwner(user)
   if (current?.owner !== owner) current = { owner, pending: restore(owner) }
   const state = current
   return {
     subscribe,
     read: () => state === current ? state.pending : null,
+    // 路由重建时只跟踪上一个页面尚未结束的请求，后续操作由新页面自行刷新。
+    watchInFlight(onSettled: () => void) {
+      const attempt = state.pending
+      if (!attempt || attempt.error) return
+      const unsubscribe = subscribe(() => {
+        if (state.pending === attempt) return
+        unsubscribe()
+        if (state === current) onSettled()
+      })
+      return unsubscribe
+    },
     // 离开路由后原请求仍能结算，退出登录或后续请求已经接管时丢弃旧回调。
     replace(expected: PendingPushAction | null, next: PendingPushAction | null) {
       if (state !== current || state.pending !== expected) return false

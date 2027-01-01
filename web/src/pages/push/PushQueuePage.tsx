@@ -402,7 +402,8 @@ export function PushQueuePage() {
                         <span className="text-sm font-semibold text-foreground wrap-anywhere">
                           {item.source_name || item.source_key}
                         </span>
-                        <span className="font-mono break-all">ID: {item.source_key}</span>
+                        <span className="font-mono break-all">消息 #{item.id}</span>
+                        <span className="font-mono break-all">来源 ID {item.source_key}</span>
                         {item.event_type === 'pinned' && <span>发现置顶变更：{formatDateTime(item.observed_at)}</span>}
                         {item.event_type === 'live_start' || item.event_type === 'live_end' ? (
                           <>

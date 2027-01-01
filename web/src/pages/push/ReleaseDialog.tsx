@@ -8,7 +8,7 @@ import { channelLabel, mediaStatusMeta, summarizeSelection, targetStatusMeta, ta
 type MediaPreview = Pick<ActionItem, 'id' | 'media_status' | 'media_note' | 'release_blocked_reason'>
 
 function mediaPreview({ id, media_status, media_note, release_blocked_reason }: ActionItem): MediaPreview {
-  return { id, media_status, media_note, release_blocked_reason }
+  return { id, media_status, media_note: media_note ?? null, release_blocked_reason: release_blocked_reason ?? null }
 }
 
 type ReleaseDialogProps = {
@@ -71,11 +71,15 @@ export function ReleaseDialog({
           setMediaNotice('无法核实媒体状态，本次未提交。请刷新后重试。')
           return
         }
-        if (latest.some((item, index) => item.media_status !== media[index].media_status ||
-          item.media_note !== media[index].media_note || item.release_blocked_reason !== media[index].release_blocked_reason)) {
+        const changed = latest.some((item, index) => item.media_status !== media[index].media_status ||
+          item.release_blocked_reason !== media[index].release_blocked_reason)
+        // 刷新后不保留媒体说明，重新读到说明不代表文件状态发生了变化。
+        if (changed || latest.some((item, index) => item.media_note !== media[index].media_note)) {
           setMedia(latest)
           setConfirmed(false)
-          setMediaNotice('媒体状态已变化，本次未提交。请核对最新内容后再确认。')
+          setMediaNotice(changed
+            ? '媒体状态已变化，本次未提交。请核对最新内容后再确认。'
+            : '已重新读取媒体说明，本次未提交。请核对后再确认。')
           return
         }
       } catch {

@@ -307,6 +307,11 @@ export function PushRecordsPage() {
                       <span className="badge-neutral max-w-full whitespace-normal wrap-anywhere">
                         {pushSourceLabel(rec.platform, rec.event_type)}
                       </span>
+                      {rec.queue_item_id != null && (
+                        <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                          消息 #{rec.queue_item_id}
+                        </span>
+                      )}
                       {rec.batch_id && (
                         <span className="font-mono text-xs text-muted-foreground tabular-nums">
                           批次 #{rec.batch_id}
