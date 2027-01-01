@@ -20,6 +20,7 @@ from shared.bilibili.accounts import (
     encrypt_accounts,
     load_accounts,
 )
+from shared.config import InvalidStoredList
 from shared.config.ai_image import (
     CACHE_MAX_ENTRIES_DEFAULT,
     CACHE_MAX_ENTRIES_LIMIT,
@@ -889,15 +890,20 @@ class ConfigService:
         """Delete an unused proxy; in-use proxies raise ProxyInUseError."""
         async with self._proxy_lock:
             stored = drop_proxy(await self.get_setting(PROXIES_KEY), proxy_id)
+            # 被跳过的模型也可能引用此代理，无法完整核实使用方时不能删除。
+            diagnostics: list[str] = []
+            providers = load_vision_providers(
+                await self.get_setting(VISION_PROVIDERS_KEY), diagnostics=diagnostics
+            )
+            if diagnostics:
+                raise InvalidStoredList("视觉模型")
             usages = [
                 label
                 for key, label in FEATURE_PROXY_KEYS.items()
                 if (await self.get_setting(key) or "") == proxy_id
             ] + [
                 f"视觉模型「{provider.name}」"
-                for provider in load_vision_providers(
-                    await self.get_setting(VISION_PROVIDERS_KEY)
-                )
+                for provider in providers
                 if provider.proxy_id == proxy_id
             ]
             if usages:

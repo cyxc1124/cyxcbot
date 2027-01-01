@@ -10,6 +10,7 @@ from ipaddress import IPv6Address
 
 from nonebot.log import logger
 
+from shared.config import InvalidStoredList
 from shared.config.proxy import ProxyConfig
 from shared.security.crypto import decrypt_value, encrypt_value
 
@@ -211,6 +212,14 @@ def _host_changed(previous_host: str, host: str) -> bool:
     return previous_host.lower() != host.lower()
 
 
+def _editable_entries(raw: str | None) -> list[dict]:
+    diagnostics: list[str] = []
+    entries = _stored_entries(raw, diagnostics=diagnostics)
+    if diagnostics:
+        raise InvalidStoredList("代理")
+    return entries
+
+
 def apply_proxy(
     stored_raw: str | None, proxy_id: str | None, changes: dict
 ) -> tuple[str, str]:
@@ -220,7 +229,7 @@ def apply_proxy(
     变化后必须重新填写，避免把已保存但不可读回的密码发往新的主机。代理不存在时抛出
     KeyError。
     """
-    entries = _stored_entries(stored_raw)
+    entries = _editable_entries(stored_raw)
     previous = None
     if proxy_id is not None:
         previous = next((row for row in entries if row["id"] == proxy_id), None)
@@ -258,6 +267,7 @@ def apply_proxy(
         while any(row["id"] == saved_id for row in entries):
             saved_id = secrets.token_hex(6)
     entry = {
+        **(previous or {}),
         "id": saved_id,
         "name": name,
         "scheme": scheme,
@@ -273,7 +283,7 @@ def apply_proxy(
 
 
 def drop_proxy(stored_raw: str | None, proxy_id: str) -> str:
-    entries = _stored_entries(stored_raw)
+    entries = _editable_entries(stored_raw)
     remaining = [row for row in entries if row["id"] != proxy_id]
     if len(remaining) == len(entries):
         raise KeyError(proxy_id)
