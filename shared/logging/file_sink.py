@@ -127,7 +127,7 @@ def managed_log_name_pattern(stem: str, suffix: str) -> re.Pattern[str]:
 
 def _prune_files(
     paths: Callable[[], Iterable[Path]],
-    pattern: re.Pattern[str],
+    matches: Callable[[str], bool],
     retention: timedelta,
     active: Path | None = None,
 ) -> tuple[int, Counter[str]]:
@@ -136,7 +136,7 @@ def _prune_files(
     failures = Counter()
     try:
         for path in paths():
-            if path == active or not pattern.fullmatch(path.name):
+            if path == active or not matches(path.name):
                 continue
             try:
                 info = path.lstat()
@@ -162,18 +162,61 @@ def _warn_cleanup(removed: int, failures: Counter[str], rotating: bool) -> None:
     )
 
 
+def _rotation_matcher(session: Path) -> Callable[[str], bool]:
+    # 同名时 Loguru 插入切分时间。模板展开后若文件名改变，则直接保留原名。
+    stem, suffix = re.escape(session.stem), re.escape(session.suffix)
+    rotated = rf"\.{_LOGURU_ROT_TS}"
+    if "{" not in session.name and "}" not in session.name:
+        pattern = re.compile(stem + rotated + suffix)
+        return lambda name: bool(pattern.fullmatch(name))
+
+    token = re.fullmatch(r"[^{}]*(\{time(?::([^{}]*))?\})[^{}]*", session.name)
+    formats = {
+        "": "%Y-%m-%d_%H-%M-%S_%f",
+        "YYYY-MM-DD": "%Y-%m-%d",
+        "YYYYMMDD": "%Y%m%d",
+        "YYYY-MM-DD_HH-mm-ss": "%Y-%m-%d_%H-%M-%S",
+        "YYYY-MM-DD_HH-mm-ss_SSSSSS": "%Y-%m-%d_%H-%M-%S_%f",
+    }
+    fmt = formats.get(token[2] or "") if token else None
+    if not token or not fmt:
+        return lambda _: False
+
+    # 只放宽模板的时间字段，会话时间戳和其余文本仍须逐字匹配。
+    pattern = re.compile(
+        rf"{stem}(?:{rotated})?{suffix}".replace(
+            re.escape(token[1]), r"(?P<stamp>[0-9_-]{8,26})"
+        )
+    )
+
+    def matches(name: str) -> bool:
+        match = pattern.fullmatch(name)
+        if not match:
+            return False
+        stamp = match["stamp"]
+        try:
+            return datetime.strptime(stamp, fmt).strftime(fmt) == stamp
+        except ValueError:
+            return False
+
+    return matches
+
+
 def _session_retention(
     session: Path, duration: timedelta
 ) -> Callable[[list[str]], None]:
-    # Loguru 的通配符也会命中手工备份，只清理本次会话的切分文件。
-    pattern = re.compile(
-        rf"{re.escape(session.stem)}\.{_LOGURU_ROT_TS}{re.escape(session.suffix)}"
-    )
+    # Loguru 的通配符也会命中手工备份，只清理本次会话同目录下的切分文件。
+    matches = _rotation_matcher(session)
+    directory = Path(os.path.abspath(session.parent))
     last_warning: float | None = None
 
     def clean(files: list[str]) -> None:
         nonlocal last_warning
-        removed, failures = _prune_files(lambda: map(Path, files), pattern, duration)
+
+        def candidates():
+            return (path for path in map(Path, files) if path.parent == directory)
+
+        removed, failures = _prune_files(candidates, matches, duration)
         if not failures:
             return
         now = monotonic()
@@ -199,8 +242,9 @@ def prune_old_session_logs(
     active: Path | None = None,
 ) -> int:
     """Delete expired regular files owned by the file sink."""
+    pattern = managed_log_name_pattern(stem, suffix)
     removed, failures = _prune_files(
-        log_dir.iterdir, managed_log_name_pattern(stem, suffix), retention, active
+        log_dir.iterdir, lambda name: bool(pattern.fullmatch(name)), retention, active
     )
     if failures:
         _warn_cleanup(removed, failures, False)

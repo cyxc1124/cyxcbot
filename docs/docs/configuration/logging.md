@@ -80,6 +80,10 @@ data/logs/cyxcbot.2026-06-26_14-30-52.123.log
 
 格式：`{stem}.{YYYY-MM-DD_HH-MM-SS.mmm}.log`
 
+固定目录下还可以使用含一个 Loguru 时间字段的文件名，例如 `audit-{time:YYYY-MM-DD}.log` 或无扩展名的 `audit-{time}`。切分时，程序识别 `{time}` 以及 `YYYY-MM-DD`、`YYYYMMDD`、`YYYY-MM-DD_HH-mm-ss`、`YYYY-MM-DD_HH-mm-ss_SSSSSS` 四种指定格式。日期变化时 Loguru 可能直接保留原名。只要文件名含本次启动的完整会话时间戳，同一保留时长也适用于这些旧片段。
+
+时间字段放在目录名中、使用多个字段或采用其他格式时，无法可靠识别的文件会保留。启动清理不追溯已展开时间字段的历史会话。需要跨重启自动清理时，请使用默认路径或其他固定文件名。
+
 若仍存在旧版 plain `cyxcbot.log`（无时间戳），首次启动时会自动改名为 `cyxcbot.archived-2026-06-26_14-30-52.123.log`。
 
 ### 单次运行内切分（10 MB）
