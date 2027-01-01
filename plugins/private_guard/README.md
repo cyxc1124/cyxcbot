@@ -5,3 +5,5 @@
 > **2.0 配置**：Web Admin → **好友**
 >
 > 完整文档：[私聊守卫](https://cyxc1124.github.io/cyxcbot/docs/plugins/private-guard)
+
+官方 QQ 会话被拦截时，首次记录启用指引，同一会话 10 分钟内不重复提示。框架的逐条忽略记录仅在终端或文件的 DEBUG 级别显示。

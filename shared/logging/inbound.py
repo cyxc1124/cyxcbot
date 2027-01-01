@@ -77,6 +77,10 @@ def _keep_service_log(record: logging.LogRecord) -> bool:
     )
 
 
+def is_ignored_event(message: str) -> bool:
+    return message.startswith("Event ") and message.endswith(" is ignored")
+
+
 def is_matcher_dispatch(message: str) -> bool:
     return message.startswith("Event will be handled by Matcher(") or (
         message.startswith("Matcher(") and message.endswith(" running complete")
@@ -134,7 +138,10 @@ def _normalize_inbound(record: Record) -> None:
     elif (
         source in ("nonebot.message", "nonebot.internal.matcher.matcher")
         and level.name == "INFO"
-        and is_matcher_dispatch(message)
+        and (
+            is_matcher_dispatch(message)
+            or (source == "nonebot.message" and is_ignored_event(message))
+        )
     ):
         target = logger.level("DEBUG")
     else:

@@ -118,6 +118,8 @@ tail -f deploy/compose/data/logs/cyxcbot.*.log
 docker compose logs -f cyxcbot
 ```
 
+被守卫忽略的事件仅在终端或文件的 `DEBUG` 级别留下框架记录。官方 QQ 用户首次联系未启用的群或好友会话时保留一条 `INFO` 指引，同一会话 10 分钟内不再重复提示。进程内最多保留 1024 条提示时间，重启后重新计时。
+
 ## Web 管理面板 `/logs`
 
 设置 `WEB_ADMIN_ENABLED=false` 并重启后，Web 服务和日志广播均关闭，不再为 Web 维护历史缓冲。终端及磁盘输出仍按各自的配置工作。

@@ -15,7 +15,7 @@ from typing import Any
 
 from nonebot.log import logger as nb_logger
 
-from shared.logging.inbound import is_matcher_dispatch
+from shared.logging.inbound import is_ignored_event, is_matcher_dispatch
 
 # Per-tier ring capacity. INFO+ and DEBUG are stored separately so monitor
 # DEBUG floods cannot starve the default Web /logs INFO view.
@@ -270,7 +270,9 @@ def web_broadcast_filter(record: dict[str, Any]) -> bool:
         return True
     message = str(record["message"])
     level = _level_name(record)
-    if level in ("INFO", "DEBUG") and is_matcher_dispatch(message):
+    if level in ("INFO", "DEBUG") and (
+        is_matcher_dispatch(message) or is_ignored_event(message)
+    ):
         return False
     if level == "SUCCESS" and (
         _source_path(record).endswith("/nonebot/message.py")
