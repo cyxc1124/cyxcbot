@@ -58,6 +58,7 @@ async def get_current_user(
             # Detach scalars before session closes
             session.expunge(user)
     request.state.user = user
+    request.state.token_expires_at = payload.get("exp")
     return user
 
 
