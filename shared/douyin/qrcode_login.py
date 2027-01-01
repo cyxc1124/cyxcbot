@@ -64,6 +64,15 @@ class DouyinQrcodeError(Exception):
     """QR login failed."""
 
 
+def _browser_error(stage: str, exc: Exception) -> DouyinQrcodeError:
+    # Playwright 异常可能带有跳转 URL、页面正文或浏览器启动参数。
+    reference = uuid.uuid4().hex[:12]
+    logger.error(
+        "抖音扫码失败 阶段={} 类型={} 编号={}", stage, type(exc).__name__, reference
+    )
+    return DouyinQrcodeError(f"抖音扫码遇到浏览器错误，请重试。错误编号 {reference}")
+
+
 @dataclass
 class DouyinQrSession:
     session_id: str
@@ -270,8 +279,8 @@ async def _close_session(session: DouyinQrSession) -> None:
     if session.resources is not None:
         try:
             await session.resources.aclose()
-        except Exception:
-            logger.opt(exception=True).debug("关闭抖音扫码会话失败")
+        except Exception as exc:
+            logger.debug("关闭抖音扫码会话失败 类型={}", type(exc).__name__)
         return
     for closer in (
         getattr(session.browser, "close", None),
@@ -281,8 +290,8 @@ async def _close_session(session: DouyinQrSession) -> None:
             continue
         try:
             await closer()
-        except Exception:
-            logger.opt(exception=True).debug("关闭抖音扫码会话失败")
+        except Exception as exc:
+            logger.debug("关闭抖音扫码会话失败 类型={}", type(exc).__name__)
 
 
 async def _expire_idle_session(session: DouyinQrSession) -> None:
@@ -333,6 +342,7 @@ async def start_qrcode_login() -> dict[str, str]:
         )
 
     resources = AsyncExitStack()
+    stage = "清理旧会话"
     try:
         async with _lock:
             # 浏览器启动在锁外进行。仅最后一次请求有权发布二维码。
@@ -345,10 +355,12 @@ async def start_qrcode_login() -> dict[str, str]:
                 old = _sessions.pop(sid)
                 await _close_session(old)
 
+        stage = "启动 Playwright"
         configure_playwright_tls()
         manager = async_playwright()
         resources.push_async_callback(manager.__aexit__)
         playwright = await manager.start()
+        stage = "启动 Chromium"
         context, browser_resources = await create_browser_context(
             playwright,
             headless=True,
@@ -367,6 +379,7 @@ async def start_qrcode_login() -> dict[str, str]:
             timezone_id="Asia/Shanghai",
         )
         resources.push_async_callback(browser_resources.aclose)
+        stage = "加载登录页"
         await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
@@ -374,6 +387,7 @@ async def start_qrcode_login() -> dict[str, str]:
         await page.goto(DOUYIN_HOME, wait_until="domcontentloaded", timeout=30000)
         await page.wait_for_timeout(1500)
 
+        stage = "获取二维码"
         element = await _wait_for_qr_element(page)
         if element is None:
             raise DouyinQrcodeError("未找到二维码，请确认网络正常且页面未被拦截")
@@ -402,19 +416,19 @@ async def start_qrcode_login() -> dict[str, str]:
     except DouyinQrcodeError:
         raise
     except Exception as exc:
-        logger.opt(exception=True).error("抖音扫码启动失败")
         msg = str(exc)
         if "Executable doesn't exist" in msg or "playwright install" in msg.lower():
+            logger.error("抖音扫码无法启动，未安装 Playwright 浏览器")
             raise DouyinQrcodeError(
                 "未安装 Playwright 浏览器，请在项目环境执行: "
                 "./.venv/bin/python scripts/playwright_install.py install --no-shell chromium"
-            ) from exc
-        raise DouyinQrcodeError(f"获取二维码失败: {exc}") from exc
+            ) from None
+        raise _browser_error(stage, exc) from None
     finally:
         try:
             await resources.aclose()
-        except Exception:
-            logger.opt(exception=True).debug("关闭抖音扫码启动资源失败")
+        except Exception as exc:
+            logger.debug("关闭抖音扫码启动资源失败 类型={}", type(exc).__name__)
 
 
 async def _qr_fingerprint(page: Page) -> str | None:
@@ -501,8 +515,8 @@ async def refresh_qrcode_login(session_id: str) -> dict[str, str]:
                     DOUYIN_HOME, wait_until="domcontentloaded", timeout=30000
                 )
                 await page.wait_for_timeout(1000)
-            except Exception:
-                logger.opt(exception=True).debug("刷新二维码时重载入口页失败")
+            except Exception as exc:
+                logger.debug("刷新二维码时重载入口页失败 类型={}", type(exc).__name__)
             element = await _wait_for_qr_element(page, timeout_sec=20)
 
         if element is None:
@@ -515,6 +529,10 @@ async def refresh_qrcode_login(session_id: str) -> dict[str, str]:
         succeeded = True
         logger.info("抖音扫码二维码已刷新 session_id={}", sid[:8])
         return {"session_id": sid, "image_base64": image_base64}
+    except DouyinQrcodeError:
+        raise
+    except Exception as exc:
+        raise _browser_error("刷新二维码", exc) from None
     finally:
         session.refreshing -= 1
         if not succeeded:
@@ -560,11 +578,13 @@ async def poll_qrcode_login(
     except asyncio.CancelledError:
         cancelled = True
         raise
-    except Exception:
+    except Exception as exc:
         # 手动换号或取消会关闭正在查询 Cookie 的页面。
         if _sessions.get(sid) is not session or session.epoch != poll_epoch:
             raise DouyinQrcodeError("扫码请求已失效，请使用最新二维码") from None
-        raise
+        if isinstance(exc, DouyinQrcodeError):
+            raise
+        raise _browser_error("等待扫码确认", exc) from None
     finally:
         async with _lock:
             live = _sessions.get(sid)

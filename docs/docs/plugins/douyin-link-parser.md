@@ -46,7 +46,7 @@ sidebar_position: 5
 
 Cookie **非硬性必填**：未配置时仍会尝试游客态解析（日志中有提示）。建议配置登录态（如含 `ttwid` / `odin_tt` / `passport_csrf_token` / `UIFID`）；`msToken` 可缺省并由程序自动生成。扫码登录会带上 `UIFID`。详情接口经 Argus 网关，缺 `UIFID` 或只发空 `uifid=` 会直接 403。
 
-扫码登录依赖本机 / 镜像内已安装的 Chromium（见 [本地开发](../getting-started/local-dev)）。扫码浏览器直连抖音。获取二维码期间，其他请求仍沿用各自的代理设置，包括环境变量指定的代理。
+扫码登录依赖本机 / 镜像内已安装的 Chromium（见 [本地开发](../getting-started/local-dev)）。缺少 Playwright 或浏览器时，页面会提示安装命令。遇到其他浏览器错误，可在「运行日志」搜索页面显示的错误编号，查看失败阶段和异常类型。扫码浏览器直连抖音。获取二维码期间，其他请求仍沿用各自的代理设置，包括环境变量指定的代理。
 
 策略列表按行显示 OneBot / 官方 QQ 来源。没有 OneBot 连接或 OneBot 列表不完整时，已缓存的官方会话仍可开启、关闭；数字 QQ 策略只读，未缓存的 OpenID 不可配置。
 
