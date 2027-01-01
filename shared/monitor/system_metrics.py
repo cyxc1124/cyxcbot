@@ -16,6 +16,7 @@ from shared.monitor.background_task import spawn_background_task
 
 SAMPLE_INTERVAL_SECONDS = 5.0
 CPU_SAMPLE_INTERVAL_SECONDS = 1.0
+_SAMPLE_WARNING_INTERVAL = 60.0
 
 # cgroup v1/v2 根路径。未做 cgroup namespace 隔离的宿主机上，这不一定是
 # 本进程自己的限制——具体见 _own_cgroup_memory_limit_candidates()。
@@ -364,11 +365,31 @@ def build_system_metrics_payload() -> dict[str, Any]:
 
 async def _sampler_loop() -> None:
     global _cache
+    failures = 0
+    last_warning = 0.0
     while True:
         try:
             _cache = await asyncio.to_thread(_collect_metrics_blocking)
-        except Exception:
-            logger.opt(exception=True).warning("系统指标采样失败")
+        except Exception as exc:
+            failures += 1
+            now = time.monotonic()
+            if failures == 1 or now - last_warning >= _SAMPLE_WARNING_INTERVAL:
+                last_warning = now
+                age = (
+                    "尚无成功采样"
+                    if _cache is None
+                    else f"上次成功采样距今 {max(0, int(now - _cache.sampled_at))} 秒"
+                )
+                logger.warning(
+                    "系统指标采样失败，连续失败 {} 次，最近原因={}，{}",
+                    failures,
+                    type(exc).__name__,
+                    age,
+                )
+        else:
+            if failures:
+                logger.info("系统指标采样已恢复，此前连续失败 {} 次", failures)
+                failures = 0
         await asyncio.sleep(SAMPLE_INTERVAL_SECONDS)
 
 
