@@ -12,6 +12,7 @@ from shared.adapter.bots import is_console_bot
 from shared.adapter.inbound import group_id_of, is_group_event, is_tome, plaintext_of
 from shared.adapter.outbound import (
     OfficialReplyLimitError,
+    is_event_reply_confirmed,
     send_event_message,
     send_event_text,
 )
@@ -132,8 +133,11 @@ async def handle_dynamic_commands(bot: Bot, event: Event):
             if message is None:
                 await send_event_text(bot, event, f"UP主 {uid} 查询失败，请稍后重试")
             else:
-                await send_event_message(bot, event, message)
-                logger.info("UP主 {} {}已回复", uid, label)
+                receipt = await send_event_message(bot, event, message)
+                if is_event_reply_confirmed(bot, receipt):
+                    logger.info("UP主 {} {}已回复", uid, label)
+                else:
+                    logger.warning("UP主 {} {}回复未确认，未自动重发", uid, label)
         except LoggedQQApiError:
             return
         except OfficialReplyLimitError:

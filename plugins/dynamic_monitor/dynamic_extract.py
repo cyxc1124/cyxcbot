@@ -16,7 +16,7 @@ from shared.adapter.inbound import (
     is_private_event,
     user_id_of,
 )
-from shared.adapter.outbound import send_event_message
+from shared.adapter.outbound import is_event_reply_confirmed, send_event_message
 from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.command_aliases import (
     command_aliases_for_event,
@@ -109,8 +109,14 @@ async def _fetch_dynamic_images(dynamic_id: str, cookie: str | None) -> list[str
 async def _send_reply(bot: Bot, event: Event, message: Message | str) -> bool:
     payload = message if isinstance(message, Message) else Message(str(message))
     try:
-        await send_event_message(bot, event, payload)
+        receipt = await send_event_message(bot, event, payload)
     except LoggedQQApiError:
+        return False
+    if not is_event_reply_confirmed(bot, receipt):
+        logger.warning(
+            "动态图片提取回复未确认，未自动重发 target={}",
+            "group" if is_group_event(event) else "private",
+        )
         return False
     return True
 

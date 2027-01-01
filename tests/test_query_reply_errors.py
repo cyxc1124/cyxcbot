@@ -173,5 +173,6 @@ async def test_onebot_video_send_failure_is_not_a_query_failure(pipeline, errors
     await plugin.handle_video_commands(bot, event)
     assert bot.send_group_msg.await_count == 2
     bot.send.assert_not_awaited()
-    assert len(errors) == 1 and "回复UP主 1 最新视频失败" in errors[0]
-    assert "ActionFailed" in errors[0]
+    assert [line.record["level"].name for line in errors] == ["ERROR", "WARNING"]
+    assert "回复UP主 1 最新视频失败" in errors[0] and "ActionFailed" in errors[0]
+    assert "UP主 2 最新视频回复未确认" in errors[1]

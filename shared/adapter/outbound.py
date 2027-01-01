@@ -1935,6 +1935,13 @@ def reply_error_summary(exc: Exception) -> str:
     return reason
 
 
+def is_event_reply_confirmed(bot: Any, receipt: object) -> bool:
+    """Check the passive reply only for reporting. A missing ID never authorizes a retry."""
+    if is_official_qq_bot(bot):
+        return isinstance(receipt, dict) and receipt.get("ok") is True
+    return _confirmed_onebot_receipt(receipt)
+
+
 async def send_event_message(bot: Any, event: Any, message: Message) -> Any:
     """Reply on the event's adapter. Official path converts OneBot Message."""
     if is_official_qq_bot(bot):
