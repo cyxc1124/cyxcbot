@@ -11,6 +11,7 @@ import zlib
 from contextlib import suppress
 from enum import Enum, IntEnum
 from ipaddress import IPv6Address
+from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import aiohttp
@@ -118,6 +119,7 @@ class Frame:
 RECONNECT_BASE_DELAY = 3
 RECONNECT_FAILURE_DELAY = 10
 RECONNECT_MAX_DELAY = 60
+RECONNECT_WARNING_INTERVAL = 60
 
 # 默认弹幕服务器信息
 DEFAULT_DANMU_INFO: Dict[str, Any] = {
@@ -159,6 +161,10 @@ def _usable_danmu_host(item: object) -> bool:
 class _HandshakeFailure(ConnectionError):
     """Safe to report without carrying upstream responses or addresses."""
 
+    def __init__(self, message: str, *, stage: str = ""):
+        super().__init__(message)
+        self.stage = stage
+
 
 class DanmakuClient:
     """B站弹幕 WebSocket 客户端"""
@@ -191,6 +197,7 @@ class DanmakuClient:
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._message_task: Optional[asyncio.Task] = None
         self._reconnect_task: Optional[asyncio.Task] = None
+        self._reconnect_warnings: dict[str, tuple[int, float]] | None = None
 
         # 从 cookie 提取 uid 和 buvid
         self._uid = self._extract_uid_from_cookie(cookie) if cookie else 0
@@ -394,8 +401,8 @@ class DanmakuClient:
             source = "尝试缓存服务器"
         else:
             source = "没有可用服务器"
-        logger.warning(
-            "房间 {} 获取弹幕服务器信息失败（{}），{}", self.room_id, reason, source
+        self._warn_reconnect(
+            "服务器信息", f"获取弹幕服务器信息失败（{reason}），{source}"
         )
 
     async def _handle_danmu_info_response(self, resp: aiohttp.ClientResponse) -> None:
@@ -444,6 +451,7 @@ class DanmakuClient:
         """连接 WebSocket，单个服务器失败仅用于诊断，整轮失败由调用方报告。"""
         host_list = self._danmu_info.get("host_list", DEFAULT_DANMU_INFO["host_list"])
         reason = "没有可用服务器"
+        stage = "连接"
         for retry in range(len(host_list)):
             stage = "连接"
             try:
@@ -500,7 +508,8 @@ class DanmakuClient:
                     await self._ws.close()
 
         raise _HandshakeFailure(
-            f"房间 {self.room_id} 无法连接到弹幕服务器（已尝试 {len(host_list)} 个服务器，{reason}）"
+            f"房间 {self.room_id} 无法连接到弹幕服务器（已尝试 {len(host_list)} 个服务器，{reason}）",
+            stage="连接" if stage == "连接" else "认证",
         )
 
     async def _send_auth(self) -> None:
@@ -539,10 +548,7 @@ class DanmakuClient:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.warning(
-                    "房间 {} 心跳发送失败: {}", self.room_id, type(e).__name__
-                )
-                self.schedule_reconnect()
+                self.schedule_reconnect(f"心跳发送失败: {type(e).__name__}")
                 break
 
     async def _message_loop(self) -> None:
@@ -554,8 +560,7 @@ class DanmakuClient:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     await self._handle_message(msg.data)
                 elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                    logger.warning("房间 {} WebSocket 连接断开", self.room_id)
-                    self.schedule_reconnect()
+                    self.schedule_reconnect("WebSocket 连接断开")
                     break
 
             except asyncio.TimeoutError:
@@ -563,10 +568,7 @@ class DanmakuClient:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.warning(
-                    "房间 {} 消息接收异常: {}", self.room_id, type(e).__name__
-                )
-                self.schedule_reconnect()
+                self.schedule_reconnect(f"消息接收异常: {type(e).__name__}")
                 break
 
     async def _handle_message(self, data: bytes) -> None:
@@ -631,13 +633,35 @@ class DanmakuClient:
                         "房间 {} 房间变更回调执行失败", self.room_id
                     )
 
-    def schedule_reconnect(self) -> None:
+    def schedule_reconnect(self, reason: str = "WebSocket 连接断开") -> None:
         """调度重连；若已有未完成的重连任务则忽略。"""
         if not self._running:
             return
         if self._reconnect_task is not None and not self._reconnect_task.done():
             return
         self._reconnect_task = asyncio.create_task(self._reconnect())
+        logger.warning("房间 {} {}，已安排弹幕重连", self.room_id, reason)
+
+    def _warn_reconnect(self, stage: str, reason: str) -> None:
+        # 首次启动同样会走服务器信息回退，只有重连期间才需要按阶段汇总。
+        if self._reconnect_warnings is None:
+            logger.warning("房间 {} {}", self.room_id, reason)
+            return
+        count, last = self._reconnect_warnings.get(stage, (0, 0.0))
+        count += 1
+        now = monotonic()
+        if count == 1 or now - last >= RECONNECT_WARNING_INTERVAL:
+            last = now
+            logger.warning(
+                "房间 {} 弹幕重连，{}阶段累计失败 {} 次，最近原因: {}",
+                self.room_id,
+                stage,
+                count,
+                reason,
+            )
+        else:
+            logger.debug("房间 {} 弹幕重连，{}阶段: {}", self.room_id, stage, reason)
+        self._reconnect_warnings[stage] = count, last
 
     async def _cancel_io_tasks(self) -> None:
         """取消心跳与消息接收任务。"""
@@ -659,6 +683,8 @@ class DanmakuClient:
             return
 
         delay = RECONNECT_BASE_DELAY
+        attempts = 0
+        self._reconnect_warnings = {}
         try:
             while self._running:
                 logger.debug("房间 {} 正在重新连接...", self.room_id)
@@ -673,23 +699,32 @@ class DanmakuClient:
                 if not self._running:
                     break
 
+                attempts += 1
+                stage = "刷新凭据"
                 try:
                     # token 有时效；沿用 start() 时取到的旧 token 会让认证永久失败。
                     await self._update_danmu_info()
+                    stage = "连接"
                     await self._connect()
-                    logger.debug("房间 {} 重新连接成功", self.room_id)
-                    break
                 except Exception as e:
-                    logger.warning(
-                        "房间 {} 重新连接失败: {}",
-                        self.room_id,
-                        str(e)
-                        if isinstance(e, _HandshakeFailure)
-                        else type(e).__name__,
-                    )
+                    if not self._running:
+                        break
+                    if isinstance(e, _HandshakeFailure):
+                        self._warn_reconnect(e.stage or stage, str(e))
+                    else:
+                        self._warn_reconnect(stage, type(e).__name__)
                     delay = min(
                         max(delay * 2, RECONNECT_FAILURE_DELAY), RECONNECT_MAX_DELAY
                     )
+                else:
+                    if self._running and not asyncio.current_task().cancelling():
+                        logger.info(
+                            "房间 {} 弹幕连接已恢复，共尝试 {} 次",
+                            self.room_id,
+                            attempts,
+                        )
+                    break
         finally:
+            self._reconnect_warnings = None
             if self._reconnect_task is asyncio.current_task():
                 self._reconnect_task = None
