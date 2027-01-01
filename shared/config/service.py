@@ -605,32 +605,37 @@ class ConfigService:
         self.pending_release_interval = 0
         self._wake_policy_waiters()
 
-    async def reload(self) -> AppConfigSnapshot:
+    async def reload(self, *, startup_retry: bool = False) -> AppConfigSnapshot:
         """Reload config and notify registered monitors (single-flight)."""
         async with self._reload_lock:
             self._check_open()
             if self._reload_task is None or self._reload_task.done():
-                self._reload_task = asyncio.create_task(self._run_reload_loop())
+                self._reload_task = asyncio.create_task(
+                    self._run_reload_loop(startup_retry)
+                )
             else:
                 self._reload_pending = True
             task = self._reload_task
         return await asyncio.shield(task)
 
-    async def _run_reload_loop(self) -> AppConfigSnapshot:
+    async def _run_reload_loop(self, startup_retry: bool) -> AppConfigSnapshot:
         while True:
-            snapshot = await self._do_reload()
+            snapshot = await self._do_reload(startup_retry)
+            startup_retry = False
             async with self._reload_lock:
                 if self._reload_closed or not self._reload_pending:
                     return snapshot
                 self._reload_pending = False
 
-    async def _do_reload(self) -> AppConfigSnapshot:
-        logger.info("正在从数据库热重载配置…")
+    async def _do_reload(self, startup_retry: bool) -> AppConfigSnapshot:
+        if not startup_retry:
+            logger.info("正在从数据库热重载配置…")
         failed: list[str] = []
         cancelled: list[str] = []
         degraded: list[str] = []
         try:
             snapshot = await self.load()
+            startup_retry = False
             loaded = self._push_loaded
             for callback in list(self._reload_callbacks):
                 # A callback may handle cancellation internally. Never invoke the
@@ -657,9 +662,11 @@ class ConfigService:
             self._log_reload_result(failed, cancelled, degraded, interrupted=True)
             raise
         except Exception as exc:
-            self._log_reload_result(
-                failed, cancelled, degraded, error=type(exc).__name__
-            )
+            # 启动恢复会按时间汇总数据库读取失败，普通重载和回调异常仍由这里报告。
+            if not startup_retry:
+                self._log_reload_result(
+                    failed, cancelled, degraded, error=type(exc).__name__
+                )
             raise
         self._log_reload_result(failed, cancelled, degraded)
         return snapshot

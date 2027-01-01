@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime
 from enum import StrEnum
+from time import monotonic
 from typing import Any, Optional
 
 from nonebot.log import logger
@@ -44,6 +45,7 @@ from shared.push.types import (
 )
 
 ChannelDisconnectCallback = Callable[[str], Awaitable[None]]
+_STARTUP_WARNING_INTERVAL = 60
 
 
 class RuntimePhase(StrEnum):
@@ -104,6 +106,8 @@ class ChannelAvailabilityService:
         self._startup: Callable[[], Awaitable[None]] | None = None
         self._startup_task: asyncio.Task[None] | None = None
         self._startup_retry: asyncio.Task | None = None
+        self._startup_failures = 0
+        self._last_startup_warning = 0.0
         self._waiting_connections: set[str] = set()
         self._disconnect_callbacks: list[ChannelDisconnectCallback] = []
         self._notifications: set[asyncio.Task[None]] = set()
@@ -214,20 +218,32 @@ class ChannelAvailabilityService:
 
     async def _recover(self, recover: Callable[[], Awaitable[None]]) -> None:
         try:
+            stage = "恢复配置与队列"
             try:
                 await recover()
                 if self.stopping:
                     return
                 self._phase = RuntimePhase.READY
                 if self._on_ready is not None:
+                    stage = "启动调度器"
                     self._on_ready()
-            except Exception:
+            except Exception as exc:
                 if self.stopping:
                     return
                 self._phase = RuntimePhase.RECOVERING
-                logger.opt(exception=True).warning(
-                    "推送队列尚未恢复，保持离线并等待重试"
-                )
+                self._startup_failures += 1
+                now = monotonic()
+                if (
+                    self._startup_failures == 1
+                    or now - self._last_startup_warning >= _STARTUP_WARNING_INTERVAL
+                ):
+                    self._last_startup_warning = now
+                    logger.warning(
+                        "推送队列尚未恢复，保持离线并等待重试。累计失败 {} 次，最近阶段={}，原因={}",
+                        self._startup_failures,
+                        stage,
+                        type(exc).__name__,
+                    )
                 return
             if self.stopping:
                 return
@@ -244,12 +260,21 @@ class ChannelAvailabilityService:
                         await self._record(
                             channel, self._now(), connected=None, refresh=True
                         )
-                    except Exception:
-                        logger.opt(exception=True).warning(
-                            "推送通道 {} 恢复写入失败", channel
+                    except Exception as exc:
+                        logger.warning(
+                            "推送通道 {} 恢复写入失败（{}）",
+                            channel,
+                            type(exc).__name__,
                         )
             if not self.stopping:
-                logger.info("推送队列启动恢复完成")
+                if self._startup_failures:
+                    logger.info(
+                        "推送队列启动恢复完成，此前累计失败 {} 次",
+                        self._startup_failures,
+                    )
+                    self._startup_failures = 0
+                else:
+                    logger.info("推送队列启动恢复完成")
         finally:
             self._startup_task = None
             if self._startup is not None and self._startup_retry is None:

@@ -63,7 +63,7 @@ async def init_shared_services():
                 if retry_config:
                     # Monitors may have started with an empty snapshot while
                     # SQLite was busy. Publish the recovered configuration.
-                    snapshot = await svc.reload()
+                    snapshot = await svc.reload(startup_retry=True)
                 else:
                     retry_config = True
                     snapshot = await svc.load()
@@ -94,11 +94,10 @@ async def init_shared_services():
             on_ready=dispatcher.start,
             on_stopping=lambda: svc.stop_reloads(),
         ):
-            logger.warning("配置或推送队列未就绪，等待恢复后再开放投递")
             return
         logger.info("共享服务初始化完成")
     except Exception as exc:
-        logger.warning("共享服务初始化失败: {}", exc)
+        logger.warning("共享服务初始化失败: {}", type(exc).__name__)
 
 
 def _register_push_cleanup_job(store) -> None:
