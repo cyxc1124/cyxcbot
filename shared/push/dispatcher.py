@@ -93,6 +93,7 @@ from .tasks import finish_handoff, retry_transaction, sqlite_contention
 
 _STAGED_AUTO = "push.staged_auto"
 _SWEEP_WARNING_INTERVAL = 60
+_INTERVAL_WARNING_PERIOD = 60
 
 
 @dataclass(frozen=True, eq=False)
@@ -260,6 +261,7 @@ class PushDispatcher:
         self._check_started: dict[asyncio.Task, float] = {}
 
         self._closing = False
+        self._last_interval_warning: float | None = None
         self._approval_lock = asyncio.Lock()
         self._checks: dict[tuple[int, int, int, str | None], asyncio.Task] = {}
         # Leave room for a healthy peer even when a channel stops replying.
@@ -312,9 +314,26 @@ class PushDispatcher:
             from shared.config.service import get_config_service
 
             snap = get_config_service().get_snapshot()
-            return validate_push_target_interval(int(snap.push_target_interval_seconds))
-        except Exception:
+            interval = validate_push_target_interval(
+                int(snap.push_target_interval_seconds)
+            )
+        except Exception as exc:
+            now = monotonic()
+            if (
+                self._last_interval_warning is None
+                or now - self._last_interval_warning >= _INTERVAL_WARNING_PERIOD
+            ):
+                self._last_interval_warning = now
+                logger.warning(
+                    "读取推送目标间隔失败（{}），回退到默认值 {} 秒",
+                    type(exc).__name__,
+                    DEFAULT_PUSH_TARGET_INTERVAL_SECONDS,
+                )
             return DEFAULT_PUSH_TARGET_INTERVAL_SECONDS
+        if self._last_interval_warning is not None:
+            self._last_interval_warning = None
+            logger.info("推送目标间隔读取已恢复，当前为 {} 秒", interval)
+        return interval
 
     def _epochs(self) -> dict[str, int]:
         return {

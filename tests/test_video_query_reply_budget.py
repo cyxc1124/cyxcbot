@@ -182,6 +182,55 @@ async def test_exhausted_budget_skips_query_and_send(pipeline):
     api.assert_not_awaited()
 
 
+@pytest.mark.parametrize("official", [True, False])
+@pytest.mark.parametrize("send_fails", [True, False, "already_logged"])
+async def test_init_failure_stops_all_queries_and_replies_once(
+    pipeline, official, send_fails
+):
+    plugin, bot, api, set_results = pipeline
+    manager = set_results({"1": [], "2": []}, "video-group" if official else "1001")
+    manager.init.side_effect = RuntimeError("private-init-details")
+    if official:
+        event = _official_event()
+        event._reply_seq = 4
+    else:
+        event = SimpleNamespace(
+            group_id=1001, user_id=2001, get_plaintext=lambda: "/最新视频"
+        )
+        api = AsyncMock()
+        bot = SimpleNamespace(send_group_msg=AsyncMock(), send=api)
+    if send_fails == "already_logged":
+        api.side_effect = plugin.LoggedQQApiError(429, "private-send-details")
+    elif send_fails:
+        api.side_effect = TimeoutError("private-send-details")
+    records = []
+    sink = plugin.logger.add(
+        lambda line: records.append(line.record),
+        level="ERROR",
+        filter=lambda record: record["function"] == "handle_video_commands",
+        diagnose=False,
+    )
+    try:
+        await plugin.handle_video_commands(bot, event)
+    finally:
+        plugin.logger.remove(sink)
+    manager.init.assert_awaited_once()
+    manager.get_user_videos.assert_not_awaited()
+    api.assert_awaited_once()
+    if official:
+        assert api.await_args.kwargs["msg_seq"] == 5
+        text = api.await_args.kwargs["message"].extract_plain_text()
+    else:
+        bot.send_group_msg.assert_not_awaited()
+        text = api.await_args.args[1]
+    assert text == "视频查询服务暂不可用，请稍后重试"
+    assert len(records) == 1 + int(send_fails is True)
+    assert "API 初始化失败" in records[0]["message"]
+    assert "RuntimeError" in records[0]["message"]
+    assert all(record["exception"] is None for record in records)
+    assert all("private-" not in record["message"] for record in records)
+
+
 @pytest.mark.asyncio
 async def test_cover_failure_cannot_hide_results(pipeline):
     plugin, bot, api, set_results = pipeline

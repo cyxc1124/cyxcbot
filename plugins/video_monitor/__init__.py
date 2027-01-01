@@ -24,6 +24,7 @@ from shared.adapter.outbound import (
     send_event_message,
     send_event_text,
 )
+from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.command_aliases import command_aliases_for_event, match_plain
 from shared.config.service import get_config_service
 from shared.notify.message_template import safe_text
@@ -117,11 +118,18 @@ async def handle_video_commands(bot: Bot, event: Event):
         from shared.monitor.concurrency import run_with_concurrency
         from utils.bilibili_api import video_api_manager
 
-        # 初始化API（如果未初始化）
         try:
             await video_api_manager.init(config.bilibili_cookie)
-        except Exception:
-            pass
+        except Exception as exc:
+            # 初始化异常可能包含账号凭据，不能将原始异常或异常链写入日志。
+            logger.error("视频查询 API 初始化失败: {}", type(exc).__name__)
+            try:
+                await send_event_text(bot, event, "视频查询服务暂不可用，请稍后重试")
+            except LoggedQQApiError:
+                return
+            except Exception as send_exc:
+                logger.error("无法发送视频查询失败提示: {}", type(send_exc).__name__)
+            return
 
         async def fetch_videos(uid: str):
             return await video_api_manager.get_user_videos(

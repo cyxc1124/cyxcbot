@@ -84,8 +84,8 @@ async def init_shared_services():
             _register_push_cleanup_job(store)
             try:
                 await store.cleanup_terminal_items()
-            except Exception:
-                logger.opt(exception=True).warning("启动清理推送队列失败，等待定时清理")
+            except Exception as exc:
+                logger.warning("启动清理推送队列失败: {}", type(exc).__name__)
 
         if not await channel_svc.initialize_queue(
             recover_queue,
@@ -103,7 +103,10 @@ def _register_push_cleanup_job(store) -> None:
     """Register periodic cleanup of aged terminal push items and orphan media."""
     try:
         from nonebot_plugin_apscheduler import scheduler
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "导入 APScheduler 失败，未注册推送队列定时清理任务: {}", type(exc).__name__
+        )
         return
 
     from shared.push import get_channel_availability_service
@@ -121,8 +124,8 @@ def _register_push_cleanup_job(store) -> None:
                     deleted,
                     pruned,
                 )
-        except Exception:
-            logger.opt(exception=True).warning("定时清理推送队列终态记录失败")
+        except Exception as exc:
+            logger.warning("定时清理推送队列终态记录失败: {}", type(exc).__name__)
 
     try:
         scheduler.add_job(
@@ -132,8 +135,8 @@ def _register_push_cleanup_job(store) -> None:
             id="push_queue_terminal_cleanup",
             replace_existing=True,
         )
-    except Exception:
-        logger.debug("注册推送队列定时清理任务失败（忽略）")
+    except Exception as exc:
+        logger.warning("注册推送队列定时清理任务失败: {}", type(exc).__name__)
 
 
 def _register_push_shutdown_hook(target_driver, channels, dispatcher) -> None:
