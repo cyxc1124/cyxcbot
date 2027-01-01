@@ -93,7 +93,7 @@ class LiveSessions:
             and self.m.room_states.get(key) is state
         )
 
-    async def check(self, key):
+    async def check(self, key, *, raise_errors=False):
         state = self.m.room_states.get(key)
         if not state or not self.current(key, state):
             return False
@@ -106,9 +106,13 @@ class LiveSessions:
             if self.stopped:
                 return False
             raise
-        except Exception:
-            logger.opt(exception=True).warning(
-                "直播间 {} 场次写入未确认，下一轮重新核对", key
+        except Exception as exc:
+            if raise_errors:
+                raise
+            logger.warning(
+                "直播间 {} 场次写入未确认（{}），下一轮重新核对",
+                key,
+                type(exc).__name__,
             )
             return False
         finally:
