@@ -99,6 +99,15 @@ describe('AI image detection sources', () => {
     expect(savePartial).toHaveBeenCalledWith({ ai_image_openai_api_key: '' })
   })
 
+  it('keeps pending source switches when clearing just the saved key', () => {
+    toggle('本地 C2PA', false)
+    settings = { ...settings, ai_image_openai_api_key: { configured: false, preview: null } }
+    renderPage()
+    const props = elements(renderPage())
+    expect(props.find((item) => item.label === '本地 C2PA')?.checked).toBe(false)
+    expect(props.find((item) => item.when)?.when).toBe(true)
+  })
+
   it('saves the OpenAI proxy choice together with the form', () => {
     const card = elements(renderPage()).find((props) => props.field === 'ai_image_openai_proxy_id')!
     expect(card.value).toBe('')

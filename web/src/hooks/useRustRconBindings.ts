@@ -1,3 +1,4 @@
+import { fieldsChanged } from '../utils/formChanges'
 import { useCallback, useMemo, useState, type FormEvent } from 'react'
 import {
   createRustRconBinding,
@@ -218,7 +219,9 @@ export function useRustRconBindings() {
     }
   }, [deleteTarget, editingId, load, resetForm, showToast])
 
+  const original = editingId === null ? null : bindings.find((item) => item.id === editingId)
   return {
+    dirty: showForm && fieldsChanged(form, original ? formFromBinding(original) : emptyRustRconForm()),
     bindings,
     loading,
     error,

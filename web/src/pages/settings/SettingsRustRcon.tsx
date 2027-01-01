@@ -1,4 +1,6 @@
 import { ConfirmDialog } from '../../components/ConfirmDialog'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
+import { useConfirmDiscard } from '../../hooks/useConfirmDiscard'
 import { Icon } from '../../components/Icon'
 import { LoadErrorBanner } from '../../components/LoadErrorBanner'
 import { PageLoading } from '../../components/LoadingSpinner'
@@ -13,6 +15,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
     error,
     retryLoad,
     showForm,
+    dirty,
     editingId,
     form,
     setForm,
@@ -28,6 +31,10 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
     handleToggleEnabled,
     handleDelete,
   } = useRustRconBindings()
+  const confirmDiscard = useConfirmDiscard()
+  const cancelEdit = () => confirmDiscard({
+    action: resetForm, message: '取消编辑将丢失服务器绑定尚未保存的修改。',
+  })
 
   if (loading && bindings.length === 0 && !error) {
     return <PageLoading />
@@ -35,6 +42,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
 
   return (
     <div className="space-y-5">
+      <UnsavedChanges when={dirty} />
       <div className="card space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
           <div>
@@ -159,7 +167,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
             <h3 className="section-title">
               {editingId ? '编辑远控绑定' : '添加远控绑定'}
             </h3>
-            <button type="button" className="btn-secondary btn-compact" onClick={resetForm}>
+            <button type="button" className="btn-secondary btn-compact" disabled={saving} onClick={cancelEdit}>
               取消
             </button>
           </div>
@@ -277,7 +285,7 @@ export function SettingsRustRconPage({ embedded = false }: { embedded?: boolean 
             <button type="submit" className="btn-primary" disabled={saving}>
               {saving ? '保存中…' : editingId ? '保存更改' : '创建绑定'}
             </button>
-            <button type="button" className="btn-secondary" disabled={saving} onClick={resetForm}>
+            <button type="button" className="btn-secondary" disabled={saving} onClick={cancelEdit}>
               取消
             </button>
           </div>

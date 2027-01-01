@@ -73,3 +73,15 @@ export function targetTypeMeta(type: TargetType) {
     nameSource: 'B 站',
   }
 }
+
+function sameRecipients(current: string[], saved: string[]) {
+  if (current.length !== saved.length) return false
+  const ids = new Set(saved)
+  return current.every((id) => ids.has(id))
+}
+
+export function targetFormChanged(form: TargetFormState, saved: TargetFormState) {
+  return form.id !== saved.id || form.name !== saved.name ||
+    form.enabled !== saved.enabled || form.at_all !== saved.at_all ||
+    !sameRecipients(form.group_ids, saved.group_ids) || !sameRecipients(form.user_ids, saved.user_ids)
+}

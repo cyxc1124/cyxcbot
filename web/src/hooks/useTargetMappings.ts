@@ -26,6 +26,7 @@ import {
   emptyForm,
   formFromTarget,
   getTargetId,
+  targetFormChanged,
   targetTypeMeta,
   type SubscriptionTarget,
   type TargetFormState,
@@ -156,23 +157,42 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
         user_ids: form.user_ids,
       }
 
-      let saved: SubscriptionTarget
       if (type === 'dynamic') {
-        saved = editingTarget
-          ? await updateDynamicTarget(editingTarget, { uid: idValue, ...payload, name: form.name })
-          : await createDynamicTarget({ uid: idValue, ...payload })
+        if (editingTarget) {
+          await updateDynamicTarget(editingTarget, { uid: idValue, ...payload, name: form.name })
+          showToast('success', '订阅已更新')
+        } else {
+          const created = await createDynamicTarget({ uid: idValue, ...payload })
+          if (submittedVersion === editorVersion.current) setSelectedId(created.id)
+          showToast('success', '订阅已创建')
+        }
       } else if (type === 'x') {
-        saved = editingTarget
-          ? await updateXTarget(editingTarget, { username: idValue, ...payload, name: form.name })
-          : await createXTarget({ username: idValue, ...payload })
+        if (editingTarget) {
+          await updateXTarget(editingTarget, {
+            username: idValue,
+            ...payload,
+            name: form.name,
+          })
+          showToast('success', '订阅已更新')
+        } else {
+          const created = await createXTarget({ username: idValue, ...payload })
+          if (submittedVersion === editorVersion.current) setSelectedId(created.id)
+          showToast('success', '订阅已创建')
+        }
+      } else if (editingTarget) {
+        await updateLiveTarget(editingTarget, {
+          room_id: idValue,
+          ...payload,
+          name: form.name,
+        })
+        showToast('success', '订阅已更新')
       } else {
-        saved = editingTarget
-          ? await updateLiveTarget(editingTarget, { room_id: idValue, ...payload, name: form.name })
-          : await createLiveTarget({ room_id: idValue, ...payload })
+        const created = await createLiveTarget({ room_id: idValue, ...payload })
+        if (submittedVersion === editorVersion.current) setSelectedId(created.id)
+        showToast('success', '订阅已创建')
       }
 
-      showToast('success', editingTarget ? '订阅已更新' : '订阅已创建')
-      if (submittedVersion === editorVersion.current) selectTarget(saved)
+      if (submittedVersion === editorVersion.current) resetForm()
       await load()
       await notifyTargetsChanged()
     } catch (err) {
@@ -276,6 +296,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     selectedId,
     selectedTarget,
     showForm,
+    dirty: showForm && targetFormChanged(form, editingTarget ? formFromTarget(editingTarget, type) : emptyForm(type)),
     editingId: editingTarget?.id ?? null,
     form,
     setForm,

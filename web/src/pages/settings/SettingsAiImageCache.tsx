@@ -7,6 +7,7 @@ import { PageLoading } from '../../components/LoadingSpinner'
 import { Pagination } from '../../components/Pagination'
 import { useToast } from '../../contexts/ToastContext'
 import { useMountAsync } from '../../hooks/useMountAsync'
+import { useConfirmDiscard } from '../../hooks/useConfirmDiscard'
 import { formatApiError } from '../../utils/apiError'
 import { AiImageCacheCard } from './AiImageCacheCard'
 import { AiImageCacheSettingsCard } from './AiImageCacheSettingsCard'
@@ -15,6 +16,7 @@ const PAGE_SIZE = 20
 
 export function SettingsAiImageCachePage() {
   const { showToast } = useToast()
+  const confirmDiscard = useConfirmDiscard()
   // 保持以下 5 个 useState 顺序，与 SettingsAiImageCache.test.tsx 索引一致
   const [page, setPage] = useState(1)
   const [data, setData] = useState<AiImageCachePage | null>(null)
@@ -111,7 +113,16 @@ export function SettingsAiImageCachePage() {
       )}
 
       {total > 0 && (
-        <Pagination page={page} pageSize={PAGE_SIZE} total={total} onPageChange={setPage} />
+          <Pagination
+            page={page}
+            pageSize={PAGE_SIZE}
+            total={total}
+            onPageChange={(next) => confirmDiscard({
+              scope: 'cache-entry',
+              message: '翻页将丢失本页尚未保存的检测回复。',
+              action: () => setPage(next),
+            })}
+          />
       )}
 
       <ConfirmDialog

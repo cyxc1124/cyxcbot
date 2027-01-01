@@ -1,4 +1,4 @@
-import type { FormEvent } from 'react'
+import { useRef, type FormEvent } from 'react'
 import type { Friend, Group } from '../api/types'
 import { FriendSelector } from './FriendSelector'
 import { GroupSelector } from './GroupSelector'
@@ -35,6 +35,7 @@ export function TargetForm({
   onSubmit,
   onCancel,
 }: TargetFormProps) {
+  const originalName = useRef(form.name)
   return (
     <div className="space-y-5">
       <div className="border-b border-border pb-3">
@@ -53,11 +54,10 @@ export function TargetForm({
               disabled={saving}
               onChange={(e) => {
                 const id = e.target.value
-                setForm((f) => ({
-                  ...f,
-                  id,
-                  name: editingId && id.trim() !== editOriginalId ? '' : f.name,
-                }))
+                // 修改标识会清空显示名称，改回原标识时也要恢复配套的名称。
+                if (editingId && form.id.trim() === editOriginalId) originalName.current = form.name
+                const name = !editingId ? form.name : id.trim() === editOriginalId ? originalName.current : ''
+                setForm((f) => ({ ...f, id, name }))
               }}
               required
               placeholder={type === 'x' ? 'elonmusk' : '12345678'}
@@ -136,7 +136,7 @@ export function TargetForm({
           <button type="submit" className="btn-primary" disabled={saving}>
             {saving ? '保存中…' : '保存'}
           </button>
-          <button type="button" className="btn-secondary" onClick={onCancel}>
+          <button type="button" className="btn-secondary" disabled={saving} onClick={onCancel}>
             取消
           </button>
         </div>

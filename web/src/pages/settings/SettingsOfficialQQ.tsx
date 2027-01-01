@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { patchSettings } from '../../api/client'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { ChoiceCardGroup } from '../../components/ChoiceCardGroup'
@@ -77,6 +78,10 @@ export function SettingsOfficialQQPage() {
 
   return (
     <div className="space-y-5">
+      <UnsavedChanges when={
+        (appId.trim() !== '' && appId.trim() !== currentAppId) ||
+        secret.trim() !== '' || useWebsocket !== (settings?.official_qq?.use_websocket ?? false)
+      } />
       <div className="card space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
           <div>

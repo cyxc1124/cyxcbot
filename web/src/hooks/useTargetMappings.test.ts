@@ -105,3 +105,20 @@ it('selects the created subscription only while its form is still current', asyn
   await saving
   expect(Editor()).toMatchObject({ selectedId: a.id, showForm: false, saving: false })
 })
+
+it('keeps the draft and restores submission after a rejected write', async () => {
+  const replies = delaySaves()
+  Editor().openEdit(a)
+  Editor().setForm(form => ({ ...form, name: '草稿' }))
+  const first = submit()
+  await submit()
+  expect(replies).toHaveLength(1)
+  replies[0](Response.json({ detail: 'conflict' }, { status: 409 }))
+  await first
+  expect(Editor()).toMatchObject({ showForm: true, saving: false, dirty: true, form: { name: '草稿' } })
+  const retry = submit()
+  expect(replies).toHaveLength(2)
+  replies[1](Response.json({ ...a, name: '草稿' }))
+  await retry
+  expect(Editor()).toMatchObject({ selectedId: a.id, showForm: false, saving: false, dirty: false })
+})

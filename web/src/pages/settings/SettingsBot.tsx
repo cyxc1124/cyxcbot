@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { Link } from 'react-router-dom'
 import { patchSettings } from '../../api/client'
 import { useToast } from '../../contexts/ToastContext'
@@ -88,6 +89,10 @@ export function SettingsBotPage() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
+      <UnsavedChanges when={!!settings && (
+        superuserText !== formatQqInput(settings.nonebot_superusers) ||
+        statusCheckText !== formatQqInput(settings.status_check_allowed_qq)
+      )} />
       <div className="card space-y-4">
         <div className="border-b border-border pb-3">
           <div className="flex items-center gap-2">

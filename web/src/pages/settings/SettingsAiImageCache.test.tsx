@@ -17,6 +17,7 @@ vi.mock('../../api/client', async (importOriginal) => ({
   getAiImageCache: vi.fn(),
 }))
 vi.mock('../../hooks/useMountAsync', () => ({ useMountAsync: vi.fn() }))
+vi.mock('../../hooks/useConfirmDiscard', () => ({ useConfirmDiscard: () => vi.fn() }))
 vi.mock('./AiImageCacheCard', () => ({ AiImageCacheCard: () => null }))
 vi.mock('./AiImageCacheSettingsCard', () => ({ AiImageCacheSettingsCard: () => null }))
 const showToast = vi.fn()
