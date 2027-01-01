@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import logging.config
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from nonebot.log import LoguruHandler
@@ -347,14 +351,51 @@ def test_subscribers_on_different_loops_receive_worker_publication() -> None:
     assert entries[0].entry_id == entries[1].entry_id
 
 
-def test_install_log_broadcast_does_not_attach_uvicorn_handlers() -> None:
+def _isolated_check(name: str, tmp_path: Path) -> None:
+    # dictConfig also closes existing handlers. Restoring a list of handlers
+    # after the call would leave the test runner with closed handlers.
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            "import runpy,sys;sys.path.insert(0,sys.argv[1]);"
+            "runpy.run_path(sys.argv[2])[sys.argv[3]]()",
+            str(Path(__file__).resolve().parents[1]),
+            str(Path(__file__).resolve()),
+            name,
+        ],
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path)},
+        check=True,
+        timeout=30,
+    )
+
+
+def test_install_log_broadcast_does_not_attach_uvicorn_handlers(tmp_path):
+    _isolated_check("_check_broadcast_install", tmp_path)
+
+
+def test_bridge_uvicorn_loggers_after_default_config(tmp_path):
+    root = logging.getLogger()
+    handlers = list(root.handlers)
+    level = root.level
+    db_level = logging.getLogger("aiosqlite").getEffectiveLevel()
+    _isolated_check("_check_uvicorn_bridge", tmp_path)
+    assert root.handlers == handlers
+    assert root.level == level
+    assert logging.getLogger("aiosqlite").getEffectiveLevel() == db_level
+
+
+def _check_broadcast_install() -> None:
     """Web /logs should not use dedicated uvicorn stdlib handlers."""
     install_log_broadcast()
     for name in ("uvicorn", "uvicorn.error"):
         assert not logging.getLogger(name).handlers
 
 
-def test_bridge_uvicorn_loggers_after_default_config() -> None:
+def _check_uvicorn_bridge() -> None:
     """Uvicorn default config must be overridden so logs reach LoguruHandler."""
     root = logging.getLogger()
     root.handlers = [LoguruHandler()]
