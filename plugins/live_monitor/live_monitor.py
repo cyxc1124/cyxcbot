@@ -976,7 +976,7 @@ async def start_live_monitor():
 
         if live_monitor_instance is not None:
             if live_monitor_instance.is_running:
-                logger.warning("直播监控已在运行中")
+                logger.debug("直播监控已在运行中")
                 return
             live_monitor_instance = None
 
@@ -984,7 +984,7 @@ async def start_live_monitor():
 
         # 检查是否有配置的房间
         if not config.live_monitor_mapping:
-            logger.warning("未配置任何直播间监控，跳过启动")
+            logger.debug("未配置任何直播间监控，跳过启动")
             return
 
         group_count = sum(

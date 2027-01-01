@@ -29,6 +29,7 @@ from shared.adapter.outbound import (
     send_event_message,
 )
 from shared.adapter.qq_errors import LoggedQQApiError
+from shared.config.link_parser_policy import has_enabled_parser_session
 from shared.config.service import get_config_service
 from shared.config.shared_media import chmod_shared_media_file, ensure_shared_media_dir
 from shared.config.x_link_parser_policy import resolve_x_link_parser_policy
@@ -57,6 +58,22 @@ private_x_link_parser = on_message(priority=4, block=False)
 _PIPELINE_LIMIT = 2
 _PIPELINE_SEM = asyncio.Semaphore(_PIPELINE_LIMIT)
 _SEND_SEM = asyncio.Semaphore(1)
+
+
+_missing_bearer_reported = False
+
+
+def _check_bearer(config: Config) -> bool:
+    global _missing_bearer_reported
+    if config.x_api_bearer:
+        _missing_bearer_reported = False
+        return True
+    if not _missing_bearer_reported:
+        _missing_bearer_reported = True
+        logger.warning(
+            "X 链接解析：未配置 Bearer Token，跳过解析。请在「X → 账号与代理」配置"
+        )
+    return False
 
 
 async def _handle_x_link_message(bot: Bot, event: Event) -> None:
@@ -90,8 +107,7 @@ async def _handle_x_link_message(bot: Bot, event: Event) -> None:
     if not urls:
         return
 
-    if not config.x_api_bearer:
-        logger.warning("X 链接解析：未配置 Bearer Token，跳过")
+    if not _check_bearer(config):
         return
 
     logger.debug("X 链接解析：匹配链接 user={} count={}", user_id, len(urls))
@@ -221,6 +237,8 @@ async def handle_private_x_link(bot: Bot, event: Event):
 async def _on_config_reload(_snapshot) -> None:
     reload_config()
     config = get_config()
+    if config.x_api_bearer:
+        _check_bearer(config)
     logger.info(
         "X 链接解析: 配置已热重载, Bearer={}",
         "已配置" if config.x_api_bearer else "未配置",
@@ -240,7 +258,14 @@ driver = get_driver()
 @driver.on_startup
 async def _x_link_parser_startup() -> None:
     _register_config_reload()
+    snapshot = get_config_service().get_snapshot()
+    if not has_enabled_parser_session(
+        snapshot,
+        snapshot.x_link_parser_group_policies,
+        snapshot.x_link_parser_user_policies,
+    ):
+        logger.debug("X链接解析：没有启用的会话")
+        return
     config = get_config()
     logger.info("X 链接解析插件已就绪")
-    if not config.x_api_bearer:
-        logger.warning("X 链接解析: 未配置 Bearer Token；请在设置 → X 账号中配置")
+    _check_bearer(config)

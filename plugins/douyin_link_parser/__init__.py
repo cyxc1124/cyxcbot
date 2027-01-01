@@ -30,6 +30,7 @@ from shared.adapter.outbound import (
 )
 from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.douyin_link_parser_policy import resolve_douyin_link_parser_policy
+from shared.config.link_parser_policy import has_enabled_parser_session
 from shared.config.service import get_config_service
 from shared.config.shared_media import (
     chmod_shared_media_file,
@@ -262,6 +263,14 @@ driver = get_driver()
 @driver.on_startup
 async def _douyin_link_parser_startup() -> None:
     _register_config_reload()
+    snapshot = get_config_service().get_snapshot()
+    if not has_enabled_parser_session(
+        snapshot,
+        snapshot.douyin_link_parser_group_policies,
+        snapshot.douyin_link_parser_user_policies,
+    ):
+        logger.debug("抖音链接解析：没有启用的会话")
+        return
     config = get_config()
     logger.info("抖音链接解析插件已就绪")
     _note_cookie_status(config.douyin_cookie)
