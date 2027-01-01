@@ -82,6 +82,8 @@ class DouyinQrSession:
     poll_ticket: int = 0
     poll_active: bool = False
     resources: AsyncExitStack | None = None
+    expiry_task: asyncio.Task[None] | None = None
+    refreshing: int = 0
 
 
 _sessions: dict[str, DouyinQrSession] = {}
@@ -285,6 +287,9 @@ async def _close_session(session: DouyinQrSession) -> None:
     if session.closed:
         return
     session.closed = True
+    task, session.expiry_task = session.expiry_task, None
+    if task is not None and task is not asyncio.current_task():
+        task.cancel()
     if session.resources is not None:
         try:
             await session.resources.aclose()
@@ -301,6 +306,27 @@ async def _close_session(session: DouyinQrSession) -> None:
             await closer()
         except Exception:
             logger.opt(exception=True).debug("关闭抖音扫码会话失败")
+
+
+async def _expire_idle_session(session: DouyinQrSession) -> None:
+    """Reclaim even if the client never starts polling or explicitly cancels."""
+    sid = session.session_id
+    while True:
+        remaining = session.created_at + _SESSION_TTL_SECONDS - time.monotonic()
+        await asyncio.sleep(max(0, remaining))
+        async with _lock:
+            if _sessions.get(sid) is not session or session.closed:
+                return
+            now = time.monotonic()
+            if session.poll_active or session.refreshing:
+                session.created_at = now
+                continue
+            if now - session.created_at < _SESSION_TTL_SECONDS:
+                continue
+            _sessions.pop(sid)
+            _cancel_deferred_close(sid)
+        await _close_session(session)
+        return
 
 
 async def _cleanup_stale_sessions_locked() -> None:
@@ -391,6 +417,9 @@ async def start_qrcode_login() -> dict[str, str]:
                 raise DouyinQrcodeError("已有更新的扫码请求，请使用最新二维码")
             _sessions[session_id] = session
             session.resources = resources.pop_all()
+            session.expiry_task = asyncio.create_task(
+                _expire_idle_session(session), name=f"douyin-qr-expiry-{session_id[:8]}"
+            )
         logger.info("抖音扫码会话已创建 session_id={}", session_id[:8])
         return {"session_id": session_id, "image_base64": image_base64}
     except DouyinQrcodeError:
@@ -457,20 +486,22 @@ async def refresh_qrcode_login(session_id: str) -> dict[str, str]:
         if not session.closed and session.page is not None:
             # 认领会话：使 poll abort 触发的延迟关闭失效
             _bump_session_epoch(session)
+            session.created_at = time.monotonic()
             _cancel_deferred_close(sid)
     if session.closed or session.page is None:
         await close_qr_session(sid)
         raise DouyinQrcodeError("二维码会话已关闭，请重新获取")
 
-    # 等待被 abort 的 poll 退出，避免与 refresh 并发操作同一 Page
-    wait_deadline = time.monotonic() + 3
-    while session.poll_active and time.monotonic() < wait_deadline:
-        await asyncio.sleep(0.05)
-
     page = session.page
     claimed_epoch = session.epoch
+    session.refreshing += 1
     succeeded = False
     try:
+        # 等待被 abort 的 poll 退出，避免与 refresh 并发操作同一 Page
+        wait_deadline = time.monotonic() + 3
+        while session.poll_active and time.monotonic() < wait_deadline:
+            await asyncio.sleep(0.05)
+
         old_fp = await _qr_fingerprint(page)
         await _trigger_qr_refresh(page)
 
@@ -510,6 +541,7 @@ async def refresh_qrcode_login(session_id: str) -> dict[str, str]:
         logger.info("抖音扫码二维码已刷新 session_id={}", sid[:8])
         return {"session_id": sid, "image_base64": image_base64}
     finally:
+        session.refreshing -= 1
         if not succeeded:
             # refresh 失败/取消且客户端可能已断开：重新挂上延迟清理，避免 Chromium 常驻
             async with _lock:
@@ -539,6 +571,7 @@ async def poll_qrcode_login(
             poll_ticket = session.poll_ticket
             _cancel_deferred_close(sid)
             session.poll_active = True
+            session.created_at = time.monotonic()
     if session is None:
         raise DouyinQrcodeError("二维码会话不存在或已过期，请重新获取")
 

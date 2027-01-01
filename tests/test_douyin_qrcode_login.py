@@ -120,6 +120,56 @@ def qr_runtime(monkeypatch, isolated_qr_sessions):
     )
 
 
+async def test_unclaimed_qr_expires_without_another_request(qr_runtime, monkeypatch):
+    monkeypatch.setattr(qr_mod, "_SESSION_TTL_SECONDS", 0.03)
+    sid = (await qr_mod.start_qrcode_login())["session_id"]
+    session = qr_mod._sessions[sid]
+    await asyncio.wait_for(session.expiry_task, 2)
+    assert sid not in qr_mod._sessions
+    assert session.closed
+    qr_runtime.context.close.assert_awaited_once()
+    qr_runtime.playwright.stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("operation", ["refresh", "poll"])
+async def test_idle_expiry_respects_inflight_qr_operation(
+    qr_runtime, monkeypatch, operation
+):
+    monkeypatch.setattr(qr_mod, "_SESSION_TTL_SECONDS", 0.05)
+    sid = (await qr_mod.start_qrcode_login())["session_id"]
+    session = qr_mod._sessions[sid]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def block(*args):
+        started.set()
+        await release.wait()
+        return [{"name": "sessionid", "value": "ok"}]
+
+    if operation == "refresh":
+        monkeypatch.setattr(qr_mod, "_trigger_qr_refresh", block)
+        monkeypatch.setattr(
+            qr_mod, "_qr_fingerprint", AsyncMock(side_effect=["old", "new", "new"])
+        )
+        element = SimpleNamespace(screenshot=AsyncMock(return_value=b"refreshed"))
+        monkeypatch.setattr(qr_mod, "_find_qr_element", AsyncMock(return_value=element))
+        task = asyncio.create_task(refresh_qrcode_login(sid))
+    else:
+        session.page.url = qr_mod.DOUYIN_HOME
+        session.context.cookies = block
+        task = asyncio.create_task(poll_qrcode_login(sid))
+
+    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.sleep(0.1)
+    assert qr_mod._sessions[sid] is session and not session.closed
+    release.set()
+    await task
+    if operation == "refresh":
+        assert not session.closed
+        await asyncio.wait_for(session.expiry_task, 2)
+    assert sid not in qr_mod._sessions
+    qr_runtime.context.close.assert_awaited_once()
+
+
 async def test_start_and_close_qr_releases_private_browser_and_driver(qr_runtime):
     result = await qr_mod.start_qrcode_login()
     assert result["image_base64"] == "cG5n"

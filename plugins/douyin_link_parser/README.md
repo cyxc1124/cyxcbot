@@ -36,4 +36,6 @@
 
 ## 实现
 
+二维码创建后独立计时，空闲 3 分钟自动释放浏览器。刷新和轮询期间会保留会话，主动取消可提前释放。
+
 下载链路见 `utils/douyin_api/`（视频路径自 douyin-downloader；图集/Live 判定对齐 douyin_parse）。
