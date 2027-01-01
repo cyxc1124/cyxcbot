@@ -44,6 +44,8 @@ function baseSettings(commandAliases: Settings['command_aliases']): Settings {
     },
     status_check_allowed_qq: [],
     nonebot_superusers: [],
+    status_check_allowed_qq_revision: 0,
+    nonebot_superusers_revision: 0,
     command_aliases: commandAliases,
     command_extra_prefixes: [],
     command_prefixes: [],

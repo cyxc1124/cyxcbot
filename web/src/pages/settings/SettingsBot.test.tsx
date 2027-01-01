@@ -2,7 +2,7 @@ import { useState, type FormEvent, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Settings } from '../../api/types'
-import { patchSettings } from '../../api/client'
+import { ApiClientError, patchSettings } from '../../api/client'
 import { SettingsBotPage } from './SettingsBot'
 import { SettingsAdvancedPage } from './SettingsAdvanced'
 import { useSettingsForm } from './SettingsContext'
@@ -11,7 +11,10 @@ vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
   useState: vi.fn(),
 }))
-vi.mock('../../api/client', () => ({ patchSettings: vi.fn() }))
+vi.mock('../../api/client', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/client')>(),
+  patchSettings: vi.fn(),
+}))
 vi.mock('react-router-dom', () => ({
   Link: ({ to, children }: { to: string; children: ReactNode }) => <a href={to}>{children}</a>,
 }))
@@ -24,6 +27,8 @@ vi.mock('../../contexts/ToastContext', () => ({
 const savedSettings = {
   nonebot_superusers: ['12345678', 'official_user_id'],
   status_check_allowed_qq: ['87654321'],
+  nonebot_superusers_revision: 3,
+  status_check_allowed_qq_revision: 5,
   link_parser_shared_media_dir: '/root/.config/QQ/tmp',
 } as Settings
 
@@ -98,6 +103,7 @@ describe('SettingsBotPage drafts', () => {
 
     expect(patchSettings).toHaveBeenCalledWith({
       nonebot_superusers: [...savedSettings.nonebot_superusers, '10001'],
+      nonebot_superusers_revision: 3,
     })
   })
 
@@ -107,8 +113,35 @@ describe('SettingsBotPage drafts', () => {
     state[1] = '  12345678,official_user_id  '
     state[2] = ''
     await renderPage(savedSettings).props.onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent)
-    expect(patchSettings).toHaveBeenCalledExactlyOnceWith({ status_check_allowed_qq: [] })
+    expect(patchSettings).toHaveBeenCalledExactlyOnceWith({
+      status_check_allowed_qq: [],
+      status_check_allowed_qq_revision: 5,
+    })
     expect(vi.mocked(useSettingsForm).mock.results.at(-1)?.value.load).not.toHaveBeenCalled()
+  })
+
+  it('keeps both drafts after a conflict and does not retry the stale patch', async () => {
+    vi.mocked(patchSettings).mockRejectedValueOnce(new ApiClientError('权限名单已变化', 409))
+    renderPage(savedSettings)
+    state[1] = '12345678'
+    state[2] = '10002'
+    const event = { preventDefault: vi.fn() } as unknown as FormEvent
+    await renderPage(savedSettings).props.onSubmit(event)
+    const page = renderPage(savedSettings)
+    const html = renderToStaticMarkup(page)
+    expect(html).toContain('已保留草稿')
+    expect(html).toContain('重新读取名单')
+    expect(html).toContain('>12345678</textarea>')
+    expect(html).toContain('>10002</textarea>')
+    await page.props.onSubmit(event)
+    expect(patchSettings).toHaveBeenCalledExactlyOnceWith({
+      nonebot_superusers: ['12345678'], nonebot_superusers_revision: 3,
+      status_check_allowed_qq: ['10002'], status_check_allowed_qq_revision: 5,
+    })
+    const updated = { ...savedSettings, nonebot_superusers: [], nonebot_superusers_revision: 4 }
+    const fresh = renderToStaticMarkup(renderPage(updated))
+    expect(fresh).not.toContain('已保留草稿')
+    expectSavedFields(fresh, updated)
   })
 
   it.each([null, savedSettings])('synchronizes drafts when settings refresh from %s', (initial) => {

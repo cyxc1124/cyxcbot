@@ -22,7 +22,7 @@ from admin.services.push.settings import get_push_settings, update_push_settings
 from shared.adapter.ids import is_qq_user_id
 from shared.config.message_templates import MESSAGE_TEMPLATE_KEYS
 from shared.config.proxies import FEATURE_PROXY_KEYS
-from shared.config.service import get_config_service
+from shared.config.service import PermissionListConflict, get_config_service
 from shared.security.crypto import encrypt_value
 
 router = APIRouter(
@@ -129,6 +129,7 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
         proxy_id = getattr(body, key)
         if proxy_id is not None:
             updates[key] = proxy_id.strip()
+    permission_revisions = {}
     for key in ("status_check_allowed_qq", "nonebot_superusers"):
         values = getattr(body, key)
         if values is not None:
@@ -140,6 +141,7 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
                     status_code=400, detail="用户 ID 须为 QQ 号或 8–64 位官方 openid"
                 )
             updates[key] = json.dumps(cleaned, ensure_ascii=False)
+            permission_revisions[key] = getattr(body, f"{key}_revision")
     # 保留嵌套字段的缺省与显式取值之别，合并留到写事务取得最新配置之后。
     command_patch = body.model_dump(
         include={"command_aliases", "command_extra_prefixes"},
@@ -172,8 +174,13 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
     if updates or command_patch:
         try:
             await svc.set_settings_with_proxy_check(
-                updates, command_patch=command_patch
+                updates,
+                command_patch=command_patch,
+                permission_revisions=permission_revisions,
             )
+        except PermissionListConflict:
+            await svc.reload()
+            raise HTTPException(409, "权限名单已变化，请重新读取后核对") from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         await svc.reload()

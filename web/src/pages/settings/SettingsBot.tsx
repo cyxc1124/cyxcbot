@@ -1,8 +1,9 @@
+import { ConfirmButton } from '../../components/ConfirmButton'
 import { SaveActions } from '../../components/SaveActions'
 import { useState, type FormEvent } from 'react'
 import { UnsavedChanges } from '../../components/UnsavedChanges'
 import { Link } from 'react-router-dom'
-import { patchSettings } from '../../api/client'
+import { ApiClientError, patchSettings } from '../../api/client'
 import { useToast } from '../../contexts/ToastContext'
 import { formatApiError } from '../../utils/apiError'
 import { useSettingsForm } from './SettingsContext'
@@ -34,7 +35,7 @@ function validateQqList(list: string[]): string[] | null {
 
 export function SettingsBotPage() {
   const { showToast } = useToast()
-  const { settings, setSettings, formDisabled } = useSettingsForm()
+  const { settings, setSettings, formDisabled, load } = useSettingsForm()
   const [saving, setSaving] = useState(false)
   const [superuserText, setSuperuserText] = useState(() =>
     formatQqInput(settings?.nonebot_superusers ?? []),
@@ -43,16 +44,19 @@ export function SettingsBotPage() {
     formatQqInput(settings?.status_check_allowed_qq ?? []),
   )
   const [syncedSettings, setSyncedSettings] = useState(settings)
+  const [saveError, setSaveError] = useState('')
+  const [conflict, setConflict] = useState(false)
 
   if (settings !== syncedSettings) {
     setSyncedSettings(settings)
     if (settings) {
+      setConflict(false)
+      setSaveError('')
       setSuperuserText(formatQqInput(settings.nonebot_superusers))
       setStatusCheckText(formatQqInput(settings.status_check_allowed_qq))
     }
   }
 
-  const [saveError, setSaveError] = useState('')
   const superusers = parseQqInput(superuserText)
   const statusCheck = parseQqInput(statusCheckText)
   const superusersChanged = formatQqInput(superusers) !== formatQqInput(settings?.nonebot_superusers ?? [])
@@ -66,7 +70,7 @@ export function SettingsBotPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!dirty || saving || formDisabled) return
+    if (!settings || !dirty || saving || formDisabled || conflict) return
     const invalidSuper = superusersChanged && validateQqList(superusers)
     const invalidStatus = statusChanged && validateQqList(statusCheck)
     if (invalidSuper) {
@@ -82,15 +86,26 @@ export function SettingsBotPage() {
     setSaving(true)
     try {
       const updated = await patchSettings({
-        ...(superusersChanged && { nonebot_superusers: superusers }),
-        ...(statusChanged && { status_check_allowed_qq: statusCheck }),
+        ...(superusersChanged && {
+          nonebot_superusers: superusers,
+          nonebot_superusers_revision: settings.nonebot_superusers_revision,
+        }),
+        ...(statusChanged && {
+          status_check_allowed_qq: statusCheck,
+          status_check_allowed_qq_revision: settings.status_check_allowed_qq_revision,
+        }),
       })
       setSettings(updated)
       setSuperuserText(formatQqInput(updated.nonebot_superusers))
       setStatusCheckText(formatQqInput(updated.status_check_allowed_qq))
       showToast('success', '权限设置已保存')
     } catch (err) {
-      setSaveError(formatApiError(err, '保存失败'))
+      if (err instanceof ApiClientError && err.status === 409) {
+        setConflict(true)
+        setSaveError('权限名单已变化，本次修改未保存。已保留草稿，请先复制需要保留的内容，再重新读取名单。')
+      } else {
+        setSaveError(formatApiError(err, '保存失败'))
+      }
     } finally {
       setSaving(false)
     }
@@ -172,8 +187,27 @@ export function SettingsBotPage() {
           <Link to="/friends?tab=status" className="link-inline ml-1">好友权限</Link>
         </p>
       </div>
-      <SaveActions sticky dirty={dirty} busy={saving || formDisabled} error={saveError} onDiscard={discard}>
-        <button type="submit" className="settings-save" disabled={saving || formDisabled || !dirty}>
+      <SaveActions sticky dirty={dirty} busy={saving || formDisabled} error={saveError} onDiscard={conflict ? undefined : discard}>
+        {conflict && (
+          <ConfirmButton
+            className="btn-secondary"
+            disabled={saving || formDisabled}
+            dialogTitle="重新读取权限名单"
+            message="读取成功后，两份名单的草稿都会被最新内容替换。"
+            confirmLabel="放弃草稿并重新读取"
+            onConfirm={async () => {
+              setSaving(true)
+              try {
+                await load()
+              } finally {
+                setSaving(false)
+              }
+            }}
+          >
+            重新读取名单
+          </ConfirmButton>
+        )}
+        <button type="submit" className="settings-save" disabled={saving || formDisabled || !dirty || conflict}>
           {saving ? '保存中…' : '保存权限'}
         </button>
       </SaveActions>
