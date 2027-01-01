@@ -87,3 +87,58 @@ it('reports a rejected check without requesting a status refresh', async () => {
   expect(hooks.toast.mock.calls).toEqual([['error', '检查请求被拒绝']])
   expect(getStatus).not.toHaveBeenCalled()
 })
+
+it.each(['before', 'after'])('drops stale check receipts when the old read fails %s another check is rejected', async timing => {
+  let fail!: (error: Error) => void
+  const getStatus = vi.fn()
+    .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    .mockRejectedValueOnce(new Error('重试超时'))
+    .mockResolvedValue({ poll_schedule: { target_count: 1 } })
+  const check = vi.fn()
+    .mockResolvedValueOnce({ success: true, message: '上轮检查成功' })
+    .mockRejectedValueOnce(new Error('新检查被拒绝'))
+  function Actions() {
+    hooks.beginRender()
+    return useMonitorActions(getStatus, check)
+  }
+
+  const first = Actions().onCheck()
+  await vi.waitFor(() => expect(getStatus).toHaveBeenCalledOnce())
+  if (timing === 'before') {
+    fail(new Error('状态超时'))
+    await first
+    expect(Actions().statusError).toContain('上轮检查成功')
+  }
+  await Actions().onCheck()
+  expect(hooks.toast).toHaveBeenLastCalledWith('error', '新检查被拒绝')
+  if (timing === 'after') {
+    fail(new Error('状态超时'))
+    await first
+  }
+  expect(Actions().statusError).toBe('监控状态加载失败。状态超时')
+  Actions().retryStatus!()
+  await vi.waitFor(() => expect(Actions().statusError).toBe('监控状态加载失败。重试超时'))
+  Actions().retryStatus!()
+  await vi.waitFor(() => expect(Actions().statusError).toBe(''))
+  expect(getStatus).toHaveBeenCalledTimes(3)
+  expect(check).toHaveBeenCalledTimes(2)
+})
+
+it('keeps a subscription receipt across a rejected check and status retry', async () => {
+  const getStatus = vi.fn()
+    .mockRejectedValueOnce(new Error('状态超时'))
+    .mockRejectedValueOnce(new Error('重试超时'))
+  const check = vi.fn().mockRejectedValue(new Error('新检查被拒绝'))
+  function Actions() {
+    hooks.beginRender()
+    return useMonitorActions(getStatus, check)
+  }
+
+  await Actions().onTargetsChanged('订阅已更新')
+  await Actions().onCheck()
+  expect(Actions().statusError).toBe('订阅已更新，监控状态刷新失败。状态超时')
+  Actions().retryStatus!()
+  await vi.waitFor(() => expect(Actions().statusError).toBe('订阅已更新，监控状态刷新失败。重试超时'))
+  expect(getStatus).toHaveBeenCalledTimes(2)
+  expect(check).toHaveBeenCalledOnce()
+})
