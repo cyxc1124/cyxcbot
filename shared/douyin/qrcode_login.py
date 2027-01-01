@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import os
 import time
 import uuid
 from contextlib import AsyncExitStack
@@ -113,28 +112,6 @@ def is_logged_in_url(url: str) -> bool:
     if "douyin.com" not in lower:
         return False
     return not any(token in lower for token in ("passport", "/login", "/auth"))
-
-
-def _clear_proxy_env() -> dict[str, str]:
-    """Temporarily clear proxy env for Playwright; return removed pairs."""
-    removed: dict[str, str] = {}
-    for key in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "SOCKS_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "socks_proxy",
-    ):
-        if key in os.environ:
-            removed[key] = os.environ.pop(key)
-    return removed
-
-
-def _restore_proxy_env(removed: dict[str, str]) -> None:
-    os.environ.update(removed)
 
 
 async def _open_login_panel(page: Page) -> None:
@@ -355,7 +332,6 @@ async def start_qrcode_login() -> dict[str, str]:
             "再运行 python scripts/playwright_install.py install --no-shell chromium"
         )
 
-    removed_proxy = _clear_proxy_env()
     resources = AsyncExitStack()
     try:
         async with _lock:
@@ -378,6 +354,7 @@ async def start_qrcode_login() -> dict[str, str]:
             headless=True,
             args=[
                 "--disable-blink-features=AutomationControlled",
+                "--no-proxy-server",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
             ],
@@ -438,8 +415,6 @@ async def start_qrcode_login() -> dict[str, str]:
             await resources.aclose()
         except Exception:
             logger.opt(exception=True).debug("关闭抖音扫码启动资源失败")
-        finally:
-            _restore_proxy_env(removed_proxy)
 
 
 async def _qr_fingerprint(page: Page) -> str | None:
