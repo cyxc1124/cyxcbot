@@ -10,6 +10,8 @@
 
 repair 在**核心表已存在、但 `alembic_version` 空或缺失**时，根据现有表结构推断并回填一次 revision。非空的健康版本号一律保留。SQLite 升级到 `6cf18ad7e0f9` 时中断，可能留下无法直接重试的建表结果，恢复条件见下文。它按数据库 URL 尝试已安装的同步/异步驱动：`postgresql+asyncpg` 优先 async、再回退 `psycopg`；SQLite 固定用内置 pysqlite。缺驱动时跳过 repair，不阻断启动。
 
+同步和异步驱动都只在事务提交成功后记录版本回填或调度迁移补齐结果。提交失败时不会宣告修复成功。修复发生在日志文件和 Web 广播启用之前，排查时请查看启动终端或容器日志。
+
 ## 新增结构迁移
 
 `infer_alembic_revision()` 的推断基础上限是切换前的 head（`g7h8i9j0k1l2`）：sync 模式切换前的漂移库只会止步于该版本。但若部署被回滚到仍带 `alembic_startup_check=False` 的旧版本并启动过一次，之后新增迁移引入的列/表（如 h8 的 `dynamic_enabled` 列）可能仍留在数据库中，而 `alembic_version` 被再次清空。

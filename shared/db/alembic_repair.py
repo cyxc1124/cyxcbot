@@ -294,7 +294,8 @@ def _resume_dispatch(conn: Connection, probe: SchemaProbe, *, stamped: bool) -> 
         migration._restore_decisions(conn, DECISIONS)
 
 
-def _run_repair_on_connection(conn: Connection) -> None:
+def _run_repair_on_connection(conn: Connection) -> str | None:
+    """在调用方的事务中执行修复，只返回提交成功后应记录的消息。"""
     inspector = inspect(conn)
     probe = _InspectorProbe(inspector)
     if not probe.table_exists("shared_db_user"):
@@ -333,10 +334,9 @@ def _run_repair_on_connection(conn: Connection) -> None:
                 "WHERE version_num='c8b41d3a070e'"
             )
         )
-        logger.warning(
+        return (
             "已补齐 SQLite 中断的推送调度迁移 6cf18ad7e0f9，后续由 Alembic upgrade 继续"
         )
-        return
 
     inferred = infer_alembic_revision(probe)
     if conn.dialect.name == "sqlite" and inferred in ("e1f2g3h4i5j6", "f2g3h4i5j6k7"):
@@ -357,10 +357,9 @@ def _run_repair_on_connection(conn: Connection) -> None:
         text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
         {"revision": inferred},
     )
-    logger.warning(
-        "检测到 sync 模式遗留（表已存在但 alembic_version 为空），已标记为 {}，"
-        "后续由 Alembic upgrade 补齐差异",
-        inferred,
+    return (
+        f"检测到 sync 模式遗留（表已存在但 alembic_version 为空），已标记为 {inferred}，"
+        "后续由 Alembic upgrade 补齐差异"
     )
 
 
@@ -371,7 +370,9 @@ def _repair_sync(url: str, before_repair: Callable[[Connection], None] | None) -
         with engine.begin() as conn:
             if before_repair:
                 before_repair(conn)
-            _run_repair_on_connection(conn)
+            message = _run_repair_on_connection(conn)
+        if message:
+            logger.warning("{}", message)
     finally:
         if engine is not None:
             engine.dispose()
@@ -386,7 +387,9 @@ async def _repair_async(
         async with engine.begin() as conn:
             if before_repair:
                 await conn.run_sync(before_repair)
-            await conn.run_sync(_run_repair_on_connection)
+            message = await conn.run_sync(_run_repair_on_connection)
+        if message:
+            logger.warning("{}", message)
     finally:
         if engine is not None:
             await engine.dispose()

@@ -50,6 +50,8 @@ SQLALCHEMY_DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/cyxcbo
 
 默认依赖内置 SQLite 支持；使用 PostgreSQL 时需另外安装连接串指定的驱动。数据库在 `bot.py` 启动时通过 Alembic `upgrade` 应用迁移，升级前请备份数据库；不要用启动机器人来做无副作用的配置检查。
 
+启动时若需回填 Alembic 版本或补齐中断的调度迁移，程序会在事务提交成功后才记录修复结果。此时文件和 Web 日志可能还未启用，排查时请查看启动终端或容器日志。
+
 SQLite 首次创建推送队列表时若升级中断，下次启动会核对已有结构并补建缺失的表和索引。若报告结构冲突，请保留数据库备份并按[迁移说明](https://github.com/cyxc1124/cyxcbot/blob/main/shared/db/README.md)核对报错对象，勿直接删表或修改版本号。
 
 ## 日志
