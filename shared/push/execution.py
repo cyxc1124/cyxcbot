@@ -70,6 +70,8 @@ if TYPE_CHECKING:
     from .dispatcher import PushDispatcher, _ActiveBatchState, _HandlerRegistration
 
 
+# None 仍要求复核订阅，异常失败时则不再触发额外的逐目标查询。
+_PREPARATION_FAILED = sentinel("_PREPARATION_FAILED")
 _prepare_check: ContextVar[Callable[[], bool] | None] = ContextVar(
     "push_prepare_check", default=None
 )
@@ -153,7 +155,8 @@ class BatchExecution:
         self.prepared: dict[
             int,
             tuple[
-                _HandlerRegistration | None, asyncio.Task[PreparedPushMessage | None]
+                _HandlerRegistration | None,
+                asyncio.Task[PreparedPushMessage | None | _PREPARATION_FAILED],
             ],
         ] = {}
         self.remaining: dict[int, int] = defaultdict(int)
@@ -560,8 +563,13 @@ class BatchExecution:
             try:
                 async with asyncio.timeout(_SOURCE_CHECK_TIMEOUT):
                     validation = await handler.validate_before_release(item)
-            except Exception:
-                logger.opt(exception=True).warning("无法核实推送消息 {}", item.id)
+            except Exception as exc:
+                logger.warning(
+                    "推送批次 {} 消息 {} 来源复核失败（{}）",
+                    self.batch_id,
+                    item.id,
+                    type(exc).__name__,
+                )
                 return ReleaseValidationResult("unverifiable", "当前状态无法核实")
             # A waiter can lose its channel in the same loop turn as the result.
             # Persist once from the shared check, even if all waiters leave.
@@ -716,8 +724,24 @@ class BatchExecution:
         finally:
             changed.set()
 
-    async def _prepare(self, item, registration):
+    async def _prepare_once(self, item, registration):
+        try:
+            return await self._prepare(item, registration)
+        except DispatchAbortedError, _HandlerChanged:
+            # 中止和处理器变更仍由每个接收目标按原计划结算。
+            raise
+        except Exception as exc:
+            logger.warning(
+                "推送批次 {} 消息 {} 共享准备失败，剩余 {} 个目标（{}）",
+                self.batch_id,
+                item.id,
+                self.remaining[item.id],
+                type(exc).__name__,
+            )
+            self.reasons[item.id].append("执行失败，等待重新确认")
+            return _PREPARATION_FAILED
 
+    async def _prepare(self, item, registration):
         # Last-waiter cancellation must let a local SQLite write finish before
         # the same batch tries to take the writer lock for settlement.
         if not await finish_handoff(
@@ -781,8 +805,14 @@ class BatchExecution:
             except asyncio.CancelledError:
                 self.aborted.add(item.id)
                 raise
-            except Exception:
-                logger.opt(exception=True).warning("推送消息 {} 暂时无法处理", item.id)
+            except Exception as exc:
+                logger.warning(
+                    "推送批次 {} 消息 {} 目标 {} 暂时无法处理（{}）",
+                    self.batch_id,
+                    item.id,
+                    target.id,
+                    type(exc).__name__,
+                )
                 self.reasons[item.id].append("执行失败，等待重新确认")
             finally:
                 self.remaining[item.id] -= 1
@@ -809,11 +839,13 @@ class BatchExecution:
             registration = self._registrations.get(item.source_plugin)
             self.prepared[item.id] = (
                 registration,
-                asyncio.create_task(self._prepare(item, registration)),
+                asyncio.create_task(self._prepare_once(item, registration)),
             )
         registration, task = self.prepared[item.id]
         try:
             prepared = await self._await_shared(task, target)
+            if prepared is _PREPARATION_FAILED:
+                return
             self._require_handler(item, registration)
             return await self._deliver_prepared(item, target, registration, prepared)
         except _HandlerChanged as exc:
