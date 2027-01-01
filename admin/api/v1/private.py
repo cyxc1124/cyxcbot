@@ -21,6 +21,7 @@ from admin.schemas.status_check import (
 )
 from admin.services.message_policy import (
     ensure_message_policy_edit_allowed,
+    save_message_access,
     visible_message_policy_rows,
 )
 from admin.services.onebot_bridge import (
@@ -63,6 +64,7 @@ async def get_message_policy(_: AdminUser):
     users, fetch_status = await get_friend_list_with_availability()
     available = _friend_list_available(fetch_status)
     return PrivateMessagePolicyResponse(
+        revision=snap.message_private_revision,
         restrict=snap.message_private_restrict,
         enabled_user_ids=snap.message_enabled_user_ids,
         users=[
@@ -95,18 +97,21 @@ async def update_message_policy(
         restrict=body.restrict,
         enabled_ids=enabled_ids,
     )
-    await svc.set_settings(
+    await save_message_access(
+        svc,
+        "private",
+        body.revision,
         {
             "message_private_restrict": str(body.restrict).lower(),
             "message_enabled_user_ids": json.dumps(enabled_ids, ensure_ascii=False),
-        }
+        },
     )
-    await svc.reload()
     invalidate_user_list_cache()
 
     snap = svc.get_snapshot()
     users, fetch_status = await get_friend_list_with_availability()
     return PrivateMessagePolicyResponse(
+        revision=snap.message_private_revision,
         restrict=snap.message_private_restrict,
         enabled_user_ids=snap.message_enabled_user_ids,
         users=[

@@ -4,7 +4,7 @@ import { useSearchParams } from 'react-router-dom'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../hooks/useMountAsync'
 import { createRetryHandler } from '../utils/retryLoad'
-import { getMessagePolicy, updateMessagePolicy } from '../api/client'
+import { ApiClientError, getMessagePolicy, updateMessagePolicy } from '../api/client'
 import type { Group, OneBotListStatus } from '../api/types'
 import { resolveOneBotListStatus } from '../utils/rosterStatus'
 import { MessagePolicyActions } from '../components/MessagePolicyActions'
@@ -46,6 +46,7 @@ export function GroupsPage() {
   const requestedTab = searchParams.get('tab') ?? 'message'
   const tab = Object.hasOwn(tabLabels, requestedTab) ? requestedTab as GroupsTab : 'message'
   const [groups, setGroups] = useState<Group[]>([])
+  const [revision, setRevision] = useState(0)
   const [restrict, setRestrict] = useState(true)
   const [enabledIds, setEnabledIds] = useState<string[]>([])
   const [loading, setLoading] = useLoadingOnKeyChange(tab)
@@ -61,6 +62,7 @@ export function GroupsPage() {
     try {
       const data = await getMessagePolicy()
       setGroups(data.groups)
+      setRevision(data.revision)
       setRestrict(data.restrict)
       setEnabledIds(data.enabled_group_ids)
       setGroupListAvailable(data.group_list_available)
@@ -87,6 +89,12 @@ export function GroupsPage() {
     )
   }, [groups, query])
 
+  const reportWriteError = (err: unknown) => {
+    const message = formatApiError(err, '保存失败')
+    if (err instanceof ApiClientError && err.status === 409) setError(message)
+    showToast('error', message)
+  }
+
   const handleToggle = async (groupId: string, enabled: boolean) => {
     const nextPolicy = computePolicyAfterToggle(
       groupId,
@@ -108,7 +116,8 @@ export function GroupsPage() {
     setTogglingId(groupId)
 
     try {
-      const updated = await updateMessagePolicy(next)
+      const updated = await updateMessagePolicy({ ...next, revision })
+      setRevision(updated.revision)
       setGroups(updated.groups)
       setRestrict(updated.restrict)
       setEnabledIds(updated.enabled_group_ids)
@@ -117,7 +126,7 @@ export function GroupsPage() {
     } catch (err) {
       setRestrict(prevRestrict)
       setEnabledIds(prevEnabledIds)
-      showToast('error', err instanceof Error ? err.message : '保存失败')
+      reportWriteError(err)
       return false
     } finally {
       setTogglingId(null)
@@ -142,7 +151,8 @@ export function GroupsPage() {
     setTogglingId('__all__')
 
     try {
-      const updated = await updateMessagePolicy(next)
+      const updated = await updateMessagePolicy({ ...next, revision })
+      setRevision(updated.revision)
       setGroups(updated.groups)
       setRestrict(updated.restrict)
       setEnabledIds(updated.enabled_group_ids)
@@ -153,7 +163,7 @@ export function GroupsPage() {
     } catch (err) {
       setRestrict(prevRestrict)
       setEnabledIds(prevEnabledIds)
-      showToast('error', err instanceof Error ? err.message : '保存失败')
+      reportWriteError(err)
     } finally {
       setTogglingId(null)
     }
@@ -161,7 +171,7 @@ export function GroupsPage() {
 
   if (tab === 'message' && loading && groups.length === 0 && !error) return <PageLoading />
 
-  const busy = loading || togglingId !== null
+  const busy = loading || !!error || togglingId !== null
   const policyEditable = groupListAvailable
 
   return (
@@ -206,7 +216,7 @@ export function GroupsPage() {
               {restrict ? '可单独调整下方已发现的官方群，允许名单中其他会话保持不变。' : '当前为全部启用模式，官方消息已允许处理。'}
             </p>
           )}
-          {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
+          {error && <LoadErrorBanner message={error} onRetry={loading ? undefined : retryLoad} />}
 
           {groups.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-3">

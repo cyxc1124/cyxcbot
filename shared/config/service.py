@@ -88,7 +88,7 @@ from shared.config.shared_media import (
     default_shared_media_dir,
     resolve_shared_media_dir,
 )
-from shared.config.types import AppConfigSnapshot
+from shared.config.types import AppConfigSnapshot, MessagePolicyConflict
 from shared.config.x_link_parser_policy import (
     XLinkParserGroupPolicyRecord,
     XLinkParserUserPolicyRecord,
@@ -141,8 +141,10 @@ SETTING_KEYS = {
     "bilibili_accounts_encrypted": ("", str),
     "douyin_cookie_encrypted": ("", str),
     "message_group_restrict": ("true", bool),
+    "message_group_revision": ("0", int),
     "message_enabled_group_ids": ("[]", "json_list"),
     "message_private_restrict": ("true", bool),
+    "message_private_revision": ("0", int),
     "message_enabled_user_ids": ("[]", "json_list"),
     "status_check_group_restrict": ("true", bool),
     "status_check_group_revision": ("0", int),
@@ -444,8 +446,10 @@ class ConfigService:
             douyin_cookie=douyin_cookie,
             douyin_cookie_set=bool(douyin_cookie_encrypted),
             message_group_restrict=settings.get("message_group_restrict", True),
+            message_group_revision=settings.get("message_group_revision", 0),
             message_enabled_group_ids=settings.get("message_enabled_group_ids", []),
             message_private_restrict=settings.get("message_private_restrict", True),
+            message_private_revision=settings.get("message_private_revision", 0),
             message_enabled_user_ids=settings.get("message_enabled_user_ids", []),
             status_check_group_restrict=settings.get(
                 "status_check_group_restrict", True
@@ -734,6 +738,7 @@ class ConfigService:
         *,
         push_command: PolicyCommand | None = None,
         status_revision: tuple[Literal["group", "private"], int] | None = None,
+        message_revision: tuple[Literal["group", "private"], int] | None = None,
     ) -> tuple[dict, bool] | None:
         decision = None
         if push_command and (not values or values.keys() - set(policy.FIELDS)):
@@ -758,13 +763,18 @@ class ConfigService:
             return None
         async with get_session() as session:
             async with session.begin():
-                if status_revision is not None:
-                    scope, expected = status_revision
-                    key = f"status_check_{scope}_revision"
+                for prefix, version, conflict in (
+                    ("message", message_revision, MessagePolicyConflict),
+                    ("status_check", status_revision, StatusPolicyConflict),
+                ):
+                    if version is None:
+                        continue
+                    scope, expected = version
+                    key = f"{prefix}_{scope}_revision"
                     await lock_setting(session, key, "0")
                     revision = await session.get(SystemSetting, key)
                     if revision is None or revision.value != str(expected):
-                        raise StatusPolicyConflict
+                        raise conflict
                     revision.value = str(expected + 1)
                 # 群与好友共用显示项。按固定顺序补齐并锁定缺省行，防止首次并发保存争用主键。
                 for key in sorted(values):
@@ -980,6 +990,8 @@ class ConfigService:
                     result[key] = max(0, min(MAX_RUST_PLAYER_POINTS, parsed))
                 elif key in (
                     "rust_checkin_rcon_binding_id",
+                    "message_group_revision",
+                    "message_private_revision",
                     "status_check_group_revision",
                     "status_check_private_revision",
                 ):

@@ -4,7 +4,7 @@ import { useSearchParams } from 'react-router-dom'
 import { useLoadingOnKeyChange } from '../hooks/useLoadingOnKeyChange'
 import { useMountAsync } from '../hooks/useMountAsync'
 import { createRetryHandler } from '../utils/retryLoad'
-import { getPrivateMessagePolicy, updatePrivateMessagePolicy } from '../api/client'
+import { ApiClientError, getPrivateMessagePolicy, updatePrivateMessagePolicy } from '../api/client'
 import type { Friend, OneBotListStatus } from '../api/types'
 import { resolveOneBotListStatus } from '../utils/rosterStatus'
 import { MessagePolicyActions } from '../components/MessagePolicyActions'
@@ -44,6 +44,7 @@ export function PrivatePage() {
   const requestedTab = searchParams.get('tab') ?? 'message'
   const tab = Object.hasOwn(tabLabels, requestedTab) ? requestedTab as PrivateTab : 'message'
   const [users, setUsers] = useState<Friend[]>([])
+  const [revision, setRevision] = useState(0)
   const [restrict, setRestrict] = useState(true)
   const [enabledIds, setEnabledIds] = useState<string[]>([])
   const [loading, setLoading] = useLoadingOnKeyChange(tab)
@@ -59,6 +60,7 @@ export function PrivatePage() {
     try {
       const data = await getPrivateMessagePolicy()
       setUsers(data.users)
+      setRevision(data.revision)
       setRestrict(data.restrict)
       setEnabledIds(data.enabled_user_ids)
       setFriendListAvailable(data.friend_list_available)
@@ -85,6 +87,12 @@ export function PrivatePage() {
     )
   }, [users, query])
 
+  const reportWriteError = (err: unknown) => {
+    const message = formatApiError(err, '保存失败')
+    if (err instanceof ApiClientError && err.status === 409) setError(message)
+    showToast('error', message)
+  }
+
   const handleToggle = async (userId: string, enabled: boolean) => {
     const nextPolicy = computePolicyAfterToggle(
       userId,
@@ -106,7 +114,8 @@ export function PrivatePage() {
     setTogglingId(userId)
 
     try {
-      const updated = await updatePrivateMessagePolicy(next)
+      const updated = await updatePrivateMessagePolicy({ ...next, revision })
+      setRevision(updated.revision)
       setUsers(updated.users)
       setRestrict(updated.restrict)
       setEnabledIds(updated.enabled_user_ids)
@@ -115,7 +124,7 @@ export function PrivatePage() {
     } catch (err) {
       setRestrict(prevRestrict)
       setEnabledIds(prevEnabledIds)
-      showToast('error', err instanceof Error ? err.message : '保存失败')
+      reportWriteError(err)
       return false
     } finally {
       setTogglingId(null)
@@ -140,7 +149,8 @@ export function PrivatePage() {
     setTogglingId('__all__')
 
     try {
-      const updated = await updatePrivateMessagePolicy(next)
+      const updated = await updatePrivateMessagePolicy({ ...next, revision })
+      setRevision(updated.revision)
       setUsers(updated.users)
       setRestrict(updated.restrict)
       setEnabledIds(updated.enabled_user_ids)
@@ -151,7 +161,7 @@ export function PrivatePage() {
     } catch (err) {
       setRestrict(prevRestrict)
       setEnabledIds(prevEnabledIds)
-      showToast('error', err instanceof Error ? err.message : '保存失败')
+      reportWriteError(err)
     } finally {
       setTogglingId(null)
     }
@@ -159,7 +169,7 @@ export function PrivatePage() {
 
   if (tab === 'message' && loading && users.length === 0 && !error) return <PageLoading />
 
-  const busy = loading || togglingId !== null
+  const busy = loading || !!error || togglingId !== null
   const policyEditable = friendListAvailable
 
   return (
@@ -204,7 +214,7 @@ export function PrivatePage() {
               {restrict ? '可单独调整下方已发现的官方好友，允许名单中其他会话保持不变。' : '当前为全部启用模式，官方消息已允许处理。'}
             </p>
           )}
-          {error && <LoadErrorBanner message={error} onRetry={retryLoad} />}
+          {error && <LoadErrorBanner message={error} onRetry={loading ? undefined : retryLoad} />}
 
           {users.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-3">
