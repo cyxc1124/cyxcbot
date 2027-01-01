@@ -13,9 +13,8 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
-from nonebot.log import logger as nb_logger
-
 from shared.logging.inbound import is_ignored_event, is_matcher_dispatch
+from shared.logging.queued import QueuedSinkGuard
 
 # Per-tier ring capacity. INFO+ and DEBUG are stored separately so monitor
 # DEBUG floods cannot starve the default Web /logs INFO view.
@@ -326,12 +325,10 @@ def install_log_broadcast() -> None:
     _installed = True
     get_log_hub()
 
-    nb_logger.add(
+    guard = QueuedSinkGuard("Web", web_broadcast_filter, web_message=_web_message)
+    guard.add(
         _loguru_sink,
         format="{message}",
         level="DEBUG",
-        filter=web_broadcast_filter,
         diagnose=False,
-        enqueue=True,
-        catch=True,
     )
