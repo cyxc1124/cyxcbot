@@ -12,7 +12,7 @@ export function useMonitorActions(
   const { showToast } = useToast()
   const [checking, setChecking] = useState(false)
   const [pollSchedule, setPollSchedule] = useState<MonitorPollSchedule | null>(null)
-  const [statusError, setStatusError] = useState('')
+  const [failure, setFailure] = useState<{ completed?: string; message: string } | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const active = useRef<AbortController | null>(null)
 
@@ -25,13 +25,13 @@ export function useMonitorActions(
       const status = await getStatus(controller.signal)
       if (controller.signal.aborted) return false
       setPollSchedule(status.poll_schedule)
-      setStatusError('')
+      setFailure(null)
       return true
     } catch (err) {
       if (!controller.signal.aborted) {
         setPollSchedule(null)
         const label = completed ? `${completed}，监控状态刷新失败` : '监控状态加载失败'
-        setStatusError(`${label}。${formatApiError(err, '请重试')}`)
+        setFailure({ completed, message: `${label}。${formatApiError(err, '请重试')}` })
       }
       return false
     } finally {
@@ -45,23 +45,26 @@ export function useMonitorActions(
 
   const onCheck = async () => {
     setChecking(true)
+    let result: MonitorActionResult
     try {
-      const result = await triggerCheck()
-      showToast(monitorCheckToastType(result), result.message)
-      await refreshStatus()
+      result = await triggerCheck()
     } catch (err) {
       showToast('error', formatApiError(err, '操作失败'))
+      return
     } finally {
       setChecking(false)
     }
+
+    showToast(monitorCheckToastType(result), result.message)
+    await refreshStatus(`检查结果「${result.message}」`)
   }
 
   return {
-    checking, pollSchedule, onCheck, statusError,
+    checking, pollSchedule, onCheck, statusError: failure?.message ?? '',
     onTargetsChanged: refreshStatus,
     retryStatus: refreshing ? undefined : () => {
       setRefreshing(true)
-      void refreshStatus()
+      void refreshStatus(failure?.completed)
     },
   }
 }

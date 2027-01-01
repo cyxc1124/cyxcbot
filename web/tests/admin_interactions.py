@@ -300,6 +300,23 @@ def check_admin(page: Page):
         }
         data[targets] = [item]
         page.goto(BASE + path)
+        expect(button(page, "编辑")).to_be_visible()
+        # A status retry must keep the check receipt and must not send another POST.
+        before_check = len(writes)
+        check = submit("立即检查")
+        assert check.request.url == f"{BASE}/api/v1/{status}/check"
+        fail.add(status)
+        receipt = f"{kind} 已检查 1 个目标"
+        check.fulfill(json=dict(success=True, message=receipt))
+        check_warning = page.get_by_role("alert").filter(
+            has_text=f"检查结果「{receipt}」，监控状态刷新失败"
+        )
+        expect(check_warning).to_be_visible()
+        fail.remove(status)
+        check_warning.get_by_role("button", name="重试").click()
+        expect(check_warning).to_be_hidden()
+        assert len(writes) == before_check + 1 and reads[targets] == 1
+        status_reads = reads[status]
         button(page, "编辑").click()
         control = page.locator("#subscription-target-id")
         control.fill("10002")
@@ -317,7 +334,8 @@ def check_admin(page: Page):
         fail.remove(status)
         warning.get_by_role("button", name="重试").click()
         expect(warning).to_be_hidden()
-        assert reads[status] == 3 and reads[targets] == 2 and len(writes) == start + 1
+        assert reads[status] == status_reads + 2
+        assert reads[targets] == 2 and len(writes) == start + 1
         button(page, "编辑").click()
         expect(control).to_have_value("10002")
         if kind == "dynamic":

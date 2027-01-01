@@ -1,0 +1,68 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { useMonitorActions } from './useMonitorActions'
+
+const hooks = vi.hoisted(() => ({
+  values: [] as unknown[],
+  index: 0,
+  beginRender() { this.index = 0 },
+  toast: vi.fn(),
+}))
+vi.mock('react', () => ({
+  useState(initial: unknown) {
+    const index = hooks.index++
+    if (!(index in hooks.values)) hooks.values[index] = initial
+    return [hooks.values[index], (value: unknown) => { hooks.values[index] = value }]
+  },
+  useCallback: (callback: unknown) => callback,
+  useRef: (current: unknown) => hooks.values[hooks.index++] ??= { current },
+  useEffect: vi.fn(),
+}))
+vi.mock('./useMountAsync', () => ({ useMountAsync: vi.fn() }))
+vi.mock('../contexts/ToastContext', () => ({ useToast: () => ({ showToast: hooks.toast }) }))
+
+afterEach(() => {
+  hooks.values = []
+  hooks.toast.mockClear()
+})
+
+it.each([
+  ['success', { success: true, message: 'Checked 1 room(s)' }],
+  ['error', { success: false, message: '检查失败' }],
+  ['info', { success: false, message: '待补查', result: { deferred_uids: ['123'] } }],
+] as const)('keeps the %s receipt across failed status refreshes', async (type, receipt) => {
+  const check = vi.fn().mockResolvedValue(receipt)
+  const getStatus = vi.fn()
+    .mockRejectedValueOnce(new Error('服务离线'))
+    .mockRejectedValueOnce(new Error('请求超时'))
+    .mockResolvedValue({ poll_schedule: { target_count: 1 } })
+  function Actions() {
+    hooks.beginRender()
+    return useMonitorActions(getStatus, check)
+  }
+
+  await Actions().onCheck()
+  const label = `检查结果「${receipt.message}」，监控状态刷新失败`
+  expect(Actions().statusError).toBe(`${label}。服务离线`)
+  Actions().retryStatus!()
+  await vi.waitFor(() => expect(Actions().statusError).toBe(`${label}。请求超时`))
+  Actions().retryStatus!()
+  await vi.waitFor(() => expect(Actions().statusError).toBe(''))
+  expect(Actions().pollSchedule).toEqual({ target_count: 1 })
+  expect(getStatus).toHaveBeenCalledTimes(3)
+  expect(check).toHaveBeenCalledOnce()
+  expect(hooks.toast.mock.calls).toEqual([[type, receipt.message]])
+})
+
+it('reports a rejected check without requesting a status refresh', async () => {
+  const getStatus = vi.fn()
+  const check = vi.fn().mockRejectedValue(new Error('检查请求被拒绝'))
+  function Actions() {
+    hooks.beginRender()
+    return useMonitorActions(getStatus, check)
+  }
+
+  await Actions().onCheck()
+  expect(Actions()).toMatchObject({ checking: false, statusError: '' })
+  expect(hooks.toast.mock.calls).toEqual([['error', '检查请求被拒绝']])
+  expect(getStatus).not.toHaveBeenCalled()
+})
