@@ -10,6 +10,7 @@ import struct
 import zlib
 from contextlib import suppress
 from enum import Enum, IntEnum
+from ipaddress import IPv6Address
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import aiohttp
@@ -130,6 +131,29 @@ DEFAULT_DANMU_INFO: Dict[str, Any] = {
         }
     ],
 }
+
+
+def _usable_danmu_host(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    host, port = item.get("host"), item.get("wss_port")
+    if isinstance(port, str) and len(port) <= 5 and port.isascii() and port.isdigit():
+        port = int(port)
+    if type(port) is not int or not 1 <= port <= 65535 or not isinstance(host, str):
+        return False
+    if host.startswith("[") and host.endswith("]"):
+        try:
+            IPv6Address(host[1:-1])
+        except ValueError:
+            return False
+        return True
+    return all(
+        1 <= len(label) <= 63
+        and not label.startswith("-")
+        and not label.endswith("-")
+        and label.replace("-", "").isalnum()
+        for label in host.removesuffix(".").split(".")
+    )
 
 
 class _HandshakeFailure(ConnectionError):
@@ -363,12 +387,10 @@ class DanmakuClient:
             self._log_info_fallback(type(exc).__name__)
 
     def _log_info_fallback(self, reason: str) -> None:
-        if (
-            self._danmu_info is DEFAULT_DANMU_INFO
-            or "host_list" not in self._danmu_info
-        ):
+        hosts = self._danmu_info.get("host_list", DEFAULT_DANMU_INFO["host_list"])
+        if hosts is DEFAULT_DANMU_INFO["host_list"]:
             source = "尝试默认服务器"
-        elif self._danmu_info.get("host_list"):
+        elif hosts:
             source = "尝试缓存服务器"
         else:
             source = "没有可用服务器"
@@ -390,18 +412,32 @@ class DanmakuClient:
             )
             return
         info = data.get("data")
-        if not isinstance(info, dict) or not isinstance(
-            info.get("host_list", []), list
-        ):
+        if not isinstance(info, dict):
             self._log_info_fallback("服务器信息无效")
             return
 
-        self._danmu_info = info
+        token = info.get("token")
+        if not isinstance(token, str) or not token.strip():
+            self._log_info_fallback("弹幕凭据缺失或无效")
+            return
+
+        hosts = info.get("host_list")
+        usable = (
+            [item for item in hosts if _usable_danmu_host(item)]
+            if isinstance(hosts, list)
+            else []
+        )
+        if not usable:
+            # 凭据有时效。只刷新凭据，保留同一客户端的服务器列表或沿用默认地址。
+            self._danmu_info = {**self._danmu_info, "token": token}
+            self._log_info_fallback("未返回可用服务器")
+            return
+
+        self._danmu_info = {**info, "host_list": usable}
         logger.debug(
-            "房间 {} 获取弹幕服务器信息成功，服务器数量: {}, token已配置: {}",
+            "房间 {} 获取弹幕服务器信息成功，服务器数量: {}",
             self.room_id,
-            len(info.get("host_list", [])),
-            bool(info.get("token")),
+            len(usable),
         )
 
     async def _connect(self) -> None:
