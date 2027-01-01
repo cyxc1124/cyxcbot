@@ -52,6 +52,8 @@ SQLALCHEMY_DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/cyxcbo
 
 ## 日志
 
+第三方库的采集门槛独立于 `LOG_LEVEL`。Uvicorn 保留安全的服务诊断，HTTP 客户端和数据库驱动从 `WARNING` 开始采集。ORM 引擎和连接池不允许开启 SQL 回显。参见[第三方日志](./logging#第三方日志)。
+
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `LOG_LEVEL` | `INFO` | 终端 stdout 的初始最低级别；Web 保存值优先 |

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 
 from nonebot import get_driver
 from nonebot.log import logger
@@ -188,7 +187,7 @@ async def start_web_admin_server():
         from admin.app import create_app
         from admin.config import get_jwt_algorithm, get_web_host, get_web_port
         from shared.logging.broadcast import bridge_uvicorn_loggers
-        from shared.logging.levels import normalize_log_level
+        from shared.logging.sources import UVICORN_LOG_LEVEL
         from shared.security.web_secret import require_web_secret_key
 
         # Fail closed before binding the port when JWT/Fernet secret is missing
@@ -204,9 +203,7 @@ async def start_web_admin_server():
             app,
             host=host,
             port=port,
-            log_level=logger.level(
-                normalize_log_level(os.getenv("LOG_LEVEL", "INFO"))
-            ).no,
+            log_level=UVICORN_LOG_LEVEL,
             log_config=None,
             access_log=False,
             loop="asyncio",

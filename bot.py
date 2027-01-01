@@ -11,6 +11,7 @@ from nonebot.adapters.qq import Adapter as QQAdapter
 from nonebot.log import LoguruHandler, logger
 
 from shared.logging.levels import default_log_levels
+from shared.logging.sources import UVICORN_LOG_LEVEL, configure_logging
 from shared.security.database_url import mask_database_url
 from shared.security.tls import configure_tls
 
@@ -126,25 +127,6 @@ def _install_stdlib_log_bridge(*plugin_bridges: type[logging.Handler]) -> None:
     bridge.addFilter(needs_bridge)
     root.handlers = [bridge]
     root.setLevel(logging.DEBUG)
-
-
-def configure_logging() -> None:
-    """Tune noisy third-party stdlib loggers.
-
-    LOG_LEVEL is read by NoneBot during nonebot.init() and controls terminal
-    output only; this does not change nonebot.log.logger filtering.
-    """
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-    # aiosqlite logs the bound values along with every statement at DEBUG.
-    logging.getLogger("aiosqlite").setLevel(logging.WARNING)
-    log_level = os.getenv("LOG_LEVEL", "INFO").upper()
-    if log_level == "DEBUG":
-        logging.getLogger("aiohttp").setLevel(logging.WARNING)
-        logging.getLogger("playwright").setLevel(logging.WARNING)
-    else:
-        logging.getLogger("aiohttp").setLevel(logging.ERROR)
-        logging.getLogger("playwright").setLevel(logging.ERROR)
 
 
 def _ensure_sqlite_parent_dir(url: str) -> None:
@@ -275,6 +257,6 @@ except Exception:
 
 if __name__ == "__main__":
     if driver.type.partition("+")[0] in ("fastapi", "quart"):
-        nonebot.run(access_log=False)
+        nonebot.run(access_log=False, log_level=UVICORN_LOG_LEVEL)
     else:
         nonebot.run()
