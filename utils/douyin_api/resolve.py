@@ -12,7 +12,7 @@ from typing import Any, Literal, Optional
 from nonebot.log import logger
 
 from .client import DouyinAPIClient, LoginRequiredError
-from .cookies import cookies_from_header, validate_cookies
+from .cookies import cookies_from_header
 from .download import DEFAULT_MAX_BYTES, download_file
 from .media_urls import extract_album_urls, get_content_type, guess_media_extension
 from .url_parser import parse_video_url
@@ -213,17 +213,12 @@ async def resolve_and_download(
 ) -> DouyinVideoResult:
     """Resolve the first Douyin URL in ``share_text`` and download media.
 
-    Cookie 对齐 douyin-downloader：缺省或字段不全只 warning，仍尝试请求；
+    Cookie 缺省或字段不全仍尝试请求，
     真正失败由短链/详情/下载结果决定（如 LoginRequiredError）。
 
     Supports video and albums, with at most three Live Photo clips per album.
     """
     cookies = cookies_from_header(cookie_header)
-    if not validate_cookies(cookies):
-        logger.warning(
-            "抖音 Cookie 未配置或不完整，将继续尝试解析（建议配置 ttwid/odin_tt/passport_csrf_token）"
-        )
-
     urls = extract_douyin_urls(share_text)
     if not urls:
         raise DouyinResolveError("未识别到抖音链接")
