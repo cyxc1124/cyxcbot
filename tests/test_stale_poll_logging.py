@@ -222,3 +222,67 @@ async def test_old_batch_never_flushes_new_staggered_cycle(plugin, source, messa
     assert monitor._cycle_logger.failure_ids == ["new"]
     assert monitor.last_check_at == "previous"
     assert not any("本轮检查" in line for line in messages)
+
+
+@pytest.mark.parametrize("mode", ["batch", "stagger"])
+@pytest.mark.parametrize("already_saved", [True, False])
+@pytest.mark.parametrize("status", [200, 429])
+async def test_x_first_resolved_identity_keeps_real_timeline_result(
+    plugin, messages, mode, already_saved, status
+):
+    from utils.x_api.models import XUser
+
+    monitor = timeline_owner(plugin, 1)
+    monitor.config.x_user_ids.clear()
+    assert not monitor._user_ids
+    row = SimpleNamespace(
+        id=1,
+        name="User",
+        user_id="42" if already_saved else None,
+        created_at=None,
+        updated_at=None,
+    )
+    db = monitor.dispatcher.session.return_value.__aenter__.return_value
+    db.get = AsyncMock(return_value=None)
+    db.execute = AsyncMock(return_value=SimpleNamespace(one_or_none=lambda: row))
+    db.begin = MagicMock()
+    db.scalar = AsyncMock(return_value=row.id)
+    monitor.dispatcher.begin_collection = AsyncMock()
+    monitor.client.get_user_by_username = AsyncMock(
+        return_value=XUser("42", "user1", "User")
+    )
+    response = monitor.client.session.get.return_value.__aenter__.return_value
+    response.status = status
+    response.json = AsyncMock(return_value={"data": [], "meta": {"result_count": 0}})
+    await (
+        monitor._check_all_targets()
+        if mode == "batch"
+        else monitor._check_next_target()
+    )
+    assert monitor.config.x_user_ids["user1"] == monitor._user_ids["user1"] == "42"
+    assert monitor.client.get_user_by_username.await_count == int(not already_saved)
+    assert db.scalar.await_count == int(not already_saved)
+    assert monitor.session.get.call_args.args[0].endswith("/users/42/tweets")
+    assert monitor.last_check_at != "previous"
+    (summary,) = [line for line in messages if "本轮检查" in line]
+    assert ("全部成功" if status == 200 else "HTTP 429 × 1") in summary
+
+
+@pytest.mark.parametrize("replace_config", [True, False])
+async def test_x_first_identity_must_be_confirmed_in_this_config(
+    plugin, messages, replace_config
+):
+    monitor = timeline_owner(plugin, 1)
+    monitor.config.x_user_ids.clear()
+
+    async def collect(name, generation, client):
+        if replace_config:
+            monitor.config = monitor.config.model_copy()
+            monitor._user_ids[name] = "42"
+        monitor.config.x_user_ids[name] = "42"
+        return await client.fetch_user_tweets("42") is not None
+
+    monitor._timeline.collect = collect
+    await monitor._check_all_targets()
+    assert monitor.last_check_at == "previous"
+    assert not any("本轮检查" in line for line in messages)

@@ -173,20 +173,19 @@ class StaggeredPollingMixin(PollingMonitorMixin):
         # 重载可能已经重置分散检查并开始了新一轮。
         if self._cycle_logger.generation != generation:
             return
-        if isinstance(ok, StaleCheck) or not valid():
-            if cycle_completed:
-                self._cycle_logger.emit_summary()
-            return
-        if isinstance(ok, BaseException):
-            self._cycle_logger.record_error(target_id, ok)
-        elif ok is None:
-            self._cycle_logger.record_deferred()
-        elif ok is False:
-            self._cycle_logger.record_failure(target_id)
-        else:
-            self._cycle_logger.record_success()
-            self._touch_last_check_at()
+        if not isinstance(ok, StaleCheck) and valid():
+            if isinstance(ok, BaseException):
+                self._cycle_logger.record_error(target_id, ok)
+            elif ok is None:
+                self._cycle_logger.record_deferred()
+            elif ok is False:
+                self._cycle_logger.record_failure(target_id)
+            else:
+                self._cycle_logger.record_success()
+                if not cycle_completed:
+                    self._touch_last_check_at()
 
+        # 末目标过期时仍须结算本轮此前完成的有效检查。
         if cycle_completed:
             if self._cycle_logger.checked_count:
                 self._touch_last_check_at()

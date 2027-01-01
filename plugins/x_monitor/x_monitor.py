@@ -158,14 +158,25 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         # 只增删其他博主时，本目标仍可能有有效结果。
         generation = self._check_generation.get(target_id, 0)
         client, session = self.client, self.session
-        user_id = self.config.x_user_ids.get(target_id)
-        stagger = self.config.use_stagger_poll
+        config = self.config
+        user_id = config.x_user_ids.get(target_id)
+        stagger = config.use_stagger_poll
+
+        def same_user() -> bool:
+            current = self.config.x_user_ids.get(target_id)
+            if user_id:
+                return current == user_id
+            # 首次查询会将数据库确认的 ID 同时写入当前配置和本地缓存。
+            return self.config is config and (current or None) == self._user_ids.get(
+                target_id
+            )
+
         return lambda: (
             self._check_still_valid(target_id, generation)
             and self._can_check_tweets()
             and self.client is client
             and self.session is session
-            and self.config.x_user_ids.get(target_id) == user_id
+            and same_user()
             and self.config.use_stagger_poll == stagger
         )
 
