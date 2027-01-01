@@ -171,11 +171,17 @@ async def test_insufficient_points_replay_after_credit_does_not_spend(shop):
 @pytest.mark.parametrize(
     "response",
     [
+        "",
         "(无输出)",
         "unknown",
         "giving wood x7",
         "giving stone x5",
+        "Giving failed: 5 x wood",
+        "Giving 76561198000000001 5 x wood",
         "giving wood x5\ninventory full",
+        "Invalid item!\nGave\t5 x wood",
+        "Unknown result: inventory full check unavailable",
+        "Couldn't find player!\nUnknown command",
     ],
 )
 async def test_uncertain_receipt_is_not_automatically_settled(shop, response):
@@ -184,7 +190,51 @@ async def test_uncertain_receipt_is_not_automatically_settled(shop, response):
     assert "核实" in await _redeem(plugin)
     assert "核实" in await _redeem(plugin)
     send.assert_awaited_once()
+    plugin.execute_rcon_command.assert_awaited_once()
     await _ledger(factory, 75, "attempted")
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (f'{STEAM_ID} "Alice" 20 120s', "confirmed"),
+        ('76561198000000001 "Alice" 20 120s', "attempted"),
+        (f'{STEAM_ID} "Alice" 20 120s\n76561198000000001 "ALICE" 10 90s', "attempted"),
+        ("", "attempted"),
+        (RconNotSentError("no connection"), "attempted"),
+        (RconAuthError("rejected"), "attempted"),
+        (TimeoutError(), "attempted"),
+    ],
+)
+async def test_named_receipt_checks_same_server_once(shop, status, expected):
+    plugin, factory, send = shop
+    send.return_value = "Gave Alice 5 x Wood"
+    give = plugin.execute_rcon_command.side_effect
+
+    async def respond(*args, **kwargs):
+        if args[3] == "status":
+            if isinstance(status, Exception):
+                raise status
+            return status
+        return await give(*args, **kwargs)
+
+    plugin.execute_rcon_command.side_effect = respond
+    reply = await _redeem(plugin)
+    assert ("兑换成功" if expected == "confirmed" else "核实") in reply
+    assert await _redeem(plugin) == reply
+    send.assert_awaited_once()
+    delivery, lookup = plugin.execute_rcon_command.await_args_list
+    assert delivery.args[:3] == lookup.args[:3]
+    assert lookup.args[3] == "status"
+    await _ledger(factory, 75, expected)
+
+
+async def test_matching_steam_id_does_not_require_status_lookup(shop):
+    plugin, factory, send = shop
+    send.return_value = f"Gave {STEAM_ID} 5 x Wood"
+    assert "兑换成功" in await _redeem(plugin)
+    plugin.execute_rcon_command.assert_awaited_once()
+    await _ledger(factory, 75, "confirmed")
 
 
 async def test_redemption_and_debit_roll_back_together(shop, monkeypatch):
