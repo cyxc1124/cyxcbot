@@ -758,15 +758,17 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
                     ) = await get_dynamic_screenshot(
                         dynamic.id, is_article=dynamic.is_article
                     )
-                    if screenshot_error:
-                        logger.warning(
-                            "获取动态{}截图失败: {}", dynamic.id, screenshot_error
-                        )
-                    elif page_url and dynamic.url.startswith("https://t.bilibili.com/"):
+                    if (
+                        not screenshot_error
+                        and page_url
+                        and dynamic.url.startswith("https://t.bilibili.com/")
+                    ):
                         dynamic.url = page_url
                     return screenshot_image
-                except Exception:
-                    logger.opt(exception=True).warning("动态图片生成异常")
+                except Exception as exc:
+                    logger.warning(
+                        "动态 {} 图片生成异常: {}", dynamic.id, type(exc).__name__
+                    )
                     return None
 
     async def _resolve_author_name(self, dynamic) -> str:

@@ -314,6 +314,22 @@ async def _init_browser(
         return context, resources.pop_all()
 
 
+def _log_capture_failure(
+    dynamic_id: int | None, stage: str, reason: str, *, retryable: bool = True
+) -> None:
+    """只记录可公开的阶段和原因，Playwright 原始异常可能携带重定向地址。"""
+    if dynamic_id is None:
+        logger.error("截图浏览器初始化失败: {}", reason)
+        return
+    logger.warning(
+        "动态 {} 截图失败，阶段={}，原因={}，可重试={}",
+        dynamic_id,
+        stage,
+        reason,
+        "是" if retryable else "否",
+    )
+
+
 class DynamicScreenshot:
     """动态截图器"""
 
@@ -323,10 +339,12 @@ class DynamicScreenshot:
         self._browser_resources = AsyncExitStack()
         self._lifecycle_lock = asyncio.Lock()
 
-    async def init_browser(self):
+    async def init_browser(self, *, dynamic_id: int | None = None) -> bool:
         """初始化浏览器"""
         if not PLAYWRIGHT_AVAILABLE:
-            logger.error("playwright不可用，无法初始化浏览器")
+            _log_capture_failure(
+                dynamic_id, "初始化浏览器", "Playwright 不可用", retryable=False
+            )
             return False
 
         async with self._lifecycle_lock:
@@ -334,9 +352,9 @@ class DynamicScreenshot:
                 self.browser_context = None
                 try:
                     await self._browser_resources.aclose()
-                except Exception:
+                except Exception as exc:
                     # 浏览器崩溃后旧资源可能无法正常关闭，不应阻止重建。
-                    logger.opt(exception=True).warning("释放旧浏览器资源时出错")
+                    logger.warning("释放旧浏览器资源时出错: {}", type(exc).__name__)
                 cookie = BilibiliConfig.get_bilibili_cookie()
                 self.browser_context, self._browser_resources = await _init_browser(
                     cookie_str=cookie
@@ -344,8 +362,8 @@ class DynamicScreenshot:
                 self._cookie_digest = sha256(cookie.encode()).digest()
                 logger.info("浏览器初始化成功")
                 return True
-            except Exception:
-                logger.opt(exception=True).error("浏览器初始化失败")
+            except Exception as exc:
+                _log_capture_failure(dynamic_id, "初始化浏览器", type(exc).__name__)
                 return False
 
     @property
@@ -373,8 +391,8 @@ class DynamicScreenshot:
                 self._cookie_digest = None
                 await self._browser_resources.aclose()
                 logger.info("浏览器已关闭")
-            except Exception:
-                logger.opt(exception=True).warning("关闭浏览器时出错")
+            except Exception as exc:
+                logger.warning("关闭浏览器时出错: {}", type(exc).__name__)
 
     async def _find_dynamic_card(self, page: Page) -> Optional[ElementHandle]:
         """按 DYNAMIC_CARD_SELECTORS 定位截图根节点。"""
@@ -432,16 +450,7 @@ class DynamicScreenshot:
                 except Exception:
                     pass
                 first_class = await page.evaluate(_OPUS_VIEW_FIRST_CHILD_CLASS_JS) or ""
-            if not first_class:
-                logger.warning(
-                    "专栏 opus 页 .bili-opus-view 子节点未渲染，fallback 到 t.bilibili.com"
-                )
-                return False
-            logger.debug(
-                "专栏 opus 页就绪（首子={}，跳过 author/title 约束）",
-                first_class,
-            )
-            return True
+            return bool(first_class)
 
         if not first_class:  # view 已出现但子节点未渲染，等待后重试一次
             try:
@@ -452,14 +461,7 @@ class DynamicScreenshot:
                 pass
             first_class = await page.evaluate(_OPUS_VIEW_FIRST_CHILD_CLASS_JS) or ""
 
-        ready = _opus_view_first_child_is_ready(first_class)
-        if not ready:
-            logger.warning(
-                "opus 页 .bili-opus-view 首子非 .opus-module-author（{}），"
-                "fallback 到 t.bilibili.com",
-                first_class or "未渲染",
-            )
-        return ready
+        return _opus_view_first_child_is_ready(first_class)
 
     async def _navigate_dynamic_page(
         self, page: Page, dynamic_id: int, *, is_article: bool = False
@@ -470,72 +472,54 @@ class DynamicScreenshot:
             f"https://t.bilibili.com/{dynamic_id}",
         ]
         last_error: Optional[Exception] = None
-        not_found_urls: List[str] = []  # 收到确定性「不存在」信号的候选 URL
-        transient_failures: List[str] = []  # 页面已打开但内容未就绪等可重试原因
+        transient = None
 
         for url in urls:
             try:
-                logger.debug("正在加载页面: {}", url)
                 response = await page.goto(
                     url, wait_until="domcontentloaded", timeout=20000
                 )
-                if not response or response.status == 404:
-                    not_found_urls.append(url)
-                    logger.debug("页面返回 404: {}", url)
+                if response is None:
+                    transient = "未收到页面响应"
                     continue
-
-                current_url = page.url
-                if _is_dynamic_not_found_url(current_url):
-                    not_found_urls.append(url)
-                    logger.debug("动态不存在（页面跳转到 {}）", current_url)
+                if response.status == 404 or _is_dynamic_not_found_url(page.url):
                     continue
 
                 await page.wait_for_load_state(state="domcontentloaded", timeout=10000)
                 if not await self._wait_for_dynamic_content(page):
-                    transient_failures.append(f"{url} 动态内容未渲染")
-                    logger.debug("动态内容未在超时内渲染: {}", url)
+                    transient = "动态内容未渲染"
                     continue
-                # 按页面 DOM 校验，不按请求 URL；t.bilibili.com 无 .bili-opus-view 时 _is_opus_page_ready 直接通过
                 if not await self._is_opus_page_ready(page, is_article=is_article):
-                    transient_failures.append(f"{url} opus 页面未就绪")
+                    transient = "opus 页面未就绪"
                     continue
                 card = await self._find_dynamic_card(page)
-                if card and not await self._is_login_interstitial(page):
-                    logger.info("动态 {} 页面已加载: {}", dynamic_id, current_url)
-                    # 尽力而为：B 站页面常有持续请求，networkidle 多数会超时；
-                    # 图片加载由 _LOAD_LAZY_IMAGES_JS 单独等待，这里不必久等。
-                    try:
-                        await page.wait_for_load_state(
-                            "networkidle", timeout=_NETWORK_IDLE_TIMEOUT_MS
-                        )
-                    except Exception as e:
-                        logger.debug("等待网络空闲超时，继续截图: {}", e)
-                    await page.wait_for_timeout(500)
-                    return card, page.url
-
                 if await self._is_login_interstitial(page):
-                    transient_failures.append(f"{url} 命中登录墙")
-                    logger.debug("页面需要登录，尝试下一个 URL: {}", current_url)
-                else:
-                    transient_failures.append(f"{url} 未找到动态卡片")
-                    logger.debug("页面已加载但未找到动态卡片: {}", current_url)
+                    transient = "命中登录墙"
+                    continue
+                if not card:
+                    transient = "未找到动态卡片"
+                    continue
+
+                # B 站有持续请求，网络未空闲也可以继续等待图片加载。
+                try:
+                    await page.wait_for_load_state(
+                        "networkidle", timeout=_NETWORK_IDLE_TIMEOUT_MS
+                    )
+                except Exception:
+                    logger.debug("动态 {} 网络未空闲，继续截图", dynamic_id)
+                await page.wait_for_timeout(500)
+                return card, page.url
             except Notfound:
                 raise
-            except Exception as e:
-                last_error = e
-                logger.debug("加载页面失败 {}: {}", url, e)
+            except Exception as exc:
+                last_error = exc
 
-        # 仅当每个候选 URL 都给出确定性「不存在」信号（404 或跳 /0、/404）才判定动态不存在；
-        # fallback 超时 / 渲染失败 / 登录墙等 inconclusive 结果优先，不能因首个 URL 404 就误报。
-        if transient_failures:
-            raise ScreenshotLoadError(
-                "动态页面加载失败: " + "; ".join(transient_failures)
-            )
+        # 两个地址都明确返回 404 或跳转到不存在页时，才认定动态不存在。
+        if transient is not None:
+            raise ScreenshotLoadError(transient)
         if last_error is not None:
             raise last_error
-        if len(not_found_urls) == len(urls):
-            raise Notfound("动态不存在")
-        raise ScreenshotLoadError("动态页面加载失败: 未知原因")
+        raise Notfound("动态不存在")
 
     async def _prepare_dynamic_card(self, page: Page, card) -> None:
         """展开长文本并解除高度限制，尽量让卡片完整渲染。"""
@@ -583,7 +567,7 @@ class DynamicScreenshot:
             if not await asyncio.to_thread(_is_tiled_screenshot, screenshot):
                 return screenshot
             if scale == "device":
-                logger.warning(
+                logger.debug(
                     "动态 {} 截图出现重复平铺，改用 1 倍分辨率重截", dynamic_id
                 )
         raise ScreenshotLoadError("重截后仍出现重复平铺")
@@ -594,7 +578,7 @@ class DynamicScreenshot:
         """加载动态/opus 页面并定位截图区域。"""
         logger.info("开始截图动态 {}{}", dynamic_id, "（专栏）" if is_article else "")
 
-        # 异常由 get_dynamic_screenshot 统一记录一次，避免同一次失败重复打堆栈。
+        # 异常交给 get_dynamic_screenshot 统一记录，避免泄露浏览器错误中的地址。
         await page.set_viewport_size({"width": 1920, "height": 1080})
         page.set_default_timeout(30000)
 
@@ -622,52 +606,53 @@ class DynamicScreenshot:
             Tuple[图片bytes, 错误信息, 实际截图页面 URL]
         """
         if not self.browser_context:
+            _log_capture_failure(dynamic_id, "创建页面", "浏览器未初始化")
             return None, "浏览器未初始化", None
 
         page = None
+        stage = "创建页面"
         try:
             page = await self.browser_context.new_page()
             await Stealth().apply_stealth_async(page)
             page.set_default_timeout(timeout)
 
-            # 首先尝试完整版截图
-            try:
-                page, card, page_url = await self.get_dynamic_screenshot_pc(
-                    dynamic_id, page, is_article=is_article
-                )
-                screenshot = await self._capture_dynamic_card(page, card, dynamic_id)
-                screenshot_size = len(screenshot)
-                logger.info(
-                    "动态 {} 截图成功，大小: {} bytes", dynamic_id, screenshot_size
-                )
-
-                return screenshot, None, page_url
-
-            except Notfound:
-                # 动态确实不存在，交给外层做干净的 WARNING 处理，不当作截图异常
-                raise
-            except ScreenshotLoadError as load_error:
-                # 页面加载/渲染的瞬时失败，无需堆栈；调用方会再记录一条 warning。
-                logger.debug("动态 {} 页面加载失败: {}", dynamic_id, load_error)
-                return None, f"截图失败: {load_error}", None
-            except Exception as full_screenshot_error:
-                logger.opt(exception=True).error("动态{}截图失败", dynamic_id)
-                return None, f"截图失败: {str(full_screenshot_error)}", None
-
+            stage = "加载页面"
+            page, card, page_url = await self.get_dynamic_screenshot_pc(
+                dynamic_id, page, is_article=is_article
+            )
+            stage = "截取卡片"
+            screenshot = await self._capture_dynamic_card(page, card, dynamic_id)
+            logger.info("动态 {} 截图成功，大小: {} bytes", dynamic_id, len(screenshot))
+            return screenshot, None, page_url
         except Notfound:
-            logger.warning("动态 {} 不存在", dynamic_id)
+            _log_capture_failure(dynamic_id, stage, "动态不存在", retryable=False)
             return None, "动态不存在", None
-        except Exception as e:
-            error_msg = f"截图失败: {str(e)}"
-            logger.opt(exception=True).warning("动态{}截图失败", dynamic_id)
-            return None, error_msg, None
-
+        except Exception as exc:
+            reason = type(exc).__name__
+            if isinstance(exc, ScreenshotLoadError):
+                # 只接受本模块定义的渲染状态，不能直接转发异常文本。
+                for hint in (
+                    "动态内容未渲染",
+                    "未收到页面响应",
+                    "opus 页面未就绪",
+                    "命中登录墙",
+                    "未找到动态卡片",
+                    "截图结果为空",
+                    "重截后仍出现重复平铺",
+                ):
+                    if hint in str(exc):
+                        reason = hint
+                        break
+            _log_capture_failure(dynamic_id, stage, reason)
+            return None, f"截图失败: {reason}", None
         finally:
             if page:
                 try:
                     await page.close()
-                except Exception:
-                    logger.opt(exception=True).warning("关闭页面时出错")
+                except Exception as exc:
+                    logger.warning(
+                        "动态 {} 关闭页面失败: {}", dynamic_id, type(exc).__name__
+                    )
 
 
 # 全局截图器实例
@@ -699,27 +684,30 @@ async def get_dynamic_screenshot(
     """
     logger.debug("请求获取动态 {} 截图{}", dynamic_id, "（专栏）" if is_article else "")
 
-    while True:
-        async with _screenshot_semaphore:
-            if dynamic_screenshot.browser_ready:
-                result = await dynamic_screenshot.get_dynamic_screenshot(
-                    dynamic_id, is_article=is_article
-                )
-                break
-        # 先归还当前名额再等待在途截图结束。排队或启动浏览器期间首账号仍可能改变。
-        async with _all_screenshot_slots():
-            if dynamic_screenshot.browser_ready:
-                continue
-            logger.info("为动态 {} 初始化浏览器", dynamic_id)
-            success = await dynamic_screenshot.init_browser()
-            if not success or not dynamic_screenshot.browser_alive:
-                logger.error("浏览器初始化失败")
-                return None, "浏览器初始化失败", None
-    if error := result[1]:
-        logger.warning("动态 {} 截图失败: {}", dynamic_id, error)
-    else:
-        logger.debug("动态 {} 截图请求完成", dynamic_id)
-    return result
+    try:
+        while True:
+            stage = "检查浏览器"
+            async with _screenshot_semaphore:
+                if dynamic_screenshot.browser_ready:
+                    stage = "截取页面"
+                    return await dynamic_screenshot.get_dynamic_screenshot(
+                        dynamic_id, is_article=is_article
+                    )
+            # 先归还当前名额再等待在途截图结束。排队或启动浏览器期间首账号仍可能改变。
+            async with _all_screenshot_slots():
+                if dynamic_screenshot.browser_ready:
+                    continue
+                stage = "初始化浏览器"
+                logger.info("为动态 {} 初始化浏览器", dynamic_id)
+                if not await dynamic_screenshot.init_browser(dynamic_id=dynamic_id):
+                    return None, "浏览器初始化失败", None
+                if not dynamic_screenshot.browser_alive:
+                    _log_capture_failure(dynamic_id, "初始化浏览器", "浏览器已断开")
+                    return None, "浏览器初始化失败", None
+    except Exception as exc:
+        # 浏览器存活检查等异常发生在单页截图的保护范围之外。
+        _log_capture_failure(dynamic_id, stage, type(exc).__name__)
+        return None, "截图失败", None
 
 
 @asynccontextmanager

@@ -120,9 +120,11 @@ async def _fetch_dynamic_screenshot(
     screenshot_image, screenshot_error, page_url = await get_dynamic_screenshot(
         dynamic.id, is_article=dynamic.is_article
     )
-    if screenshot_error:
-        logger.warning("链接解析动态 {} 截图失败: {}", dynamic.id, screenshot_error)
-    elif page_url and dynamic.url.startswith("https://t.bilibili.com/"):
+    if (
+        not screenshot_error
+        and page_url
+        and dynamic.url.startswith("https://t.bilibili.com/")
+    ):
         dynamic.url = page_url
     return screenshot_image
 
