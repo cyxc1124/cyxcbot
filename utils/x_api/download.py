@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 import aiohttp
 from nonebot.log import logger
 
+from utils.media_download import DownloadFailure
+
 from .models import TweetItem, TweetMediaItem
 
 # 对齐抖音 file:// 直读上限（QQ / NapCat 视频硬顶约 1GB）。
@@ -23,36 +25,29 @@ async def download_url(
     save_path: Path,
     *,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    failure: DownloadFailure | None = None,
 ) -> bool:
+    failure = failure or DownloadFailure()
     tmp_path = save_path.with_suffix(save_path.suffix + ".tmp")
     try:
         async with session.get(
             url, timeout=aiohttp.ClientTimeout(total=300, sock_connect=15)
         ) as response:
             if response.status != 200:
-                logger.warning(
-                    "X 媒体下载失败: HTTP {} url={}", response.status, url[:120]
-                )
-                return False
+                return failure.record(f"HTTP {response.status}")
             written = 0
             with open(tmp_path, "wb") as handle:
                 async for chunk in response.content.iter_chunked(_CHUNK):
                     written += len(chunk)
                     if written > max_bytes:
-                        logger.warning(
-                            "X 媒体超过大小上限 {} bytes: {}",
-                            max_bytes,
-                            save_path.name,
-                        )
-                        return False
+                        return failure.record(f"超过 {max_bytes} 字节上限")
                     handle.write(chunk)
         if written <= 0:
-            return False
+            return failure.record("空文件")
         os.replace(str(tmp_path), str(save_path))
         return True
-    except Exception:
-        logger.opt(exception=True).warning("X 媒体下载异常: {}", url[:120])
-        return False
+    except Exception as exc:
+        return failure.record(type(exc).__name__)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -85,13 +80,15 @@ async def materialize_tweet_media(
                 continue
             unique = secrets.token_hex(4)
             dest = media_dir / f"x_{tweet.id}_{index}_{unique}{_suffix_for_item(item)}"
-            ok = await download_url(session, item.url, dest)
+            failure = DownloadFailure()
+            ok = await download_url(session, item.url, dest, failure=failure)
             if not ok:
                 logger.warning(
-                    "X 媒体下载失败 tweet_id={} kind={} index={}，跳过该段",
+                    "X 媒体下载失败 tweet_id={} kind={} index={} 原因={}，跳过该段",
                     tweet.id,
                     item.kind,
                     index,
+                    failure.reason,
                 )
                 continue
             item.file_path = dest

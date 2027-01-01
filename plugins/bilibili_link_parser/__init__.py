@@ -160,11 +160,16 @@ async def _maybe_download_video(
         chmod_shared_media_file(path)
         return path
     except BilibiliVideoDownloadError as exc:
-        logger.warning("B 站视频下载失败，降级为封面+文字: {}", exc)
-        return None
-    except Exception:
-        logger.opt(exception=True).warning("B 站视频下载异常，降级为封面+文字")
-        return None
+        reason = str(exc)
+    except Exception as exc:
+        reason = type(exc).__name__
+    logger.warning(
+        "B 站视频下载失败 bvid={} cid={} 原因={}，降级为封面+文字",
+        video.bvid,
+        video.cid,
+        reason,
+    )
+    return None
 
 
 async def _video_reply(

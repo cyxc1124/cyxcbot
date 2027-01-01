@@ -7,6 +7,7 @@ import asyncio
 import os
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -223,6 +224,12 @@ def _bytes_to_rgba_image(data: bytes) -> Optional[Image.Image]:
         return None
 
 
+@dataclass
+class _ImageFetch:
+    task: asyncio.Task[Optional[Image.Image]]
+    waiters: int = 0
+
+
 class CardImageDownloader:
     """直播卡片图片下载器：复用 aiohttp session，URL 级 TTL/LRU 缓存。"""
 
@@ -240,17 +247,19 @@ class CardImageDownloader:
         self._timeout = timeout
         self._session: Optional[aiohttp.ClientSession] = None
         self._cache: OrderedDict[str, tuple[bytes, float]] = OrderedDict()
-        self._inflight: dict[str, asyncio.Task[Optional[bytes]]] = {}
-        self._lock = asyncio.Lock()
+        self._inflight: dict[str, _ImageFetch] = {}
 
     async def ensure_session(self) -> None:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
 
     async def close(self) -> None:
-        for task in list(self._inflight.values()):
-            task.cancel()
+        tasks = [fetch.task for fetch in self._inflight.values()]
         self._inflight.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -281,7 +290,7 @@ class CardImageDownloader:
         async for chunk in resp.content.iter_chunked(8192):
             data.extend(chunk)
             if len(data) > self._max_bytes:
-                logger.warning("图片过大，已跳过 {} (>{})", resp.url, self._max_bytes)
+                logger.warning("直播卡片图片超过 {} 字节，已跳过", self._max_bytes)
                 return None
         return bytes(data)
 
@@ -293,14 +302,23 @@ class CardImageDownloader:
                 url, timeout=aiohttp.ClientTimeout(total=self._timeout)
             ) as resp:
                 if resp.status != 200:
+                    logger.warning("直播卡片图片下载失败 HTTP {}", resp.status)
                     return None
                 return await self._read_response_bytes(resp)
         except Exception as e:
-            logger.warning("下载图片失败 {}: {}", url, e)
+            logger.warning("直播卡片图片下载失败 类型={}", type(e).__name__)
             return None
 
-    def _pop_cached_bytes(self, url: str) -> None:
-        self._cache.pop(url, None)
+    async def _fetch_image(self, url: str) -> Optional[Image.Image]:
+        data = await self._fetch_bytes(url)
+        if data is None:
+            return None
+        image = _bytes_to_rgba_image(data)
+        if image is None:
+            logger.warning("直播卡片图片解码失败，已跳过")
+            return None
+        self._set_cached_bytes(url, data)
+        return image
 
     async def download(self, url: str) -> Optional[Image.Image]:
         """下载图片并转为 RGBA；失败返回 None。"""
@@ -312,35 +330,25 @@ class CardImageDownloader:
             img = _bytes_to_rgba_image(cached)
             if img is not None:
                 return img
-            self._pop_cached_bytes(url)
+            self._cache.pop(url, None)
 
-        async with self._lock:
-            cached = self._get_cached_bytes(url)
-            if cached is not None:
-                img = _bytes_to_rgba_image(cached)
-                if img is not None:
-                    return img
-                self._pop_cached_bytes(url)
-            task = self._inflight.get(url)
-            if task is None:
-                task = asyncio.create_task(self._fetch_bytes(url))
-                self._inflight[url] = task
-
+        # 同一个事件循环中，在首次 await 前完成查找、登记和计数。
+        fetch = self._inflight.get(url)
+        if fetch is None:
+            fetch = _ImageFetch(asyncio.create_task(self._fetch_image(url)))
+            self._inflight[url] = fetch
+        fetch.waiters += 1
         try:
-            data = await task
+            image = await asyncio.shield(fetch.task)
+            # 卡片绘制可能修改图片，最后一个等待者可以直接取走原图。
+            return image.copy() if image is not None and fetch.waiters > 1 else image
         finally:
-            async with self._lock:
-                if self._inflight.get(url) is task:
-                    self._inflight.pop(url, None)
-
-        if data is None:
-            return None
-        img = _bytes_to_rgba_image(data)
-        if img is None:
-            logger.warning("图片解码失败，已跳过 {}", url)
-            return None
-        self._set_cached_bytes(url, data)
-        return img
+            fetch.waiters -= 1
+            if not fetch.waiters and self._inflight.get(url) is fetch:
+                del self._inflight[url]
+                if not fetch.task.done():
+                    fetch.task.cancel()
+                    await asyncio.gather(fetch.task, return_exceptions=True)
 
 
 _card_image_downloader: Optional[CardImageDownloader] = None

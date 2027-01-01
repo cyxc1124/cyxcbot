@@ -11,6 +11,7 @@
 - 复用 X 监控的 Bearer Token 与代理选择（X → 账号与代理；代理本身在系统 → 网络代理中维护）
 - 文案模板键：`link_template_x`（占位符：`{media}` `{name}` `{username}` `{time}` `{text}` `{url}` `{tweet_id}`）
 - 图片过多时按批发送（每条最多 10 张），避免 QQ NT `sendMsg result=34`
+- 每个失败附件仅告警一次，包含推文 ID、媒体序号、类型和失败原因，不记录下载地址。
 - 视频 / GIF / 图片：经代理下载到共享媒体目录后以本地 `file://` 交给 OneBot（含视频时与文案拆开发送，同抖音）
 
 ## 官方 QQ Bot
