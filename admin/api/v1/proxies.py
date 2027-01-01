@@ -13,6 +13,7 @@ from admin.schemas.proxies import (
     ProxyTestResponse,
     ProxyTestTarget,
 )
+from admin.services.monitor_bridge import x_monitor_session_pending
 from admin.services.proxy_check import check_proxy
 from shared.config.proxies import ProxyInUseError, probe_proxy, proxies_for_api
 from shared.config.service import get_config_service
@@ -29,7 +30,11 @@ _MISSING = "代理不存在或已被删除，请刷新页面后重试"
 
 def _proxies(saved_id: str | None = None) -> ProxiesResponse:
     snapshot = get_config_service().get_snapshot()
-    return ProxiesResponse(id=saved_id, proxies=proxies_for_api(snapshot.proxies))
+    return ProxiesResponse(
+        id=saved_id,
+        proxies=proxies_for_api(snapshot.proxies),
+        x_monitor_session_pending=x_monitor_session_pending(snapshot),
+    )
 
 
 async def _save(proxy_id: str | None, changes: dict) -> ProxiesResponse:

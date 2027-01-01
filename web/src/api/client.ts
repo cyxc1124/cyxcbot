@@ -195,14 +195,14 @@ function buildQuery(params: Record<string, string | number | undefined>): string
 
 /** 合并开发模式下 StrictMode 触发的并发相同 GET 请求 */
 const inflightGetRequests = new Map<string, Promise<unknown>>()
-// 推送写操作后即使已有同路径 GET 尚未完成，也要发起新读取。
-let pushReadGeneration = 0
-
-function getInflightKey(method: string, path: string, auth: boolean): string | null {
-  if (method !== 'GET') return null
-  const generation = path.startsWith('/push/') ? pushReadGeneration : ''
-  return `${path}:${generation}:${auth ? getAuthVersion() : ''}`
-}
+// 同一资源下的写操作会改变列表，刷新时不能复用写入前的 GET。
+const readGenerations = new Map([
+  ['push', 0],
+  ['dynamic-targets', 0],
+  ['live-targets', 0],
+  ['x-targets', 0],
+  ['rust-shop', 0],
+])
 
 async function requestResponse(
   path: string,
@@ -275,12 +275,16 @@ async function request<T>(
   options: RequestInit = {},
   auth = true,
 ): Promise<T> {
-  const guarded = path.startsWith('/push/') || path === '/settings'
+  const guarded = path.startsWith('/push/') || path === '/settings' || path === reapplyXMonitorPath
   const session = guarded ? adminSession : undefined
   if (guarded && !session) throw new AdminChangedError()
   const method = (options.method ?? 'GET').toUpperCase()
+  const resource = path.split(/[/?]/, 2)[1]
+  const generation = readGenerations.get(resource)
   // 独立取消的请求不能共享 Promise，避免取消旧请求时影响新挂载的页面。
-  const inflightKey = options.signal ? null : getInflightKey(method, path, auth)
+  const inflightKey = method === 'GET' && !options.signal
+    ? `${path}:${generation ?? ''}:${auth ? getAuthVersion() : ''}`
+    : null
 
   if (inflightKey) {
     const existing = inflightGetRequests.get(inflightKey)
@@ -297,11 +301,11 @@ async function request<T>(
   }
 
   if (!inflightKey) {
-    if (method !== 'GET' && path.startsWith('/push/')) {
+    if (method !== 'GET' && generation !== undefined) {
       try {
         return await execute()
       } finally {
-        pushReadGeneration++
+        readGenerations.set(resource, readGenerations.get(resource)! + 1)
       }
     }
     return execute()
@@ -353,6 +357,9 @@ export const getSettings = (signal?: AbortSignal) => request<Settings>('/setting
 
 export const patchSettings = (data: SettingsUpdate) =>
   request<Settings>('/settings', { method: 'PATCH', body: JSON.stringify(data) })
+
+const reapplyXMonitorPath = '/settings/x-monitor/reapply'
+export const reapplyXMonitor = () => request<Settings>(reapplyXMonitorPath, { method: 'POST' })
 
 export const testCookie = () =>
   request<CookieTestResult>('/settings/test-cookie', { method: 'POST' })
@@ -567,14 +574,13 @@ export const updateMessagePolicy = (payload: {
 
 export const getGroupStatusPolicy = () => request<GroupStatusPolicy>('/groups/status-policy')
 
-export const updateGroupStatusPolicy = (payload: {
-  restrict: boolean
-  enabled_group_ids: string[]
-  display?: StatusCheckDisplayOptions
-}) =>
+export const updateGroupStatusPolicy = (payload:
+  | Pick<GroupStatusPolicy, 'restrict' | 'enabled_group_ids' | 'revision'>
+  | { display: Partial<StatusCheckDisplayOptions> },
+) =>
   request<GroupStatusPolicy>('/groups/status-policy', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
+    method: 'display' in payload ? 'PATCH' : 'PUT',
+    body: JSON.stringify('display' in payload ? payload.display : payload),
   })
 
 export const getGroupSpecialTitlePolicy = () =>
@@ -607,14 +613,13 @@ export const updatePrivateMessagePolicy = (payload: {
 
 export const getPrivateStatusPolicy = () => request<PrivateStatusPolicy>('/private/status-policy')
 
-export const updatePrivateStatusPolicy = (payload: {
-  restrict: boolean
-  enabled_user_ids: string[]
-  display?: StatusCheckDisplayOptions
-}) =>
+export const updatePrivateStatusPolicy = (payload:
+  | Pick<PrivateStatusPolicy, 'restrict' | 'enabled_user_ids' | 'revision'>
+  | { display: Partial<StatusCheckDisplayOptions> },
+) =>
   request<PrivateStatusPolicy>('/private/status-policy', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
+    method: 'display' in payload ? 'PATCH' : 'PUT',
+    body: JSON.stringify('display' in payload ? payload.display : payload),
   })
 
 export const getLinkParserGroupPolicies = () =>
@@ -762,8 +767,9 @@ export const clearDouyinCookie = () =>
     method: 'DELETE',
   })
 
-export const getDouyinQrcode = () =>
-  request<DouyinQrcodeStart>('/douyin/login/qrcode')
+// 获取二维码会创建独立的浏览器会话，不能合并请求或复用 HTTP 缓存。
+export const getDouyinQrcode = (signal: AbortSignal) =>
+  request<DouyinQrcodeStart>('/douyin/login/qrcode', { signal, cache: 'no-store' })
 
 export const refreshDouyinQrcode = (sessionId: string) =>
   request<DouyinQrcodeStart>('/douyin/login/qrcode/refresh', {

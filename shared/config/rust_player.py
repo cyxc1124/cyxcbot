@@ -18,6 +18,7 @@ MAX_RUST_PLAYER_POINTS = 1_000_000
 MAX_SHOP_REDEEM_QUANTITY = 1000
 MIN_SQL_INTEGER = -(2**31)
 MAX_SQL_INTEGER = 2**31 - 1
+CHECKIN_RCON_BINDING_KEY = "rust_checkin_rcon_binding_id"
 
 
 def normalize_steam_id(raw: str) -> str | None:

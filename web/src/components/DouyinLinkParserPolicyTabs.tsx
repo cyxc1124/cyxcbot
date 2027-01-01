@@ -102,7 +102,7 @@ export function DouyinLinkParserGroupPolicyTab() {
         <p className={`rounded-[9px] px-3 py-2 text-xs ${listStatus === 'offline' ? 'bg-surface-subtle text-muted-foreground' : 'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'}`}>
           {listStatus === 'offline'
             ? '当前未连接 OneBot；已缓存的官方群可直接配置，官方 QQ 无需连接 OneBot。'
-            : 'OneBot 群列表不完整，OneBot 策略只读；已缓存的官方群仍可配置。'}
+            : '群列表不完整，数字 QQ 群暂为只读。可单独配置列表中的官方群。'}
         </p>
       )}
       {items.length === 0 && !error ? (
@@ -225,7 +225,7 @@ export function DouyinLinkParserUserPolicyTab() {
         <p className={`rounded-[9px] px-3 py-2 text-xs ${listStatus === 'offline' ? 'bg-surface-subtle text-muted-foreground' : 'bg-[var(--status-warning-bg)] text-[var(--status-warning-fg)]'}`}>
           {listStatus === 'offline'
             ? '当前未连接 OneBot；已缓存的官方用户可直接配置，官方 QQ 无需连接 OneBot。'
-            : 'OneBot 好友列表不完整，OneBot 策略只读；已缓存的官方用户仍可配置。'}
+            : '好友列表不完整，数字 QQ 用户暂为只读。可单独配置列表中的官方好友。'}
         </p>
       )}
       {items.length === 0 && !error ? (

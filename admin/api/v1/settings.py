@@ -17,16 +17,9 @@ from admin.services.connection_status import (
     bilibili_status_message,
     get_bilibili_connection_status,
 )
+from admin.services.monitor_bridge import x_monitor_session_pending
 from admin.services.push.settings import get_push_settings, update_push_settings
 from shared.adapter.ids import is_qq_user_id
-from shared.config.command_aliases import (
-    merge_partial_command_aliases,
-    normalize_command_aliases,
-    normalize_extra_prefixes,
-    serialize_command_aliases,
-    validation_error,
-)
-from shared.config.command_conflicts import new_rcon_command_conflict
 from shared.config.message_templates import MESSAGE_TEMPLATE_KEYS
 from shared.config.proxies import FEATURE_PROXY_KEYS
 from shared.config.service import get_config_service
@@ -39,11 +32,25 @@ router = APIRouter(
 )
 
 
+def _settings_response(svc, push: dict) -> SettingsResponse:
+    return SettingsResponse(
+        **{**svc.settings_for_api(), **push},
+        x_monitor_session_pending=x_monitor_session_pending(svc.get_snapshot()),
+    )
+
+
 @router.get("", response_model=SettingsResponse)
 async def get_settings(_: AdminUser):
     svc = get_config_service()
     push = await get_push_settings(svc)
-    return SettingsResponse(**{**svc.settings_for_api(), **push})
+    return _settings_response(svc, push)
+
+
+@router.post("/x-monitor/reapply", response_model=SettingsResponse)
+async def reapply_x_monitor(admin: AdminUser):
+    """Reload the persisted configuration without accepting a stale proxy selection."""
+    await get_config_service().reload()
+    return await get_settings(admin)
 
 
 @router.patch("", response_model=SettingsResponse)
@@ -56,7 +63,7 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
                 status_code=422, detail="请将推送设置与其他设置分开保存"
             )
         push = await update_push_settings(svc, body, admin.username)
-        return SettingsResponse(**{**svc.settings_for_api(), **push})
+        return _settings_response(svc, push)
     updates: dict[str, str] = {}
 
     for key in ("log_level", "log_file_level"):
@@ -133,42 +140,12 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
                     status_code=400, detail="用户 ID 须为 QQ 号或 8–64 位官方 openid"
                 )
             updates[key] = json.dumps(cleaned, ensure_ascii=False)
-    if body.command_aliases is not None or body.command_extra_prefixes is not None:
-        snap = svc.get_snapshot()
-        extra_prefixes = (
-            normalize_extra_prefixes(body.command_extra_prefixes)
-            if body.command_extra_prefixes is not None
-            else snap.command_extra_prefixes
-        )
-        # 与当前快照合并后再 normalize：
-        # 1) 只传部分命令时，未提及的命令保留原有配置（而非被
-        #    normalize_command_aliases 的缺省填充逻辑重置为出厂默认）；
-        # 2) 同一条命令内只传 enabled 或只传 triggers 时，用 exclude_unset
-        #    只取客户端真正传入的字段与当前值合并，而不是用 Pydantic 为未传
-        #    字段填的默认值（enabled=True/triggers=[]）整条覆盖，否则单独
-        #    改开关会清空触发词、单独改触发词会误重启用。
-        current = serialize_command_aliases(snap.command_aliases)
-        patch = {
-            cid: entry.model_dump(exclude_unset=True)
-            for cid, entry in (body.command_aliases or {}).items()
-        }
-        normalized = normalize_command_aliases(
-            merge_partial_command_aliases(current, patch)
-        )
-        error = validation_error(normalized, extra_prefixes)
-        if error:
-            raise HTTPException(status_code=400, detail=error)
-        rcon_conflict = new_rcon_command_conflict(normalized, snap, extra_prefixes)
-        if rcon_conflict:
-            raise HTTPException(status_code=400, detail=rcon_conflict)
-        if body.command_aliases is not None:
-            updates["command_aliases"] = json.dumps(
-                serialize_command_aliases(normalized), ensure_ascii=False
-            )
-        if body.command_extra_prefixes is not None:
-            updates["command_extra_prefixes"] = json.dumps(
-                extra_prefixes, ensure_ascii=False
-            )
+    # 保留嵌套字段的缺省与显式取值之别，合并留到写事务取得最新配置之后。
+    command_patch = body.model_dump(
+        include={"command_aliases", "command_extra_prefixes"},
+        exclude_unset=True,
+        exclude_none=True,
+    )
     if body.official_qq_app_id is not None:
         updates["official_qq_app_id"] = body.official_qq_app_id.strip()
     if body.official_qq_app_secret is not None:
@@ -192,9 +169,11 @@ async def update_settings(body: SettingsUpdateRequest, admin: AdminUser):
             raise HTTPException(status_code=400, detail="共享媒体目录路径无效")
         updates["link_parser_shared_media_dir"] = raw
 
-    if updates:
+    if updates or command_patch:
         try:
-            await svc.set_settings_with_proxy_check(updates)
+            await svc.set_settings_with_proxy_check(
+                updates, command_patch=command_patch
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         await svc.reload()

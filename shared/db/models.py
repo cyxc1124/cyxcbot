@@ -1058,6 +1058,7 @@ class PushDeliveryRecord(Model):
     __tablename__ = "shared_db_pushdeliveryrecord"
     __table_args__ = (
         Index("uq_pushdeliveryrecord_execution_key", "execution_key", unique=True),
+        Index("ix_pushdeliveryrecord_item_batch", "queue_item_id", "batch_id"),
         Index("ix_pushdeliveryrecord_created_id", "created_at", "id"),
         Index(
             "ix_pushdeliveryrecord_mode_outcome_created",

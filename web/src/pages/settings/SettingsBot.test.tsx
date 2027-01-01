@@ -38,6 +38,7 @@ function formContext(settings: Settings | null): ReturnType<typeof useSettingsFo
     saving: false,
     formDisabled: !settings,
     savePartial: vi.fn(),
+    retryXMonitor: vi.fn(),
     loggingOut: false,
     showLogoutConfirm: false,
     setShowLogoutConfirm: vi.fn(),

@@ -194,7 +194,7 @@ export function GroupsPage() {
         <div className="space-y-4">
           {onebotListStatus === 'incomplete' && (
             <p className="rounded-[9px] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-xs text-[var(--status-warning-fg)]">
-              OneBot 群列表获取失败，暂不可批量调整或修改 OneBot 会话；白名单模式下，仍可单独调整已发现的官方会话。
+              群列表不完整，暂不可批量调整或修改 OneBot 会话。白名单模式下仍可单独调整列表中的官方群。
             </p>
           )}
           {onebotListStatus === 'offline' && (

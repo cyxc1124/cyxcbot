@@ -33,10 +33,10 @@ const display = { show_detailed: true, show_uptime: true, show_memory: true }
 
 function renderPolicy(
   scope: 'group' | 'friend',
-  { restrict = true, available = false, enabledIds = ['unseen'], numericRow = true } = {},
+  { restrict = true, available = false, enabledIds = ['unseen'], numericRow = true, incomplete = false } = {},
 ) {
   const rows = [
-    { id: 'official', source: 'official' as const },
+    ...(incomplete ? [] : [{ id: 'official', source: 'official' as const }]),
     ...(numericRow ? [{ id: '1001', source: 'onebot' as const }] : []),
   ]
   const groups = rows.map((row) => ({ group_id: row.id, group_name: row.id, source: row.source }))
@@ -48,14 +48,16 @@ function renderPolicy(
       ? arrays.shift()
       : initial === true
         ? ++trueStateCount === 1 ? restrict : available
-        : initial === 'ok' ? 'offline' : initial
+        : initial === 'ok' ? (incomplete ? 'incomplete' : 'offline') : initial
     return [value, vi.fn()]
   })
   vi.mocked(updateGroupStatusPolicy).mockResolvedValue({
+    revision: 0,
     restrict, enabled_group_ids: enabledIds, groups, display, group_list_available: available,
     onebot_list_status: available ? 'ok' : 'offline',
   })
   vi.mocked(updatePrivateStatusPolicy).mockResolvedValue({
+    revision: 0,
     restrict, enabled_user_ids: enabledIds, users, display, friend_list_available: available,
     onebot_list_status: available ? 'ok' : 'offline',
   })
@@ -78,6 +80,13 @@ describe.each(['group', 'friend'] as const)('official %s status policy', (scope)
     expect(html).toContain('官方会话可独立配置')
   })
 
+  it('shows an incomplete roster warning even if the official cache was the only source', () => {
+    const html = renderPolicy(scope, { incomplete: true, numericRow: false })
+    expect(html).toContain('会话列表不完整')
+    expect(html).not.toContain('OneBot 会话列表获取失败')
+    expect(switches.map((control) => control.disabled)).toEqual([false, false, false])
+  })
+
   it('keeps every row locked in global mode until the roster is complete', () => {
     renderPolicy(scope, { restrict: false })
     expect(switches.slice(3).every((control) => control.disabled)).toBe(true)
@@ -90,6 +99,7 @@ describe.each(['group', 'friend'] as const)('official %s status policy', (scope)
     await Promise.resolve()
     const update = scope === 'group' ? updateGroupStatusPolicy : updatePrivateStatusPolicy
     expect(update).toHaveBeenCalledWith({
+      revision: 0,
       restrict: true,
       [scope === 'group' ? 'enabled_group_ids' : 'enabled_user_ids']: ['official'],
     })

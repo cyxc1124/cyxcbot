@@ -72,11 +72,17 @@ def _sources(platform: str, event_type: str, source: str, event: str) -> dict[st
 
 
 async def sent_receipts(
-    db: AsyncSession, platform: str, event_type: str, source_key: str, event_id: str
+    db: AsyncSession,
+    platform: str,
+    event_type: str,
+    source_key: str,
+    event_id: str,
+    *,
+    target_keys: list[str] | None = None,
 ) -> list[tuple[str, str, str]]:
     """Keep original source and subscription together for live start eligibility."""
     sources = _sources(platform, event_type, source_key, event_id)
-    rows = await db.execute(
+    stmt = (
         select(
             PushDecision.event_key,
             PushDecision.target_key,
@@ -88,6 +94,9 @@ async def sent_receipts(
         )
         .order_by(PushDecision.id)
     )
+    if target_keys is not None:
+        stmt = stmt.where(PushDecision.target_key.in_(target_keys))
+    rows = await db.execute(stmt)
     return [
         (sources[key], canonical_member(target), subscription)
         for key, target, subscription in rows
@@ -100,6 +109,7 @@ async def read_decisions(
     *,
     reopen_terminal: bool = False,
     scope: dict[str, str] | None = None,
+    target_keys: list[str] | None = None,
 ) -> tuple[dict[str, str], datetime | None]:
     """Suppress repeats even after re-subscription. Only a new pin round resets decisions."""
     sources = _sources(
@@ -112,15 +122,16 @@ async def read_decisions(
     if reopen_terminal and request.event_type == EVENT_TYPE_PINNED:
         await db.execute(delete(PushDecision).where(matching))
         return {}, None
-    rows = await db.execute(
-        select(
-            PushDecision.event_key,
-            PushDecision.target_key,
-            PushDecision.subscription_id,
-            PushDecision.decision,
-            PushDecision.created_at,
-        ).where(matching)
-    )
+    stmt = select(
+        PushDecision.event_key,
+        PushDecision.target_key,
+        PushDecision.subscription_id,
+        PushDecision.decision,
+        PushDecision.created_at,
+    ).where(matching)
+    if target_keys is not None:
+        stmt = stmt.where(PushDecision.target_key.in_(["*", *target_keys]))
+    rows = await db.execute(stmt)
     if reopen_terminal and request.event_type == EVENT_TYPE_DYNAMIC:
         # Pre-pin callers explicitly rotated an unscoped dynamic. Never
         # remove an original roster, ignored recipient or delivery fact.

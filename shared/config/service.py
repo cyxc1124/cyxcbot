@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Awaitable, Callable, List, Optional, TypeAlias
+from typing import Awaitable, Callable, List, Literal, Optional, TypeAlias
 
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
 from sqlalchemy import delete, select
 from sqlalchemy.orm import joinedload, selectinload
 
+from shared import ai_image_cache
 from shared.adapter.ids import live_room_number, normalize_target_ids
 from shared.bilibili.accounts import (
     BilibiliAccount,
@@ -30,10 +31,13 @@ from shared.config.ai_image import (
 from shared.config.command_aliases import (
     DEFAULT_EXTRA_PREFIXES,
     command_prefixes,
+    merge_partial_command_aliases,
     normalize_command_aliases,
     normalize_extra_prefixes,
     serialize_command_aliases,
+    validation_error,
 )
+from shared.config.command_conflicts import new_rcon_command_conflict
 from shared.config.douyin_link_parser_policy import (
     DouyinLinkParserGroupPolicyRecord,
     DouyinLinkParserUserPolicyRecord,
@@ -65,7 +69,11 @@ from shared.config.proxies import (
     proxy_ids,
     resolve_proxy,
 )
-from shared.config.rust_player import MAX_RUST_PLAYER_POINTS
+from shared.config.rust_player import (
+    CHECKIN_RCON_BINDING_KEY,
+    MAX_RUST_PLAYER_POINTS,
+    MAX_SQL_INTEGER,
+)
 from shared.config.rust_rcon import (
     RustRconBindingRecord,
     warn_rust_rcon_command_alias_conflicts,
@@ -105,11 +113,13 @@ from shared.db.models import (
     XTarget,
     XTimelineCapture,
 )
+from shared.db.setting_lock import lock_setting
 from shared.logging.levels import default_log_levels, normalize_log_level
 from shared.push import policy
 from shared.push.after_commit import on_commit
 from shared.push.command_store import PolicyCommand
 from shared.security.crypto import decrypt_value, encrypt_value
+from shared.status_check_policy import StatusPolicyConflict
 
 ReloadCallback = Callable[[AppConfigSnapshot], Awaitable[None]]
 UnregisterReloadCallback: TypeAlias = Callable[[], None]
@@ -133,8 +143,10 @@ SETTING_KEYS = {
     "message_private_restrict": ("true", bool),
     "message_enabled_user_ids": ("[]", "json_list"),
     "status_check_group_restrict": ("true", bool),
+    "status_check_group_revision": ("0", int),
     "status_check_enabled_group_ids": ("[]", "json_list"),
     "status_check_private_restrict": ("true", bool),
+    "status_check_private_revision": ("0", int),
     "status_check_enabled_user_ids": ("[]", "json_list"),
     "status_check_show_detailed": ("true", bool),
     "status_check_show_uptime": ("true", bool),
@@ -153,7 +165,7 @@ SETTING_KEYS = {
     "rust_checkin_points_max": ("10", int),
     "rust_checkin_online_bonus_points": ("50", int),
     "rust_steam_bind_bonus_points": ("200", int),
-    "rust_checkin_rcon_binding_id": ("0", int),
+    CHECKIN_RCON_BINDING_KEY: ("0", int),
     # 空字符串 = 运行时默认 data/tmp；与 LLBot 共用时在 Web Admin 设 QQ 路径
     "link_parser_shared_media_dir": ("", str),
     "x_monitor_interval": ("120", int),
@@ -426,11 +438,15 @@ class ConfigService:
             status_check_group_restrict=settings.get(
                 "status_check_group_restrict", True
             ),
+            status_check_group_revision=settings.get("status_check_group_revision", 0),
             status_check_enabled_group_ids=settings.get(
                 "status_check_enabled_group_ids", []
             ),
             status_check_private_restrict=settings.get(
                 "status_check_private_restrict", True
+            ),
+            status_check_private_revision=settings.get(
+                "status_check_private_revision", 0
             ),
             status_check_enabled_user_ids=settings.get(
                 "status_check_enabled_user_ids", []
@@ -471,9 +487,7 @@ class ConfigService:
             rust_steam_bind_bonus_points=settings.get(
                 "rust_steam_bind_bonus_points", 200
             ),
-            rust_checkin_rcon_binding_id=settings.get(
-                "rust_checkin_rcon_binding_id", 0
-            ),
+            rust_checkin_rcon_binding_id=settings.get(CHECKIN_RCON_BINDING_KEY, 0),
             link_parser_shared_media_dir=settings.get(
                 "link_parser_shared_media_dir", ""
             )
@@ -639,15 +653,47 @@ class ConfigService:
             return await policy.read_policy(session)
 
     async def set_settings(
-        self, values: dict[str, str], *, push_command: PolicyCommand | None = None
+        self,
+        values: dict[str, str],
+        *,
+        push_command: PolicyCommand | None = None,
+        status_revision: tuple[Literal["group", "private"], int] | None = None,
     ) -> tuple[dict, bool] | None:
         decision = None
         if push_command and (not values or values.keys() - set(policy.FIELDS)):
             raise ValueError("推送设置需独立保存")
         if policy.VERSION_KEY in values:
             raise ValueError("推送设置版本由系统维护")
+        if CHECKIN_RCON_BINDING_KEY in values:
+            if values.keys() & policy.FIELDS:
+                raise ValueError("推送设置需独立保存")
+            async with get_session() as session, session.begin():
+                await lock_setting(session, CHECKIN_RCON_BINDING_KEY, "0")
+                binding_id = int(values[CHECKIN_RCON_BINDING_KEY])
+                if binding_id:
+                    binding = (
+                        await session.get(RustRconBinding, binding_id)
+                        if 0 < binding_id <= MAX_SQL_INTEGER
+                        else None
+                    )
+                    if binding is None or not binding.enabled:
+                        raise ValueError("指定的 RCON 绑定不存在或未启用")
+                await self._write_settings(session, values)
+            return None
         async with get_session() as session:
             async with session.begin():
+                if status_revision is not None:
+                    scope, expected = status_revision
+                    key = f"status_check_{scope}_revision"
+                    await lock_setting(session, key, "0")
+                    revision = await session.get(SystemSetting, key)
+                    if revision is None or revision.value != str(expected):
+                        raise StatusPolicyConflict
+                    revision.value = str(expected + 1)
+                # 群与好友共用显示项。按固定顺序补齐并锁定缺省行，防止首次并发保存争用主键。
+                for key in sorted(values):
+                    if key.startswith("status_check_show_"):
+                        await lock_setting(session, key, values[key])
                 if values.keys() & policy.FIELDS:
                     current = await policy.read_policy(session, lock=True)
                     self.observe_push_policy(current)
@@ -659,14 +705,18 @@ class ConfigService:
                     saved = await policy.apply_policy_update(session, values, current)
                     values = {**values, policy.VERSION_KEY: str(saved.version)}
                     on_commit(session, lambda: self.observe_push_policy(saved))
-                for key, value in values.items():
-                    row = await session.get(SystemSetting, key)
-                    if row:
-                        row.value = value
-                    else:
-                        session.add(SystemSetting(key=key, value=value))
+                await self._write_settings(session, values)
 
         return decision
+
+    @staticmethod
+    async def _write_settings(session, values: dict[str, str]) -> None:
+        for key, value in values.items():
+            row = await session.get(SystemSetting, key)
+            if row:
+                row.value = value
+            else:
+                session.add(SystemSetting(key=key, value=value))
 
     async def _read_bilibili_accounts(self) -> tuple[BilibiliAccount, ...]:
         return load_accounts(
@@ -764,16 +814,64 @@ class ConfigService:
             await self.set_settings({PROXIES_KEY: stored})
         await self.reload()
 
-    async def set_settings_with_proxy_check(self, values: dict[str, str]) -> None:
+    async def _merge_command_settings(self, session, patch: dict) -> dict[str, str]:
+        from shared.db.setting_lock import lock_setting
+
+        # 只改前缀也必须和别名共用同一把锁。上一次提交后的热重载可能还没完成。
+        await lock_setting(session, "command_aliases", "{}")
+        settings, _ = await self._load_settings(session)
+        current = AppConfigSnapshot(
+            command_aliases=settings["command_aliases"],
+            command_extra_prefixes=settings["command_extra_prefixes"],
+            rust_rcon_bindings=await self._load_rust_rcon_bindings(session),
+            rust_rcon_custom_commands=await self._load_rust_rcon_custom_commands(
+                session
+            ),
+        )
+        prefixes = (
+            normalize_extra_prefixes(patch["command_extra_prefixes"])
+            if "command_extra_prefixes" in patch
+            else current.command_extra_prefixes
+        )
+        aliases = normalize_command_aliases(
+            merge_partial_command_aliases(
+                serialize_command_aliases(current.command_aliases),
+                patch.get("command_aliases", {}),
+            )
+        )
+        error = validation_error(aliases, prefixes) or new_rcon_command_conflict(
+            aliases, current, prefixes
+        )
+        if error:
+            raise ValueError(error)
+        updates = {}
+        if "command_aliases" in patch:
+            updates["command_aliases"] = json.dumps(
+                serialize_command_aliases(aliases), ensure_ascii=False
+            )
+        if "command_extra_prefixes" in patch:
+            updates["command_extra_prefixes"] = json.dumps(prefixes, ensure_ascii=False)
+        return updates
+
+    async def set_settings_with_proxy_check(
+        self, values: dict[str, str], *, command_patch: dict | None = None
+    ) -> None:
         """Write settings; feature proxy ids in ``values`` must exist when written."""
-        async with self._proxy_lock:
+        async with self._proxy_lock, ai_image_cache.settings_write(values):
             known = proxy_ids(await self.get_setting(PROXIES_KEY))
             if any(
                 values.get(key) and values[key] not in known
                 for key in FEATURE_PROXY_KEYS
             ):
                 raise ValueError("所选代理不存在，请刷新页面后重新选择")
-            await self.set_settings(values)
+            if not command_patch:
+                await self.set_settings(values)
+                return
+            if values.keys() & policy.FIELDS or policy.VERSION_KEY in values:
+                raise ValueError("推送设置需独立保存")
+            async with get_session() as session, session.begin():
+                commands = await self._merge_command_settings(session, command_patch)
+                await self._write_settings(session, {**values, **commands})
 
     async def _load_settings(self, session) -> tuple[dict, policy.Policy]:
         result: dict = {}
@@ -799,7 +897,11 @@ class ConfigService:
                     or key == "rust_steam_bind_bonus_points"
                 ):
                     result[key] = max(0, min(MAX_RUST_PLAYER_POINTS, parsed))
-                elif key == "rust_checkin_rcon_binding_id":
+                elif key in (
+                    "rust_checkin_rcon_binding_id",
+                    "status_check_group_revision",
+                    "status_check_private_revision",
+                ):
                     result[key] = max(0, parsed)
                 elif key == "ai_image_cache_max_entries":
                     result[key] = max(1, min(CACHE_MAX_ENTRIES_LIMIT, parsed))

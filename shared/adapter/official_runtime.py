@@ -5,12 +5,31 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+from nonebot.adapters import Bot
+from nonebot.adapters.qq import Adapter as QQAdapter
+from nonebot.adapters.qq import Bot as QQBot
+from nonebot.adapters.qq.models import Dispatch
 from nonebot.log import logger
+
+from shared.adapter.bots import is_current_official_bot
 
 if TYPE_CHECKING:
     from shared.config.types import AppConfigSnapshot
 
 _applied_key: tuple[str, str, bool] | None = None
+
+
+class OfficialQQAdapter(QQAdapter):
+    """首个 Webhook 在等待 bot.me() 期间可能发生凭据热更新。"""
+
+    def bot_connect(self, bot: Bot) -> None:
+        if is_current_official_bot(bot):
+            super().bot_connect(bot)
+
+    def dispatch_event(self, bot: QQBot, payload: Dispatch) -> None:
+        # 同一 AppID 已重新上线时，SDK 会跳过 bot_connect 直接派发。
+        if is_current_official_bot(bot):
+            super().dispatch_event(bot, payload)
 
 
 def _mask_app_id(app_id: str) -> str:
@@ -46,14 +65,13 @@ def _bot_info(app_id: str, secret: str, use_websocket: bool):
 
 def _get_adapter():
     import nonebot
-    from nonebot.adapters.qq import Adapter as QQAdapter
 
-    return nonebot.get_adapter(QQAdapter)
+    return nonebot.get_adapter(OfficialQQAdapter)
 
 
 async def _disconnect(adapter) -> None:
-    from shared.adapter.bots import iter_official_bots
-
+    # 先撤销旧凭据，再等待任务退出。未完成的 Webhook 不在 adapter.tasks 内。
+    adapter.qq_config.qq_bots = []
     # run_bot_websocket 立刻返回，真正的网关长连接在 adapter.tasks（_forward_ws）
     tasks = getattr(adapter, "tasks", None)
     pending: list[asyncio.Task] = []
@@ -64,7 +82,7 @@ async def _disconnect(adapter) -> None:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         tasks.clear()
-    for bot in list(iter_official_bots()):
+    for bot in list(adapter.bots.values()):
         try:
             adapter.bot_disconnect(bot)
         except Exception:
@@ -89,9 +107,8 @@ async def apply_official_runtime(
         return
 
     if not app_id or not secret:
-        if _applied_key is not None:
+        if _applied_key is not None or adapter.qq_config.qq_bots:
             await _disconnect(adapter)
-            adapter.qq_config.qq_bots = []
             _applied_key = None
             logger.info("官方 Bot 凭证已清除，已断开连接")
         return

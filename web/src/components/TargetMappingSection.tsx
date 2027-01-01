@@ -69,8 +69,7 @@ export function TargetMappingSection({
     setForm,
     editOriginalId,
     saving,
-    togglingId,
-    refreshingId,
+    pendingWrites,
     idLabel,
     targetLabel,
     nameSource,
@@ -132,7 +131,7 @@ export function TargetMappingSection({
         className="btn-ghost btn-compact shrink-0 text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)]"
         aria-label={`删除订阅，${idLabel} ${getTargetId(target, type)}`}
         aria-haspopup="dialog"
-        disabled={togglingId === target.id || refreshingId === target.id}
+        disabled={pendingWrites.has(target.id)}
         onClick={() => requestDelete(target)}
       >
         删除
@@ -467,6 +466,7 @@ export function TargetMappingSection({
                                   <button
                                     type="button"
                                     className="btn-secondary btn-compact"
+                                    disabled={pendingWrites.has(target.id)}
                                     onClick={() => openEdit(target)}
                                   >
                                     编辑
@@ -574,8 +574,8 @@ export function TargetMappingSection({
                     targetLabel={targetLabel}
                     groups={groups}
                     friends={friends}
-                    rowBusy={togglingId === selectedTarget.id}
-                    refreshing={refreshingId === selectedTarget.id}
+                    rowBusy={pendingWrites.has(selectedTarget.id)}
+                    refreshing={pendingWrites.get(selectedTarget.id) === 'refresh'}
                     subscriptionStatus={subscriptionStatus}
                     onClearSelection={clearSelection}
                     onToggleEnabled={toggleEnabled}

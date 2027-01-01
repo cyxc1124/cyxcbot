@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   createDynamicTarget,
   createLiveTarget,
@@ -19,9 +19,9 @@ import {
 import type { Friend, Group } from '../api/types'
 import { useToast } from '../contexts/ToastContext'
 import { formatApiError } from '../utils/apiError'
+import { applySavedRow } from '../utils/listRefresh'
 import { useLoadingOnKeyChange } from './useLoadingOnKeyChange'
 import { useMountAsync } from './useMountAsync'
-import { createRetryHandler } from '../utils/retryLoad'
 import {
   emptyForm,
   formFromTarget,
@@ -63,14 +63,20 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   const [form, setForm] = useState<TargetFormState>(() => emptyForm(type))
   const [saving, setSaving] = useState(false)
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
-  const [togglingId, setTogglingId] = useState<number | null>(null)
-  const [refreshingId, setRefreshingId] = useState<number | null>(null)
+  const [pendingWrites, setPendingWrites] = useState<Map<number, 'toggle' | 'refresh'>>(() => new Map())
 
   const { idLabel, targetLabel, nameSource } = targetTypeMeta(type)
 
+  const applySaved = (saved: SubscriptionTarget) => {
+    setTargets((rows) => applySavedRow(rows, saved))
+  }
+
+  const latestLoad = useRef(0)
   const load = useCallback(async (completed?: string) => {
+    const request = ++latestLoad.current
     try {
       const [g, f, items] = await Promise.all([getGroups(), getFriends(), fetchTargets(type)])
+      if (request !== latestLoad.current) return false
       setGroups(g)
       setFriends(f)
       setTargets(items)
@@ -81,23 +87,22 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
       setError('')
       return true
     } catch (err) {
-      const message = formatApiError(err, '加载失败')
-      setError(completed ? `${completed}，订阅列表刷新失败。${message}` : message)
+      if (request === latestLoad.current) {
+        const message = formatApiError(err, '加载失败')
+        setError(completed ? `${completed}，订阅列表刷新失败。${message}` : message)
+      }
       return false
     } finally {
-      setLoading(false)
+      if (request === latestLoad.current) setLoading(false)
     }
   }, [type, setLoading])
 
-  const loadList = useCallback(async () => { await load() }, [load])
-  const retryLoad = useMemo(() => createRetryHandler(loadList, setLoading), [loadList, setLoading])
+  const retryLoad = useCallback(() => {
+    setLoading(true)
+    void load()
+  }, [load, setLoading])
 
-  const refreshAfterWrite = async (completed: string, saved?: SubscriptionTarget, refreshStatus = true) => {
-    if (saved) {
-      setTargets((current) => current.some((item) => item.id === saved.id)
-        ? current.map((item) => item.id === saved.id ? saved : item)
-        : [...current, saved])
-    }
+  const refreshAfterWrite = async (completed: string, refreshStatus = true) => {
     const [listOK, statusOK] = await Promise.all([
       load(completed),
       refreshStatus && onTargetsChanged ? onTargetsChanged(completed) : true,
@@ -105,12 +110,19 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     if (listOK && statusOK) showToast('success', completed)
   }
 
+  const loadList = useCallback(async () => { await load() }, [load])
   useMountAsync(loadList)
 
-  const selectedTarget =
-    selectedId !== null ? targets.find((t) => t.id === selectedId) ?? null : null
+  const selectedTarget = useMemo(
+    () => selectedId !== null ? targets.find((t) => t.id === selectedId) ?? null : null,
+    [selectedId, targets],
+  )
 
+  // 取消后再新建或重开同一行也属于另一份草稿。
+  const editorVersion = useRef(0)
   const resetForm = useCallback(() => {
+    editorVersion.current++
+    setSaving(false)
     setShowForm(false)
     setEditingTarget(null)
     setForm(emptyForm(type))
@@ -124,6 +136,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const openEdit = useCallback(
     (target: SubscriptionTarget) => {
+      editorVersion.current++
+      setSaving(false)
       setEditingTarget(target)
       setSelectedId(target.id)
       setForm(formFromTarget(target, type))
@@ -133,19 +147,20 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   )
 
   const selectTarget = useCallback((target: SubscriptionTarget) => {
-    setShowForm(false)
-    setEditingTarget(null)
+    resetForm()
     setSelectedId(target.id)
-  }, [])
+  }, [resetForm])
 
   const clearSelection = useCallback(() => {
+    resetForm()
     setSelectedId(null)
-    setShowForm(false)
-    setEditingTarget(null)
-  }, [])
+  }, [resetForm])
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
+    if (saving) return
+    const submittedVersion = editorVersion.current
+    let saved: SubscriptionTarget
     setSaving(true)
     try {
       const idValue = form.id.trim()
@@ -162,7 +177,6 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
         user_ids: form.user_ids,
       }
 
-      let saved: SubscriptionTarget
       if (type === 'dynamic') {
         saved = editingTarget
           ? await updateDynamicTarget(editingTarget, { uid: idValue, ...payload, name: form.name })
@@ -177,14 +191,18 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
           : await createLiveTarget({ room_id: idValue, ...payload })
       }
 
-      setSelectedId(saved.id)
-      resetForm()
-      await refreshAfterWrite(editingTarget ? '订阅已更新' : '订阅已创建', saved)
+      applySaved(saved)
+      if (submittedVersion === editorVersion.current) {
+        setSelectedId(saved.id)
+        resetForm()
+      }
     } catch (err) {
       showToast('error', formatApiError(err, '保存失败'))
+      return
     } finally {
-      setSaving(false)
+      if (submittedVersion === editorVersion.current) setSaving(false)
     }
+    await refreshAfterWrite(editingTarget ? '订阅已更新' : '订阅已创建')
   }
 
   const requestDelete = (target: SubscriptionTarget) => setPendingDelete({ target })
@@ -213,31 +231,46 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     await refreshAfterWrite('订阅已删除')
   }
 
-  const updateSwitch = async (target: SubscriptionTarget, patch: { enabled: boolean } | { at_all: boolean }) => {
-    setTogglingId(target.id)
+  const writeRow = async (
+    target: SubscriptionTarget,
+    action: 'enabled' | 'at_all' | 'refresh',
+    write: () => Promise<SubscriptionTarget>,
+  ) => {
+    if (pendingWrites.has(target.id)) return
+    setPendingWrites((pending) => new Map(pending).set(target.id, action === 'refresh' ? 'refresh' : 'toggle'))
     try {
-      const update = type === 'dynamic' ? updateDynamicTarget : type === 'x' ? updateXTarget : updateLiveTarget
-      const saved = await update(target, patch)
-      const enabledChanged = 'enabled' in patch
-      await refreshAfterWrite(enabledChanged ? '状态已更新' : '@全体 设置已更新', saved, enabledChanged)
+      applySaved(await write())
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '更新失败')
+      showToast('error', formatApiError(err, action === 'refresh' ? '更新用户资料失败' : '更新失败'))
+      return
     } finally {
-      setTogglingId(null)
+      setPendingWrites((pending) => {
+        const next = new Map(pending)
+        next.delete(target.id)
+        return next
+      })
     }
+
+    const message = { enabled: '状态已更新', at_all: '@全体 设置已更新', refresh: '用户资料已更新' }
+    await refreshAfterWrite(message[action], action !== 'at_all')
   }
 
+  const toggleEnabled = (target: SubscriptionTarget, enabled: boolean) =>
+    writeRow(target, 'enabled', () => {
+      if (type === 'dynamic') return updateDynamicTarget(target, { enabled })
+      if (type === 'x') return updateXTarget(target, { enabled })
+      return updateLiveTarget(target, { enabled })
+    })
+
+  const toggleAtAll = (target: SubscriptionTarget, at_all: boolean) =>
+    writeRow(target, 'at_all', () => {
+      if (type === 'dynamic') return updateDynamicTarget(target, { at_all })
+      if (type === 'x') return updateXTarget(target, { at_all })
+      return updateLiveTarget(target, { at_all })
+    })
+
   const refreshProfile = async (target: SubscriptionTarget) => {
-    if (type !== 'x') return
-    setRefreshingId(target.id)
-    try {
-      const saved = await refreshXTargetProfile(target)
-      await refreshAfterWrite('用户资料已更新', saved)
-    } catch (err) {
-      showToast('error', formatApiError(err, '更新用户资料失败'))
-    } finally {
-      setRefreshingId(null)
-    }
+    if (type === 'x') await writeRow(target, 'refresh', () => refreshXTargetProfile(target))
   }
 
   return {
@@ -256,8 +289,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     setForm,
     editOriginalId: editingTarget ? getTargetId(editingTarget, type) : '',
     saving,
-    togglingId,
-    refreshingId,
+    pendingWrites,
     type,
     idLabel,
     targetLabel,
@@ -272,8 +304,8 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     requestDelete,
     cancelDelete,
     handleDelete,
-    toggleEnabled: (target: SubscriptionTarget, enabled: boolean) => updateSwitch(target, { enabled }),
-    toggleAtAll: (target: SubscriptionTarget, atAll: boolean) => updateSwitch(target, { at_all: atAll }),
+    toggleEnabled,
+    toggleAtAll,
     refreshProfile,
   }
 }

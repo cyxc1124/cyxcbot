@@ -53,6 +53,7 @@ async def test_overlapping_checks_report_one_deferred_poll(
         mod = plugin("x_monitor", "x_monitor")
         config = mod.Config(x_monitor_mapping={target: []})
         monitor = mod.XMonitor(config)
+        monitor.session = SimpleNamespace(closed=False)
         monitor.client = SimpleNamespace(bearer="test")
         trigger = monitor_bridge.trigger_x_check
         monkeypatch.setattr(monitor_bridge, "get_x_monitor_instance", lambda: monitor)
