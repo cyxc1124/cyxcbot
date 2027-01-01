@@ -44,6 +44,13 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 # Separate rows in the same clock table keep the business deadline intact.
 _OFFICIAL_REPLY_CLOCK = "official_qq_reply"
+_REPLY_WARNING_INTERVAL = 60.0
+
+
+@dataclass(frozen=True)
+class _ReplyWriteFailures:
+    count: int
+    last_warning: float
 
 
 class DispatchAbortedError(RuntimeError):
@@ -255,11 +262,13 @@ class TargetRateLimiter:
         self._sleep = sleep
         self._targets: dict[TargetKey, _TargetClockState] = {}
         self._reply_db_retry_at = 0.0
+        self._reply_write_failures: _ReplyWriteFailures | None = None
 
     def reset(self) -> None:
         """Clear all target clocks (primarily for tests)."""
         self._targets.clear()
         self._reply_db_retry_at = 0.0
+        self._reply_write_failures = None
 
     def _state_for(self, key: TargetKey) -> _TargetClockState:
         state = self._targets.get(key)
@@ -395,12 +404,33 @@ class TargetRateLimiter:
             target_id=normalize_target_id(target_id),
             last_sent_at=self._wall_clock(),
         )
+        previous = self._reply_write_failures
         try:
             async with asyncio.timeout(interval), get_session() as db, db.begin():
                 await db.merge(row)
-        except Exception:
-            self._reply_db_retry_at = self._clock() + interval
-            logger.warning("官方 QQ 回复时钟暂时无法写入，继续使用进程内协议间隔")
+        except Exception as exc:
+            now = self._clock()
+            self._reply_db_retry_at = now + interval
+            current = self._reply_write_failures
+            count = current.count + 1 if current else 1
+            if current is None or now - current.last_warning >= _REPLY_WARNING_INTERVAL:
+                self._reply_write_failures = _ReplyWriteFailures(count, now)
+                logger.warning(
+                    "官方 QQ 回复时钟暂时无法写入，累计失败 {} 次，最近原因={}，继续使用进程内协议间隔",
+                    count,
+                    type(exc).__name__,
+                )
+            else:
+                self._reply_write_failures = _ReplyWriteFailures(
+                    count, current.last_warning
+                )
+        else:
+            # 其他目标可并发写入。旧事务迟到的成功不能清除期间发生的新故障。
+            if previous is not None and self._reply_write_failures is previous:
+                self._reply_write_failures = None
+                logger.info(
+                    "官方 QQ 回复时钟写入已恢复，此前累计失败 {} 次", previous.count
+                )
 
     async def _sleep_with_abort(
         self,
