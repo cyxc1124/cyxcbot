@@ -614,7 +614,8 @@ def test_parse_x_username_rejects_invalid_handles():
 
 
 @pytest.mark.asyncio
-async def test_resolve_missing_x_names_backs_off_after_failure():
+async def test_resolve_missing_x_names_backs_off_after_failure(monkeypatch):
+    monkeypatch.setattr(tm, "_x_proxy_and_bearer", lambda: (None, "test"))
     tm._x_profile_attempts.clear()
     alice, bob, carol = (MagicMock(username=name) for name in ("alice", "bob", "carol"))
     lookup = AsyncMock(return_value=None)
