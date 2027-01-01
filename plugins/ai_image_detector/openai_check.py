@@ -64,9 +64,12 @@ async def check_openai(
                 headers={"Authorization": f"Bearer {api_key}"},
                 files={"file": (f"image.{extension}", data, media_type)},
             )
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
         raise ImageDetectionError(
-            "OpenAI 检测连接失败或超时，外部检测未完成。"
+            "OpenAI 检测连接失败或超时，外部检测未完成。",
+            log_reason="请求超时"
+            if isinstance(exc, httpx.TimeoutException)
+            else "连接失败",
         ) from None
     if response.status_code != 200:
         message = {
@@ -76,7 +79,13 @@ async def check_openai(
             404: "OpenAI 账号没有内容溯源检测权限或接口不可用。",
             429: "OpenAI 检测请求受限，请稍后重试。",
         }.get(response.status_code, "OpenAI 检测服务暂不可用，外部检测未完成。")
-        raise ImageDetectionError(message)
+        # 不支持的单张图片不代表服务异常。
+        reason = (
+            None
+            if response.status_code in (400, 413)
+            else f"HTTP {response.status_code}"
+        )
+        raise ImageDetectionError(message, log_reason=reason)
     try:
         return parse_result(response.json())
     except ValueError as exc:
