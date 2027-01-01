@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import TYPE_CHECKING
 
 from nonebot.log import logger
@@ -11,8 +12,12 @@ if TYPE_CHECKING:
     from loguru import Record
 
 
+_ONEBOT_REPLY_ERROR = "OneBot V11 | Error when getting message reply info:"
+
 # 只处理 NoneBot 适配器内带原始事件、连接地址或校验异常的日志。
 _ADAPTER_ERRORS = (
+    _ONEBOT_REPLY_ERROR,
+    "QQ | Error when getting message reply info:",
     "OneBot V11 | Bad url",
     "OneBot V11 | Error while setup websocket",
     "OneBot V11 | Event Parser Error",
@@ -92,7 +97,16 @@ def _normalize_inbound(record: Record) -> None:
             if message.startswith(prefix):
                 # Pydantic 校验异常的正文也会包含输入，不能交给输出端再次格式化。
                 exc = record["exception"]
-                record["message"] = prefix + (f" ({exc.type.__name__})" if exc else "")
+                error_type = exc.type if exc else None
+                # OneBot 2.4.6 在 except 中只传入 repr(e)，此时还未异步入队。
+                if (
+                    prefix == _ONEBOT_REPLY_ERROR
+                    and (current := sys.exception()) is not None
+                ):
+                    error_type = type(current)
+                record["message"] = prefix + (
+                    f" ({error_type.__name__})" if error_type else ""
+                )
                 record["exception"] = None
                 return
 
