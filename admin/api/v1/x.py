@@ -28,8 +28,13 @@ async def get_x_bearer_status(_: AdminUser):
     preview = mask_secret(snap.x_api_bearer) if snap.x_api_bearer else None
     return XBearerStatusResponse(
         configured=snap.x_api_bearer_set,
+        unreadable=snap.x_api_bearer_set and not snap.x_api_bearer,
         preview=preview,
-        message="已配置" if snap.x_api_bearer_set else "未配置",
+        message="已保存但无法解密"
+        if snap.x_api_bearer_set and not snap.x_api_bearer
+        else "已配置"
+        if snap.x_api_bearer_set
+        else "未配置",
     )
 
 
@@ -75,6 +80,11 @@ async def test_x_bearer(body: XBearerTestRequest, _: AdminUser):
             message="未配置 Bearer Token",
         )
 
+    if not snap.x_api_bearer:
+        return XBearerTestResponse(
+            success=False,
+            message="已保存的 Bearer Token 无法解密，请检查加密密钥或重新填写",
+        )
     username = body.username.strip().lstrip("@").strip() or "X"
     user = await resolve_x_user(username)
     if not user:

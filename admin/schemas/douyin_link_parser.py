@@ -68,6 +68,7 @@ class DouyinCookieSaveRequest(BaseModel):
 
 class DouyinCookieStatusResponse(BaseModel):
     configured: bool
+    unreadable: bool = False
     preview: Optional[str] = None
     message: str = ""
 

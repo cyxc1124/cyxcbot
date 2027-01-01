@@ -21,6 +21,7 @@ from shared.logging.levels import LogLevel
 
 class CookieStatusResponse(BaseModel):
     configured: bool
+    unreadable: bool = False
     preview: Optional[str] = None
 
 
@@ -41,6 +42,7 @@ class ProxyResponse(BaseModel):
     port: int
     username: str = ""
     password_configured: bool = False
+    password_unreadable: bool = False
 
 
 class CommandAliasEntryModel(BaseModel):
@@ -57,6 +59,7 @@ class AiImageVisionProviderResponse(BaseModel):
     enabled: bool = True
     proxy_id: str = ""
     api_key_configured: bool = False
+    api_key_unreadable: bool = False
 
 
 class SettingsResponse(PushSettingsResponse):

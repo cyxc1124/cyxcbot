@@ -34,6 +34,7 @@ class RustRconBindingRecord:
     enabled: bool = True
     name: str | None = None
     allowed_qq_ids: tuple[str, ...] = ()
+    password_unreadable: bool = False
 
 
 def normalize_alias(raw: str) -> str:

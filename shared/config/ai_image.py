@@ -49,6 +49,10 @@ class VisionProviderRecord:
     api_key_set: bool = False
 
     @property
+    def api_key_unreadable(self) -> bool:
+        return self.api_key_set and not self.api_key
+
+    @property
     def endpoint(self) -> str:
         """Base URL actually requested; an empty setting means the official API."""
         return _endpoint(self.api_type, self.base_url)
@@ -93,7 +97,7 @@ def load_vision_providers(raw: str | None) -> tuple[VisionProviderRecord, ...]:
                 api_key = decrypt_value(encrypted)
             except ValueError:
                 logger.error(
-                    "AI 图片检测视觉模型「{}」的 API Key 解密失败", item["name"]
+                    "视觉模型 API Key 解密失败，请检查加密密钥或重新填写 API Key"
                 )
         records.append(
             VisionProviderRecord(
@@ -122,6 +126,7 @@ def vision_providers_for_api(records: tuple[VisionProviderRecord, ...]) -> list[
             "enabled": record.enabled,
             "proxy_id": record.proxy_id,
             "api_key_configured": record.api_key_set,
+            "api_key_unreadable": record.api_key_unreadable,
         }
         for record in records
     ]
@@ -310,6 +315,10 @@ def probe_provider(
             and _endpoint_changed(previous.api_type, previous.base_url, api_type, base)
         ):
             raise ValueError("修改接口类型或地址后，需要重新填写 API Key")
+        if previous is not None and previous.api_key_unreadable:
+            raise ValueError(
+                "已保存的视觉模型 API Key 无法解密，请重新填写或明确清除密钥"
+            )
         key = previous.api_key if previous is not None else ""
     else:
         key = _clean_key(api_key, "API Key")

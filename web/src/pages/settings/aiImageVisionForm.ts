@@ -139,7 +139,7 @@ export function providerInput(draft: VisionProviderDraft): AiImageVisionProvider
 
 /** 收起时显示的一行摘要；proxyName 为空表示直接连接。 */
 export function providerSummary(
-  values: { api_type: VisionApiType; base_url: string; model: string },
+  values: { api_type: VisionApiType; base_url: string; model: string; api_key_unreadable?: boolean },
   keyConfigured: boolean,
   proxyName = '',
 ): string {
@@ -156,7 +156,7 @@ export function providerSummary(
     API_TYPE_LABELS[values.api_type],
     values.model.trim() || '未填写模型',
     host,
-    keyConfigured ? '已配置密钥' : '未配置密钥',
+    values.api_key_unreadable ? '密钥无法解密' : keyConfigured ? '已配置密钥' : '未配置密钥',
     proxyName ? `代理「${proxyName}」` : '直接连接',
   ].join(' · ')
 }

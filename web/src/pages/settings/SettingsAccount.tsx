@@ -89,7 +89,7 @@ export function SettingsAccountPage() {
           <p className="py-4 text-sm text-muted-foreground" role="status">正在加载账号…</p>
         ) : accounts.length === 0 ? (
           <p className="rounded-[10px] border border-dashed border-border py-6 text-center text-sm text-muted-foreground">
-            尚未添加 B 站账号
+            {settings?.bilibili_cookie?.unreadable ? '已保存的 B 站账号无法读取，请检查加密密钥。' : '尚未添加 B 站账号'}
           </p>
         ) : (
           <div className="space-y-3">

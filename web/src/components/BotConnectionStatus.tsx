@@ -7,7 +7,7 @@ import { Icon } from './Icon'
 function StatusDot({ label }: { label: string }) {
   const color = label === '已连接'
     ? 'bg-[var(--status-success-fg)]'
-    : label === '未连接' || label === '等待连接' || label === '状态未知'
+    : label === '未连接' || label === '等待连接' || label === '凭据不可用' || label === '状态未知'
       ? 'bg-[var(--status-warning-fg)]'
       : 'bg-icon-muted'
   return <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${color}`} />
@@ -87,7 +87,7 @@ export function BotConnectionStatus() {
   const unknown = failed ? '状态未知' : '检查中'
   const onebot = status ? status.qq.connected ? '已连接' : '未连接' : unknown
   const official = status
-    ? status.official_qq.connected ? '已连接' : status.official_qq.configured ? '等待连接' : '未配置'
+    ? status.official_qq.secret_unreadable ? '凭据不可用' : status.official_qq.connected ? '已连接' : status.official_qq.configured ? '等待连接' : '未配置'
     : unknown
 
   return (
@@ -151,7 +151,7 @@ export function BotConnectionStatus() {
             <p className="mt-1 break-words text-xs leading-5 text-muted-foreground">
               {status?.official_qq.message ?? '等待获取官方 Bot 连接状态'}
             </p>
-            {status?.official_qq.configured && !status.official_qq.use_websocket && (
+            {status?.official_qq.configured && !status.official_qq.secret_unreadable && !status.official_qq.use_websocket && (
               <p className="mt-1 text-xs leading-5 text-muted-foreground">
                 Webhook 按有效事件识别接入，不代表长连接在线检测。
               </p>

@@ -50,6 +50,8 @@ node ../scripts/secure_npm.cjs run build
 
 ## 保存、测试与重试
 
+设置中的 `configured`、`password_configured` 和 `api_key_configured` 沿用原来的配置状态。`unreadable`、`password_unreadable`、`api_key_unreadable` 和官方连接状态中的 `secret_unreadable` 是只读的失败提示，不参与保存。已保存的密码或密钥无法解密时，留空保留原值，可重新填写或明确清除。
+
 登录后手动保存的表单使用 [SaveActions](src/components/SaveActions.tsx)。保存按钮、修改标记、放弃操作和离开保护共用同一份修改判断。未修改时禁用保存，提交失败时在编辑区保留错误。长表单用 `sticky` 将操作栏固定在所属编辑区底部。放弃只还原当前表单或行，不提交请求。推送设置保留单独的冲突核实、命令重试和撤销流程。
 
 X Token 和抖音 Cookie 输入框使用 [PasswordInput](src/components/PasswordInput.tsx)，默认遮挡。显示按钮只切换本次输入的可见性。清空、保存或放弃后重新遮挡。

@@ -323,8 +323,13 @@ async def get_cookie_status(_: AdminUser):
     preview = mask_secret(snap.douyin_cookie) if snap.douyin_cookie else None
     return DouyinCookieStatusResponse(
         configured=snap.douyin_cookie_set,
+        unreadable=snap.douyin_cookie_set and not snap.douyin_cookie,
         preview=preview,
-        message="已配置" if snap.douyin_cookie_set else "未配置",
+        message="已保存但无法解密"
+        if snap.douyin_cookie_set and not snap.douyin_cookie
+        else "已配置"
+        if snap.douyin_cookie_set
+        else "未配置",
     )
 
 

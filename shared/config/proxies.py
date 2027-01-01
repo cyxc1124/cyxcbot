@@ -39,6 +39,10 @@ class ProxyRecord:
     password: str = field(default="", repr=False)
     password_set: bool = False
 
+    @property
+    def password_unreadable(self) -> bool:
+        return self.password_set and not self.password
+
     def to_config(self) -> ProxyConfig:
         return ProxyConfig(
             enabled=True,
@@ -97,7 +101,7 @@ def load_proxies(raw: str | None) -> tuple[ProxyRecord, ...]:
             try:
                 password = decrypt_value(encrypted)
             except ValueError:
-                logger.error("代理「{}」的密码解密失败", item["name"])
+                logger.error("代理密码解密失败，请检查加密密钥或重新填写密码")
         records.append(
             ProxyRecord(
                 id=item["id"],
@@ -123,6 +127,7 @@ def proxies_for_api(records: tuple[ProxyRecord, ...]) -> list[dict]:
             "port": record.port,
             "username": record.username,
             "password_configured": record.password_set,
+            "password_unreadable": record.password_unreadable,
         }
         for record in records
     ]
@@ -292,6 +297,8 @@ def probe_proxy(
             and _host_changed(previous.host, clean_host)
         ):
             raise ValueError("修改主机后，需要重新填写密码")
+        if previous is not None and previous.password_unreadable:
+            raise ValueError("已保存的代理密码无法解密，请重新填写或明确清除密码")
         secret = previous.password if previous is not None else ""
     else:
         secret = _clean_credential(password, "密码", MAX_PASSWORD_LENGTH)

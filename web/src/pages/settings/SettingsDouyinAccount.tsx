@@ -25,6 +25,7 @@ export function SettingsDouyinAccountPage() {
   }
 
   const configured = Boolean(settings?.douyin_cookie?.configured)
+  const unreadable = settings?.douyin_cookie?.unreadable
 
   const handleSave = async () => {
     const value = cookieText.trim()
@@ -73,19 +74,21 @@ export function SettingsDouyinAccountPage() {
               用于解析抖音分享链接并下载视频。未配置时仍会尝试游客态解析；建议扫码登录或粘贴完整 Cookie（需含 UIFID）以提高成功率。详情接口缺 UIFID 会被拦截。
             </p>
           </div>
-          <span className={configured ? 'badge-success' : 'badge-neutral'}>
+          <span className={unreadable ? 'badge-warning' : configured ? 'badge-success' : 'badge-neutral'}>
             <span
               aria-hidden="true"
-              className={`size-1.5 rounded-full ${configured ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+              className={`size-1.5 rounded-full ${configured && !unreadable ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
             />
-            {configured ? '已配置' : '未配置'}
+            {unreadable ? '无法解密' : configured ? '已配置' : '未配置'}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
           <div>
             <span className="text-muted-foreground">当前状态：</span>
-            {configured ? (
+            {unreadable ? (
+              <span className="text-[var(--status-warning-fg)]">已保存但无法解密，请检查加密密钥或重新填写。</span>
+            ) : configured ? (
               <span className="font-medium text-[var(--status-success-fg)]">
                 已配置
                 {settings?.douyin_cookie?.preview

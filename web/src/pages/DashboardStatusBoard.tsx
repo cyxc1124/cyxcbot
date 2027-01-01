@@ -141,6 +141,9 @@ function officialQqStatusInfo(q: OfficialQqConnectionStatus | undefined): {
   if (!q) return { badge: '检查中', tone: 'neutral', value: '—', detail: '等待获取官方 Bot 状态' }
   const mode = q.use_websocket ? 'WebSocket' : 'Webhook'
   const appId = q.app_id?.trim()
+  if (q.secret_unreadable) {
+    return { badge: '凭据不可用', tone: 'warning', value: '无法解密', detail: q.message }
+  }
   if (q.connected) {
     const value = appId ? `AppID ${appId}` : `${mode} 模式`
     const detail = appId

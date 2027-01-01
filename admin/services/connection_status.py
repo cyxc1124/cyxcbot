@@ -215,10 +215,15 @@ async def get_official_qq_connection_status() -> Dict[str, Any]:
     snap = get_config_service().get_snapshot()
     app_id = (snap.official_qq_app_id or "").strip()
     configured = bool(app_id and snap.official_qq_app_secret_set)
-    connected = configured and any(
-        str(bot.self_id) == app_id for bot in iter_official_bots()
+    unreadable = snap.official_qq_app_secret_set and not snap.official_qq_app_secret
+    connected = (
+        configured
+        and not unreadable
+        and any(str(bot.self_id) == app_id for bot in iter_official_bots())
     )
-    if not configured:
+    if unreadable:
+        message = "官方 Bot 已保存的 AppSecret 无法解密，请检查加密密钥或重新填写"
+    elif not configured:
         message = "未配置官方 Bot，请在系统设置中填写 AppID 与 AppSecret"
     elif connected:
         message = f"官方 Bot 已连接 AppID {app_id}"
@@ -228,6 +233,7 @@ async def get_official_qq_connection_status() -> Dict[str, Any]:
         message = "已配置官方 Bot，等待首次有效 Webhook 事件"
     return {
         "configured": configured,
+        "secret_unreadable": unreadable,
         "connected": connected,
         "app_id": app_id,
         "is_sandbox": False,

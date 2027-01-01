@@ -27,6 +27,7 @@ export interface User {
 // Settings
 export interface CookieStatus {
   configured: boolean
+  unreadable?: boolean
   preview: string | null
 }
 
@@ -46,6 +47,7 @@ export interface ProxyEntry {
   port: number
   username: string
   password_configured: boolean
+  password_unreadable?: boolean
 }
 
 export interface ProxyInput {
@@ -102,6 +104,7 @@ export interface AiImageVisionProvider {
   /** 选用的代理 id，空字符串表示直接连接 */
   proxy_id: string
   api_key_configured: boolean
+  api_key_unreadable?: boolean
 }
 
 export interface AiImageVisionProviderInput {
@@ -575,6 +578,7 @@ export interface XLinkParserUserPolicyMutation {
 
 export interface DouyinCookieStatus {
   configured: boolean
+  unreadable?: boolean
   preview?: string | null
   message?: string
 }
@@ -598,6 +602,7 @@ export interface DouyinLogoutResult {
 
 export interface XBearerStatus {
   configured: boolean
+  unreadable?: boolean
   preview?: string | null
   message?: string
 }
@@ -724,6 +729,7 @@ export interface QqConnectionStatus {
 
 export interface OfficialQqConnectionStatus {
   configured: boolean
+  secret_unreadable?: boolean
   connected: boolean
   app_id: string
   /** @deprecated 官方 QQ 已统一 API，固定为 false */

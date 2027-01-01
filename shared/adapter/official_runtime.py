@@ -122,7 +122,10 @@ async def apply_official_runtime(
         if _applied_key is not None or adapter.qq_config.qq_bots:
             await _disconnect(adapter)
             _applied_key = None
-            logger.info("官方 Bot 凭证已清除，已断开连接")
+            if not secret and getattr(snapshot, "official_qq_app_secret_set", False):
+                logger.warning("官方 Bot 已保存的 AppSecret 无法解密，已断开连接")
+            else:
+                logger.info("官方 Bot 凭证已清除，已断开连接")
         return
 
     from shared.adapter.bots import iter_official_bots

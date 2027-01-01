@@ -89,6 +89,16 @@ describe('Bot connection indicator', () => {
     expect(html.includes('Webhook 按有效事件识别接入')).toBe(configured && !use_websocket)
   })
 
+  it('does not show pending when the saved official secret is unreadable', () => {
+    hooks.states = [{ ...status, official_qq: {
+      ...status.official_qq, configured: true, secret_unreadable: true, use_websocket: false, message: 'AppSecret 无法解密',
+    } }, false]
+    const html = render()
+    expect(html).toContain('官方 Bot 凭据不可用')
+    expect(html).not.toContain('等待连接')
+    expect(html).not.toContain('Webhook 按有效事件识别接入')
+  })
+
   it('polls, clears stale online state on failure, and recovers', async () => {
     mount()
     await Promise.resolve()

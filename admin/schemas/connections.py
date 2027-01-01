@@ -36,6 +36,7 @@ class QqConnectionStatus(BaseModel):
 
 class OfficialQqConnectionStatus(BaseModel):
     configured: bool
+    secret_unreadable: bool = False
     connected: bool
     app_id: str = ""
     is_sandbox: bool = False

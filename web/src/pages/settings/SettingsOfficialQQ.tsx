@@ -20,6 +20,7 @@ export function SettingsOfficialQQPage() {
   const [websocketDraft, setWebsocketDraft] = useState<boolean | null>(null)
 
   const configured = Boolean(settings?.official_qq?.secret.configured)
+  const unreadable = settings?.official_qq?.secret.unreadable
   const currentAppId = settings?.official_qq?.app_id ?? ''
   const useWebsocket = websocketDraft ?? settings?.official_qq?.use_websocket ?? false
 
@@ -59,7 +60,11 @@ export function SettingsOfficialQQPage() {
       setAppId('')
       setSecret('')
       setWebsocketDraft(null)
-      showToast('success', useWebsocket ? '设置已保存，将尝试旧版 WebSocket 连接' : '设置已保存，等待官方 Webhook 回调')
+      if (updated.official_qq.secret.unreadable) {
+        showToast('error', '设置已保存，但 AppSecret 无法解密，请重新填写。')
+      } else {
+        showToast('success', useWebsocket ? '设置已保存，将尝试旧版 WebSocket 连接' : '设置已保存，等待官方 Webhook 回调')
+      }
       await load()
     } catch (err) {
       setSaveError(formatApiError(err, '保存失败'))
@@ -108,12 +113,12 @@ export function SettingsOfficialQQPage() {
               创建机器人后填写 AppID 与 AppSecret。凭证加密存库，保存后立即生效，无需重启。与 OneBot 可同时在线：官方 Bot 支持群聊和私聊的命令、链接解析回复。动态、直播和 X 可配置官方目标，主动发送能力以平台策略和回执为准。
             </p>
           </div>
-          <span className={configured ? 'badge-success' : 'badge-neutral'}>
+          <span className={unreadable ? 'badge-warning' : configured ? 'badge-success' : 'badge-neutral'}>
             <span
               aria-hidden="true"
-              className={`size-1.5 rounded-full ${configured ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
+              className={`size-1.5 rounded-full ${configured && !unreadable ? 'bg-[var(--status-success-fg)]' : 'bg-icon-muted'}`}
             />
-            {configured ? '已配置' : '未配置'}
+            {unreadable ? '无法解密' : configured ? '已配置' : '未配置'}
           </span>
         </div>
 
@@ -130,7 +135,9 @@ export function SettingsOfficialQQPage() {
 
         <div className="rounded-[9px] border border-border bg-surface-subtle px-3.5 py-2.5 text-xs">
           <span className="text-muted-foreground">配置状态：</span>
-          {configured ? (
+          {unreadable ? (
+            <span className="text-[var(--status-warning-fg)]">已保存但无法解密，请检查加密密钥或重新填写。</span>
+          ) : configured ? (
             <span className="font-medium text-[var(--status-success-fg)]">
               已配置
               {currentAppId ? `（AppID ${currentAppId}）` : ''}
@@ -164,7 +171,7 @@ export function SettingsOfficialQQPage() {
               id="official-qq-secret"
               type="password"
               className="input w-full font-mono text-sm"
-              placeholder={configured ? '已配置，留空则不修改' : '开放平台 AppSecret'}
+              placeholder={unreadable ? '无法解密，留空保留原值' : configured ? '已配置，留空则不修改' : '开放平台 AppSecret'}
               value={secret}
               disabled={formDisabled || saving || clearing}
               onChange={(e) => setSecret(e.target.value)}

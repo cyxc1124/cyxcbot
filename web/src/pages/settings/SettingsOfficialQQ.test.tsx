@@ -81,6 +81,18 @@ describe('official QQ 1.7.3 settings', () => {
     expect(context.setSettings).toHaveBeenCalledOnce()
   })
 
+  it('keeps unreadable credentials separate from both usable and cleared states', () => {
+    vi.mocked(useSettingsForm).mockReturnValue({
+      ...context, settings: { ...settings, official_qq: {
+        ...settings.official_qq, secret: { configured: true, preview: null, unreadable: true },
+      } },
+    })
+    const html = renderToStaticMarkup(renderPage())
+    expect(html).toContain('已保存但无法解密')
+    expect(html).toContain('清除凭证')
+    expect(html).not.toContain('已配置，留空则不修改')
+  })
+
   it('continues to save WebSocket changes', async () => {
     const choices = elements(renderPage()).find((props) => props.label === '事件接入方式')!
     ;(choices.onChange as (value: string) => void)('websocket')

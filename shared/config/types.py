@@ -80,6 +80,7 @@ class AppConfigSnapshot:
     )
     bilibili_cookie: str = ""
     bilibili_cookie_set: bool = False
+    bilibili_accounts_unreadable: bool = False
     bilibili_accounts: tuple[BilibiliAccount, ...] = ()
     douyin_cookie: str = ""
     douyin_cookie_set: bool = False
@@ -175,6 +176,33 @@ class AppConfigSnapshot:
     push_target_interval_seconds: int = 15
     push_auto_rate_limit_enabled: bool = False
     dynamic_online_push_timeout_minutes: int = 0
+
+    @property
+    def unreadable_credentials(self) -> tuple[str, ...]:
+        """只按类别汇总当前快照的读取失败，不携带凭据、别名或代理地址。"""
+        checks = (
+            ("B 站账号", self.bilibili_accounts_unreadable),
+            ("抖音 Cookie", self.douyin_cookie_set and not self.douyin_cookie),
+            ("X Bearer Token", self.x_api_bearer_set and not self.x_api_bearer),
+            (
+                "官方 QQ AppSecret",
+                self.official_qq_app_secret_set and not self.official_qq_app_secret,
+            ),
+            (
+                "OpenAI API Key",
+                self.ai_image_openai_api_key_set and not self.ai_image_openai_api_key,
+            ),
+            ("代理密码", any(row.password_unreadable for row in self.proxies)),
+            (
+                "视觉模型 API Key",
+                any(row.api_key_unreadable for row in self.ai_image_vision_providers),
+            ),
+            (
+                "Rust RCON 密码",
+                any(row.password_unreadable for row in self.rust_rcon_bindings),
+            ),
+        )
+        return tuple(name for name, failed in checks if failed)
 
     def proxy(self, proxy_id: str) -> ProxyConfig:
         """Resolve a proxy id chosen by a feature; empty or unknown ids connect directly."""

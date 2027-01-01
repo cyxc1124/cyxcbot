@@ -81,6 +81,16 @@ describe('proxy card', () => {
     expect(opened).toContain('href="/x/account"')
   })
 
+  it('retains replacement and clear actions for unreadable passwords', () => {
+    props = { ...props, proxy: { ...saved, password_unreadable: true } }
+    expect(html()).toContain('密码无法解密')
+    expand()
+    const opened = html()
+    expect(opened).toContain('无法解密，留空保留原密码')
+    expect(opened).toContain('清除密码')
+    expect(opened).not.toContain('已配置，留空保留原密码')
+  })
+
   it('saves only this proxy and collapses', async () => {
     expand()
     type('port', '1081')
