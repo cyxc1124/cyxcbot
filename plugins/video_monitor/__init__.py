@@ -195,10 +195,22 @@ async def handle_video_commands(bot: Bot, event: Event):
 
     if official:
         try:
-            await video_sender.send_official_reply(bot, event, official_messages)
+            progress = await video_sender.send_official_reply(
+                bot, event, official_messages
+            )
         except LoggedQQApiError:
             return
         except Exception as exc:
             logger.error("回复最新视频汇总失败: {}", reply_error_summary(exc))
         else:
-            logger.info("最新视频汇总已回复到官方群 {}", group_id)
+            if progress is None:
+                logger.debug("最新视频汇总未发送到官方群 {}", group_id)
+                return
+            logger.info(
+                "最新视频汇总已向官方群 {} 提交文案 {}/{} 段，封面 {}/{} 张",
+                group_id,
+                progress.captions_sent,
+                progress.captions_total,
+                progress.covers_sent,
+                progress.covers_total,
+            )
