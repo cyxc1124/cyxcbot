@@ -18,6 +18,7 @@ export function useMonitorActions(
 
   const refreshStatus = useCallback(async (completed?: string) => {
     // 写入后的调度状态不能复用写入前仍在途的读取。
+    setRefreshing(true)
     active.current?.abort()
     const controller = new AbortController()
     active.current = controller
@@ -63,7 +64,6 @@ export function useMonitorActions(
     checking, pollSchedule, onCheck, statusError: failure?.message ?? '',
     onTargetsChanged: refreshStatus,
     retryStatus: refreshing ? undefined : () => {
-      setRefreshing(true)
       void refreshStatus(failure?.completed)
     },
   }

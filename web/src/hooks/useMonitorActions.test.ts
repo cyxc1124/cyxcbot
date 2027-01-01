@@ -53,6 +53,27 @@ it.each([
   expect(hooks.toast.mock.calls).toEqual([[type, receipt.message]])
 })
 
+it('disables the stale retry when a newer result is refreshing status', async () => {
+  let fail!: (error: Error) => void
+  const getStatus = vi.fn()
+    .mockRejectedValueOnce(new Error('读取失败'))
+    .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+  const check = vi.fn().mockResolvedValue({ success: true, message: '最新检查已完成' })
+  function Actions() {
+    hooks.beginRender()
+    return useMonitorActions(getStatus, check)
+  }
+  await Actions().onTargetsChanged('订阅已更新')
+  expect(Actions().retryStatus).toBeDefined()
+  const checking = Actions().onCheck()
+  await vi.waitFor(() => expect(getStatus).toHaveBeenCalledTimes(2))
+  expect(Actions().retryStatus).toBeUndefined()
+  fail(new Error('读取超时'))
+  await checking
+  expect(Actions().statusError).toBe('检查结果「最新检查已完成」，监控状态刷新失败。读取超时')
+  expect(Actions().retryStatus).toBeDefined()
+})
+
 it('reports a rejected check without requesting a status refresh', async () => {
   const getStatus = vi.fn()
   const check = vi.fn().mockRejectedValue(new Error('检查请求被拒绝'))
