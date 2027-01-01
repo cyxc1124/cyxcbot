@@ -39,7 +39,51 @@ _ADAPTER_ERRORS = (
 )
 
 
+def _lifespan_failure() -> str:
+    # Uvicorn 的 send() 只把异常文本传给 logger。同步过滤时仍能取得 ASGI
+    # 事件类型和 Starlette 正在处理的异常，避免解析不可信的栈文本。
+    phase = "生命周期"
+    frame = sys._getframe(1)
+    while frame is not None:
+        if (
+            frame.f_globals.get("__name__") == "uvicorn.lifespan.on"
+            and frame.f_code.co_name == "send"
+        ):
+            match frame.f_locals.get("message"):
+                case {"type": "lifespan.startup.failed"}:
+                    phase = "启动"
+                case {"type": "lifespan.shutdown.failed"}:
+                    phase = "关停"
+            break
+        frame = frame.f_back
+
+    summary = f"ASGI {phase}失败"
+    exc = sys.exception()
+    if exc is None:
+        return summary
+    summary += f" ({type(exc).__name__})"
+    tb = exc.__traceback__
+    if tb is not None:
+        while tb.tb_next is not None:
+            tb = tb.tb_next
+        filename = tb.tb_frame.f_code.co_filename.replace("\\", "/").rsplit("/", 1)[-1]
+        if filename.endswith(".py") and filename[:-3].isidentifier():
+            summary += f" {filename}:{tb.tb_lineno}"
+    return summary
+
+
 def _keep_service_log(record: logging.LogRecord) -> bool:
+    if (
+        record.name == "uvicorn.error"
+        and record.levelno >= logging.ERROR
+        and record.funcName == "send"
+        and record.pathname.replace("\\", "/").endswith("uvicorn/lifespan/on.py")
+    ):
+        record.msg = _lifespan_failure()
+        record.args = ()
+        record.exc_info = record.exc_text = None
+        return True
+
     # Uvicorn 的连接状态行和 ASGI TRACE 都可能包含查询参数，不能改动请求本身。
     match record.name, record.msg, record.args:
         case (
