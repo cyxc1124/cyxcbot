@@ -1,5 +1,9 @@
 """Rust shop logs the committed refund once and distinguishes failed connections."""
 
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 from nonebot.log import logger
 from test_config_service_load_perf import _ensure_real_db_modules
@@ -76,3 +80,53 @@ async def test_rollback_cannot_log_refunded(shop, logs, monkeypatch):
     assert "待核实" in await _redeem(plugin)
     await _ledger(factory, 75, "pending")
     assert not logs
+
+
+@pytest.mark.parametrize("when", ["before_send", "during_send"])
+async def test_timeout_after_connection_respects_transport_boundary(
+    shop, logs, monkeypatch, when
+):
+    from utils.rust_rcon import client
+
+    plugin, factory, _ = shop
+    ws = AsyncMock()
+    ws.send_str.side_effect = TimeoutError("private-marker")
+    session = AsyncMock()
+    session.ws_connect.return_value = ws
+    monkeypatch.setattr(client.aiohttp, "ClientSession", lambda: session)
+    # A delayed ledger update can exhaust the timeout even after the handshake.
+    now = 0
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(
+        client,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=lambda: clock,
+            wait_for=asyncio.wait_for,
+            TimeoutError=TimeoutError,
+        ),
+    )
+    begin = plugin.shop_store.begin_delivery
+
+    async def begin_delivery(row):
+        nonlocal now
+        await begin(row)
+        if when == "before_send":
+            now += client.DEFAULT_TIMEOUT_SECONDS + 1
+
+    monkeypatch.setattr(plugin.shop_store, "begin_delivery", begin_delivery)
+    plugin.execute_rcon_command.side_effect = client.execute_rcon_command
+    reply = await _redeem(plugin)
+    assert await _redeem(plugin) == reply
+    session.ws_connect.assert_awaited_once()
+    plugin.execute_rcon_command.assert_awaited_once()
+    assert len(logs) == 1 and logs[0].record["level"].name == "WARNING"
+    if when == "before_send":
+        ws.send_str.assert_not_awaited()
+        assert "发送前超时" in logs[0] and "发送前超时" in reply
+        assert "未能连接" not in logs[0]
+        await _ledger(factory, 100, "refunded")
+    else:
+        ws.send_str.assert_awaited_once()
+        assert "待核实" in logs[0] and "待核实" in reply
+        await _ledger(factory, 75, "attempted")

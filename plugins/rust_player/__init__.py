@@ -27,6 +27,7 @@ from shared.db.models import RustShopRedemption
 from shared.notify.message_template import safe_text_message
 from shared.rust_player import rcon_online_cache, shop_store, store
 from utils.rust_rcon.client import (
+    RCON_TIMEOUT,
     RconAuthError,
     RconError,
     RconNotSentError,
@@ -453,11 +454,12 @@ async def _deliver_redemption(
         )
     except RconNotSentError as exc:
         outcome = "not_sent"
-        rejection = (
-            "游戏服务器认证失败"
-            if isinstance(exc, RconAuthError)
-            else "未能连接游戏服务器"
-        )
+        if isinstance(exc, RconAuthError):
+            rejection = "游戏服务器认证失败"
+        elif exc.args == (RCON_TIMEOUT,):
+            rejection = "发货命令发送前超时"
+        else:
+            rejection = "未能连接游戏服务器"
     except RconError:
         outcome, rejection = "unknown", ""
     else:
