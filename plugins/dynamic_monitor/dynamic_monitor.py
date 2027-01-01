@@ -20,7 +20,7 @@ from shared.monitor.base import DeliveryGuardMixin, StaggeredPollingMixin
 from shared.monitor.check_cycle import CheckCycleLogger
 from shared.monitor.concurrency import run_with_concurrency
 from shared.monitor.poll_schedule import compute_dynamic_poll_schedule
-from shared.monitor.startup import log_startup_failure
+from shared.monitor.startup import log_monitor_failure
 from shared.notify.delivery import (
     DeliveryCapture,
     DeliveryJournal,
@@ -416,7 +416,7 @@ class DynamicMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
             ):
                 await close_screenshot_service()
         except Exception as exc:
-            logger.warning("清理动态监控资源时出错: {}", type(exc).__name__)
+            log_monitor_failure("清理动态监控资源时出错", exc, level="WARNING")
 
     async def stop_monitoring(self):
         """停止监控"""
@@ -1099,7 +1099,7 @@ async def start_dynamic_monitor():
         except asyncio.CancelledError as exc:
             cancelled = exc
         except Exception as exc:
-            log_startup_failure("启动动态监控失败", exc)
+            log_monitor_failure("启动动态监控失败", exc)
         else:
             return
 
@@ -1109,7 +1109,9 @@ async def start_dynamic_monitor():
             try:
                 await failed.stop_monitoring()
             except Exception as exc:
-                logger.warning("动态监控启动失败后清理资源出错: {}", type(exc).__name__)
+                log_monitor_failure(
+                    "动态监控启动失败后清理资源出错", exc, level="WARNING"
+                )
         if cancelled is not None:
             raise cancelled
 
@@ -1130,7 +1132,7 @@ async def stop_dynamic_monitor():
             dynamic_monitor_instance = None
             logger.info("动态监控已完全停止")
 
-        except Exception:
-            logger.opt(exception=True).error("停止动态监控时出错")
+        except Exception as exc:
+            log_monitor_failure("停止动态监控时出错", exc)
             # 即使出错也要清理资源
             dynamic_monitor_instance = None

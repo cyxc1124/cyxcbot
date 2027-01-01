@@ -19,7 +19,7 @@ from shared.config.command_aliases import (
     match_plain,
 )
 from shared.config.service import get_config_service
-from shared.monitor.startup import log_startup_failure
+from shared.monitor.startup import log_monitor_failure
 from shared.notify.message_template import safe_text_message
 from utils.bilibili_api import api_manager
 
@@ -59,7 +59,7 @@ async def _start_live_on_connect(bot):
     try:
         await start_live_monitor()
     except Exception as exc:
-        log_startup_failure("直播监控初始化失败", exc)
+        log_monitor_failure("直播监控初始化失败", exc)
 
 
 @driver.on_shutdown
@@ -70,8 +70,8 @@ async def _():
         await stop_live_monitor()
         await api_manager.close()
         logger.info("直播监控已在应用关闭时完全停止")
-    except Exception as e:
-        logger.error(f"应用关闭时直播监控停止失败: {e}")
+    except Exception as exc:
+        log_monitor_failure("应用关闭时直播监控停止失败", exc)
 
 
 # 查询直播状态命令（触发词可在 Web Admin 设置 → 命令 中自定义）

@@ -150,9 +150,9 @@ async def test_screenshot_readiness_does_not_block_monitor(mode, monkeypatch, me
 
 
 @pytest.mark.parametrize("kind", ["dynamic", "live"])
-@pytest.mark.parametrize("removal_fails", [False, True])
+@pytest.mark.parametrize("fault", ["missing", "remove", "close", "stop"])
 async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
-    monkeypatch, kind, removal_fails
+    monkeypatch, kind, fault
 ):
     plugin = _load_plugin(f"startup_logging_{kind}", f"{kind}_monitor")
     mod = plugin.dynamic_monitor if kind == "dynamic" else plugin.live_monitor_mod
@@ -171,14 +171,27 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
         config = mod.Config(live_monitor_mapping={"1": ["2"]})
     monkeypatch.setattr(mod.Config, "from_service", lambda: config)
 
-    session = SimpleNamespace(closed=False, close=AsyncMock())
-
     owners = []
     private_cause = "private-cause-marker"
     private_message = "private-init-marker"
+    private_cleanup = "private-cleanup-marker"
+    contexts = []
+
+    def fail_cleanup():
+        contexts.append(sys.exception())
+        try:
+            raise ValueError(private_cause)
+        except ValueError as cause:
+            raise OSError(private_cleanup) from cause
+
+    session = SimpleNamespace(closed=False, close=AsyncMock())
+    if fault == "close":
+        session.close.side_effect = fail_cleanup
 
     async def fail_after_open(owner):
         owners.append(owner)
+        if fault == "stop":
+            owner._cancel_reload_tasks = AsyncMock(side_effect=fail_cleanup)
         if kind == "dynamic":
             owner.session = session
         else:
@@ -191,12 +204,11 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
     monkeypatch.setattr(cls, "init_resources", fail_after_open)
     scheduler = AsyncIOScheduler()
     remove_job = scheduler.remove_job
-    contexts = []
 
     def remove(job_id):
+        if fault == "remove":
+            fail_cleanup()
         contexts.append(sys.exception())
-        if removal_fails:
-            raise OSError("private-cleanup-marker")
         remove_job(job_id)  # 没有已注册任务，真实调度器会抛 JobLookupError。
 
     monkeypatch.setattr(scheduler, "remove_job", remove)
@@ -209,29 +221,33 @@ async def test_real_startup_cleanup_does_not_chain_or_repeat_failure(
         await getattr(mod, f"start_{kind}_monitor")()
     finally:
         logger.remove(sink)
-    session.close.assert_awaited_once()
+    if fault != "stop":
+        session.close.assert_awaited_once()
     assert not owners[0].is_running
     assert getattr(mod, instance) is None
-    assert contexts == [None]
+    assert contexts and all(context is None for context in contexts)
     assert "private-" not in "".join(output)
-    assert len(output) == 1 + int(removal_fails)
-    error = output[0]
+    assert len(output) == 1 + int(fault != "missing")
+    _assert_safe_error(output[0], "ERROR", "ConnectionError", "fail_after_open")
+    if fault != "missing":
+        _assert_safe_error(output[1], "WARNING", "OSError", "fail_cleanup")
+        if fault == "remove":
+            assert output[1].record["function"] == "remove_poll_job"
+
+
+def _assert_safe_error(error, level, name, origin):
+    assert error.record["level"].name == level
     assert "Traceback (most recent call last)" in error
-    assert "in fail_after_open" in error
+    assert f"in {origin}" in error
     assert "direct cause" not in error and "During handling" not in error
     summary = LogEntry.from_loguru_record(error.record).message
-    assert "ConnectionError" in summary
-    assert (
-        "test_monitor_startup_logging.py:" in summary and "fail_after_open" in summary
-    )
+    assert name in summary
+    assert "test_monitor_startup_logging.py:" in summary and origin in summary
     assert "private-" not in summary
     detail = error.record["exception"]
     assert detail.traceback is not None
-    assert detail.value.args == ("ConnectionError",)
+    assert detail.value.args == (name,)
     assert detail.value.__context__ is detail.value.__cause__ is None
-    if removal_fails:
-        assert "OSError" in output[1].record["message"]
-        assert output[1].record["exception"] is None
 
 
 async def test_live_reload_initializes_new_room_during_first_poll(

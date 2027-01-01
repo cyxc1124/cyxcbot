@@ -13,7 +13,7 @@ from shared.adapter.inbound import group_id_of, is_group_event, is_tome, plainte
 from shared.adapter.outbound import send_event_message, send_event_text
 from shared.config.command_aliases import command_aliases_for_event, match_plain
 from shared.config.service import get_config_service
-from shared.monitor.startup import log_startup_failure
+from shared.monitor.startup import log_monitor_failure
 from shared.onebot.lifecycle import stop_monitor_if_no_bots
 
 from . import (
@@ -34,7 +34,7 @@ async def _start_dynamic_on_connect(bot):
     try:
         await dynamic_monitor.start_dynamic_monitor()
     except Exception as exc:
-        log_startup_failure("动态监控初始化失败", exc)
+        log_monitor_failure("动态监控初始化失败", exc)
 
 
 @driver.on_bot_disconnect
@@ -48,8 +48,8 @@ async def _(bot):
         )
         if stopped:
             logger.info("动态监控已停止")
-    except Exception:
-        logger.opt(exception=True).error("动态监控停止失败")
+    except Exception as exc:
+        log_monitor_failure("动态监控停止失败", exc)
 
 
 @driver.on_shutdown
@@ -59,8 +59,8 @@ async def _():
     try:
         await dynamic_monitor.stop_dynamic_monitor()
         logger.info("动态监控已在应用关闭时完全停止")
-    except Exception:
-        logger.opt(exception=True).error("应用关闭时动态监控停止失败")
+    except Exception as exc:
+        log_monitor_failure("应用关闭时动态监控停止失败", exc)
 
 
 # 创建消息处理器 - 支持@机器人和命令前缀

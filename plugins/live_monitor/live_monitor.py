@@ -25,7 +25,7 @@ from shared.monitor.poll_schedule import (
     LIVE_DANMAKU_CLIENT_START_GAP_SECONDS,
     resolve_live_poll_interval_seconds,
 )
-from shared.monitor.startup import log_startup_failure
+from shared.monitor.startup import log_monitor_failure
 from utils.bilibili_api import LiveStatus, RoomInfo, UserInfo, api_manager
 
 from .card_generator import (
@@ -1011,7 +1011,7 @@ async def start_live_monitor():
         except asyncio.CancelledError as exc:
             cancelled = exc
         except Exception as exc:
-            log_startup_failure("启动直播监控失败", exc)
+            log_monitor_failure("启动直播监控失败", exc)
         else:
             return
 
@@ -1021,7 +1021,9 @@ async def start_live_monitor():
             try:
                 await failed.stop_monitoring()
             except Exception as exc:
-                logger.warning("直播监控启动失败后清理资源出错: {}", type(exc).__name__)
+                log_monitor_failure(
+                    "直播监控启动失败后清理资源出错", exc, level="WARNING"
+                )
         if cancelled is not None:
             raise cancelled
 
@@ -1041,6 +1043,6 @@ async def stop_live_monitor():
             live_monitor_instance = None
             logger.info("直播监控已完全停止")
 
-        except Exception:
-            logger.opt(exception=True).error("停止直播监控时出错")
+        except Exception as exc:
+            log_monitor_failure("停止直播监控时出错", exc)
             live_monitor_instance = None

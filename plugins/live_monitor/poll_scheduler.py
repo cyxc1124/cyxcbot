@@ -5,6 +5,7 @@ from nonebot.log import logger
 from nonebot_plugin_apscheduler import scheduler
 
 from shared.monitor.poll_schedule import LIVE_POLL_MISFIRE_GRACE_TIME_SECONDS
+from shared.monitor.startup import log_monitor_failure
 
 LIVE_MONITOR_JOB_ID = "live_monitor_check"
 
@@ -31,4 +32,4 @@ def remove_poll_job() -> None:
         # 启动失败时轮询任务可能尚未注册。
         return
     except Exception as exc:
-        logger.warning("移除直播监控定时任务失败: {}", type(exc).__name__)
+        log_monitor_failure("移除直播监控定时任务失败", exc, level="WARNING")

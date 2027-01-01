@@ -6,6 +6,8 @@ from apscheduler.jobstores.base import JobLookupError
 from nonebot.log import logger
 from nonebot_plugin_apscheduler import scheduler
 
+from shared.monitor.startup import log_monitor_failure
+
 DYNAMIC_MONITOR_JOB_ID = "dynamic_monitor_check"
 
 
@@ -61,4 +63,4 @@ def remove_poll_job() -> None:
         # 启动失败时轮询任务可能尚未注册。
         return
     except Exception as exc:
-        logger.warning("移除动态监控定时任务失败: {}", type(exc).__name__)
+        log_monitor_failure("移除动态监控定时任务失败", exc, level="WARNING")
