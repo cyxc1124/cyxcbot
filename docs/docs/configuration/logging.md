@@ -133,6 +133,8 @@ SSE 接口为 `GET /api/v1/logs/stream`，与 OneBot 的 HTTP / WebSocket 接入
 
 详见 [页面说明 — 日志](../web-admin/pages#日志-logs)。
 
+OneBot 或官方 QQ 读取被引用消息失败时，日志保留平台、操作及可用的错误类别，省略协议端错误详情和被引用的消息正文。
+
 ## 开发约定
 
 提交前可运行 `./.venv/bin/python scripts/check_logging.py`。GitHub CI 同步检查运行时代码的直接输出、日志配置越界和直接记录敏感字段等问题。检查范围与局限见[测试说明](../development/testing#代码检查)。
