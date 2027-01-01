@@ -12,6 +12,7 @@ from nonebot.log import logger
 
 from shared.adapter.bots import iter_official_bots, iter_onebot_bots
 from shared.config.service import get_config_service
+from shared.onebot.diagnostics import api_error
 
 _NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 _NAV_HEADERS = {
@@ -187,7 +188,9 @@ async def get_qq_connection_status(
                 qq = str(info.get("user_id", self_id))
                 nickname = info.get("nickname")
             except Exception as exc:
-                logger.debug(f"get_login_info failed for {self_id}: {exc}")
+                logger.debug(
+                    "get_login_info failed for {}: {}", self_id, api_error(exc)
+                )
 
         bot_infos.append({"qq": qq, "nickname": nickname})
 

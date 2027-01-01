@@ -35,6 +35,7 @@ from shared.config.shared_media import (
     chmod_shared_media_file,
     ensure_shared_media_dir,
 )
+from shared.onebot.diagnostics import api_error, unconfirmed_segment
 from utils.douyin_api import (
     DouyinResolveError,
     extract_douyin_urls,
@@ -150,14 +151,12 @@ async def _download_and_reply(
                 await send_event_message(bot, event, batch) for batch in batches
             ]
 
-        if not send_results or not all(
-            is_onebot_send_success(item) for item in send_results
-        ):
+        problem = unconfirmed_segment(send_results, is_onebot_send_success)
+        if problem:
             logger.warning(
-                "抖音链接解析发送未确认成功 user={} aweme_id={} results={!r}",
-                user_id,
-                result.aweme_id,
-                send_results,
+                "抖音链接解析发送未确认成功 target={} {}",
+                "group" if is_group_event(event) else "private",
+                problem,
             )
             return
 
@@ -165,10 +164,10 @@ async def _download_and_reply(
             f"group={group_id_of(event)}" if is_group_event(event) else "private"
         )
         logger.info(
-            "已回复抖音链接解析: user={}, aweme_id={}, message_ids={}, {}",
+            "已回复抖音链接解析: user={}, aweme_id={}, segments={}, {}",
             user_id,
             result.aweme_id,
-            [_message_id_of(item) for item in send_results],
+            len(send_results),
             reply_scope,
         )
     except LoggedQQApiError, OfficialReplyLimitError:
@@ -180,19 +179,17 @@ async def _download_and_reply(
     except DouyinResolveError as exc:
         logger.warning("抖音链接解析失败: {}", exc)
     except ActionFailed as exc:
-        # NapCat 常把整段 invoke payload 塞进 message，避免 ERROR 刷屏
-        detail = str(
-            getattr(exc, "wording", None) or getattr(exc, "message", None) or exc
-        )
         logger.warning(
-            "抖音链接解析发送失败 user={} aweme_id={} retcode={} detail={!r}",
-            user_id,
-            getattr(result, "aweme_id", None),
-            getattr(exc, "retcode", None),
-            detail[:200],
+            "抖音链接解析发送失败 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
         )
-    except Exception:
-        logger.opt(exception=True).error("抖音链接解析处理异常")
+    except Exception as exc:
+        logger.error(
+            "抖音链接解析处理异常 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
+        )
     finally:
         # send_* 返回有效 message_id 表示协议端已接受，可立即清理；
         # 失败路径同样清理，避免临时文件泄漏（共享根目录本身不删）。
@@ -200,12 +197,6 @@ async def _download_and_reply(
             _cleanup_result_files(result)
         for path in generated:
             path.unlink(missing_ok=True)
-
-
-def _message_id_of(send_result: object) -> object:
-    if isinstance(send_result, dict):
-        return send_result.get("message_id")
-    return getattr(send_result, "message_id", send_result)
 
 
 def _cleanup_result_files(result) -> None:

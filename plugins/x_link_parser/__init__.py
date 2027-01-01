@@ -32,6 +32,7 @@ from shared.adapter.qq_errors import LoggedQQApiError
 from shared.config.service import get_config_service
 from shared.config.shared_media import chmod_shared_media_file, ensure_shared_media_dir
 from shared.config.x_link_parser_policy import resolve_x_link_parser_policy
+from shared.onebot.diagnostics import api_error, unconfirmed_segment
 from utils.x_api import XApiClient, create_session, extract_x_tweet_ids, extract_x_urls
 from utils.x_api.download import cleanup_media_files, materialize_tweet_media
 
@@ -163,14 +164,12 @@ async def _fetch_and_reply(
                     await send_event_message(bot, event, batch) for batch in batches
                 ]
 
-            if not send_results or not all(
-                is_onebot_send_success(item) for item in send_results
-            ):
+            problem = unconfirmed_segment(send_results, is_onebot_send_success)
+            if problem:
                 logger.warning(
-                    "X 链接解析发送未确认成功 user={} tweet_id={} results={!r}",
-                    user_id,
-                    tweet_id,
-                    send_results,
+                    "X 链接解析发送未确认成功 target={} {}",
+                    "group" if is_group_event(event) else "private",
+                    problem,
                 )
                 continue
 
@@ -178,35 +177,29 @@ async def _fetch_and_reply(
                 f"group={group_id_of(event)}" if is_group_event(event) else "private"
             )
             logger.info(
-                "已回复 X 链接解析: user={}, tweet_id={}, message_ids={}, {}",
+                "已回复 X 链接解析: user={}, tweet_id={}, segments={}, {}",
                 user_id,
                 tweet_id,
-                [_message_id_of(item) for item in send_results],
+                len(send_results),
                 reply_scope,
             )
     except LoggedQQApiError, OfficialReplyLimitError:
         logger.warning("X 链接解析：官方消息未完成 user={}", user_id)
     except ActionFailed as exc:
-        detail = str(
-            getattr(exc, "wording", None) or getattr(exc, "message", None) or exc
-        )
         logger.warning(
-            "X 链接解析发送失败 user={} retcode={} detail={!r}",
-            user_id,
-            getattr(exc, "retcode", None),
-            detail[:200],
+            "X 链接解析发送失败 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
         )
-    except Exception:
-        logger.opt(exception=True).error("X 链接解析处理异常")
+    except Exception as exc:
+        logger.error(
+            "X 链接解析处理异常 target={} {}",
+            "group" if is_group_event(event) else "private",
+            api_error(exc),
+        )
     finally:
         cleanup_media_files(downloaded)
         await session.close()
-
-
-def _message_id_of(send_result: object) -> object:
-    if isinstance(send_result, dict):
-        return send_result.get("message_id")
-    return getattr(send_result, "message_id", send_result)
 
 
 @group_x_link_parser.handle()
