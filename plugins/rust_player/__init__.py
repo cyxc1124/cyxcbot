@@ -451,10 +451,13 @@ async def _deliver_redemption(
             truncate_response=False,
             before_send=lambda: shop_store.begin_delivery(row),
         )
-    except RconAuthError:
-        outcome, rejection = "rejected", "游戏服务器认证失败"
-    except RconNotSentError:
-        outcome, rejection = "rejected", "未能连接游戏服务器"
+    except RconNotSentError as exc:
+        outcome = "not_sent"
+        rejection = (
+            "游戏服务器认证失败"
+            if isinstance(exc, RconAuthError)
+            else "未能连接游戏服务器"
+        )
     except RconError:
         outcome, rejection = "unknown", ""
     else:
@@ -474,8 +477,19 @@ async def _deliver_redemption(
             response, row.item_id, row.item_name, row.quantity, recipient=recipient
         )
 
-    if outcome == "rejected":
+    if outcome in ("not_sent", "rejected"):
         await shop_store.settle_redemption(row, refund_reason=rejection)
+        if outcome == "not_sent":
+            logger.warning(
+                "Rust 商品兑换: bot={} group={} message={} binding={} status={} reason={}",
+                row.bot_id,
+                row.group_id,
+                row.message_id,
+                row.binding_id,
+                row.status,
+                rejection,
+            )
+            return
     elif outcome == "confirmed":
         await shop_store.settle_redemption(row)
     else:
