@@ -1,6 +1,7 @@
 """Rust 群积分、签到与 SteamID 绑定插件。"""
 
 import asyncio
+from pathlib import Path
 
 from nonebot import get_driver, on_message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
@@ -431,12 +432,25 @@ async def _handle_shop_redeem(
         try:
             await _deliver_redemption(row, rcon_binding)
         except Exception as exc:
-            logger.error(
-                "Rust 兑换发货或结算异常，需核实原记录: bot={} group={} message={} type={}",
+            # 保留异常发生的位置和原调用栈，不能把 RCON 回执、订单参数或因果链交给日志器。
+            name = type(exc).__name__
+            tb = exc.__traceback__
+            detail = RuntimeError(name).with_traceback(tb)
+            location = ""
+            if tb is not None:
+                while tb.tb_next is not None:
+                    tb = tb.tb_next
+                code = tb.tb_frame.f_code
+                location = (
+                    f"（{code.co_name}，{Path(code.co_filename).name}:{tb.tb_lineno}）"
+                )
+            logger.opt(exception=detail).error(
+                "Rust 兑换发货或结算异常，需核实原记录: bot={} group={} message={} type={}{}",
                 bot_id_for_log(bot_id),
                 group_id,
                 message_id,
-                type(exc).__name__,
+                name,
+                location,
             )
             await rust_player_cmd.finish(
                 f"兑换结果待核实，请勿重复下单，请联系管理员核实（消息 ID {message_id}）。"
