@@ -64,7 +64,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
   const [friends, setFriends] = useState<Friend[]>([])
   const [targets, setTargets] = useState<SubscriptionTarget[]>([])
   const [loading, setLoading] = useLoadingOnKeyChange(type)
-  const [error, setError] = useState('')
+  const [listFailure, setListFailure] = useState<{ completed?: string; detail: string } | null>(null)
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [showForm, setShowForm] = useState(false)
   const [editingTarget, setEditingTarget] = useState<SubscriptionTarget | null>(null)
@@ -94,12 +94,11 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
         if (prev !== null && !items.some((t) => t.id === prev)) return null
         return prev
       })
-      setError('')
+      setListFailure(null)
       return items
     } catch (err) {
       if (request === latestLoad.current) {
-        const message = formatApiError(err, '加载失败')
-        setError(completed ? `${completed}，订阅列表刷新失败。${message}` : message)
+        setListFailure({ completed, detail: formatApiError(err, '加载失败') })
       }
       return null
     } finally {
@@ -109,10 +108,12 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
 
   const retryLoad = useCallback(() => {
     setLoading(true)
-    void load()
-  }, [load, setLoading])
+    void load(listFailure?.completed)
+  }, [listFailure?.completed, load, setLoading])
 
   const refreshAfterWrite = async (completed: string, refreshStatus = true) => {
+    // 新写入已完成，旧错误条上的重试不能再接管本次刷新。
+    setListFailure(null)
     const [rows, statusOK] = await Promise.all([
       load(completed),
       refreshStatus && onTargetsChanged ? onTargetsChanged(completed) : true,
@@ -298,7 +299,7 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     } catch (err) {
       showToast('error', formatApiError(err, action === 'refresh' ? '更新用户资料失败' : '更新失败'))
       if (isVersionConflict(err)) {
-        setError('订阅版本冲突，请重新读取列表并核对当前设置。')
+        setListFailure({ detail: '订阅版本冲突，请重新读取列表并核对当前设置。' })
       }
       return false
     } finally {
@@ -336,7 +337,9 @@ export function useTargetMappings({ type, onTargetsChanged }: UseTargetMappingsO
     friends,
     targets,
     loading,
-    error,
+    error: listFailure?.completed
+      ? `${listFailure.completed}，订阅列表刷新失败。${listFailure.detail}`
+      : listFailure?.detail ?? '',
     retryLoad,
     selectedId,
     selectedTarget,
