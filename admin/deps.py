@@ -12,6 +12,7 @@ from nonebot_plugin_orm import get_session
 from sqlalchemy import func, select
 
 from admin.auth.jwt import decode_access_token
+from admin.auth.password import stored_password_hash_bytes
 from admin.auth.session import SESSION_COOKIE, require_browser_session
 from shared.db.models import User
 
@@ -47,10 +48,10 @@ async def get_current_user(
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found"
                 )
-            if (
-                payload.get("pwd")
-                != sha256(user.password_hash.encode("utf-8")).hexdigest()
-            ):
+            stored = stored_password_hash_bytes(
+                user.password_hash, user_id=getattr(user, "id", None)
+            )
+            if stored is None or payload.get("pwd") != sha256(stored).hexdigest():
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Password changed, please log in again",
