@@ -90,6 +90,8 @@ X Token 和抖音 Cookie 输入框使用 [PasswordInput](src/components/Password
 
 构建后运行 `./.venv/bin/python web/tests/editing_experience.py`，检查列表返回、刷新清空、固定保存栏、表单错误及并发开关回滚。使用 `web/tests/admin_interactions.py` 验证冲突时保留草稿、重新读取失败及同号订阅被重建的情况。
 
+构建后在仓库根目录运行 `./.venv/bin/python web/tests/rcon_write_order.py`，用模拟接口验证服务器绑定和自定义指令的并行开关、单独改名、延迟回执和切页重读。
+
 在仓库根目录运行 `./.venv/bin/python web/tests/log_level_refresh.py`，用两个浏览器标签页和模拟接口检查日志输出级别的刷新与重新展开，确认搜索条件仍保留。刷新后仅清除已核实生效的级别所对应的保存错误。
 
 ## 外观与交互
@@ -165,7 +167,7 @@ TLS 代理应保留浏览器原始 Host。若代理改写 Host，请设置启动
 | `/ai-image/command` | AI 图片检测触发词与开关，两项分别判断是否有修改 |
 | `/ai-image/cache` | AI 图片检测缓存：缓存开关与保留上限（经设置接口保存），预览图、回复与 SHA-256 列表，修改或删除结果、清空全部（预览图经会话请求取回后以 Blob 显示） |
 | `/bilibili/parser`、`/x/parser`、`/douyin/parser` | 对应平台的群组 / 好友解析策略 |
-| `/rust/remote/servers`、`groups`、`friends`、`commands`、`custom` | Rust 远控与权限下的服务器、会话权限、命令。群管命令加载成功后才可保存，仅提交修改过的触发词和开关。保存和离开确认都忽略空行与每行两端的空白 |
+| `/rust/remote/servers`、`groups`、`friends`、`commands`、`custom` | Rust 远控与权限下的服务器、会话权限、命令。服务器绑定和自定义指令的开关按行保存，保存期间锁定同一行的编辑和删除。编辑表单只提交改动字段。群管命令加载成功后才可保存，仅提交修改过的触发词和开关。保存和离开确认都忽略空行与每行两端的空白 |
 | `/rust/players/accounts`、`/rust/players/shop` | Rust 玩家积分与绑定、积分商城 |
 | `/logs` | 实时运行日志（SSE，Cookie 会话鉴权，断线重连）。展开「显示选项」或点击「刷新日志」时，重新读取终端和文件的输出级别。暂停期间继续接收，去重后保留最近 2000 条。重连回放的同一条日志只显示、导出一次。 |
 | `/about` | 版本与构建信息 |

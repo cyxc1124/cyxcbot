@@ -11,7 +11,7 @@ vi.mock('../../hooks/useRustRconBindings', () => ({
       id: 1, alias: 'server', host: 'example.invalid', port: 28016, name: 'Test', enabled: true,
       allowed_qq_ids: ['1'], password: { configured: true, unreadable: true, preview: null },
     }],
-    showForm: false, deleteTarget: null,
+    showForm: false, deleteTarget: null, togglingIds: new Set(),
   }),
 }))
 
