@@ -208,6 +208,8 @@ class XMonitor(StaggeredPollingMixin, DeliveryGuardMixin):
         cycle = CheckCycleLogger("X 监控初始化")
         deferred = 0
         results = await run_with_concurrency(usernames, self._check_target)
+        if not self.is_running:
+            return
         for username, result in zip(usernames, results):
             if isinstance(result, BaseException):
                 cycle.record_error(username, result)

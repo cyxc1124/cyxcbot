@@ -51,6 +51,10 @@ class PollingMonitorMixin:
 
         try:
             results = await run_with_concurrency(target_ids, self._check_target)
+            # 停机时在途请求可能以 False 结束，不能把整轮取消统计为故障。
+            if not self.is_running:
+                self._cycle_logger.reset()
+                return
             for target_id, ok in zip(target_ids, results):
                 if isinstance(ok, BaseException):
                     self._cycle_logger.record_error(target_id, ok)
@@ -85,7 +89,8 @@ class PollingMonitorMixin:
             results = await run_with_concurrency(ids, self._check_target)
             for target_id, ok in zip(ids, results):
                 if isinstance(ok, BaseException):
-                    cycle.record_error(target_id, ok)
+                    if self.is_running:
+                        cycle.record_error(target_id, ok)
                     failed.append(target_id)
                 elif ok is None:
                     cycle.record_deferred()
@@ -97,9 +102,11 @@ class PollingMonitorMixin:
                     cycle.record_success()
                     checked.append(target_id)
 
-            cycle.emit_summary(log_success_at_info=True)
-            if checked or failed:
-                self._touch_last_check_at()
+            # 即使监控刚刚停止，仍向调用方返回各目标的实际结果。
+            if self.is_running:
+                cycle.emit_summary(log_success_at_info=True)
+                if checked or failed:
+                    self._touch_last_check_at()
         except Exception:
             logger.opt(exception=True).error("{}检查出错", self._monitor_label)
 
@@ -136,15 +143,21 @@ class StaggeredPollingMixin(PollingMonitorMixin):
 
         try:
             ok = await self._check_target(target_id)
-            if ok is None:
-                self._cycle_logger.record_deferred()
-            elif ok is False:
-                self._cycle_logger.record_failure(target_id)
-            else:
-                self._cycle_logger.record_success()
-                self._touch_last_check_at()
-        except Exception as e:
-            self._cycle_logger.record_error(target_id, e)
+        except Exception as exc:
+            ok = exc
+
+        if not self.is_running:
+            self._cycle_logger.reset()
+            return
+        if isinstance(ok, BaseException):
+            self._cycle_logger.record_error(target_id, ok)
+        elif ok is None:
+            self._cycle_logger.record_deferred()
+        elif ok is False:
+            self._cycle_logger.record_failure(target_id)
+        else:
+            self._cycle_logger.record_success()
+            self._touch_last_check_at()
 
         if cycle_completed:
             if self._cycle_logger.checked_count:

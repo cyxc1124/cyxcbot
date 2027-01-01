@@ -1,7 +1,7 @@
 """Cycle-level diagnostics for internal live and X polling exceptions."""
 
 import asyncio
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from nonebot.log import logger
@@ -130,3 +130,58 @@ async def test_staggered_and_manual_x_checks_do_not_share_first_failure(plugin, 
     assert "手动" not in first and "手动" in manual_first
     assert "RuntimeError × 1" in manual_summary
     assert "RuntimeError × 2" in scheduled
+
+
+@pytest.mark.parametrize(
+    "source,mode",
+    [
+        ("live", "batch"),
+        ("live", "manual"),
+        ("x", "batch"),
+        ("x", "manual"),
+        ("x", "stagger"),
+        ("x", "init"),
+    ],
+)
+async def test_stop_cancels_active_checks_without_failure_summary_or_heartbeat(
+    plugin, logs, monkeypatch, source, mode
+):
+    started = asyncio.Event()
+
+    async def block(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    monitor = owner(plugin, source, 1 if mode == "stagger" else 3, block)
+    module = plugin(f"{source}_monitor", f"{source}_monitor")
+    monkeypatch.setattr(module, "remove_poll_job", MagicMock(return_value=True))
+    monitor.dispatcher = MagicMock()
+    monitor._handler = AsyncMock()
+    if source == "live":
+        monkeypatch.setattr(module, "close_card_image_downloader", AsyncMock())
+    else:
+        monitor.session.close = AsyncMock()
+    monitor.last_check_at = "previous"
+    ids = monitor._target_ids()
+    match mode:
+        case "manual":
+            run = monitor.run_manual_check(ids)
+        case "batch":
+            run = monitor._check_all_targets()
+        case "stagger":
+            run = monitor._check_next_target()
+        case "init":
+            run = monitor._init_new_usernames(ids)
+
+    logs.clear()
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(run)
+        await started.wait()
+        await monitor.stop_monitoring()
+        result = await task
+    if mode == "manual":
+        assert result == {"checked": [], "failed": ids}
+    assert not warnings(logs)
+    assert not any("本轮检查完成" in line for line in logs)
+    assert not monitor._cycle_logger.checked_count
+    assert monitor.last_check_at == "previous"
