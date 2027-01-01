@@ -30,6 +30,8 @@ OneBot **不在** Web Admin 面板里填写地址。请将协议端（如 NapCat
 
 与 OneBot 可同时在线。在 **系统 → 机器人接入** 填写开放平台 AppID / AppSecret（加密存库，保存后立即生效）。默认使用 **Webhook**，凭证不写环境变量。旧版 WebSocket 仅为仍可使用该链路的应用保留，不推荐新部署使用。
 
+使用官方 QQ 兼容 WebSocket 或 OneBot 正向 WebSocket 时，运行中断线会记录 `WARNING`，显示适配器、关闭码和等待重连状态。即使对端正常关闭（码 1000），仍应确认连接恢复。停机或切换凭据取消旧连接时只记 `DEBUG`。日志省略对端关闭说明和异常链。
+
 1. 将公网 HTTPS 回调地址（例如 `https://bot.example.com/qq/webhook`）转发到 NoneBot 监听端口，默认 **8080**。回调不在 Web Admin 的 8081 端口；Compose 使用映射的机器人端口，Helm 使用 Service 的 `onebot` 端口。
 2. 保存 AppID / AppSecret；官方 QQ 已统一 API，无需切换沙箱环境。开发阶段在开放平台配置测试成员和测试群。
 3. 在开放平台配置回调地址并完成验证，订阅 `GROUP_AT_MESSAGE_CREATE`、`C2C_MESSAGE_CREATE` 以及群/好友新增、删除事件；配置部署服务器的出口 IP 白名单。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 from hashlib import sha256
@@ -78,6 +79,25 @@ def _keep_service_log(record: logging.LogRecord) -> bool:
     )
 
 
+_shutting_down = False
+
+
+async def mark_websocket_shutdown() -> None:
+    global _shutting_down
+    _shutting_down = True
+
+
+def _forward_websocket_stopping() -> bool:
+    if _shutting_down:
+        return True
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return False
+    # QQ 凭据热切换只取消原连接任务，不影响其他账号。
+    return bool(task and task.cancelling())
+
+
 def is_ignored_event(message: str) -> bool:
     return message.startswith("Event ") and message.endswith(" is ignored")
 
@@ -99,6 +119,22 @@ def _normalize_inbound(record: Record) -> None:
             record["message"] = (
                 message.partition(" | ")[0] + " | WebSocket Connection established"
             )
+            return
+        if message in ("OneBot V11 | WebSocket Closed", "QQ | WebSocket Closed"):
+            exc = record["exception"]
+            code = getattr(exc.value, "code", None) if exc else None
+            if not isinstance(code, int) or not 1000 <= code <= 4999:
+                code = "unknown"
+            else:
+                code = int(code)
+            # 1000 也可能是运行中被对端断开。只有本机停止连接时才降级。
+            stopping = _forward_websocket_stopping()
+            status = "停止连接" if stopping else "等待重连"
+            adapter = message.partition(" | ")[0]
+            record["message"] = f"{adapter} | WebSocket 断开（关闭码 {code}），{status}"
+            record["exception"] = None
+            target = logger.level("DEBUG" if stopping else "WARNING")
+            level.name, level.no, level.icon = target.name, target.no, target.icon
             return
         for prefix in _ADAPTER_ERRORS:
             if message.startswith(prefix):
