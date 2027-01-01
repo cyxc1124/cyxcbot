@@ -29,10 +29,11 @@ from admin.services.message_policy import (
 )
 from admin.services.onebot_bridge import (
     get_group_list,
-    get_group_list_with_availability,
     get_group_list_with_status,
+    get_onebot_groups,
 )
 from admin.services.status_policy import save_access, save_display
+from shared.adapter.ids import is_numeric_qq_id, onebot_target_ids
 from shared.config.service import get_config_service
 from shared.group_policy import is_group_message_enabled_from_snapshot
 from shared.group_special_title_policy import (
@@ -138,14 +139,6 @@ def _ensure_group_message_enabled(group_id: str, snap) -> None:
         )
 
 
-def _ensure_group_message_enabled_for_special_title(group_id: str, snap) -> None:
-    if not is_group_message_enabled_from_snapshot(group_id, snap):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="该群未启用群消息，无法配置群头衔",
-        )
-
-
 def _normalized_group_ids(group_ids: list[str]) -> list[str]:
     return sorted({str(gid).strip() for gid in group_ids if str(gid).strip()})
 
@@ -159,11 +152,11 @@ def _special_title_policy_response(
     return GroupSpecialTitlePolicyResponse(
         restrict=snap.group_special_title_restrict,
         enabled_group_ids=filter_enabled_group_ids_to_visible_groups(
-            snap.group_special_title_enabled_group_ids,
+            onebot_target_ids(snap.group_special_title_enabled_group_ids),
             groups,
             group_list_available=group_list_available,
         ),
-        groups=[GroupInfo(**g) for g in groups],
+        groups=[GroupInfo(**{**g, "source": "onebot"}) for g in groups],
         daily_limit=snap.group_special_title_daily_limit,
         group_list_available=group_list_available,
     )
@@ -278,10 +271,10 @@ async def update_status_policy(
 
 @router.get("/special-title-policy", response_model=GroupSpecialTitlePolicyResponse)
 async def get_special_title_policy(_: AdminUser):
+    raw_groups, fetch_status = await get_onebot_groups()
     snap = get_config_service().get_snapshot()
-    raw_groups, fetch_available = await get_group_list_with_availability()
     group_list_available = special_title_policy_group_list_available(
-        fetch_available, raw_groups, snap
+        _group_list_available(fetch_status), raw_groups, snap
     )
     groups = _message_enabled_groups(snap, raw_groups)
     return _special_title_policy_response(
@@ -294,62 +287,41 @@ async def get_special_title_policy(_: AdminUser):
 @router.put("/special-title-policy", response_model=GroupSpecialTitlePolicyResponse)
 async def update_special_title_policy(
     body: GroupSpecialTitlePolicyUpdateRequest,
-    _: AdminUser,
+    admin: AdminUser,
 ):
-    svc = get_config_service()
-    snap = svc.get_snapshot()
-    raw_groups, fetch_available = await get_group_list_with_availability()
-    group_list_available = special_title_policy_group_list_available(
-        fetch_available, raw_groups, snap
-    )
-    message_groups = _message_enabled_groups(snap, raw_groups)
-    body_enabled_ids = [
+    enabled_ids = [
         str(gid).strip() for gid in body.enabled_group_ids if str(gid).strip()
     ]
+    if any(not is_numeric_qq_id(gid) for gid in enabled_ids):
+        raise HTTPException(400, "群头衔仅支持 OneBot 群，不支持官方 QQ 群")
 
-    if not group_list_available:
-        whitelist_changed = body.restrict != snap.group_special_title_restrict or (
-            _normalized_group_ids(body_enabled_ids)
-            != _normalized_group_ids(snap.group_special_title_enabled_group_ids)
-        )
-        if whitelist_changed:
+    current = await get_special_title_policy(admin)
+    whitelist_changed = body.restrict != current.restrict or (
+        _normalized_group_ids(enabled_ids)
+        != _normalized_group_ids(current.enabled_group_ids)
+    )
+
+    # 保存上限时沿用页面拿到的名单，不能把暂时不可见的群从原配置中移除。
+    updates: dict[str, str] = {}
+    if whitelist_changed:
+        if not current.group_list_available:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="群列表不完整，暂不可修改群头衔白名单",
             )
-        enabled_ids = list(snap.group_special_title_enabled_group_ids)
-        restrict = snap.group_special_title_restrict
-    else:
-        enabled_ids = body_enabled_ids
-        restrict = body.restrict
-        for group_id in enabled_ids:
-            _ensure_group_message_enabled_for_special_title(group_id, snap)
-        enabled_ids = filter_enabled_group_ids_to_visible_groups(
-            enabled_ids,
-            message_groups,
-            group_list_available=True,
-        )
-
-    updates: dict[str, str] = {
-        "group_special_title_restrict": str(restrict).lower(),
-        "group_special_title_enabled_group_ids": json.dumps(
+        visible = {group.group_id for group in current.groups}
+        if not set(enabled_ids) <= visible:
+            raise HTTPException(400, "群头衔仅支持已启用群消息的 OneBot 群")
+        updates["group_special_title_restrict"] = str(body.restrict).lower()
+        updates["group_special_title_enabled_group_ids"] = json.dumps(
             enabled_ids, ensure_ascii=False
-        ),
-    }
+        )
     if body.daily_limit is not None:
         updates["group_special_title_daily_limit"] = str(body.daily_limit)
 
+    if not updates:
+        return current
+    svc = get_config_service()
     await svc.set_settings(updates)
     await svc.reload()
-
-    snap = svc.get_snapshot()
-    raw_groups, fetch_available = await get_group_list_with_availability()
-    group_list_available = special_title_policy_group_list_available(
-        fetch_available, raw_groups, snap
-    )
-    groups = _message_enabled_groups(snap, raw_groups)
-    return _special_title_policy_response(
-        snap,
-        groups,
-        group_list_available=group_list_available,
-    )
+    return await get_special_title_policy(admin)
