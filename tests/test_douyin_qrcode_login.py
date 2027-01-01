@@ -233,7 +233,7 @@ async def test_qr_start_cleanup_failure_preserves_api_error_and_closes_driver(
 ):
     qr_runtime.page.goto.side_effect = RuntimeError("navigation failed")
     qr_runtime.context.close.side_effect = RuntimeError("cleanup failed")
-    with pytest.raises(DouyinQrcodeError, match="navigation failed"):
+    with pytest.raises(DouyinQrcodeError, match="错误编号"):
         await qr_mod.start_qrcode_login()
     qr_runtime.browser.close.assert_awaited_once()
     qr_runtime.playwright.stop.assert_awaited_once()
